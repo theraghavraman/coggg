@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: how was this rendered?</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  /* Competing rules for the "Who wins?" card. Inspect each line. */
+  p { color: #333333; }
+  .rule-demo p { color: #1d4ed8; }           /* class + type beats type */
+  #winner { color: #15803d; }                 /* id beats class */
+  #winner2 { color: #15803d; }                /* loses to !important below */
+  .rule-demo .late { color: #9333ea; }
+  .rule-demo .late { color: #c2410c; }        /* same specificity: later wins */
+  .important { color: #b91c1c !important; }   /* !important beats the id */
+  .rule-demo .external { color: #be185d; }    /* beats .external in style.css */
+  .broken { color: not-a-color; }             /* invalid: ignored */
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Cognet <span class="version">v0.5</span></h1>
+  <p class="tagline">A browser that can explain how it rendered any element. Turn on <strong>Inspect</strong> in the toolbar and click anything on this page.</p>
+  <nav class="links">
+    <a href="responsive.html">Responsive cards (v0.2)</a> &middot;
+    <a href="images.html">Images (v0.3)</a> &middot;
+    <a href="find.html">Find in page (v0.4)</a> &middot;
+    <a href="reading.html">Reading fixes (v0.4)</a> &middot;
+    <a href="select.html">Select and copy (v0.5)</a> &middot;
+    <a href="guide/about.html">Guide</a> &middot;
+    <a href="old-guide">Old guide link (redirects)</a> &middot;
+    <a href="malformed.html">Malformed HTML test</a> &middot;
+    <a href="#lists">Jump to lists</a> &middot;
+    <a href="https://example.com/">example.com over HTTPS</a> &middot;
+    <a href="https://cognet-demo.invalid/">A broken address</a>
+  </nav>
+</header>
+
+<main class="page">
+<section class="card">
+  <h2>Text wrapping</h2>
+  <p>Resize the window and watch this paragraph re-flow. Cognet breaks lines at spaces, keeps <em>inline elements</em> such as <a href="guide/about.html">this link</a> and <strong>bold text</strong> on a shared baseline, and splits a word only when it cannot fit on an empty line: Supercalifragilisticexpialidociouslylongwordthatkeepsgoingandgoing.</p>
+  <p class="narrow">This paragraph has <code>max-width: 260px</code>, so it wraps sooner and stays narrow even in a wide window.</p>
+  <p class="centered">This line uses <code>text-align: center</code>.</p>
+</section>
+
+<section class="card rule-demo">
+  <h2>Who wins? Competing CSS rules</h2>
+  <p>Type selector vs class: blue, because <code>.rule-demo p</code> (0,1,1) beats <code>p</code> (0,0,1).</p>
+  <p id="winner">ID beats class: green, from <code>#winner</code> (1,0,0).</p>
+  <p class="late">Same specificity, so the later rule wins: orange, not purple.</p>
+  <p id="winner2" class="important">!important beats a more specific ID rule: red.</p>
+  <p style="color: #0f766e">An inline style attribute beats the class rule: teal.</p>
+  <p class="external broken">style.css and this page's &lt;style&gt; block both color this line, and one declaration is invalid. Inspect it to see all three.</p>
+</section>
+
+<section class="card">
+  <h2>Nested boxes</h2>
+  <div class="outer">Outer box: 16px padding and a 2px solid border.
+    <div class="middle">Middle box: 12px margin and a dashed border.
+      <div class="inner">Inner box: its color is inherited from the outer box; its background is its own.</div>
+    </div>
+  </div>
+  <div class="centered-box">Fixed width 300px with <code>margin: 0 auto</code>, so it is centred.</div>
+</section>
+
+<section class="card" id="lists">
+  <h2>Lists</h2>
+  <ul>
+    <li>Unordered item</li>
+    <li>Item with a nested list
+      <ul>
+        <li>Nested item (circle marker from the user-agent sheet)</li>
+        <li>Another nested item</li>
+      </ul>
+    </li>
+    <li>Last item</li>
+  </ul>
+  <ol>
+    <li>First</li>
+    <li>Second</li>
+    <li>Third, with enough text to wrap onto a second line in a normal window, so you can see the marker stay with the first line.</li>
+  </ol>
+</section>
+
+<section class="card">
+  <h2>Inheritance and defaults</h2>
+  <div class="inherit-demo">This box sets <code>color</code> and <code>font-size</code>. <span>This span sets nothing itself</span>, so inspecting it shows both values as inherited from div.inherit-demo, and its margins as defaults.</div>
+</section>
+</main>
+
+<footer class="foot">Rendered by Cognet with its own HTML parser, CSS cascade, layout and painter. No JavaScript, no cookies, nothing stored.</footer>
+</body>
+</html>

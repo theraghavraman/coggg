@@ -1,0 +1,340 @@
+//! Raster target. All drawing (browser controls, page display list,
+//! inspector) goes through [`Canvas`], which works in logical pixels and
+//! applies the window's scale factor. Rectangles and paths are filled by
+//! `tiny-skia`; glyphs are rasterized by `fontdue` and blended here.
+
+use cognet_engine::css::values::Color;
+use cognet_engine::image::RgbaImage;
+use cognet_engine::{FontSet, FontSpec, Rect};
+use std::collections::HashMap;
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+
+type GlyphKey = (usize, char, u32);
+
+pub struct Canvas {
+    pub pixmap: Pixmap,
+    pub scale: f32,
+    glyphs: HashMap<GlyphKey, (fontdue::Metrics, Vec<u8>)>,
+}
+
+fn sk_color(c: Color) -> tiny_skia::Color {
+    tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+pub fn rgb(hex: u32) -> Color {
+    Color::rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+pub fn rgba(hex: u32, a: u8) -> Color {
+    Color { a, ..rgb(hex) }
+}
+
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let r = a.right().min(b.right());
+    let bt = a.bottom().min(b.bottom());
+    if r > x && bt > y {
+        Some(Rect::new(x, y, r - x, bt - y))
+    } else {
+        None
+    }
+}
+
+impl Canvas {
+    pub fn new(physical_w: u32, physical_h: u32, scale: f32) -> Canvas {
+        Canvas {
+            pixmap: Pixmap::new(physical_w.max(1), physical_h.max(1)).expect("pixmap"),
+            scale,
+            glyphs: HashMap::new(),
+        }
+    }
+
+    pub fn resize(&mut self, physical_w: u32, physical_h: u32, scale: f32) {
+        if self.pixmap.width() != physical_w.max(1) || self.pixmap.height() != physical_h.max(1) {
+            self.pixmap = Pixmap::new(physical_w.max(1), physical_h.max(1)).expect("pixmap");
+        }
+        if (self.scale - scale).abs() > f32::EPSILON {
+            self.glyphs.clear();
+        }
+        self.scale = scale;
+    }
+
+    pub fn logical_size(&self) -> (f32, f32) {
+        (
+            self.pixmap.width() as f32 / self.scale,
+            self.pixmap.height() as f32 / self.scale,
+        )
+    }
+
+    pub fn clear(&mut self, c: Color) {
+        self.pixmap.fill(sk_color(c));
+    }
+
+    fn paint(c: Color) -> Paint<'static> {
+        let mut p = Paint::default();
+        p.set_color(sk_color(c));
+        p.anti_alias = false;
+        p
+    }
+
+    /// Fill `r` (logical px), clipped to `clip`.
+    pub fn fill_rect(&mut self, r: Rect, c: Color, clip: Rect) {
+        if c.a == 0 {
+            return;
+        }
+        let Some(r) = intersect(r, clip) else { return };
+        let s = self.scale;
+        let x0 = (r.x * s).round();
+        let y0 = (r.y * s).round();
+        let x1 = (r.right() * s).round();
+        let y1 = (r.bottom() * s).round();
+        if let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1.max(x0 + 1.0), y1.max(y0 + 1.0)) {
+            self.pixmap
+                .fill_rect(rect, &Self::paint(c), Transform::identity(), None);
+        }
+    }
+
+    /// Outline of `r` with the given stroke width, drawn inside `r`.
+    pub fn stroke_rect(&mut self, r: Rect, c: Color, w: f32, clip: Rect) {
+        self.fill_rect(Rect::new(r.x, r.y, r.width, w), c, clip);
+        self.fill_rect(Rect::new(r.x, r.bottom() - w, r.width, w), c, clip);
+        self.fill_rect(Rect::new(r.x, r.y, w, r.height), c, clip);
+        self.fill_rect(Rect::new(r.right() - w, r.y, w, r.height), c, clip);
+    }
+
+    /// Fill the area between `outer` and `inner` (a ring), clipped.
+    pub fn fill_ring(&mut self, outer: Rect, inner: Rect, c: Color, clip: Rect) {
+        self.fill_rect(
+            Rect::new(outer.x, outer.y, outer.width, inner.y - outer.y),
+            c,
+            clip,
+        );
+        self.fill_rect(
+            Rect::new(
+                outer.x,
+                inner.bottom(),
+                outer.width,
+                outer.bottom() - inner.bottom(),
+            ),
+            c,
+            clip,
+        );
+        self.fill_rect(
+            Rect::new(outer.x, inner.y, inner.x - outer.x, inner.height),
+            c,
+            clip,
+        );
+        self.fill_rect(
+            Rect::new(
+                inner.right(),
+                inner.y,
+                outer.right() - inner.right(),
+                inner.height,
+            ),
+            c,
+            clip,
+        );
+    }
+
+    /// Anti-aliased rounded rectangle (no clipping; used for controls).
+    pub fn rounded_rect(&mut self, r: Rect, radius: f32, fill: Color, stroke: Option<Color>) {
+        let s = self.scale;
+        let (x, y, w, h) = (r.x * s, r.y * s, r.width * s, r.height * s);
+        let rad = (radius * s).min(w / 2.0).min(h / 2.0);
+        let k = 0.552_284_8 * rad;
+        let mut pb = PathBuilder::new();
+        pb.move_to(x + rad, y);
+        pb.line_to(x + w - rad, y);
+        pb.cubic_to(x + w - rad + k, y, x + w, y + rad - k, x + w, y + rad);
+        pb.line_to(x + w, y + h - rad);
+        pb.cubic_to(
+            x + w,
+            y + h - rad + k,
+            x + w - rad + k,
+            y + h,
+            x + w - rad,
+            y + h,
+        );
+        pb.line_to(x + rad, y + h);
+        pb.cubic_to(x + rad - k, y + h, x, y + h - rad + k, x, y + h - rad);
+        pb.line_to(x, y + rad);
+        pb.cubic_to(x, y + rad - k, x + rad - k, y, x + rad, y);
+        pb.close();
+        let Some(path) = pb.finish() else { return };
+        let mut p = Self::paint(fill);
+        p.anti_alias = true;
+        self.pixmap
+            .fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+        if let Some(sc) = stroke {
+            let mut p = Self::paint(sc);
+            p.anti_alias = true;
+            let st = tiny_skia::Stroke {
+                width: s,
+                ..Default::default()
+            };
+            self.pixmap
+                .stroke_path(&path, &p, &st, Transform::identity(), None);
+        }
+    }
+
+    /// Draw text with its baseline at `baseline`, using the same pen
+    /// positions the layout engine measured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        &mut self,
+        fonts: &FontSet,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        font: FontSpec,
+        color: Color,
+        clip: Rect,
+    ) {
+        if color.a == 0 {
+            return;
+        }
+        let s = self.scale;
+        let face = font.face_index();
+        let px = font.size * s;
+        let key_size = (px * 4.0).round() as u32;
+        let raster_px = key_size as f32 / 4.0;
+        let clip_x0 = (clip.x * s).floor().max(0.0) as i32;
+        let clip_y0 = (clip.y * s).floor().max(0.0) as i32;
+        let clip_x1 = ((clip.right() * s).ceil() as i32).min(self.pixmap.width() as i32);
+        let clip_y1 = ((clip.bottom() * s).ceil() as i32).min(self.pixmap.height() as i32);
+        let base_y = baseline * s;
+        if self.glyphs.len() > 30_000 {
+            self.glyphs.clear();
+        }
+        let pw = self.pixmap.width() as i32;
+        for (c, off) in fonts.positions(text, &font) {
+            if c.is_whitespace() {
+                continue;
+            }
+            let key = (face, c, key_size);
+            let (m, bitmap) = &*self
+                .glyphs
+                .entry(key)
+                .or_insert_with(|| fonts.faces[face].rasterize(c, raster_px));
+            let gx = ((x + off) * s + m.xmin as f32).round() as i32;
+            let gy = (base_y - m.ymin as f32 - m.height as f32).round() as i32;
+            if gx >= clip_x1
+                || gy >= clip_y1
+                || gx + m.width as i32 <= clip_x0
+                || gy + m.height as i32 <= clip_y0
+            {
+                continue;
+            }
+            let data = self.pixmap.data_mut();
+            for row in 0..m.height as i32 {
+                let py = gy + row;
+                if py < clip_y0 || py >= clip_y1 {
+                    continue;
+                }
+                for col in 0..m.width as i32 {
+                    let pxx = gx + col;
+                    if pxx < clip_x0 || pxx >= clip_x1 {
+                        continue;
+                    }
+                    let cov = bitmap[(row as usize) * m.width + col as usize] as u32;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = cov * color.a as u32 / 255;
+                    let i = ((py * pw + pxx) * 4) as usize;
+                    let blend = |dst: u8, src: u8| -> u8 {
+                        ((src as u32 * a + dst as u32 * (255 - a) + 127) / 255) as u8
+                    };
+                    data[i] = blend(data[i], color.r);
+                    data[i + 1] = blend(data[i + 1], color.g);
+                    data[i + 2] = blend(data[i + 2], color.b);
+                    data[i + 3] = 255;
+                }
+            }
+        }
+    }
+
+    /// Draw decoded image pixels scaled into `dst` (logical px), clipped to
+    /// `clip`. Sampling is bilinear on the image's straight RGBA, and pixels
+    /// are blended over what is already drawn, so PNG transparency shows
+    /// the page behind the image.
+    pub fn draw_image(&mut self, img: &RgbaImage, dst: Rect, clip: Rect) {
+        if img.width == 0 || img.height == 0 || dst.width <= 0.0 || dst.height <= 0.0 {
+            return;
+        }
+        let Some(vis) = intersect(dst, clip) else {
+            return;
+        };
+        let s = self.scale;
+        let pw = self.pixmap.width() as i32;
+        let ph = self.pixmap.height() as i32;
+        let x0 = ((vis.x * s).round() as i32).max(0);
+        let y0 = ((vis.y * s).round() as i32).max(0);
+        let x1 = ((vis.right() * s).round() as i32).min(pw);
+        let y1 = ((vis.bottom() * s).round() as i32).min(ph);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (dx, dy) = (dst.x * s, dst.y * s);
+        let sx = img.width as f32 / (dst.width * s);
+        let sy = img.height as f32 / (dst.height * s);
+        let (iw, ih) = (img.width as i32, img.height as i32);
+        let src = &img.pixels;
+        let texel = |x: i32, y: i32| -> [f32; 4] {
+            let x = x.clamp(0, iw - 1);
+            let y = y.clamp(0, ih - 1);
+            let i = ((y * iw + x) * 4) as usize;
+            let a = src[i + 3] as f32;
+            // Premultiply so transparent texels don't bleed colour.
+            [
+                src[i] as f32 * a / 255.0,
+                src[i + 1] as f32 * a / 255.0,
+                src[i + 2] as f32 * a / 255.0,
+                a,
+            ]
+        };
+        let data = self.pixmap.data_mut();
+        for py in y0..y1 {
+            let fy = (py as f32 + 0.5 - dy) * sy - 0.5;
+            let ty = fy.floor();
+            let wy = fy - ty;
+            let ty = ty as i32;
+            for px in x0..x1 {
+                let fx = (px as f32 + 0.5 - dx) * sx - 0.5;
+                let tx = fx.floor();
+                let wx = fx - tx;
+                let tx = tx as i32;
+                let (a, b, c, d) = (
+                    texel(tx, ty),
+                    texel(tx + 1, ty),
+                    texel(tx, ty + 1),
+                    texel(tx + 1, ty + 1),
+                );
+                let mut out = [0f32; 4];
+                for k in 0..4 {
+                    let top = a[k] + (b[k] - a[k]) * wx;
+                    let bot = c[k] + (d[k] - c[k]) * wx;
+                    out[k] = top + (bot - top) * wy;
+                }
+                let alpha = out[3] / 255.0;
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let i = ((py * pw + px) * 4) as usize;
+                for k in 0..3 {
+                    let v = out[k] + data[i + k] as f32 * (1.0 - alpha);
+                    data[i + k] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                data[i + 3] = 255;
+            }
+        }
+    }
+
+    /// Copy into a softbuffer-style 0x00RRGGBB buffer.
+    pub fn copy_to_xrgb(&self, out: &mut [u32]) {
+        for (dst, px) in out.iter_mut().zip(self.pixmap.data().chunks_exact(4)) {
+            *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32;
+        }
+    }
+}

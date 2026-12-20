@@ -1,0 +1,57 @@
+/* Cognet user-agent style sheet. Every rule here shows up in the inspector as
+   "user-agent stylesheet, line N" when it wins. */
+
+html, body, address, blockquote, center, dd, details, dialog, dir, div, dl, dt,
+fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header,
+hgroup, hr, legend, main, menu, nav, ol, p, pre, section, article, aside,
+summary, table, thead, tbody, tfoot, tr, td, th, caption, ul, li, option, optgroup {
+  display: block;
+}
+
+li { display: list-item; }
+
+head, style, script, title, meta, link, base, template, noscript, datalist,
+param, area, map, source, track, audio, video, iframe, object, embed, canvas, svg {
+  display: none;
+}
+
+body { margin: 8px; }
+
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold; }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; font-weight: bold; }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; font-weight: bold; }
+h4 { font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold; }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold; }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold; }
+
+p, dl, figure, pre { margin-top: 1em; margin-bottom: 1em; }
+blockquote { margin: 1em 40px; }
+figure { margin-left: 40px; margin-right: 40px; }
+dd { margin-left: 40px; }
+
+ul, ol, menu, dir { margin-top: 1em; margin-bottom: 1em; padding-left: 40px; }
+ul, menu, dir { list-style-type: disc; }
+ol { list-style-type: decimal; }
+ul ul, ol ul { list-style-type: circle; margin-top: 0; margin-bottom: 0; }
+ul ul ul, ol ul ul, ul ol ul { list-style-type: square; }
+ol ol, ul ol { margin-top: 0; margin-bottom: 0; }
+
+a { color: #0000ee; text-decoration: underline; }
+
+b, strong, th, dt, legend, summary { font-weight: bold; }
+pre, code, kbd, samp, tt, var { font-family: monospace; }
+pre, xmp, plaintext, listing { white-space: pre; }
+textarea { white-space: pre-wrap; }
+small { font-size: smaller; }
+big { font-size: larger; }
+mark { background-color: yellow; color: black; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+center { text-align: center; }
+th { text-align: left; }
+td, th { padding: 1px; }
+caption { text-align: center; }
+
+hr { border-top: 1px solid #a0a0a0; margin-top: 0.5em; margin-bottom: 0.5em; }
+fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0; }
+button { border: 1px solid #767676; padding: 1px 6px; background-color: #efefef; }

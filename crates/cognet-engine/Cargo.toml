@@ -1,0 +1,10 @@
+[package]
+name = "cognet-engine"
+description = "Cognet rendering engine: HTML tokenizer and tree builder, CSS cascade, layout, display list, hit testing and the inspector explanation model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fontdue = "0.9"

@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/cognet-engine", "crates/cognet-browser", "crates/cognet-shell"]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+
+[profile.dev.package."*"]
+opt-level = 2

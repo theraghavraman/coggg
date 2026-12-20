@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: responsive cards</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  /* Narrow layout (the default): the cards stack in a flex column. */
+  .cards { display: flex; flex-direction: column; gap: 12px; }
+  .card-item { padding: 12px 16px; border: 2px solid #94a3b8; flex-grow: 1; }
+  .card-item h3 { margin: 0 0 6px 0; font-size: 18px; }
+  .card-item p { margin: 0; color: #334155; }
+  #card-a { background-color: #eff6ff; }
+  #card-b { background-color: #f0fdf4; flex-grow: 2; }
+  #card-c { background-color: #fdf4ff; }
+
+  .bp { padding: 8px 12px; font-weight: bold; margin: 12px 0; }
+  .bp-narrow { background-color: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
+  .bp-wide { display: none; background-color: #dcfce7; color: #166534; border: 1px solid #22c55e; }
+
+  /* These two blocks never apply on screen: print is another medium, and
+     orientation is not a supported media feature. The rule after them
+     still applies. */
+  @media print { .cards { display: none; } }
+  @media (orientation: landscape) { .card-item { color: red; } }
+  .card-item { line-height: 1.4; }
+
+  /* The breakpoint: 720px of viewport width and wider. */
+  @media (min-width: 720px) {
+    .cards { flex-direction: row; gap: 16px; }
+    #card-a { flex-basis: 120px; }
+    #card-b { flex-basis: 120px; }
+    #card-c { flex-basis: 160px; }
+    .bp-narrow { display: none; }
+    .bp-wide { display: block; }
+  }
+
+  /* Up to 719px: an accent border marks the stacked layout. */
+  @media (max-width: 719px) {
+    .card-item { border-left: 6px solid #f59e0b; }
+  }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Responsive cards <span class="version">v0.2</span></h1>
+  <p class="tagline">Resize the window across 720px of page width. The three cards switch between a stacked column and a row. Turn on Inspect and click a card to see which breakpoint matched and how its width was computed.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a> &middot; <a href="guide/about.html">Guide</a></nav>
+</header>
+<main class="page">
+<section class="card">
+  <h2>Breakpoint</h2>
+  <div class="bp bp-narrow" id="bp-narrow">Below 720px: the cards stack (flex-direction: column).</div>
+  <div class="bp bp-wide" id="bp-wide">720px and wider: the cards sit in a row (flex-direction: row).</div>
+  <div class="cards" id="cards">
+    <div class="card-item" id="card-a">
+      <h3>Card A</h3>
+      <p>flex-grow: 1, flex-basis: 120px in the row layout.</p>
+    </div>
+    <div class="card-item" id="card-b">
+      <h3>Card B</h3>
+      <p>flex-grow: 2, so it takes twice A's share of the free space.</p>
+    </div>
+    <div class="card-item" id="card-c">
+      <h3>Card C</h3>
+      <p>flex-grow: 1, flex-basis: 160px: a bigger start, the same share as A.</p>
+    </div>
+  </div>
+</section>
+<section class="card">
+  <h2>What to look for</h2>
+  <ul>
+    <li>Inspect a card in the row layout: the panel shows its flex base size, the free space, its share from flex-grow and its final width.</li>
+    <li>Under "Declared", flex-direction on div#cards names the @media (min-width: 720px) rule, its line, and the viewport width it matched at.</li>
+    <li>Narrow the window: the column layout wins, and the row rules are listed as "not applied".</li>
+    <li>Opening the Inspect panel narrows the page too, so it can move the page across the breakpoint.</li>
+  </ul>
+</section>
+</main>
+</body>
+</html>

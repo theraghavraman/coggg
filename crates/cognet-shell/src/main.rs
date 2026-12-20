@@ -1,0 +1,554 @@
+//! `cognet`: the desktop browser.
+//!
+//! ```text
+//! cognet [ADDRESS]                       open a window (default: the bundled demo)
+//! cognet --screenshot OUT.png [ACTIONS] [ADDRESS]
+//!                                      render headlessly to a PNG
+//! cognet --explain ID [ADDRESS]          print the inspector report for #ID
+//! cognet --dump-tree [ADDRESS]           print the parsed document tree
+//! ```
+//! Headless actions run in order: `--size WxH`, `--inspect`, `--click X,Y`,
+//! `--hover X,Y`, `--scroll PX`, `--back`, `--forward`, `--address TEXT`,
+//! `--select ID` (Inspect an element by id), `--resize WxH`.
+
+use cognet_browser::{
+    bundled::DEMO_URL, load_images_sync, load_page, parse_address, Fetcher, ImageLimits,
+    ImageLoader, Page,
+};
+use cognet_shell::app::{BrowserApp, CursorKind, Key, Mods};
+use cognet_shell::canvas::Canvas;
+use cognet_shell::clipboard::SystemClipboard;
+use cognet_shell::headless;
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use url::Url;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as WKey, NamedKey};
+use winit::window::{CursorIcon, Window, WindowId};
+
+const HELP: &str = "Cognet 0.5 - a browser with an independently written rendering engine
+
+USAGE:
+    cognet [ADDRESS]
+    cognet --screenshot OUT.png [--size WxH] [--inspect] [--click X,Y] [--hover X,Y]
+         [--scroll PX] [--back] [--forward] [--address TEXT] [--select ID]
+         [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
+         [--drag X1,Y1,X2,Y2] [--select-all] [ADDRESS]
+    cognet --explain ELEMENT_ID [--width PX] [ADDRESS]
+    cognet --dump-tree [ADDRESS]
+
+ADDRESS defaults to the bundled demo, cognet://demo/index.html.
+";
+
+enum Action {
+    Inspect,
+    Click(f32, f32),
+    Hover(f32, f32),
+    Scroll(f32),
+    Back,
+    Forward,
+    Address(String),
+    Select(String),
+    Resize(u32, u32),
+    Find(String),
+    FindStep(bool),
+    Drag((f32, f32), (f32, f32)),
+    SelectAll,
+}
+
+fn parse_xy(s: &str) -> Result<(f32, f32), String> {
+    let (a, b) = s
+        .split_once(',')
+        .ok_or_else(|| format!("expected X,Y, got {s}"))?;
+    Ok((
+        a.trim().parse().map_err(|_| format!("bad number in {s}"))?,
+        b.trim().parse().map_err(|_| format!("bad number in {s}"))?,
+    ))
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("cognet: {e}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut screenshot: Option<String> = None;
+    let mut explain: Option<String> = None;
+    let mut dump = false;
+    let mut size = (1280u32, 800u32);
+    let mut width = 1000.0f32;
+    let mut actions = Vec::new();
+    let mut address: Option<String> = None;
+    let mut i = 0;
+    let next = |i: &mut usize| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{} needs a value", args[*i - 1]))
+    };
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("cognet {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--screenshot" => screenshot = Some(next(&mut i)?),
+            "--explain" => explain = Some(next(&mut i)?),
+            "--dump-tree" => dump = true,
+            "--width" => width = next(&mut i)?.parse().map_err(|_| "bad --width")?,
+            "--size" => {
+                let v = next(&mut i)?;
+                let (w, h) = v.split_once('x').ok_or("--size wants WxH")?;
+                size = (
+                    w.parse().map_err(|_| "bad --size")?,
+                    h.parse().map_err(|_| "bad --size")?,
+                );
+            }
+            "--inspect" => actions.push(Action::Inspect),
+            "--click" => {
+                let (x, y) = parse_xy(&next(&mut i)?)?;
+                actions.push(Action::Click(x, y));
+            }
+            "--hover" => {
+                let (x, y) = parse_xy(&next(&mut i)?)?;
+                actions.push(Action::Hover(x, y));
+            }
+            "--scroll" => actions.push(Action::Scroll(
+                next(&mut i)?.parse().map_err(|_| "bad --scroll")?,
+            )),
+            "--back" => actions.push(Action::Back),
+            "--forward" => actions.push(Action::Forward),
+            "--address" => actions.push(Action::Address(next(&mut i)?)),
+            "--select" => actions.push(Action::Select(next(&mut i)?)),
+            "--resize" => {
+                let v = next(&mut i)?;
+                let (w, h) = v.split_once('x').ok_or("--resize wants WxH")?;
+                actions.push(Action::Resize(
+                    w.parse().map_err(|_| "bad --resize")?,
+                    h.parse().map_err(|_| "bad --resize")?,
+                ));
+            }
+            "--find" => actions.push(Action::Find(next(&mut i)?)),
+            "--drag" => {
+                let v = next(&mut i)?;
+                let n: Vec<f32> = v
+                    .split(',')
+                    .map(|p| p.trim().parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("--drag wants X1,Y1,X2,Y2, got {v}"))?;
+                if n.len() != 4 {
+                    return Err(format!("--drag wants X1,Y1,X2,Y2, got {v}"));
+                }
+                actions.push(Action::Drag((n[0], n[1]), (n[2], n[3])));
+            }
+            "--select-all" => actions.push(Action::SelectAll),
+            "--find-next" => actions.push(Action::FindStep(true)),
+            "--find-prev" => actions.push(Action::FindStep(false)),
+            a if a.starts_with("--") => return Err(format!("unknown option {a}\n\n{HELP}")),
+            a => address = Some(a.to_string()),
+        }
+        i += 1;
+    }
+    let start = match &address {
+        Some(a) => parse_address(a).map_err(|e| e.to_string())?,
+        None => Url::parse(DEMO_URL).expect("demo url"),
+    };
+
+    if dump || explain.is_some() {
+        let fetcher = Fetcher::new();
+        let mut page = load_page(&fetcher, &start);
+        if explain.is_some() {
+            load_images_sync(&fetcher, &mut page);
+        }
+        if dump {
+            print!("{}", page.styled.doc.dump());
+        }
+        if let Some(id) = explain {
+            let fonts = cognet_engine::FontSet::new();
+            let r = page.render(width, &fonts);
+            let doc = &page.styled.doc;
+            let node = doc
+                .get_element_by_id(&id)
+                .or_else(|| doc.find_first(&id))
+                .ok_or_else(|| format!("no element with id or tag \"{id}\" on {}", page.url))?;
+            let e = page
+                .styled
+                .explain(&r, node)
+                .ok_or("element has no style")?;
+            print!("{}", e.to_text());
+        }
+        return Ok(());
+    }
+
+    if let Some(out) = screenshot {
+        let fetcher = Fetcher::new();
+        let mut app = BrowserApp::new();
+        app.set_size(size.0 as f32, size.1 as f32);
+        app.navigate_to(start);
+        headless::settle(&mut app, &fetcher);
+        for a in actions {
+            match a {
+                Action::Inspect => app.press(cognet_shell::app::Button::Inspect),
+                Action::Click(x, y) => headless::click(&mut app, &fetcher, x, y),
+                Action::Hover(x, y) => app.mouse_move(x, y),
+                Action::Scroll(px) => app.scroll_by(px),
+                Action::Back => app.press(cognet_shell::app::Button::Back),
+                Action::Forward => app.press(cognet_shell::app::Button::Forward),
+                Action::Address(t) => headless::type_address(&mut app, &fetcher, &t),
+                Action::Select(id) => {
+                    if !app.select_by_id(&id) {
+                        return Err(format!("no element with id \"{id}\""));
+                    }
+                }
+                Action::Resize(w, h) => {
+                    size = (w, h);
+                    app.set_size(w as f32, h as f32);
+                }
+                Action::Find(q) => headless::find(&mut app, &q),
+                Action::FindStep(fwd) => app.find_step(fwd),
+                Action::Drag(a, b) => headless::drag(&mut app, &fetcher, a, b),
+                Action::SelectAll => app.select_all_page(),
+            }
+            headless::settle(&mut app, &fetcher);
+        }
+        let canvas = headless::frame(&mut app, size.0, size.1);
+        canvas
+            .pixmap
+            .save_png(&out)
+            .map_err(|e| format!("writing {out}: {e}"))?;
+        println!("{}", app.status_text());
+        println!(
+            "history: {:?}",
+            app.nav
+                .history
+                .entries()
+                .iter()
+                .map(|u| u.as_str())
+                .collect::<Vec<_>>()
+        );
+        if let Some(t) = app.page_selection_text() {
+            println!(
+                "selection ({} chars):\n{t}\n-- end of selection --",
+                t.chars().count()
+            );
+        }
+        if let Some(f) = &app.find {
+            println!("find: \"{}\" {}", f.field.text, f.count_label());
+        }
+        if let Some(e) = &app.explanation {
+            println!("selected: {}", e.start_tag);
+            print!("{}", e.to_text());
+        }
+        return Ok(());
+    }
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| format!("could not open a window: {e}"))?;
+    let mut app = BrowserApp::new();
+    // The window uses the system clipboard, opened on the first Copy, Cut
+    // or Paste.
+    app.set_clipboard(Box::new(SystemClipboard::default()));
+    let mut shell = Shell {
+        app,
+        fetcher: Fetcher::new(),
+        proxy: event_loop.create_proxy(),
+        win: None,
+        mods: Mods::default(),
+        start: Some(start),
+        title: String::new(),
+        page_generation: Arc::new(AtomicU64::new(0)),
+    };
+    event_loop
+        .run_app(&mut shell)
+        .map_err(|e| format!("event loop failed: {e}"))
+}
+
+enum UserEvent {
+    Loaded(u64, Box<Page>),
+    Image(u64, Url, cognet_engine::image::ImageStatus),
+}
+
+struct Win {
+    window: Rc<Window>,
+    _context: softbuffer::Context<Rc<Window>>,
+    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    canvas: Canvas,
+}
+
+struct Shell {
+    app: BrowserApp,
+    fetcher: Fetcher,
+    proxy: EventLoopProxy<UserEvent>,
+    win: Option<Win>,
+    mods: Mods,
+    start: Option<Url>,
+    title: String,
+    /// Generation of the page on screen, shared with image workers.
+    page_generation: Arc<AtomicU64>,
+}
+
+impl Shell {
+    /// Start background fetches for anything the app asked to load.
+    fn pump(&mut self) {
+        while let Some((generation, url)) = self.app.take_fetch() {
+            let fetcher = self.fetcher.clone();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let page = load_page(&fetcher, &url);
+                let _ = proxy.send_event(UserEvent::Loaded(generation, Box::new(page)));
+            });
+        }
+        // Images are fetched and decoded on one worker thread per page, in
+        // document order, and each result is sent back as it finishes.
+        if let Some((generation, jobs)) = self.app.take_image_jobs() {
+            let fetcher = self.fetcher.clone();
+            let proxy = self.proxy.clone();
+            let current = self.page_generation.clone();
+            std::thread::spawn(move || {
+                let mut loader = ImageLoader::new(fetcher, ImageLimits::default());
+                let mut done: Vec<Url> = Vec::new();
+                for job in jobs {
+                    // The user navigated away or pressed Stop: abandon the
+                    // rest instead of downloading images nobody will see.
+                    if current.load(Ordering::SeqCst) != generation {
+                        break;
+                    }
+                    if done.contains(&job.url) {
+                        continue;
+                    }
+                    let status = loader.load(&job.url);
+                    done.push(job.url.clone());
+                    if proxy
+                        .send_event(UserEvent::Image(generation, job.url, status))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    fn after_input(&mut self) {
+        self.page_generation
+            .store(self.app.page_generation(), Ordering::SeqCst);
+        self.pump();
+        if let Some(w) = &self.win {
+            let icon = match self.app.cursor() {
+                CursorKind::Default => CursorIcon::Default,
+                CursorKind::Pointer => CursorIcon::Pointer,
+                CursorKind::Text => CursorIcon::Text,
+            };
+            w.window.set_cursor(icon);
+            w.window.request_redraw();
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        self.win
+            .as_ref()
+            .map(|w| w.window.scale_factor() as f32)
+            .unwrap_or(1.0)
+    }
+}
+
+fn map_key(k: &WKey) -> Key {
+    match k {
+        WKey::Named(n) => match n {
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::ArrowLeft => Key::Left,
+            NamedKey::ArrowRight => Key::Right,
+            NamedKey::ArrowUp => Key::Up,
+            NamedKey::ArrowDown => Key::Down,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::Space => Key::Space,
+            NamedKey::F5 => Key::F5,
+            NamedKey::F12 => Key::F12,
+            _ => Key::Other,
+        },
+        WKey::Character(s) => {
+            if s.as_str() == " " {
+                Key::Space
+            } else {
+                Key::Char(s.to_string())
+            }
+        }
+        _ => Key::Other,
+    }
+}
+
+impl ApplicationHandler<UserEvent> for Shell {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.win.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Cognet")
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 820.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(480.0, 320.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Rc::new(w),
+            Err(e) => {
+                eprintln!("cognet: could not create a window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
+        let surface =
+            softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        self.app
+            .set_size(size.width as f32 / scale, size.height as f32 / scale);
+        self.win = Some(Win {
+            window,
+            _context: context,
+            surface,
+            canvas: Canvas::new(size.width, size.height, scale),
+        });
+        if let Some(start) = self.start.take() {
+            self.app.navigate_to(start);
+        }
+        self.after_input();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Loaded(generation, page) => {
+                self.app.finish_load(generation, *page);
+                self.after_input();
+            }
+            UserEvent::Image(generation, url, status) => {
+                self.app.finish_image(generation, &url, status);
+                self.after_input();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let scale = self.scale();
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                self.app
+                    .set_size(size.width as f32 / scale, size.height as f32 / scale);
+                self.after_input();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.after_input(),
+            WindowEvent::ModifiersChanged(m) => {
+                let s = m.state();
+                self.mods = Mods {
+                    ctrl: s.control_key(),
+                    alt: s.alt_key(),
+                    shift: s.shift_key(),
+                    meta: s.super_key(),
+                };
+                self.app.set_shift_held(s.shift_key());
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.app
+                    .mouse_move(position.x as f32 / scale, position.y as f32 / scale);
+                self.after_input();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.app.mouse_move(-1.0, -1.0);
+                self.after_input();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } => {
+                match button {
+                    MouseButton::Left => {
+                        let (x, y) = self.last_mouse();
+                        self.app.mouse_down(x, y);
+                    }
+                    MouseButton::Back => self.app.press(cognet_shell::app::Button::Back),
+                    MouseButton::Forward => self.app.press(cognet_shell::app::Button::Forward),
+                    _ => {}
+                }
+                self.after_input();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.app.mouse_up();
+                self.after_input();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / scale,
+                };
+                self.app.wheel(dy);
+                self.after_input();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed {
+                    if std::env::var_os("COGNET_DEBUG_KEYS").is_some() {
+                        eprintln!("key {:?} mods {:?}", event.logical_key, self.mods);
+                    }
+                    self.app.key(map_key(&event.logical_key), self.mods);
+                    if self.app.quit_requested {
+                        event_loop.exit();
+                        return;
+                    }
+                    self.after_input();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let Some(w) = self.win.as_mut() else { return };
+                let size = w.window.inner_size();
+                let (Some(pw), Some(ph)) =
+                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                else {
+                    return;
+                };
+                if w.surface.resize(pw, ph).is_err() {
+                    return;
+                }
+                let scale = w.window.scale_factor() as f32;
+                w.canvas.resize(size.width, size.height, scale);
+                self.app.draw(&mut w.canvas);
+                if let Ok(mut buffer) = w.surface.buffer_mut() {
+                    w.canvas.copy_to_xrgb(&mut buffer);
+                    let _ = buffer.present();
+                }
+                let title = self.app.window_title();
+                if title != self.title {
+                    w.window.set_title(&title);
+                    self.title = title;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Shell {
+    fn last_mouse(&self) -> (f32, f32) {
+        self.app.mouse_position()
+    }
+}

@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: images</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  /* Inline image: sits on the text baseline. Its height comes from the
+     width attribute and the PNG's aspect ratio. */
+  .inline-icon { margin: 0 2px; }
+
+  /* Responsive cards with photos, same 720px breakpoint as v0.2. */
+  .photo-cards { display: flex; flex-direction: column; gap: 12px; }
+  .photo-card { padding: 12px 16px; border: 2px solid #94a3b8; background-color: #f8fafc; flex-grow: 1; }
+  .photo-card h3 { margin: 6px 0 4px 0; font-size: 17px; }
+  .photo-card p { margin: 0; color: #334155; font-size: 14px; }
+  /* The attributes say 480×240, but this rule wins: width is clamped to
+     the card and height: auto follows the photo's 2:1 ratio. */
+  .card-photo { display: block; max-width: 100%; height: auto; }
+  #photo-card-b { flex-grow: 2; background-color: #f0fdf4; }
+  @media (min-width: 720px) {
+    .photo-cards { flex-direction: row; gap: 16px; }
+    .photo-card { flex-basis: 120px; }
+  }
+
+  /* Linked image: the whole badge is a link. */
+  .badge-link { display: block; margin: 8px 0; }
+
+  /* Transparency: the striped PNG is partly transparent, so the coloured
+     panel shows through. */
+  .swatches { display: flex; flex-direction: row; gap: 12px; }
+  .swatch { padding: 12px; border: 1px solid #94a3b8; flex-grow: 1; }
+  #swatch-light { background-color: #fef3c7; }
+  #swatch-dark { background-color: #1e293b; }
+  .overlay { display: block; max-width: 100%; }
+
+  /* Broken images keep a readable alt-text box. */
+  .broken-row { margin: 8px 0; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Images <span class="version">v0.3</span></h1>
+  <p class="tagline">PNG and JPEG images, decoded and laid out by Cognet. Turn on Inspect and click an image to see where it came from, how big it is and which inputs decided its size. Resize across 720px of page width to see the card photos shrink with their cards.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a> &middot; <a href="responsive.html">Responsive cards</a> &middot; <a href="guide/about.html">Guide</a></nav>
+</header>
+<main class="page">
+
+<section class="card">
+  <h2>Inline image</h2>
+  <p id="inline-text">The Cognet icon <img id="inline-icon" class="inline-icon" src="img/cognet-icon.png" alt="Cognet icon" width="24"> sits inside this sentence like a word. Its <code>width="24"</code> attribute sets the width, and the height follows the 64×64 PNG's square shape. The text wraps around it when the window gets narrow.</p>
+</section>
+
+<section class="card">
+  <h2>Responsive card photos</h2>
+  <div class="photo-cards" id="photo-cards">
+    <div class="photo-card" id="photo-card-a">
+      <img id="photo-a" class="card-photo" src="img/card-photo.jpg" alt="Hills at sunset" width="480" height="240">
+      <h3>Card A</h3>
+      <p>JPEG, 480×240. max-width: 100% keeps it inside the card.</p>
+    </div>
+    <div class="photo-card" id="photo-card-b">
+      <img id="photo-b" class="card-photo" src="img/card-photo.jpg" alt="Hills at sunset" width="480" height="240">
+      <h3>Card B</h3>
+      <p>flex-grow: 2, so this card and its photo get more of the row.</p>
+    </div>
+    <div class="photo-card" id="photo-card-c">
+      <img id="photo-c" class="card-photo" src="img/cognet-icon.png" alt="Cognet icon" width="64">
+      <h3>Card C</h3>
+      <p>A small PNG stays at its own size: max-width only shrinks.</p>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Linked image</h2>
+  <p>Click the badge to open the guide. Hover shows the link like any other.</p>
+  <a class="badge-link" id="badge-link" href="guide/about.html"><img id="badge" src="img/badge-latest.png" alt="Open the guide" width="240"></a>
+  <p class="hint-text">This image's address redirects (img/badge-latest.png → img/guide-badge.png), and its width attribute scales the 320×96 PNG to 240×72.</p>
+</section>
+
+<section class="card">
+  <h2>Transparency</h2>
+  <p>The same PNG on a light and a dark panel. Its corners are fully transparent and the red bar is about half transparent, so each panel shows through.</p>
+  <div class="swatches">
+    <div class="swatch" id="swatch-light"><img id="overlay" class="overlay" src="img/overlay.png" alt="Shapes with a transparent background"></div>
+    <div class="swatch" id="swatch-dark"><img id="overlay-dark" class="overlay" src="img/overlay.png" alt="Shapes with a transparent background"></div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Broken images</h2>
+  <div class="broken-row"><img id="missing" src="img/missing.png" alt="Team photo (file missing)" width="220" height="60"></div>
+  <div class="broken-row"><img id="corrupt" src="img/corrupt.png" alt="Corrupted chart"></div>
+  <div class="broken-row"><img id="huge" src="img/huge.png" alt="Oversized poster (30000×30000)"></div>
+  <p>Each one keeps a box with its alt text. Inspect them to see why they failed.</p>
+</section>
+
+</main>
+</body>
+</html>

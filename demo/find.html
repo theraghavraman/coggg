@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: find in page</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .hidden-note { display: none; }
+  .tall { height: 900px; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Find in page <span class="version">v0.4</span></h1>
+  <p class="tagline">Press Cmd+F (Ctrl+F on Windows and Linux) and type "lantern". Enter goes to the next match, Shift+Enter to the previous one, and Esc closes the search.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page">
+
+<section class="card" id="first">
+  <h2>The lighthouse keeper</h2>
+  <p id="p1">Every evening the keeper climbed the stairs and lit the <strong>lantern</strong>. Ships far out at sea watched for the Lantern's first flash.</p>
+  <!-- This photo has no width or height, so the text below moves down when it loads. -->
+  <p><img id="photo" src="img/card-photo.jpg" alt="Hills at sunset"></p>
+  <p id="p2">On stormy nights the lantern burned until morning, and the keeper wrote in the log: "lantern clean, wick trimmed, glass polished".</p>
+  <p class="hidden-note" id="hidden">This hidden lantern note is never found, because it is not rendered.</p>
+</section>
+
+<section class="card">
+  <h2>Spacing and formatting</h2>
+  <p id="p3">A match can run across formatting, as in <em>harbour</em> <strong>lantern</strong>, and across a line break when the window is narrow: the old harbour lantern of the town.</p>
+  <div class="tall"></div>
+</section>
+
+<section class="card" id="last">
+  <h2>Far down the page</h2>
+  <p id="p4">The last lantern on this page is far below the first screen, so moving to it scrolls the page.</p>
+</section>
+
+</main>
+</body>
+</html>

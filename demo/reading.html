@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: reading fixes</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  /* 1. Code fonts. Sites name their own font first; Cognet doesn't have
+     "Source Code Pro", so it must fall through to monospace. */
+  code, pre { font-family: "Source Code Pro", monospace; }
+  pre { background-color: #f1f5f9; padding: 8px 12px; }
+  .brand { font-family: "Source Sans 3", Helvetica, arial, sans-serif; }
+
+  /* 2. Screen-reader-only text and skip links (the common patterns). */
+  .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; border: 0; }
+  .skip-to-content { position: absolute; left: -10000px; top: auto; width: 1px; height: 1px; overflow: hidden; }
+  /* Positioned, but a normal size: still shown (Cognet keeps it in flow). */
+  .badge-new { position: absolute; background-color: #dcfce7; padding: 0 6px; }
+
+  /* 3. Images inside the items of a column flex container. */
+  .columns { display: flex; flex-direction: column; gap: 24px; }
+  .main { flex-grow: 3; flex-basis: 0px; }
+  .side { flex-grow: 1; flex-basis: 0px; background-color: #f8fafc; padding: 8px; }
+  .badges img { margin-right: 4px; }
+</style>
+</head>
+<body>
+<a id="skip" class="skip-to-content" href="#content">Skip to main content</a>
+<header class="masthead">
+  <h1>Reading fixes <span class="version">v0.4</span></h1>
+  <p class="tagline">Small offline copies of what made real documentation pages hard to read in Cognet 0.3. Each one is now rendered the way the page intends.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page" id="content">
+
+<section class="card">
+  <h2>Code in a named font</h2>
+  <p class="brand">Install it with <code id="inline-code">pip install cognet-demo</code>, then:</p>
+  <pre id="code-block">&gt;&gt;&gt; import cognet
+&gt;&gt;&gt; cognet.render("index.html")</pre>
+  <p>The style sheet asks for <code>"Source Code Pro", monospace</code>. Cognet used to stop at the first name it didn't know and fall back to its sans face; now it skips names it can't render and uses its monospace face.</p>
+</section>
+
+<section class="card">
+  <h2>Screen-reader-only text</h2>
+  <form><label id="search-label" class="sr-only" for="q">Search the docs</label><button id="search-button">Search <span class="sr-only" id="sr-hint">(opens the search page)</span></button></form>
+  <p>This page has a hidden "Skip to main content" link and a hidden label above the button. Sites hide them with <code>position: absolute</code> and a 1px box (or a large negative <code>left</code>); Cognet used to show their text inside the page. <span class="badge-new" id="positioned">New</span></p>
+</section>
+
+<section class="card">
+  <h2>Images in a flex column</h2>
+  <div class="columns">
+    <div class="side" id="side">
+      <p>Notice above the description</p>
+    </div>
+    <div class="main">
+      <p class="badges" id="badges"><a href="images.html"><img id="badge-icon" src="img/cognet-icon.png" alt="Cognet" width="24"></a><img id="badge-missing" src="img/missing-badge.png" alt="Build passing"></p>
+      <p>The badges above sit inside a flex item. In Cognet 0.3 their pictures and alt-text boxes were drawn where the item was first laid out, before the column moved it down, on top of the text above.</p>
+    </div>
+  </div>
+</section>
+
+</main>
+</body>
+</html>

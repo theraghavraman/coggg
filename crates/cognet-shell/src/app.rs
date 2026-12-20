@@ -1,0 +1,1983 @@
+//! Browser window state, input handling and drawing, independent of the
+//! windowing library so it can be driven headlessly in tests.
+
+use crate::canvas::{rgb, rgba, Canvas};
+use crate::clipboard::{Clipboard, MemoryClipboard};
+use crate::panel::{self, PLine, Row};
+use crate::textfield::TextField;
+use cognet_browser::{
+    bundled::DEMO_URL, parse_address, ImageRequest, NavRequest, Navigation, Page,
+};
+use cognet_engine::find::{find_text, TextMatch};
+use cognet_engine::image::ImageStatus;
+use cognet_engine::inspect::{BoxInfo, Explanation};
+use cognet_engine::textmap::{TextMap, TextPos};
+use cognet_engine::{FontSet, FontSpec, NodeId, Paint, Rect, Rendering, TextMeasurer};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use url::Url;
+
+pub const TOOLBAR_H: f32 = 48.0;
+pub const STATUS_H: f32 = 24.0;
+pub const SCROLLBAR_W: f32 = 10.0;
+const PANEL_W: f32 = 420.0;
+const PANEL_HEADER_H: f32 = 36.0;
+const SCROLL_STEP: f32 = 48.0;
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+const FIELD_FONT: FontSpec = FontSpec {
+    size: 14.0,
+    bold: false,
+    mono: false,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Back,
+    Forward,
+    Reload,
+    Inspect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    Char(String),
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Space,
+    F5,
+    F12,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// Cmd on macOS (the Super/Windows key elsewhere).
+    pub meta: bool,
+}
+
+impl Mods {
+    /// The shortcut modifier: Cmd on macOS, Ctrl elsewhere. Both are
+    /// accepted on every platform.
+    pub fn primary(&self) -> bool {
+        self.ctrl || self.meta
+    }
+    /// Word-wise movement: Option on macOS, Ctrl elsewhere.
+    pub fn word(&self) -> bool {
+        self.alt || self.ctrl
+    }
+}
+
+/// Which text field has keyboard focus (at most one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Address,
+    Find,
+}
+
+/// What an editing key did to a field.
+enum Edit {
+    Changed,
+    Moved,
+    Enter,
+    Escape,
+    Ignored,
+}
+
+/// A mouse press on the page that may become a click (follow a link) or a
+/// drag (select text).
+struct PagePress {
+    start: (f32, f32),
+    anchor: Option<TextPos>,
+    link: Option<Result<Url, String>>,
+    dragged: bool,
+}
+
+/// Mouse movement, in window pixels, before a press counts as a drag.
+const DRAG_THRESHOLD: f32 = 4.0;
+
+/// Find-in-page state: the query field and the matches in the current
+/// layout, with the active one.
+pub struct FindBar {
+    pub field: TextField,
+    pub matches: Vec<TextMatch>,
+    pub current: Option<usize>,
+    /// The page these matches belong to (see `BrowserApp::page_serial`).
+    page_serial: u64,
+}
+
+impl FindBar {
+    /// "3 of 12", "No matches", or nothing for an empty query.
+    pub fn count_label(&self) -> String {
+        if self.field.text.trim().is_empty() {
+            String::new()
+        } else if self.matches.is_empty() {
+            "No matches".into()
+        } else {
+            format!(
+                "{} of {}",
+                self.current.map(|c| c + 1).unwrap_or(0),
+                self.matches.len()
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Default,
+    Pointer,
+    Text,
+}
+
+struct Loading {
+    generation: u64,
+    request: NavRequest,
+    url: Url,
+}
+
+pub struct BrowserApp {
+    pub fonts: FontSet,
+    pub nav: Navigation,
+    pub page: Option<Page>,
+    rendering: Option<(f32, Rendering)>,
+    pub address: TextField,
+    pub width: f32,
+    pub height: f32,
+    pub scroll_y: f32,
+    pub inspect: bool,
+    pub selected: Option<NodeId>,
+    pub explanation: Option<Explanation>,
+    panel_lines: Vec<PLine>,
+    panel_rows: Vec<Row>,
+    panel_height: f32,
+    panel_scroll: f32,
+    panel_hover: Option<usize>,
+    pub hover_node: Option<NodeId>,
+    hover_link: Option<String>,
+    hover_button: Option<Button>,
+    pressed_button: Option<Button>,
+    mouse: (f32, f32),
+    loading: Option<Loading>,
+    pending_fetch: Option<(u64, Url)>,
+    generation: u64,
+    /// Generation of the page now shown, so late image results for an
+    /// earlier page are ignored.
+    page_generation: u64,
+    pending_images: Option<(u64, Vec<ImageRequest>)>,
+    /// Bumped whenever a different document is shown (including Cognet's own
+    /// error pages), so per-document state such as find results is redone.
+    page_serial: u64,
+    clipboard: Box<dyn Clipboard>,
+    pub find: Option<FindBar>,
+    /// A mouse drag that is selecting text in a field.
+    drag: Option<Field>,
+    shift_held: bool,
+    last_click: Option<(Instant, (f32, f32))>,
+    /// Scroll position per history entry, restored on Back/Forward.
+    scroll_memory: HashMap<(usize, String), f32>,
+    /// The page's rendered text with positions, rebuilt with the layout.
+    text_map: Option<TextMap>,
+    /// Selected page text: (anchor, focus), in either order.
+    pub page_selection: Option<(TextPos, TextPos)>,
+    page_press: Option<PagePress>,
+    /// Where the last plain click (no drag, no link) landed in the text:
+    /// Shift+click extends from here when nothing is selected.
+    page_caret: Option<TextPos>,
+    /// Cmd+W / Cmd+Q (Ctrl elsewhere) asked to close the window.
+    pub quit_requested: bool,
+    pub status_message: Option<String>,
+    pending_fragment: Option<String>,
+}
+
+impl Default for BrowserApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn rect_contains(r: Rect, (x, y): (f32, f32)) -> bool {
+    r.contains(x, y)
+}
+
+/// Apply an editing key to a text field. Shortcuts follow the platform
+/// conventions (Cmd on macOS, Ctrl elsewhere; Option/Ctrl for words;
+/// Cmd+arrows for the ends) and only ever affect this field. The clipboard
+/// is used only for Copy, Cut and Paste.
+fn edit_field(f: &mut TextField, clip: &mut dyn Clipboard, key: &Key, mods: Mods) -> Edit {
+    let extend = mods.shift;
+    match key {
+        Key::Char(c) if mods.primary() => match c.to_ascii_lowercase().as_str() {
+            "a" => {
+                f.select_all();
+                Edit::Moved
+            }
+            "c" => {
+                if let Some(t) = f.selected_text() {
+                    clip.set_text(t);
+                }
+                Edit::Moved
+            }
+            "x" => match f.cut() {
+                Some(t) => {
+                    clip.set_text(&t);
+                    Edit::Changed
+                }
+                None => Edit::Moved,
+            },
+            "v" => match clip.get_text() {
+                Some(t) => {
+                    f.paste(&t);
+                    Edit::Changed
+                }
+                None => Edit::Moved,
+            },
+            // Other shortcuts never type into the field.
+            _ => Edit::Ignored,
+        },
+        Key::Char(c) => {
+            f.insert(c);
+            Edit::Changed
+        }
+        Key::Space if !mods.primary() => {
+            f.insert(" ");
+            Edit::Changed
+        }
+        Key::Enter => Edit::Enter,
+        Key::Escape => Edit::Escape,
+        Key::Backspace => {
+            if mods.meta {
+                f.delete_to_start();
+            } else if mods.word() {
+                f.delete_word_back();
+            } else {
+                f.backspace();
+            }
+            Edit::Changed
+        }
+        Key::Delete => {
+            f.delete();
+            Edit::Changed
+        }
+        Key::Left => {
+            if mods.meta {
+                f.home(extend);
+            } else if mods.word() {
+                f.word_left(extend);
+            } else {
+                f.left(extend);
+            }
+            Edit::Moved
+        }
+        Key::Right => {
+            if mods.meta {
+                f.end(extend);
+            } else if mods.word() {
+                f.word_right(extend);
+            } else {
+                f.right(extend);
+            }
+            Edit::Moved
+        }
+        Key::Home | Key::Up => {
+            f.home(extend);
+            Edit::Moved
+        }
+        Key::End | Key::Down => {
+            f.end(extend);
+            Edit::Moved
+        }
+        _ => Edit::Ignored,
+    }
+}
+
+impl BrowserApp {
+    pub fn new() -> BrowserApp {
+        BrowserApp {
+            fonts: FontSet::new(),
+            nav: Navigation::default(),
+            page: None,
+            rendering: None,
+            address: TextField::default(),
+            width: 1200.0,
+            height: 800.0,
+            scroll_y: 0.0,
+            inspect: false,
+            selected: None,
+            explanation: None,
+            panel_lines: Vec::new(),
+            panel_rows: Vec::new(),
+            panel_height: 0.0,
+            panel_scroll: 0.0,
+            panel_hover: None,
+            hover_node: None,
+            hover_link: None,
+            hover_button: None,
+            pressed_button: None,
+            mouse: (-1.0, -1.0),
+            loading: None,
+            pending_fetch: None,
+            generation: 0,
+            page_generation: 0,
+            pending_images: None,
+            page_serial: 0,
+            clipboard: Box::new(MemoryClipboard::default()),
+            find: None,
+            drag: None,
+            shift_held: false,
+            last_click: None,
+            scroll_memory: HashMap::new(),
+            text_map: None,
+            page_selection: None,
+            page_press: None,
+            page_caret: None,
+            quit_requested: false,
+            status_message: None,
+            pending_fragment: None,
+        }
+    }
+
+    // ---------------------------------------------------------------- geometry
+
+    pub fn set_size(&mut self, w: f32, h: f32) {
+        self.width = w.max(320.0);
+        self.height = h.max(240.0);
+        self.clamp_scroll();
+        self.relayout_panel();
+    }
+
+    fn panel_width(&self) -> f32 {
+        if self.inspect {
+            PANEL_W.min(self.width * 0.45)
+        } else {
+            0.0
+        }
+    }
+
+    /// The page viewport in window coordinates (excluding the scrollbar).
+    pub fn page_rect(&self) -> Rect {
+        Rect::new(
+            0.0,
+            TOOLBAR_H,
+            (self.width - self.panel_width() - SCROLLBAR_W).max(100.0),
+            self.height - TOOLBAR_H - STATUS_H,
+        )
+    }
+
+    fn panel_rect(&self) -> Rect {
+        let pw = self.panel_width();
+        Rect::new(
+            self.width - pw,
+            TOOLBAR_H,
+            pw,
+            self.height - TOOLBAR_H - STATUS_H,
+        )
+    }
+
+    fn button_rect(&self, b: Button) -> Rect {
+        match b {
+            Button::Back => Rect::new(8.0, 8.0, 32.0, 32.0),
+            Button::Forward => Rect::new(44.0, 8.0, 32.0, 32.0),
+            Button::Reload => Rect::new(80.0, 8.0, 32.0, 32.0),
+            Button::Inspect => Rect::new(self.width - 104.0, 8.0, 96.0, 32.0),
+        }
+    }
+
+    fn address_rect(&self) -> Rect {
+        Rect::new(122.0, 8.0, (self.width - 122.0 - 116.0).max(80.0), 32.0)
+    }
+
+    // ---------------------------------------------------------------- rendering
+
+    /// Layout and display list for the current viewport width (cached).
+    pub fn rendering(&mut self) -> Option<&Rendering> {
+        let w = self.page_rect().width;
+        let stale = match &self.rendering {
+            Some((rw, _)) => (*rw - w).abs() > 0.5,
+            None => true,
+        };
+        if stale {
+            let page = self.page.as_ref()?;
+            let r = page.render(w, &self.fonts);
+            // Selection positions are in text, not pixels, so they stay on
+            // the same words in the new layout.
+            self.text_map = Some(TextMap::build(&r.layout));
+            self.rendering = Some((w, r));
+            if let Some(sel) = self.selected {
+                self.select(Some(sel));
+            }
+            // Layout changed (resize, image load, new page): find again so
+            // highlights match the new boxes.
+            self.refresh_find(false);
+        }
+        self.rendering.as_ref().map(|(_, r)| r)
+    }
+
+    fn content_height(&mut self) -> f32 {
+        self.rendering().map(|r| r.layout.height).unwrap_or(0.0)
+    }
+
+    fn max_scroll(&mut self) -> f32 {
+        (self.content_height() - self.page_rect().height).max(0.0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let m = self.max_scroll();
+        self.scroll_y = self.scroll_y.clamp(0.0, m);
+    }
+
+    pub fn scroll_by(&mut self, dy: f32) {
+        self.scroll_y += dy;
+        self.clamp_scroll();
+    }
+
+    /// Window point → document point, if inside the page viewport.
+    fn to_doc(&self, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+        let pr = self.page_rect();
+        if pr.contains(x, y) {
+            Some((x - pr.x, y - pr.y + self.scroll_y))
+        } else {
+            None
+        }
+    }
+
+    pub fn hit(&mut self, window_point: (f32, f32)) -> Option<NodeId> {
+        let (dx, dy) = self.to_doc(window_point)?;
+        let r = self.rendering()?;
+        cognet_engine::hit::hit_test(&r.layout, dx, dy)
+    }
+
+    // ---------------------------------------------------------------- navigation
+
+    /// Start loading the bundled demo.
+    pub fn open_start_page(&mut self) {
+        let url = Url::parse(DEMO_URL).expect("demo url");
+        self.request(NavRequest::Go(url));
+    }
+
+    pub fn request(&mut self, req: NavRequest) {
+        let Some(url) = self.nav.target(&req) else {
+            return;
+        };
+        self.remember_scroll();
+        if self.same_document(&req, &url) {
+            return self.navigate_within_page(req, url);
+        }
+        self.generation += 1;
+        self.status_message = None;
+        self.loading = Some(Loading {
+            generation: self.generation,
+            request: req,
+            url: url.clone(),
+        });
+        self.pending_fetch = Some((self.generation, url.clone()));
+        if !self.address.focused {
+            self.address.set_text(url.as_str());
+        }
+    }
+
+    pub fn navigate_to(&mut self, url: Url) {
+        self.request(NavRequest::Go(url));
+    }
+
+    /// Image loads the host should run off the event thread for the page
+    /// just shown: (page generation, requests).
+    pub fn take_image_jobs(&mut self) -> Option<(u64, Vec<ImageRequest>)> {
+        self.pending_images.take()
+    }
+
+    /// An image finished loading or failed. Results for a page that is no
+    /// longer shown are dropped. Styles are kept; layout and paint are
+    /// redone with the new intrinsic size, and the inspector selection is
+    /// re-explained from the new layout.
+    pub fn finish_image(&mut self, page_generation: u64, url: &Url, status: ImageStatus) {
+        if page_generation != self.page_generation {
+            return;
+        }
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        page.set_image_status(url, status);
+        // The next `rendering()` re-lays out and re-explains the selection.
+        self.rendering = None;
+        self.clamp_scroll();
+    }
+
+    /// The fetch the host should perform next (generation, url).
+    pub fn take_fetch(&mut self) -> Option<(u64, Url)> {
+        self.pending_fetch.take()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    pub fn stop(&mut self) {
+        if self.loading.is_none() && self.images_pending() > 0 {
+            self.stop_images();
+            return;
+        }
+        self.loading = None;
+        self.pending_fetch = None;
+        if let Some(p) = &self.page {
+            let u = p.url.to_string();
+            self.address.set_text(&u);
+        }
+        self.status_message = Some("Stopped".into());
+    }
+
+    /// A fetch finished. Stale generations (stopped or superseded) are
+    /// dropped.
+    pub fn finish_load(&mut self, generation: u64, mut page: Page) {
+        let Some(loading) = &self.loading else { return };
+        if loading.generation != generation {
+            return;
+        }
+        self.page_generation = generation;
+        let jobs = std::mem::take(&mut page.image_requests);
+        self.pending_images = (!jobs.is_empty()).then_some((generation, jobs));
+        let loading = self.loading.take().unwrap();
+        let keep_scroll = loading.request == NavRequest::Reload;
+        let restore = matches!(loading.request, NavRequest::Back | NavRequest::Forward);
+        self.nav.commit(&loading.request, &page);
+        self.page_serial += 1;
+        self.clear_page_selection();
+        self.pending_fragment = page.url.fragment().map(str::to_string);
+        if !self.address.focused {
+            self.address.set_text(page.url.as_str());
+        }
+        if !page.redirects.is_empty() {
+            self.status_message = Some(format!(
+                "Redirected from {} to {}",
+                page.requested, page.url
+            ));
+        }
+        self.page = Some(page);
+        self.rendering = None;
+        self.selected = None;
+        self.explanation = None;
+        self.hover_node = None;
+        self.hover_link = None;
+        self.relayout_panel();
+        if !keep_scroll {
+            self.scroll_y = 0.0;
+        }
+        if restore {
+            if let Some(y) = self.scroll_memory.get(&self.history_key()) {
+                self.scroll_y = *y;
+            }
+        }
+        self.apply_fragment();
+        self.clamp_scroll();
+    }
+
+    /// A link to a `#fragment` of the page already shown (or Back/Forward
+    /// between such entries) moves within the page instead of reloading.
+    fn same_document(&self, req: &NavRequest, url: &Url) -> bool {
+        let Some(page) = &self.page else { return false };
+        if page.is_error() || *req == NavRequest::Reload {
+            return false;
+        }
+        let strip = |u: &Url| {
+            let mut u = u.clone();
+            u.set_fragment(None);
+            u
+        };
+        if strip(&page.url) != strip(url) {
+            return false;
+        }
+        match req {
+            NavRequest::Go(_) => url.fragment().is_some(),
+            _ => true,
+        }
+    }
+
+    fn navigate_within_page(&mut self, req: NavRequest, url: Url) {
+        // This replaces any load still in progress, as in other browsers.
+        self.loading = None;
+        self.pending_fetch = None;
+        self.status_message = None;
+        let restore = matches!(req, NavRequest::Back | NavRequest::Forward);
+        if let Some(page) = self.page.as_mut() {
+            page.url = url.clone();
+            self.nav.commit(&req, page);
+        }
+        if !self.address.focused {
+            self.address.set_text(url.as_str());
+        }
+        match self.scroll_memory.get(&self.history_key()) {
+            Some(y) if restore => self.scroll_y = *y,
+            _ => {
+                if url.fragment().is_none() {
+                    self.scroll_y = 0.0;
+                }
+                self.pending_fragment = url.fragment().map(str::to_string);
+                self.apply_fragment();
+            }
+        }
+        self.clamp_scroll();
+    }
+
+    fn history_key(&self) -> (usize, String) {
+        (
+            self.nav.history.index().unwrap_or(0),
+            self.nav
+                .history
+                .current()
+                .map(|u| u.to_string())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Save the scroll position of the page now shown under its history
+    /// entry, so Back/Forward can return to it.
+    fn remember_scroll(&mut self) {
+        if self.page.is_some() && self.nav.history.index().is_some() {
+            let k = self.history_key();
+            self.scroll_memory.insert(k, self.scroll_y);
+        }
+    }
+
+    fn apply_fragment(&mut self) {
+        let Some(frag) = self.pending_fragment.take() else {
+            return;
+        };
+        let Some(page) = &self.page else { return };
+        let doc = &page.styled.doc;
+        let target = doc.get_element_by_id(&frag).or_else(|| {
+            doc.find_all("a")
+                .into_iter()
+                .find(|&a| doc.element(a).and_then(|e| e.attr("name")) == Some(frag.as_str()))
+        });
+        let Some(target) = target else { return };
+        if let Some(r) = self.rendering() {
+            let y = r
+                .layout
+                .find(target)
+                .map(|b| b.dims.border_box().y)
+                .or_else(|| r.layout.inline_rects(target).first().map(|r| r.y));
+            if let Some(y) = y {
+                self.scroll_y = y;
+            }
+        }
+    }
+
+    fn go_address(&mut self) {
+        match parse_address(&self.address.text) {
+            Ok(url) => {
+                self.address.blur();
+                self.address.set_text(url.as_str());
+                self.navigate_to(url);
+            }
+            Err(e) => {
+                // Show the problem as an error page so it is impossible to miss.
+                let shown = Url::parse(&format!(
+                    "cognet://error/?input={}",
+                    url::form_urlencoded::byte_serialize(self.address.text.as_bytes())
+                        .collect::<String>()
+                ))
+                .unwrap_or_else(|_| Url::parse("cognet://error/").unwrap());
+                let page = cognet_browser::error_page(&shown, &e);
+                // Typing a bad address replaces whatever was loading, so a
+                // late result can't cover this error page.
+                self.loading = None;
+                self.pending_fetch = None;
+                self.pending_images = None;
+                self.generation += 1;
+                self.page_generation = self.generation;
+                self.page_serial += 1;
+                self.clear_page_selection();
+                self.page = Some(page);
+                self.rendering = None;
+                self.selected = None;
+                self.explanation = None;
+                self.scroll_y = 0.0;
+                self.status_message = Some(e.to_string());
+                self.relayout_panel();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- inspector
+
+    pub fn set_inspect(&mut self, on: bool) {
+        self.inspect = on;
+        if !on {
+            self.selected = None;
+            self.explanation = None;
+        }
+        self.panel_scroll = 0.0;
+        self.relayout_panel();
+        self.clamp_scroll();
+    }
+
+    /// Turn on Inspect mode and select the element with this id (headless
+    /// `--select`). Returns false if there is no such element.
+    pub fn select_by_id(&mut self, id: &str) -> bool {
+        if !self.inspect {
+            self.set_inspect(true);
+        }
+        let node = self
+            .page
+            .as_ref()
+            .and_then(|p| p.styled.doc.get_element_by_id(id));
+        if node.is_none() {
+            return false;
+        }
+        self.rendering();
+        self.select(node);
+        self.selected.is_some()
+    }
+
+    pub fn select(&mut self, node: Option<NodeId>) {
+        self.selected = node;
+        self.explanation = None;
+        if let (Some(n), Some(page), Some((_, r))) = (node, &self.page, &self.rendering) {
+            self.explanation = page.styled.explain(r, n);
+            self.selected = self.explanation.as_ref().map(|e| e.node);
+        }
+        self.panel_scroll = 0.0;
+        self.relayout_panel();
+    }
+
+    fn relayout_panel(&mut self) {
+        if !self.inspect {
+            self.panel_lines.clear();
+            self.panel_rows.clear();
+            return;
+        }
+        self.panel_lines = match &self.explanation {
+            Some(e) => panel::build_lines(e),
+            None => panel::empty_lines(),
+        };
+        let w = self.panel_rect().width - 28.0;
+        let (rows, h) = panel::layout_rows(&self.panel_lines, w, &self.fonts);
+        self.panel_rows = rows;
+        self.panel_height = h;
+    }
+
+    fn panel_content_rect(&self) -> Rect {
+        let pr = self.panel_rect();
+        Rect::new(
+            pr.x + 14.0,
+            pr.y + PANEL_HEADER_H + 6.0,
+            pr.width - 28.0,
+            pr.height - PANEL_HEADER_H - 6.0,
+        )
+    }
+
+    fn panel_line_at(&self, (x, y): (f32, f32)) -> Option<usize> {
+        let area = self.panel_content_rect();
+        if !area.contains(x, y) {
+            return None;
+        }
+        let ly = y - area.y + self.panel_scroll;
+        self.panel_rows
+            .iter()
+            .find(|r| ly >= r.y && ly < r.y + r.h)
+            .map(|r| r.line)
+    }
+
+    // ---------------------------------------------------------------- input
+
+    fn button_at(&self, p: (f32, f32)) -> Option<Button> {
+        [
+            Button::Back,
+            Button::Forward,
+            Button::Reload,
+            Button::Inspect,
+        ]
+        .into_iter()
+        .find(|&b| rect_contains(self.button_rect(b), p))
+    }
+
+    fn button_enabled(&self, b: Button) -> bool {
+        match b {
+            Button::Back => self.nav.history.can_go_back(),
+            Button::Forward => self.nav.history.can_go_forward(),
+            Button::Reload => self.page.is_some() || self.loading.is_some(),
+            Button::Inspect => true,
+        }
+    }
+
+    pub fn press(&mut self, b: Button) {
+        if !self.button_enabled(b) {
+            return;
+        }
+        match b {
+            Button::Back => self.request(NavRequest::Back),
+            Button::Forward => self.request(NavRequest::Forward),
+            Button::Reload => {
+                if self.loading.is_some() {
+                    self.stop();
+                } else {
+                    self.request(NavRequest::Reload);
+                }
+            }
+            Button::Inspect => {
+                let on = !self.inspect;
+                self.set_inspect(on);
+            }
+        }
+    }
+
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        match self.drag {
+            Some(Field::Address) => {
+                let ar = self.address_rect();
+                let idx = field_index_at(&self.fonts, &self.address, ar, x);
+                self.address.set_cursor(idx, true);
+                return;
+            }
+            Some(Field::Find) => {
+                let (fr, ..) = self.find_bar_parts();
+                let fonts = &self.fonts;
+                if let Some(b) = self.find.as_mut() {
+                    let idx = field_index_at(fonts, &b.field, fr, x);
+                    b.field.set_cursor(idx, true);
+                }
+                return;
+            }
+            None => {}
+        }
+        if let Some(press) = self.page_press.as_mut() {
+            let moved = (x - press.start.0).abs().max((y - press.start.1).abs());
+            if press.dragged || moved >= DRAG_THRESHOLD {
+                press.dragged = true;
+                let anchor = press.anchor;
+                // Dragging past the top or bottom of the page scrolls it.
+                let pr = self.page_rect();
+                if y < pr.y {
+                    self.scroll_by(-(pr.y - y).min(40.0));
+                } else if y > pr.bottom() {
+                    self.scroll_by((y - pr.bottom()).min(40.0));
+                }
+                let cy = y.clamp(pr.y, pr.bottom() - 1.0);
+                let cx = x.clamp(pr.x, pr.right() - 1.0);
+                let doc = (cx - pr.x, cy - pr.y + self.scroll_y);
+                self.rendering();
+                let focus = self
+                    .text_map
+                    .as_ref()
+                    .and_then(|m| m.position_at(doc.0, doc.1, &self.fonts));
+                if let (Some(a), Some(f)) = (anchor, focus) {
+                    self.page_selection = Some((a, f));
+                }
+                self.hover_link = None;
+                return;
+            }
+        }
+        self.hover_button = self.button_at((x, y));
+        self.panel_hover = self.panel_line_at((x, y)).filter(|&l| {
+            self.panel_lines
+                .get(l)
+                .is_some_and(|pl| pl.action.is_some())
+        });
+        // The find bar covers the page: nothing under it is hovered.
+        let over_find_bar = self.find.is_some() && self.find_bar_rect().contains(x, y);
+        let node = if over_find_bar {
+            None
+        } else {
+            self.hit((x, y))
+        };
+        self.hover_node = node;
+        self.hover_link = None;
+        if let (Some(n), Some(page)) = (node, &self.page) {
+            match page.link_target(n) {
+                Some(Ok(u)) => self.hover_link = Some(u.to_string()),
+                Some(Err(e)) => self.hover_link = Some(e),
+                None => {}
+            }
+        }
+    }
+
+    pub fn mouse_position(&self) -> (f32, f32) {
+        self.mouse
+    }
+
+    pub fn cursor(&self) -> CursorKind {
+        let over_find_field =
+            self.find.is_some() && rect_contains(self.find_bar_parts().0, self.mouse);
+        let over_find_button = self.find.is_some() && {
+            let (_, p, n, c) = self.find_bar_parts();
+            [p, n, c].iter().any(|r| rect_contains(*r, self.mouse))
+        };
+        let dragging_text = self.page_press.as_ref().is_some_and(|p| p.dragged);
+        if rect_contains(self.address_rect(), self.mouse) || over_find_field || dragging_text {
+            CursorKind::Text
+        } else if over_find_button
+            || (self.hover_link.is_some() && !self.inspect)
+            || self.panel_hover.is_some()
+            || self.hover_button.is_some_and(|b| self.button_enabled(b))
+        {
+            CursorKind::Pointer
+        } else if !self.inspect && self.over_page_text(self.mouse) {
+            CursorKind::Text
+        } else {
+            CursorKind::Default
+        }
+    }
+
+    fn over_page_text(&self, p: (f32, f32)) -> bool {
+        match (self.to_doc(p), &self.text_map) {
+            (Some((x, y)), Some(m)) => m.over_text(x, y),
+            _ => false,
+        }
+    }
+
+    pub fn mouse_down(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        self.pressed_button = None;
+        if let Some(b) = self.button_at((x, y)) {
+            self.address.blur();
+            self.pressed_button = Some(b);
+            self.press(b);
+            return;
+        }
+        let double = self.last_click.is_some_and(|(t, (px, py))| {
+            t.elapsed() < DOUBLE_CLICK && (px - x).abs() < 4.0 && (py - y).abs() < 4.0
+        });
+        self.last_click = Some((Instant::now(), (x, y)));
+        let ar = self.address_rect();
+        if ar.contains(x, y) {
+            if let Some(b) = self.find.as_mut() {
+                b.field.blur();
+            }
+            if self.address.focused {
+                let idx = field_index_at(&self.fonts, &self.address, ar, x);
+                if double {
+                    self.address.select_word_at(idx);
+                } else {
+                    self.address.set_cursor(idx, self.shift_held);
+                    self.drag = Some(Field::Address);
+                }
+            } else {
+                self.address.focus_select_all();
+            }
+            return;
+        }
+        if self.find.is_some() && self.find_bar_rect().contains(x, y) {
+            self.blur_address();
+            let (field, prev, next, close) = self.find_bar_parts();
+            if close.contains(x, y) {
+                self.close_find();
+            } else if prev.contains(x, y) {
+                self.find_step(false);
+            } else if next.contains(x, y) {
+                self.find_step(true);
+            } else {
+                let shift = self.shift_held;
+                let fonts = &self.fonts;
+                let b = self.find.as_mut().unwrap();
+                if !b.field.focused {
+                    b.field.focus_select_all();
+                } else if field.contains(x, y) || x < field.x {
+                    let idx = field_index_at(fonts, &b.field, field, x);
+                    if double {
+                        b.field.select_word_at(idx);
+                    } else {
+                        b.field.set_cursor(idx, shift);
+                        self.drag = Some(Field::Find);
+                    }
+                }
+            }
+            return;
+        }
+        self.blur_address();
+        // A click on the page takes the keyboard back from the find field
+        // (the bar stays open, like other browsers).
+        if let Some(b) = self.find.as_mut() {
+            b.field.blur();
+        }
+        if self.inspect && self.panel_rect().contains(x, y) {
+            if let Some(l) = self.panel_line_at((x, y)) {
+                if let Some(target) = self.panel_lines.get(l).and_then(|pl| pl.action) {
+                    self.select(Some(target));
+                }
+            }
+            return;
+        }
+        if self.inspect {
+            // Inspect mode: a click selects the element, as before.
+            if let Some(node) = self.hit((x, y)) {
+                self.select(Some(node));
+            }
+            return;
+        }
+        let Some((dx, dy)) = self.to_doc((x, y)) else {
+            return;
+        };
+        self.rendering();
+        let node = self.hit((x, y));
+        let link = node.and_then(|n| self.page.as_ref().and_then(|p| p.link_target(n)));
+        let pos = self
+            .text_map
+            .as_ref()
+            .and_then(|m| m.position_at(dx, dy, &self.fonts));
+        if double {
+            // Double-click selects a word (and never follows a link).
+            let word = pos.and_then(|p| self.text_map.as_ref().and_then(|m| m.word_at(p)));
+            self.page_selection = word;
+            self.page_press = None;
+            return;
+        }
+        if self.shift_held {
+            // Extend the selection, or from the last plain click if nothing
+            // is selected, as other browsers do.
+            let anchor = self.page_selection.map(|(a, _)| a).or(self.page_caret);
+            if let (Some(a), Some(p)) = (anchor, pos) {
+                self.page_selection = Some((a, p));
+                self.page_press = Some(PagePress {
+                    start: (x, y),
+                    anchor: Some(a),
+                    link: None,
+                    dragged: true,
+                });
+                return;
+            }
+        }
+        // A new press drops the old selection; whether this is a click or
+        // a drag is decided when the mouse moves or is released.
+        self.page_selection = None;
+        self.page_caret = None;
+        self.page_press = Some(PagePress {
+            start: (x, y),
+            anchor: pos,
+            link,
+            dragged: false,
+        });
+    }
+
+    /// Release the mouse button: ends a text-selection drag, or completes a
+    /// click, which follows a link if the press started on one.
+    pub fn mouse_up(&mut self) {
+        self.drag = None;
+        let Some(press) = self.page_press.take() else {
+            return;
+        };
+        if press.dragged {
+            return;
+        }
+        match press.link {
+            Some(Ok(url)) => self.navigate_to(url),
+            Some(Err(msg)) => self.status_message = Some(msg),
+            None => self.page_caret = press.anchor,
+        }
+    }
+
+    fn clear_page_selection(&mut self) {
+        self.page_selection = None;
+        self.page_press = None;
+        self.page_caret = None;
+    }
+
+    /// The selected page text as it would be copied, if any.
+    pub fn page_selection_text(&self) -> Option<String> {
+        let (a, b) = self.page_selection?;
+        let t = self.text_map.as_ref()?.text(a, b);
+        (!t.is_empty()).then_some(t)
+    }
+
+    /// Select all of the page's text (Cmd+A with the page focused).
+    pub fn select_all_page(&mut self) {
+        self.rendering();
+        self.page_selection = self.text_map.as_ref().and_then(|m| m.all());
+    }
+
+    /// Highlight rectangles of the page selection, in document coordinates.
+    pub fn page_selection_rects(&self) -> Vec<Rect> {
+        match (self.page_selection, &self.text_map) {
+            (Some((a, b)), Some(m)) => m.rects(a, b, &self.fonts),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The window tells the app whether Shift is held, so a click can
+    /// extend a selection.
+    pub fn set_shift_held(&mut self, held: bool) {
+        self.shift_held = held;
+    }
+
+    pub fn wheel(&mut self, dy: f32) {
+        if self.inspect && self.panel_rect().contains(self.mouse.0, self.mouse.1) {
+            let max = (self.panel_height - self.panel_content_rect().height).max(0.0);
+            self.panel_scroll = (self.panel_scroll + dy).clamp(0.0, max);
+        } else {
+            self.scroll_by(dy);
+        }
+        let (x, y) = self.mouse;
+        self.mouse_move(x, y);
+    }
+
+    /// The field that has keyboard focus, if any.
+    pub fn focused_field(&self) -> Option<Field> {
+        if self.address.focused {
+            Some(Field::Address)
+        } else if self.find.as_ref().is_some_and(|f| f.field.focused) {
+            Some(Field::Find)
+        } else {
+            None
+        }
+    }
+
+    /// Use another clipboard (the window passes the system clipboard).
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn Clipboard>) {
+        self.clipboard = clipboard;
+    }
+
+    /// Give keyboard focus to the address bar (Cmd+L / Ctrl+L or a click).
+    pub fn focus_address(&mut self) {
+        if let Some(b) = self.find.as_mut() {
+            b.field.blur();
+        }
+        self.address.focus_select_all();
+    }
+
+    /// Put the address bar back to the current page's address and leave it.
+    fn blur_address(&mut self) {
+        if self.address.focused {
+            self.address.blur();
+            if let Some(p) = &self.page {
+                let u = p.url.to_string();
+                self.address.set_text(&u);
+            }
+        }
+    }
+
+    /// Apply an editing key to a focused text field.
+    fn edit(&mut self, which: Field, key: &Key, mods: Mods) -> Edit {
+        let clip = &mut *self.clipboard;
+        match which {
+            Field::Address => edit_field(&mut self.address, clip, key, mods),
+            Field::Find => match self.find.as_mut() {
+                Some(b) => edit_field(&mut b.field, clip, key, mods),
+                None => Edit::Ignored,
+            },
+        }
+    }
+
+    /// Handle a key press.
+    pub fn key(&mut self, key: Key, mods: Mods) {
+        let editing = self.focused_field();
+        // Global shortcuts.
+        if let Key::Char(c) = &key {
+            if mods.primary() {
+                match c.to_ascii_lowercase().as_str() {
+                    "w" | "q" => {
+                        self.quit_requested = true;
+                        return;
+                    }
+                    // With the page focused, Copy and Select All act on the
+                    // page text; in a field they edit the field (below).
+                    "c" if editing.is_none() => {
+                        if let Some(t) = self.page_selection_text() {
+                            self.clipboard.set_text(&t);
+                        }
+                        return;
+                    }
+                    "a" if editing.is_none() => return self.select_all_page(),
+                    "l" => return self.focus_address(),
+                    "f" => return self.open_find(),
+                    "g" if self.find.is_some() => {
+                        return self.find_step(!mods.shift);
+                    }
+                    "r" => return self.press(Button::Reload),
+                    "i" if mods.shift || mods.alt => return self.press(Button::Inspect),
+                    "[" => return self.press(Button::Back),
+                    "]" => return self.press(Button::Forward),
+                    _ => {}
+                }
+            }
+        }
+        match key {
+            Key::F5 => return self.press(Button::Reload),
+            Key::F12 => return self.press(Button::Inspect),
+            // Option/Alt+arrows and Cmd+arrows go Back/Forward only when no
+            // field is being edited; in a field they move the caret.
+            Key::Left if editing.is_none() && (mods.alt || mods.meta) => {
+                return self.press(Button::Back)
+            }
+            Key::Right if editing.is_none() && (mods.alt || mods.meta) => {
+                return self.press(Button::Forward)
+            }
+            _ => {}
+        }
+        match editing {
+            Some(Field::Address) => {
+                match self.edit(Field::Address, &key, mods) {
+                    Edit::Enter => self.go_address(),
+                    Edit::Escape => self.blur_address(),
+                    _ => {}
+                }
+                return;
+            }
+            Some(Field::Find) => {
+                match self.edit(Field::Find, &key, mods) {
+                    Edit::Changed => self.refresh_find(true),
+                    Edit::Enter => self.find_step(!mods.shift),
+                    Edit::Escape => self.close_find(),
+                    _ => {}
+                }
+                return;
+            }
+            None => {}
+        }
+        let page_h = self.page_rect().height;
+        match key {
+            Key::Up => self.scroll_by(-SCROLL_STEP),
+            Key::Down => self.scroll_by(SCROLL_STEP),
+            Key::PageUp => self.scroll_by(-(page_h - 40.0)),
+            Key::PageDown => self.scroll_by(page_h - 40.0),
+            Key::Space if mods.shift => self.scroll_by(-(page_h - 40.0)),
+            Key::Space => self.scroll_by(page_h - 40.0),
+            Key::Home => self.scroll_y = 0.0,
+            Key::End => {
+                self.scroll_y = self.max_scroll();
+            }
+            Key::Backspace if mods.shift => self.press(Button::Forward),
+            Key::Backspace => self.press(Button::Back),
+            Key::Enter if self.find.is_some() => self.find_step(!mods.shift),
+            Key::Escape => {
+                if self.loading.is_some() || self.images_pending() > 0 {
+                    self.stop();
+                } else if self.find.is_some() {
+                    self.close_find();
+                } else if self.selected.is_some() {
+                    self.select(None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- find
+
+    /// Open the find bar (Cmd+F / Ctrl+F), or focus it and select its text
+    /// if it is already open.
+    pub fn open_find(&mut self) {
+        self.blur_address();
+        let serial = self.page_serial;
+        let bar = self.find.get_or_insert_with(|| FindBar {
+            field: TextField::default(),
+            matches: Vec::new(),
+            current: None,
+            page_serial: serial,
+        });
+        bar.field.focus_select_all();
+    }
+
+    /// Close the find bar (Esc), drop its highlights and give the keyboard
+    /// back to the page.
+    pub fn close_find(&mut self) {
+        self.find = None;
+    }
+
+    /// Search the current layout again. `query_changed` means the user
+    /// edited the query: start from the first match at or below the top of
+    /// the view and scroll to it. Otherwise (new layout after a resize or an
+    /// image load) keep the same match active and leave the scroll alone; a
+    /// different document starts over without scrolling.
+    fn refresh_find(&mut self, query_changed: bool) {
+        let Some(bar) = self.find.as_ref() else {
+            return;
+        };
+        let Some((_, r)) = self.rendering.as_ref() else {
+            return;
+        };
+        let new_doc = bar.page_serial != self.page_serial;
+        let matches = find_text(&r.layout, &self.fonts, &bar.field.text);
+        let current = if matches.is_empty() {
+            None
+        } else if query_changed || new_doc || bar.current.is_none() {
+            let top = self.scroll_y;
+            Some(
+                matches
+                    .iter()
+                    .position(|m| m.bounds().bottom() > top)
+                    .unwrap_or(0),
+            )
+        } else {
+            bar.current.map(|c| c.min(matches.len() - 1))
+        };
+        let serial = self.page_serial;
+        let bar = self.find.as_mut().unwrap();
+        bar.matches = matches;
+        bar.current = current;
+        bar.page_serial = serial;
+        if query_changed {
+            self.scroll_to_current_match();
+        }
+    }
+
+    /// Move to the next (or previous) match, wrapping around, and scroll it
+    /// into view.
+    pub fn find_step(&mut self, forward: bool) {
+        self.rendering();
+        let Some(bar) = self.find.as_mut() else {
+            return;
+        };
+        let n = bar.matches.len();
+        if n == 0 {
+            return;
+        }
+        bar.current = Some(match (bar.current, forward) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(c), true) => (c + 1) % n,
+            (Some(c), false) => (c + n - 1) % n,
+        });
+        self.scroll_to_current_match();
+    }
+
+    fn scroll_to_current_match(&mut self) {
+        let Some(b) = self
+            .find
+            .as_ref()
+            .and_then(|f| f.current.map(|c| f.matches[c].bounds()))
+        else {
+            return;
+        };
+        let view_h = self.page_rect().height;
+        // Keep clear of the find bar at the top of the page area.
+        let top = self.scroll_y + 52.0;
+        let bottom = self.scroll_y + view_h - 8.0;
+        if b.y < top || b.bottom() > bottom {
+            self.scroll_y = b.y - view_h / 3.0;
+            self.clamp_scroll();
+        }
+    }
+
+    fn find_bar_rect(&self) -> Rect {
+        let pr = self.page_rect();
+        let w = 380.0f32.min(pr.width - 16.0);
+        Rect::new(pr.right() - w - 8.0, pr.y + 8.0, w, 36.0)
+    }
+
+    /// Parts of the find bar: (text field, previous, next, close).
+    fn find_bar_parts(&self) -> (Rect, Rect, Rect, Rect) {
+        let r = self.find_bar_rect();
+        let close = Rect::new(r.right() - 32.0, r.y + 4.0, 28.0, 28.0);
+        let next = Rect::new(close.x - 30.0, r.y + 4.0, 28.0, 28.0);
+        let prev = Rect::new(next.x - 30.0, r.y + 4.0, 28.0, 28.0);
+        let field_w = (prev.x - 90.0 - (r.x + 8.0)).max(60.0);
+        let field = Rect::new(r.x + 6.0, r.y + 4.0, field_w, 28.0);
+        (field, prev, next, close)
+    }
+
+    /// Number of the page's images still loading.
+    pub fn images_pending(&self) -> usize {
+        self.page.as_ref().map(|p| p.images.pending()).unwrap_or(0)
+    }
+
+    /// Stop loading the page's remaining images: they show their alt text.
+    pub fn stop_images(&mut self) {
+        self.pending_images = None;
+        // Any result still on its way belongs to an older generation now.
+        self.generation += 1;
+        self.page_generation = self.generation;
+        if let Some(p) = self.page.as_mut() {
+            for e in p.images.entries.values_mut() {
+                if e.status == ImageStatus::Pending {
+                    e.status = ImageStatus::Failed("loading was stopped".into());
+                }
+            }
+        }
+        self.rendering = None;
+        self.status_message = Some("Stopped loading images".into());
+    }
+
+    /// Generation of the page now shown; image work for any other
+    /// generation is stale and can be abandoned.
+    pub fn page_generation(&self) -> u64 {
+        self.page_generation
+    }
+
+    pub fn window_title(&self) -> String {
+        match &self.page {
+            Some(p) => format!("{} - Cognet", p.title),
+            None => "Cognet".into(),
+        }
+    }
+
+    pub fn status_text(&self) -> String {
+        if let Some(l) = &self.loading {
+            return format!("Loading {}…", l.url);
+        }
+        if let Some(h) = &self.hover_link {
+            return h.clone();
+        }
+        let pending = self.images_pending();
+        if pending > 0 && self.status_message.is_none() {
+            return format!("Loading images ({pending} left) · press Esc to stop");
+        }
+        if let Some(m) = &self.status_message {
+            return m.clone();
+        }
+        match &self.page {
+            Some(p) if p.is_error() => format!("Could not load {}", p.url),
+            Some(p) => {
+                let mut s = p.url.to_string();
+                if let Some(code) = p.status {
+                    if code != 200 {
+                        s.push_str(&format!("  ·  HTTP {code}"));
+                    }
+                }
+                s
+            }
+            None => String::new(),
+        }
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    pub fn draw(&mut self, canvas: &mut Canvas) {
+        let (w, h) = canvas.logical_size();
+        if (w - self.width).abs() > 0.5 || (h - self.height).abs() > 0.5 {
+            self.set_size(w, h);
+        }
+        canvas.clear(rgb(0xffffff));
+        self.draw_page(canvas);
+        self.draw_find_bar(canvas);
+        self.draw_toolbar(canvas);
+        if self.inspect {
+            self.draw_panel(canvas);
+        }
+        self.draw_status(canvas);
+    }
+
+    fn draw_page(&mut self, canvas: &mut Canvas) {
+        let pr = self.page_rect();
+        let content_h = self.content_height();
+        let scroll = self.scroll_y;
+        let Some((rw, r)) = self.rendering.take() else {
+            let f = FontSpec {
+                size: 15.0,
+                bold: false,
+                mono: false,
+            };
+            let msg = if self.loading.is_some() {
+                "Loading…"
+            } else {
+                ""
+            };
+            canvas.draw_text(
+                &self.fonts,
+                msg,
+                pr.x + 20.0,
+                pr.y + 40.0,
+                f,
+                rgb(0x64748b),
+                pr,
+            );
+            return;
+        };
+        let dl = &r.display;
+        let with_bar = Rect::new(pr.x, pr.y, pr.width + SCROLLBAR_W, pr.height);
+        canvas.fill_rect(with_bar, dl.canvas, with_bar);
+        let ox = pr.x;
+        let oy = pr.y - scroll;
+        let visible = Rect::new(0.0, scroll, pr.width, pr.height);
+        for item in &dl.items {
+            if !item.bounds().intersects(&visible) {
+                continue;
+            }
+            match &item.paint {
+                Paint::Rect { rect, color } => {
+                    canvas.fill_rect(
+                        Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                        *color,
+                        pr,
+                    );
+                }
+                Paint::Text {
+                    x,
+                    baseline,
+                    text,
+                    font,
+                    color,
+                } => canvas.draw_text(&self.fonts, text, x + ox, baseline + oy, *font, *color, pr),
+                Paint::Image { rect, image } => canvas.draw_image(
+                    image,
+                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                    pr,
+                ),
+                Paint::ClippedText {
+                    clip,
+                    x,
+                    baseline,
+                    text,
+                    font,
+                    color,
+                } => {
+                    let c = Rect::new(clip.x + ox, clip.y + oy, clip.width, clip.height);
+                    if let Some(c) = c.intersection(&pr) {
+                        canvas.draw_text(
+                            &self.fonts,
+                            text,
+                            x + ox,
+                            baseline + oy,
+                            *font,
+                            *color,
+                            c,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Page text selection.
+        if let (Some((a, b)), Some(m)) = (self.page_selection, &self.text_map) {
+            for rr in m.rects(a, b, &self.fonts) {
+                let rr = Rect::new(rr.x + ox, rr.y + oy, rr.width, rr.height);
+                if rr.intersects(&pr) {
+                    canvas.fill_rect(rr, rgba(0x3b82f6, 80), pr);
+                }
+            }
+        }
+
+        // Find-in-page highlights: every match, the active one stronger.
+        // They are in document coordinates, so they move with scrolling.
+        if let Some(bar) = &self.find {
+            for (i, m) in bar.matches.iter().enumerate() {
+                let active = bar.current == Some(i);
+                for r in &m.rects {
+                    let rr = Rect::new(r.x + ox, r.y + oy, r.width, r.height);
+                    if !rr.intersects(&pr) {
+                        continue;
+                    }
+                    if active {
+                        canvas.fill_rect(rr, rgba(0xf97316, 150), pr);
+                        canvas.stroke_rect(rr, rgb(0xc2410c), 1.0, pr);
+                    } else {
+                        canvas.fill_rect(rr, rgba(0xfacc15, 120), pr);
+                    }
+                }
+            }
+        }
+
+        // Inspect overlays: hover outline, then the selected element.
+        if self.inspect {
+            if let Some(h) = self.hover_node.filter(|&h| Some(h) != self.selected) {
+                let boxes = match r.layout.find(h) {
+                    Some(b) => vec![b.dims.border_box()],
+                    None => r.layout.inline_rects(h),
+                };
+                for b in boxes {
+                    let rr = Rect::new(b.x + ox, b.y + oy, b.width, b.height);
+                    canvas.stroke_rect(rr, rgba(0x2563eb, 200), 1.0, pr);
+                }
+            }
+            if let Some(e) = &self.explanation {
+                draw_highlight(canvas, &self.fonts, e, ox, oy, pr);
+            }
+        }
+        self.rendering = Some((rw, r));
+
+        // Scrollbar.
+        if content_h > pr.height {
+            let track = Rect::new(pr.right(), pr.y, SCROLLBAR_W, pr.height);
+            canvas.fill_rect(track, rgb(0xf1f5f9), track);
+            let th = (pr.height / content_h * pr.height).max(24.0);
+            let ty = pr.y + (scroll / (content_h - pr.height)) * (pr.height - th);
+            let thumb = Rect::new(pr.right() + 2.0, ty, SCROLLBAR_W - 4.0, th);
+            canvas.fill_rect(thumb, rgb(0x94a3b8), track);
+        }
+    }
+
+    fn draw_toolbar(&self, canvas: &mut Canvas) {
+        let bar = Rect::new(0.0, 0.0, self.width, TOOLBAR_H);
+        canvas.fill_rect(bar, rgb(0xeef1f5), bar);
+        canvas.fill_rect(
+            Rect::new(0.0, TOOLBAR_H - 1.0, self.width, 1.0),
+            rgb(0xcbd5e1),
+            bar,
+        );
+        let icon_font = FontSpec {
+            size: 18.0,
+            bold: false,
+            mono: false,
+        };
+        for (b, glyph) in [
+            (Button::Back, "←"),
+            (Button::Forward, "→"),
+            (
+                Button::Reload,
+                if self.loading.is_some() { "✕" } else { "↻" },
+            ),
+        ] {
+            let r = self.button_rect(b);
+            let enabled = self.button_enabled(b);
+            if enabled && self.hover_button == Some(b) {
+                canvas.rounded_rect(r, 6.0, rgb(0xdde3ea), None);
+            }
+            let color = if enabled {
+                rgb(0x1f2937)
+            } else {
+                rgb(0xb6bec9)
+            };
+            let gw = self.fonts.width(glyph, &icon_font);
+            canvas.draw_text(
+                &self.fonts,
+                glyph,
+                r.x + (r.width - gw) / 2.0,
+                r.y + 23.0,
+                icon_font,
+                color,
+                bar,
+            );
+        }
+
+        // Address bar.
+        let ar = self.address_rect();
+        let focused = self.address.focused;
+        canvas.rounded_rect(
+            ar,
+            16.0,
+            rgb(0xffffff),
+            Some(if focused {
+                rgb(0x2563eb)
+            } else {
+                rgb(0xcbd5e1)
+            }),
+        );
+        let secure = self
+            .page
+            .as_ref()
+            .is_some_and(|p| p.url.scheme() == "https" && !p.is_error());
+        draw_field(canvas, &self.fonts, &self.address, ar);
+        if secure && !focused {
+            // Small padlock-like marker: verified TLS.
+            let lock = FontSpec {
+                size: 11.0,
+                bold: true,
+                mono: false,
+            };
+            let lw = self.fonts.width("TLS", &lock);
+            let lr = Rect::new(ar.right() - lw - 22.0, ar.y + 8.0, lw + 12.0, 16.0);
+            canvas.rounded_rect(lr, 8.0, rgb(0xdcfce7), None);
+            canvas.draw_text(
+                &self.fonts,
+                "TLS",
+                lr.x + 6.0,
+                lr.y + 12.0,
+                lock,
+                rgb(0x166534),
+                bar,
+            );
+        }
+
+        // Inspect toggle.
+        let r = self.button_rect(Button::Inspect);
+        let (bg, fg) = if self.inspect {
+            (rgb(0x2563eb), rgb(0xffffff))
+        } else if self.hover_button == Some(Button::Inspect) {
+            (rgb(0xdde3ea), rgb(0x1f2937))
+        } else {
+            (rgb(0xffffff), rgb(0x1f2937))
+        };
+        canvas.rounded_rect(
+            r,
+            8.0,
+            bg,
+            if self.inspect {
+                None
+            } else {
+                Some(rgb(0xcbd5e1))
+            },
+        );
+        let f = FontSpec {
+            size: 14.0,
+            bold: true,
+            mono: false,
+        };
+        let label = "Inspect";
+        let lw = self.fonts.width(label, &f);
+        canvas.draw_text(
+            &self.fonts,
+            label,
+            r.x + (r.width - lw) / 2.0,
+            r.y + 21.0,
+            f,
+            fg,
+            bar,
+        );
+    }
+
+    fn draw_panel(&self, canvas: &mut Canvas) {
+        let pr = self.panel_rect();
+        canvas.fill_rect(pr, rgb(0xf8fafc), pr);
+        canvas.fill_rect(Rect::new(pr.x, pr.y, 1.0, pr.height), rgb(0xcbd5e1), pr);
+        let header = Rect::new(pr.x + 1.0, pr.y, pr.width - 1.0, PANEL_HEADER_H);
+        canvas.fill_rect(header, rgb(0xe2e8f0), pr);
+        let f = FontSpec {
+            size: 14.0,
+            bold: true,
+            mono: false,
+        };
+        let title = match &self.explanation {
+            Some(e) => format!("How Cognet rendered {}", e.label),
+            None => "Inspector".to_string(),
+        };
+        canvas.draw_text(
+            &self.fonts,
+            &title,
+            pr.x + 14.0,
+            pr.y + 23.0,
+            f,
+            rgb(0x0f172a),
+            header,
+        );
+        let area = self.panel_content_rect();
+        panel::draw_rows(
+            canvas,
+            &self.fonts,
+            &self.panel_lines,
+            &self.panel_rows,
+            area,
+            self.panel_scroll,
+            self.panel_hover,
+        );
+        if self.panel_height > area.height {
+            let th = (area.height / self.panel_height * area.height).max(24.0);
+            let max = self.panel_height - area.height;
+            let ty = area.y + (self.panel_scroll / max) * (area.height - th);
+            canvas.fill_rect(Rect::new(pr.right() - 7.0, ty, 4.0, th), rgb(0xa3afbf), pr);
+        }
+    }
+
+    fn draw_find_bar(&self, canvas: &mut Canvas) {
+        let Some(bar) = &self.find else { return };
+        let r = self.find_bar_rect();
+        canvas.fill_rect(
+            Rect::new(r.x + 2.0, r.y + 3.0, r.width, r.height),
+            rgba(0x0f172a, 40),
+            Rect::new(0.0, 0.0, self.width, self.height),
+        );
+        canvas.rounded_rect(r, 8.0, rgb(0xffffff), Some(rgb(0x94a3b8)));
+        let (field, prev, next, close) = self.find_bar_parts();
+        canvas.rounded_rect(
+            field,
+            6.0,
+            rgb(0xf8fafc),
+            Some(if bar.field.focused {
+                rgb(0x2563eb)
+            } else {
+                rgb(0xcbd5e1)
+            }),
+        );
+        if bar.field.text.is_empty() && !bar.field.focused {
+            let hint = FontSpec {
+                size: 13.0,
+                bold: false,
+                mono: false,
+            };
+            canvas.draw_text(
+                &self.fonts,
+                "Find in page",
+                field.x + 10.0,
+                field.y + 19.0,
+                hint,
+                rgb(0x94a3b8),
+                field,
+            );
+        }
+        draw_field(canvas, &self.fonts, &bar.field, field);
+        let label = bar.count_label();
+        let lf = FontSpec {
+            size: 12.0,
+            bold: false,
+            mono: false,
+        };
+        let lw = self.fonts.width(&label, &lf);
+        let color = if label == "No matches" {
+            rgb(0xb91c1c)
+        } else {
+            rgb(0x475569)
+        };
+        canvas.draw_text(
+            &self.fonts,
+            &label,
+            prev.x - 8.0 - lw,
+            r.y + 22.0,
+            lf,
+            color,
+            r,
+        );
+        let icon = FontSpec {
+            size: 14.0,
+            bold: false,
+            mono: false,
+        };
+        for (b, glyph) in [(prev, "▲"), (next, "▼"), (close, "✕")] {
+            if rect_contains(b, self.mouse) {
+                canvas.rounded_rect(b, 6.0, rgb(0xe2e8f0), None);
+            }
+            let gw = self.fonts.width(glyph, &icon);
+            canvas.draw_text(
+                &self.fonts,
+                glyph,
+                b.x + (b.width - gw) / 2.0,
+                b.y + 19.0,
+                icon,
+                rgb(0x334155),
+                b,
+            );
+        }
+    }
+
+    fn draw_status(&self, canvas: &mut Canvas) {
+        let r = Rect::new(0.0, self.height - STATUS_H, self.width, STATUS_H);
+        canvas.fill_rect(r, rgb(0xeef1f5), r);
+        canvas.fill_rect(Rect::new(0.0, r.y, self.width, 1.0), rgb(0xcbd5e1), r);
+        let f = FontSpec {
+            size: 12.0,
+            bold: false,
+            mono: false,
+        };
+        let text = self.status_text();
+        let clip = Rect::new(8.0, r.y, self.width - 16.0, STATUS_H);
+        let color = if self.page.as_ref().is_some_and(|p| p.is_error()) && self.hover_link.is_none()
+        {
+            rgb(0xb91c1c)
+        } else {
+            rgb(0x475569)
+        };
+        canvas.draw_text(&self.fonts, &text, 10.0, r.y + 16.0, f, color, clip);
+    }
+}
+
+/// Devtools-style box model overlay: margin, border, padding, content.
+fn draw_highlight(
+    canvas: &mut Canvas,
+    fonts: &FontSet,
+    e: &Explanation,
+    ox: f32,
+    oy: f32,
+    clip: Rect,
+) {
+    let shift = |r: Rect| Rect::new(r.x + ox, r.y + oy, r.width, r.height);
+    let label_anchor = match &e.box_info {
+        BoxInfo::Block(d) => {
+            let m = shift(d.margin_box());
+            let b = shift(d.border_box());
+            let p = shift(d.padding_box());
+            let c = shift(d.content);
+            canvas.fill_ring(m, b, rgba(0xf6b26b, 110), clip);
+            canvas.fill_ring(b, p, rgba(0xffd966, 130), clip);
+            canvas.fill_ring(p, c, rgba(0x93c47d, 120), clip);
+            canvas.fill_rect(c, rgba(0x6fa8dc, 110), clip);
+            canvas.stroke_rect(b, rgba(0x1d4ed8, 230), 1.0, clip);
+            Some((
+                b,
+                format!(
+                    "{}  {} × {}",
+                    e.label,
+                    cognet_engine::style::format_px(b.width),
+                    cognet_engine::style::format_px(b.height)
+                ),
+            ))
+        }
+        BoxInfo::Inline(rects) => {
+            for r in rects {
+                let rr = shift(*r);
+                canvas.fill_rect(rr, rgba(0x6fa8dc, 120), clip);
+                canvas.stroke_rect(rr, rgba(0x1d4ed8, 230), 1.0, clip);
+            }
+            rects.first().map(|r| {
+                (
+                    shift(*r),
+                    format!("{}  inline, {} line(s)", e.label, rects.len()),
+                )
+            })
+        }
+        BoxInfo::NotRendered(_) => None,
+    };
+    if let Some((anchor, text)) = label_anchor {
+        let f = FontSpec {
+            size: 12.0,
+            bold: true,
+            mono: false,
+        };
+        let w = fonts.width(&text, &f) + 12.0;
+        let mut y = anchor.y - 24.0;
+        if y < clip.y + 2.0 {
+            y = (anchor.bottom() + 4.0).min(clip.bottom() - 22.0);
+        }
+        let x = anchor.x.max(clip.x + 2.0).min(clip.right() - w - 2.0);
+        let tag = Rect::new(x, y, w, 20.0);
+        canvas.fill_rect(tag, rgb(0x1e293b), clip);
+        canvas.draw_text(fonts, &text, x + 6.0, y + 14.5, f, rgb(0xf8fafc), clip);
+    }
+}
+
+/// Window x where a field's text starts: the text scrolls left so the
+/// caret stays visible.
+fn field_text_x(fonts: &FontSet, f: &TextField, r: Rect) -> f32 {
+    let caret_x = fonts.width(&f.text[..f.cursor], &FIELD_FONT);
+    let shift = (caret_x - (r.width - 20.0) + 8.0).max(0.0);
+    r.x + 10.0 - shift
+}
+
+/// The caret position closest to window x `x` in a field.
+fn field_index_at(fonts: &FontSet, f: &TextField, r: Rect, x: f32) -> usize {
+    let rel = x - field_text_x(fonts, f, r);
+    let mut best = 0;
+    let mut best_d = f32::INFINITY;
+    for (i, _) in f
+        .text
+        .char_indices()
+        .chain(std::iter::once((f.text.len(), ' ')))
+    {
+        let d = (fonts.width(&f.text[..i], &FIELD_FONT) - rel).abs();
+        if d < best_d {
+            best_d = d;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Draw a text field's text, selection and caret inside `r`.
+fn draw_field(canvas: &mut Canvas, fonts: &FontSet, f: &TextField, r: Rect) {
+    let inner = Rect::new(r.x + 10.0, r.y, r.width - 20.0, r.height);
+    let tx = field_text_x(fonts, f, r);
+    let text_y = r.y + (r.height - 18.0) / 2.0;
+    if f.focused {
+        if let Some((s, e)) = f.selection() {
+            let x0 = fonts.width(&f.text[..s], &FIELD_FONT);
+            let x1 = fonts.width(&f.text[..e], &FIELD_FONT);
+            canvas.fill_rect(
+                Rect::new(tx + x0, text_y, x1 - x0, 18.0),
+                rgb(0xbfdbfe),
+                inner,
+            );
+        }
+    }
+    let color = if f.focused {
+        rgb(0x111827)
+    } else {
+        rgb(0x334155)
+    };
+    canvas.draw_text(fonts, &f.text, tx, text_y + 14.0, FIELD_FONT, color, inner);
+    if f.focused && !f.has_selection() {
+        let caret_x = fonts.width(&f.text[..f.cursor], &FIELD_FONT);
+        canvas.fill_rect(
+            Rect::new(tx + caret_x, text_y, 1.5, 18.0),
+            rgb(0x111827),
+            inner,
+        );
+    }
+}

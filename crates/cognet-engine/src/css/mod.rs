@@ -1,0 +1,830 @@
+//! CSS parsing: style sheets, rules, declarations and shorthand expansion.
+//!
+//! The parser is forgiving in the way CSS requires: an invalid selector
+//! drops its rule, an unknown at-rule is skipped with its block, and a broken
+//! declaration is skipped up to the next `;`. Each declaration remembers the
+//! line it came from so the inspector can point at it.
+
+pub mod selector;
+pub mod values;
+
+use selector::{parse_selector_list, Selector};
+
+/// Where a style sheet came from, which decides its cascade origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The browser's built-in default style sheet.
+    UserAgent,
+    /// A page style sheet: `<style>` or `<link rel=stylesheet>`.
+    Author,
+    /// A `style="..."` attribute.
+    Inline,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Declaration {
+    /// Lower-case property name (a longhand after expansion).
+    pub property: String,
+    /// The value as written, trimmed, without `!important`.
+    pub value: String,
+    pub important: bool,
+    /// 1-based line in the style sheet source.
+    pub line: usize,
+    /// Set when this longhand was produced from a shorthand, e.g. `margin`.
+    pub shorthand: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub selectors: Vec<Selector>,
+    pub declarations: Vec<Declaration>,
+    pub line: usize,
+    /// Innermost `@media` block containing the rule, as an index into
+    /// [`Stylesheet::media`]. `None` means the rule always applies.
+    pub media: Option<usize>,
+}
+
+/// One feature test inside a media query.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediaFeature {
+    /// `(min-width: Npx)`: viewport width ≥ N.
+    MinWidth(f32),
+    /// `(max-width: Npx)`: viewport width ≤ N.
+    MaxWidth(f32),
+}
+
+impl MediaFeature {
+    pub fn matches(self, viewport_width: f32) -> bool {
+        match self {
+            MediaFeature::MinWidth(n) => viewport_width >= n,
+            MediaFeature::MaxWidth(n) => viewport_width <= n,
+        }
+    }
+}
+
+/// One query of a comma-separated media query list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaQuery {
+    /// Media type (`screen`/`all` match, `print` and the rest don't) and
+    /// width features, all of which must match.
+    Supported {
+        type_matches: bool,
+        features: Vec<MediaFeature>,
+    },
+    /// Anything outside the supported grammar (`not`, `orientation`,
+    /// `resolution`, range syntax, non-px units, ...). It never matches.
+    Unsupported(String),
+}
+
+impl MediaQuery {
+    pub fn matches(&self, viewport_width: f32) -> bool {
+        match self {
+            MediaQuery::Supported {
+                type_matches,
+                features,
+            } => *type_matches && features.iter().all(|f| f.matches(viewport_width)),
+            MediaQuery::Unsupported(_) => false,
+        }
+    }
+}
+
+/// An `@media` block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaRule {
+    /// Normalised condition text, e.g. `(min-width: 720px)`.
+    pub text: String,
+    /// Line of the `@media` keyword.
+    pub line: usize,
+    pub queries: Vec<MediaQuery>,
+    /// Enclosing `@media` block for nested blocks.
+    pub parent: Option<usize>,
+}
+
+impl MediaRule {
+    /// True when any query in the list matches (ignores parents).
+    pub fn matches_self(&self, viewport_width: f32) -> bool {
+        self.queries.iter().any(|q| q.matches(viewport_width))
+    }
+
+    /// True when the list contains only unsupported queries.
+    pub fn is_unsupported(&self) -> bool {
+        !self.queries.is_empty()
+            && self
+                .queries
+                .iter()
+                .all(|q| matches!(q, MediaQuery::Unsupported(_)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stylesheet {
+    pub origin: Origin,
+    /// Human-readable source, e.g. `style.css` or `<style> #1`.
+    pub label: String,
+    /// Full URL of an external sheet, if any.
+    pub url: Option<String>,
+    /// Rules in source order, including those inside `@media` blocks.
+    pub rules: Vec<Rule>,
+    /// `@media` blocks in source order; rules point into this list.
+    pub media: Vec<MediaRule>,
+}
+
+impl Stylesheet {
+    /// Whether a rule's media condition (including enclosing blocks)
+    /// matches the viewport width.
+    pub fn media_matches(&self, media: Option<usize>, viewport_width: f32) -> bool {
+        let mut cur = media;
+        while let Some(i) = cur {
+            let m = &self.media[i];
+            if !m.matches_self(viewport_width) {
+                return false;
+            }
+            cur = m.parent;
+        }
+        true
+    }
+
+    /// The full condition for a rule, outermost first, e.g.
+    /// `screen and (min-width: 720px)`.
+    pub fn media_text(&self, media: Option<usize>) -> Option<String> {
+        let mut parts = Vec::new();
+        let mut cur = media;
+        while let Some(i) = cur {
+            parts.push(self.media[i].text.clone());
+            cur = self.media[i].parent;
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.reverse();
+        Some(parts.join(" and "))
+    }
+
+    /// True when the rule sits in an `@media` block (or nested blocks) that
+    /// can never match because its queries use unsupported syntax.
+    pub fn media_unsupported(&self, media: Option<usize>) -> bool {
+        let mut cur = media;
+        while let Some(i) = cur {
+            if self.media[i].is_unsupported() {
+                return true;
+            }
+            cur = self.media[i].parent;
+        }
+        false
+    }
+
+    /// Line of the innermost `@media` keyword for a rule.
+    pub fn media_line(&self, media: Option<usize>) -> Option<usize> {
+        media.map(|i| self.media[i].line)
+    }
+}
+
+/// Parse the prelude of `@media` (the text between `@media` and `{`).
+pub fn parse_media_query_list(prelude: &str) -> Vec<MediaQuery> {
+    let text = prelude.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return vec![MediaQuery::Supported {
+            type_matches: true,
+            features: Vec::new(),
+        }];
+    }
+    text.split(',')
+        .map(|q| parse_media_query(q.trim()))
+        .collect()
+}
+
+fn parse_media_query(q: &str) -> MediaQuery {
+    let unsupported = || MediaQuery::Unsupported(q.to_string());
+    if q.is_empty() {
+        return unsupported();
+    }
+    // Tokenise into words and parenthesised groups.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut chars = q.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '(' {
+            let mut group = String::new();
+            let mut depth = 0;
+            for c in chars.by_ref() {
+                group.push(c);
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return unsupported();
+            }
+            tokens.push(group);
+        } else {
+            let mut word = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() || c == '(' {
+                    break;
+                }
+                word.push(c);
+                chars.next();
+            }
+            tokens.push(word);
+        }
+    }
+    let mut i = 0;
+    let mut type_matches = true;
+    if tokens.first().map(String::as_str) == Some("only") {
+        i += 1;
+    }
+    match tokens.get(i).map(String::as_str) {
+        Some("not") => return unsupported(),
+        Some(t) if !t.starts_with('(') => {
+            type_matches = match t {
+                "all" | "screen" => true,
+                "print" | "speech" | "tty" | "tv" | "projection" | "handheld" | "braille"
+                | "embossed" | "aural" => false,
+                _ => return unsupported(),
+            };
+            i += 1;
+            if i < tokens.len() {
+                if tokens[i] != "and" {
+                    return unsupported();
+                }
+                i += 1;
+                if i >= tokens.len() {
+                    return unsupported();
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut features = Vec::new();
+    while i < tokens.len() {
+        let Some(f) = parse_media_feature(&tokens[i]) else {
+            return unsupported();
+        };
+        features.push(f);
+        i += 1;
+        if i < tokens.len() {
+            if tokens[i] != "and" || i + 1 >= tokens.len() {
+                return unsupported();
+            }
+            i += 1;
+        }
+    }
+    MediaQuery::Supported {
+        type_matches,
+        features,
+    }
+}
+
+fn parse_media_feature(group: &str) -> Option<MediaFeature> {
+    let inner = group.strip_prefix('(')?.strip_suffix(')')?;
+    let (name, value) = inner.split_once(':')?;
+    let value = value.trim();
+    let px: f32 = if value == "0" {
+        0.0
+    } else {
+        value.strip_suffix("px")?.trim().parse().ok()?
+    };
+    if !px.is_finite() {
+        return None;
+    }
+    match name.trim() {
+        "min-width" => Some(MediaFeature::MinWidth(px)),
+        "max-width" => Some(MediaFeature::MaxWidth(px)),
+        _ => None,
+    }
+}
+
+/// Replace comments with spaces, keeping newlines so line numbers survive.
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_string {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == q || c == '\n' {
+                in_string = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            in_string = Some(c);
+            out.push(c);
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            out.push_str("  ");
+            let mut prev = ' ';
+            for c in chars.by_ref() {
+                out.push(if c == '\n' { '\n' } else { ' ' });
+                if prev == '*' && c == '/' {
+                    break;
+                }
+                prev = c;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+struct Cursor<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    line: usize,
+    _src: &'a str,
+}
+
+impl Cursor<'_> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        if c == '\n' {
+            self.line += 1;
+        }
+        Some(c)
+    }
+    fn skip_ws(&mut self) {
+        while self.peek().is_some_and(|c| c.is_whitespace()) {
+            self.bump();
+        }
+    }
+    /// Read until one of `stops` at nesting depth 0 (outside strings and
+    /// brackets). The stop char is not consumed.
+    fn read_until(&mut self, stops: &[char]) -> String {
+        let mut out = String::new();
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        while let Some(c) = self.peek() {
+            if let Some(q) = quote {
+                out.push(c);
+                self.bump();
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if depth == 0 && stops.contains(&c) {
+                break;
+            }
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = (depth - 1).max(0),
+                _ => {}
+            }
+            out.push(c);
+            self.bump();
+        }
+        out
+    }
+    /// Consume a `{ ... }` block (cursor on `{`) and return its inside.
+    fn read_block(&mut self) -> (String, usize) {
+        let start_line = self.line;
+        self.bump(); // '{'
+        let mut out = String::new();
+        let mut depth = 1;
+        let mut quote: Option<char> = None;
+        while let Some(c) = self.bump() {
+            if let Some(q) = quote {
+                out.push(c);
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            out.push(c);
+        }
+        (out, start_line)
+    }
+}
+
+/// Parse a style sheet.
+pub fn parse_stylesheet(text: &str, origin: Origin, label: &str, url: Option<&str>) -> Stylesheet {
+    let mut sheet = Stylesheet {
+        origin,
+        label: label.to_string(),
+        url: url.map(str::to_string),
+        rules: Vec::new(),
+        media: Vec::new(),
+    };
+    parse_rules(text, 1, None, &mut sheet, 0);
+    sheet
+}
+
+/// Parse a list of rules (a whole sheet or the body of an `@media`
+/// block) into `sheet`, in source order. `first_line` is the line `text`
+/// starts on; `media` is the enclosing `@media` block.
+fn parse_rules(
+    text: &str,
+    first_line: usize,
+    media: Option<usize>,
+    sheet: &mut Stylesheet,
+    depth: usize,
+) {
+    let clean = strip_comments(text);
+    let mut cur = Cursor {
+        chars: clean.chars().collect(),
+        pos: 0,
+        line: first_line,
+        _src: text,
+    };
+    loop {
+        cur.skip_ws();
+        let Some(c) = cur.peek() else { break };
+        if c == '}' || c == ';' {
+            cur.bump();
+            continue;
+        }
+        if c == '<' {
+            // Legacy HTML comment markers around style content.
+            let rest: String = cur.chars[cur.pos..].iter().take(4).collect();
+            if rest == "<!--" {
+                for _ in 0..4 {
+                    cur.bump();
+                }
+                continue;
+            }
+        }
+        if c == '-' {
+            let rest: String = cur.chars[cur.pos..].iter().take(3).collect();
+            if rest == "-->" {
+                for _ in 0..3 {
+                    cur.bump();
+                }
+                continue;
+            }
+        }
+        if c == '@' {
+            let at_line = cur.line;
+            let prelude = cur.read_until(&[';', '{']);
+            match cur.peek() {
+                Some('{') => {
+                    let (block, block_line) = cur.read_block();
+                    let name_end = prelude
+                        .find(|c: char| c.is_whitespace() || c == '(')
+                        .unwrap_or(prelude.len());
+                    let name = prelude[1..name_end].to_ascii_lowercase();
+                    // @media is supported (nested up to a sane depth); other
+                    // at-rules (@supports, @font-face, @keyframes, ...) are
+                    // skipped with their block.
+                    if name == "media" && depth < 8 {
+                        let condition = prelude[name_end..].trim();
+                        let text = condition.split_whitespace().collect::<Vec<_>>().join(" ");
+                        sheet.media.push(MediaRule {
+                            text: if text.is_empty() { "all".into() } else { text },
+                            line: at_line,
+                            queries: parse_media_query_list(condition),
+                            parent: media,
+                        });
+                        let idx = sheet.media.len() - 1;
+                        parse_rules(&block, block_line, Some(idx), sheet, depth + 1);
+                    }
+                }
+                Some(';') => {
+                    cur.bump();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let rule_line = cur.line;
+        let prelude = cur.read_until(&['{']);
+        if cur.peek() != Some('{') {
+            break; // EOF in prelude: dropped.
+        }
+        let (block, block_line) = cur.read_block();
+        if let Some(selectors) = parse_selector_list(&prelude) {
+            let declarations = parse_declaration_block(&block, block_line);
+            sheet.rules.push(Rule {
+                selectors,
+                declarations,
+                line: rule_line,
+                media,
+            });
+        }
+    }
+}
+
+/// Parse the inside of a declaration block (also used for `style=""`).
+/// `first_line` is the line the block's text starts on.
+pub fn parse_declaration_block(block: &str, first_line: usize) -> Vec<Declaration> {
+    let clean = strip_comments(block);
+    let mut cur = Cursor {
+        chars: clean.chars().collect(),
+        pos: 0,
+        line: first_line,
+        _src: block,
+    };
+    let mut out = Vec::new();
+    loop {
+        cur.skip_ws();
+        if cur.peek().is_none() {
+            break;
+        }
+        let line = cur.line;
+        let raw = cur.read_until(&[';']);
+        cur.bump();
+        let Some((name, value)) = raw.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            continue;
+        }
+        let mut value = value.trim().to_string();
+        let mut important = false;
+        if let Some(bang) = value.rfind('!') {
+            let tail = value[bang + 1..].trim().to_ascii_lowercase();
+            if tail == "important" {
+                important = true;
+                value = value[..bang].trim().to_string();
+            }
+        }
+        if value.is_empty() {
+            continue;
+        }
+        out.extend(expand_shorthand(Declaration {
+            property: name,
+            value,
+            important,
+            line,
+            shorthand: None,
+        }));
+    }
+    out
+}
+
+fn longhand(d: &Declaration, prop: &str, value: &str) -> Declaration {
+    Declaration {
+        property: prop.to_string(),
+        value: value.to_string(),
+        important: d.important,
+        line: d.line,
+        shorthand: Some(d.property.clone()),
+    }
+}
+
+/// Expand `margin`, `padding`, `border*` and `background` into longhands.
+/// Values that cannot be split are passed through unchanged and will be
+/// rejected (and reported as invalid) by the cascade.
+pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
+    let sides = ["top", "right", "bottom", "left"];
+    let parts = values::split_components(&d.value);
+    let four = |parts: &[String]| -> Option<[String; 4]> {
+        match parts.len() {
+            1 => Some([0, 0, 0, 0].map(|i| parts[i].clone())),
+            2 => Some([0, 1, 0, 1].map(|i| parts[i].clone())),
+            3 => Some([0, 1, 2, 1].map(|i| parts[i].clone())),
+            4 => Some([0, 1, 2, 3].map(|i| parts[i].clone())),
+            _ => None,
+        }
+    };
+    let keyword = matches!(
+        d.value.to_ascii_lowercase().as_str(),
+        "inherit" | "initial" | "unset"
+    );
+    match d.property.as_str() {
+        "margin" | "padding" => {
+            let vals = if keyword {
+                Some([0; 4].map(|_| d.value.clone()))
+            } else {
+                four(&parts)
+            };
+            match vals {
+                Some(v) => sides
+                    .iter()
+                    .zip(v.iter())
+                    .map(|(s, v)| longhand(&d, &format!("{}-{s}", d.property), v))
+                    .collect(),
+                None => vec![d],
+            }
+        }
+        "border-width" | "border-style" | "border-color" => {
+            let kind = d.property.trim_start_matches("border-").to_string();
+            let vals = if keyword {
+                Some([0; 4].map(|_| d.value.clone()))
+            } else {
+                four(&parts)
+            };
+            match vals {
+                Some(v) => sides
+                    .iter()
+                    .zip(v.iter())
+                    .map(|(s, v)| longhand(&d, &format!("border-{s}-{kind}"), v))
+                    .collect(),
+                None => vec![d],
+            }
+        }
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let targets: Vec<&str> = if d.property == "border" {
+                sides.to_vec()
+            } else {
+                vec![d.property.trim_start_matches("border-")]
+            };
+            let (mut width, mut style, mut color) = (
+                "medium".to_string(),
+                "none".to_string(),
+                "currentcolor".to_string(),
+            );
+            if keyword {
+                width = d.value.clone();
+                style = d.value.clone();
+                color = d.value.clone();
+            } else {
+                for p in &parts {
+                    let lp = p.to_ascii_lowercase();
+                    if is_border_style(&lp) {
+                        style = lp;
+                    } else if values::parse_length(&lp).is_some()
+                        || matches!(lp.as_str(), "thin" | "medium" | "thick")
+                    {
+                        width = lp;
+                    } else {
+                        color = p.clone();
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for s in targets {
+                out.push(longhand(&d, &format!("border-{s}-width"), &width));
+                out.push(longhand(&d, &format!("border-{s}-style"), &style));
+                out.push(longhand(&d, &format!("border-{s}-color"), &color));
+            }
+            out
+        }
+        "background" => {
+            // Only the color component is supported; images, positions and
+            // repeats are ignored.
+            let color = if keyword {
+                Some(d.value.clone())
+            } else {
+                parts
+                    .iter()
+                    .rev()
+                    .find(|p| values::parse_color(p).is_some())
+                    .cloned()
+            };
+            vec![longhand(
+                &d,
+                "background-color",
+                color.as_deref().unwrap_or("transparent"),
+            )]
+        }
+        "list-style" => {
+            let types = [
+                "disc",
+                "circle",
+                "square",
+                "decimal",
+                "lower-alpha",
+                "upper-alpha",
+                "lower-latin",
+                "upper-latin",
+                "lower-roman",
+                "upper-roman",
+                "none",
+                "decimal-leading-zero",
+            ];
+            let found = if keyword {
+                Some(d.value.clone())
+            } else {
+                parts
+                    .iter()
+                    .map(|p| p.to_ascii_lowercase())
+                    .find(|p| types.contains(&p.as_str()))
+            };
+            vec![longhand(
+                &d,
+                "list-style-type",
+                found.as_deref().unwrap_or("disc"),
+            )]
+        }
+        "font" => expand_font(&d, keyword).unwrap_or_else(|| vec![d]),
+        "gap" | "grid-gap" => {
+            let (row, col) = match parts.len() {
+                _ if keyword => (d.value.clone(), d.value.clone()),
+                1 => (parts[0].clone(), parts[0].clone()),
+                2 => (parts[0].clone(), parts[1].clone()),
+                _ => return vec![d],
+            };
+            vec![
+                longhand(&d, "row-gap", &row),
+                longhand(&d, "column-gap", &col),
+            ]
+        }
+        "flex" => {
+            // flex: none | auto | <grow> [<shrink>] [<basis>]
+            // flex-shrink is not supported and is ignored.
+            let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
+            let (grow, basis) = if keyword {
+                (d.value.clone(), d.value.clone())
+            } else {
+                match lower
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    ["none"] => ("0".into(), "auto".into()),
+                    ["auto"] => ("1".into(), "auto".into()),
+                    [g] if g.parse::<f32>().is_ok() => (g.to_string(), "0%".into()),
+                    [b] => ("1".into(), b.to_string()),
+                    [g, s] if g.parse::<f32>().is_ok() && s.parse::<f32>().is_ok() => {
+                        (g.to_string(), "0%".into())
+                    }
+                    [g, b] if g.parse::<f32>().is_ok() => (g.to_string(), b.to_string()),
+                    [g, _, b] => (g.to_string(), b.to_string()),
+                    _ => return vec![d],
+                }
+            };
+            vec![
+                longhand(&d, "flex-grow", &grow),
+                longhand(&d, "flex-basis", &basis),
+            ]
+        }
+        _ => vec![d],
+    }
+}
+
+/// `font: [style] [variant] [weight] size[/line-height] family`
+fn expand_font(d: &Declaration, keyword: bool) -> Option<Vec<Declaration>> {
+    if keyword {
+        return Some(
+            ["font-weight", "font-size", "line-height", "font-family"]
+                .iter()
+                .map(|p| longhand(d, p, &d.value))
+                .collect(),
+        );
+    }
+    let parts = values::split_components(&d.value);
+    let mut weight = "normal".to_string();
+    let mut idx = 0;
+    while idx < parts.len() {
+        let p = parts[idx].to_ascii_lowercase();
+        match p.as_str() {
+            "normal" | "italic" | "oblique" | "small-caps" => {}
+            "bold" | "bolder" | "lighter" => weight = p.clone(),
+            _ if p.parse::<u32>().is_ok() => weight = p.clone(),
+            _ => break,
+        }
+        idx += 1;
+    }
+    let size_part = parts.get(idx)?;
+    let (size, line_height) = match size_part.split_once('/') {
+        Some((s, lh)) => (s.to_string(), lh.to_string()),
+        None => (size_part.clone(), "normal".to_string()),
+    };
+    let family = parts[idx + 1..].join(" ");
+    if family.is_empty() {
+        return None;
+    }
+    Some(vec![
+        longhand(d, "font-weight", &weight),
+        longhand(d, "font-size", &size),
+        longhand(d, "line-height", &line_height),
+        longhand(d, "font-family", &family),
+    ])
+}
+
+pub fn is_border_style(s: &str) -> bool {
+    matches!(
+        s,
+        "none"
+            | "hidden"
+            | "solid"
+            | "dashed"
+            | "dotted"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
+    )
+}

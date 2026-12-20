@@ -1,0 +1,94 @@
+//! Cognet desktop shell. [`app::BrowserApp`] holds all browser UI state and
+//! draws into a [`canvas::Canvas`]; `main.rs` connects it to a `winit`
+//! window, and [`headless`] drives it without one (for screenshots and
+//! tests).
+
+pub mod app;
+pub mod canvas;
+pub mod clipboard;
+pub mod panel;
+pub mod textfield;
+
+pub mod headless {
+    use crate::app::{BrowserApp, Key, Mods};
+    use crate::canvas::Canvas;
+    use cognet_browser::{load_page, Fetcher, ImageLimits, ImageLoader};
+
+    /// Run pending page and image loads synchronously until the app is
+    /// idle. The window does the same work on background threads.
+    pub fn settle(app: &mut BrowserApp, fetcher: &Fetcher) {
+        loop {
+            if let Some((generation, url)) = app.take_fetch() {
+                let page = load_page(fetcher, &url);
+                app.finish_load(generation, page);
+                continue;
+            }
+            if let Some((generation, jobs)) = app.take_image_jobs() {
+                let mut loader = ImageLoader::new(fetcher.clone(), ImageLimits::default());
+                for job in jobs {
+                    let status = loader.load(&job.url);
+                    app.finish_image(generation, &job.url, status);
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// Click at a window point, as a mouse would (move, then press).
+    pub fn click(app: &mut BrowserApp, fetcher: &Fetcher, x: f32, y: f32) {
+        app.mouse_move(x, y);
+        app.mouse_down(x, y);
+        app.mouse_up();
+        settle(app, fetcher);
+        app.mouse_move(x, y);
+    }
+
+    /// Press at one window point, drag to another and release, as a mouse
+    /// selecting text does.
+    pub fn drag(app: &mut BrowserApp, fetcher: &Fetcher, from: (f32, f32), to: (f32, f32)) {
+        app.mouse_move(from.0, from.1);
+        app.mouse_down(from.0, from.1);
+        // Move in a few steps, like a real pointer.
+        for i in 1..=4 {
+            let t = i as f32 / 4.0;
+            app.mouse_move(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+        }
+        app.mouse_up();
+        settle(app, fetcher);
+    }
+
+    /// Type into the address bar and press Enter.
+    pub fn type_address(app: &mut BrowserApp, fetcher: &Fetcher, text: &str) {
+        app.key(
+            Key::Char("l".into()),
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        app.key(Key::Char(text.into()), Mods::default());
+        app.key(Key::Enter, Mods::default());
+        settle(app, fetcher);
+    }
+
+    /// Open find-in-page and type a query, as Cmd+F (Ctrl+F) and typing do.
+    pub fn find(app: &mut BrowserApp, query: &str) {
+        app.key(
+            Key::Char("f".into()),
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        app.key(Key::Char(query.into()), Mods::default());
+    }
+
+    /// Draw a frame of the given logical size.
+    pub fn frame(app: &mut BrowserApp, w: u32, h: u32) -> Canvas {
+        let mut canvas = Canvas::new(w, h, 1.0);
+        app.set_size(w as f32, h as f32);
+        app.draw(&mut canvas);
+        canvas
+    }
+}

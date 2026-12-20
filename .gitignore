@@ -1,0 +1,5 @@
+target/
+# headless screenshots in the repository root
+/*.png
+/dist/
+.DS_Store

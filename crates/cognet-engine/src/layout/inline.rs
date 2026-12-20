@@ -1,0 +1,417 @@
+//! Inline layout: whitespace processing, greedy line breaking, vertical
+//! alignment on the baseline and `text-align`.
+
+use super::{Ctx, Fragment, InlineBox, InlineItem, ItemKind, LineBox, LineEnd, Rect};
+use crate::dom::NodeId;
+use crate::style::{TextAlign, TextDecoration};
+use crate::text::FontSpec;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+enum Tok {
+    Word {
+        item: usize,
+        text: String,
+    },
+    /// A collapsible space (break opportunity, dropped at line edges).
+    Space {
+        item: usize,
+    },
+    /// A preserved space (`pre`, `pre-wrap`): always painted.
+    Hard {
+        item: usize,
+        text: String,
+    },
+    Break,
+    /// An inline image: one atomic box, with break opportunities around it.
+    Replaced {
+        item: usize,
+    },
+}
+
+/// Placeholder text for an image piece.
+const OBJ: &str = "\u{FFFC}";
+
+/// Box geometry of an inline image.
+#[derive(Debug, Clone, Copy)]
+struct ReplacedBox {
+    /// Margin-box size on the line.
+    outer_w: f32,
+    outer_h: f32,
+    /// top, right, bottom, left
+    margin: [f32; 4],
+    /// Padding + border per side.
+    inset: [f32; 4],
+    content_w: f32,
+    content_h: f32,
+}
+
+#[derive(Debug, Clone)]
+struct Piece {
+    item: usize,
+    text: String,
+}
+
+fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
+    let mut toks: Vec<Tok> = Vec::new();
+    for (idx, it) in items.iter().enumerate() {
+        match &it.kind {
+            ItemKind::Break => toks.push(Tok::Break),
+            ItemKind::Replaced => toks.push(Tok::Replaced { item: idx }),
+            ItemKind::Text(t) => {
+                let ws = ctx.style(it.owner).white_space;
+                for c in t.chars() {
+                    let is_space = matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+                    if c == '\n' && ws.preserves_newlines() {
+                        toks.push(Tok::Break);
+                        continue;
+                    }
+                    if is_space {
+                        if ws.collapses_spaces() {
+                            if !matches!(toks.last(), Some(Tok::Space { .. })) {
+                                toks.push(Tok::Space { item: idx });
+                            }
+                        } else {
+                            let text = if c == '\t' { "    " } else { " " };
+                            toks.push(Tok::Hard {
+                                item: idx,
+                                text: text.into(),
+                            });
+                        }
+                        continue;
+                    }
+                    match toks.last_mut() {
+                        Some(Tok::Word { item, text }) if *item == idx => text.push(c),
+                        _ => toks.push(Tok::Word {
+                            item: idx,
+                            text: c.to_string(),
+                        }),
+                    }
+                }
+            }
+        }
+    }
+    toks
+}
+
+struct Breaker<'a, 'b> {
+    ctx: &'a Ctx<'b>,
+    items: &'a [InlineItem],
+    fonts: Vec<FontSpec>,
+    replaced: Vec<Option<ReplacedBox>>,
+    width: f32,
+    lines: Vec<Vec<Piece>>,
+    ends: Vec<LineEnd>,
+    cur: Vec<Piece>,
+    cur_w: f32,
+}
+
+impl Breaker<'_, '_> {
+    fn measure(&self, item: usize, text: &str) -> f32 {
+        match &self.replaced[item] {
+            Some(r) if text == OBJ => r.outer_w,
+            _ => self.ctx.measurer.width(text, &self.fonts[item]),
+        }
+    }
+
+    fn push_piece(&mut self, item: usize, text: &str) {
+        let w = self.measure(item, text);
+        self.cur_w += w;
+        match self.cur.last_mut() {
+            Some(p) if p.item == item => p.text.push_str(text),
+            _ => self.cur.push(Piece {
+                item,
+                text: text.to_string(),
+            }),
+        }
+    }
+
+    fn finish_line(&mut self, end: LineEnd) {
+        let line = std::mem::take(&mut self.cur);
+        self.lines.push(line);
+        self.ends.push(end);
+        self.cur_w = 0.0;
+    }
+
+    /// Place an unbreakable cluster of words, splitting it by characters only
+    /// when it cannot fit on an empty line.
+    fn place_cluster(&mut self, cluster: &[(usize, String)], wraps: bool) {
+        let total: f32 = cluster.iter().map(|(i, t)| self.measure(*i, t)).sum();
+        if !wraps || self.cur_w + total <= self.width + 0.01 {
+            for (i, t) in cluster {
+                self.push_piece(*i, t);
+            }
+            return;
+        }
+        // Emergency break: character by character.
+        for (i, t) in cluster {
+            for c in t.chars() {
+                let s = c.to_string();
+                let w = self.measure(*i, &s);
+                if !self.cur.is_empty() && self.cur_w + w > self.width + 0.01 {
+                    self.finish_line(LineEnd::MidWord);
+                }
+                self.push_piece(*i, &s);
+            }
+        }
+    }
+}
+
+/// Break `items` into line boxes starting at (`x`, `y`), `width` wide.
+/// `block` is the block container whose style supplies the strut and
+/// `text-align`. Returns the lines and their total height.
+pub(crate) fn layout_lines(
+    ctx: &Ctx,
+    items: &[InlineItem],
+    block: NodeId,
+    x: f32,
+    y: f32,
+    width: f32,
+) -> (Vec<LineBox>, f32) {
+    let toks = tokenize(ctx, items);
+    let fonts: Vec<FontSpec> = items.iter().map(|it| ctx.font(it.owner)).collect();
+    // Size inline images against the line width (their containing block).
+    let replaced: Vec<Option<ReplacedBox>> = items
+        .iter()
+        .map(|it| {
+            if !matches!(it.kind, ItemKind::Replaced) {
+                return None;
+            }
+            let info = ctx.size_image(it.owner, Some(width), None);
+            let st = ctx.style(it.owner);
+            let pad: [f32; 4] =
+                std::array::from_fn(|i| st.padding[i].resolve(width).unwrap_or(0.0));
+            let b = st.used_border();
+            let margin: [f32; 4] =
+                std::array::from_fn(|i| st.margin[i].resolve(width).unwrap_or(0.0));
+            let inset: [f32; 4] = std::array::from_fn(|i| pad[i] + b[i]);
+            Some(ReplacedBox {
+                outer_w: info.width + inset[1] + inset[3] + margin[1] + margin[3],
+                outer_h: info.height + inset[0] + inset[2] + margin[0] + margin[2],
+                margin,
+                inset,
+                content_w: info.width,
+                content_h: info.height,
+            })
+        })
+        .collect();
+    let mut br = Breaker {
+        ctx,
+        items,
+        fonts,
+        replaced,
+        width,
+        lines: Vec::new(),
+        ends: Vec::new(),
+        cur: Vec::new(),
+        cur_w: 0.0,
+    };
+
+    let mut pending_space: Option<usize> = None;
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i] {
+            Tok::Break => {
+                br.finish_line(LineEnd::Hard);
+                pending_space = None;
+                i += 1;
+            }
+            Tok::Space { item } => {
+                if !br.cur.is_empty() {
+                    pending_space = Some(*item);
+                }
+                i += 1;
+            }
+            Tok::Hard { item, text } => {
+                if let Some(s) = pending_space.take() {
+                    br.push_piece(s, " ");
+                }
+                let (item, text) = (*item, text.clone());
+                br.push_piece(item, &text);
+                i += 1;
+            }
+            Tok::Replaced { item } => {
+                let item = *item;
+                let w = br.measure(item, OBJ);
+                let space_w = pending_space.map(|s| br.measure(s, " ")).unwrap_or(0.0);
+                let wraps = ctx.style(br.items[item].owner).white_space.wraps();
+                if !br.cur.is_empty() {
+                    if !wraps || br.cur_w + space_w + w <= width + 0.01 {
+                        if let Some(s) = pending_space {
+                            br.push_piece(s, " ");
+                        }
+                    } else {
+                        br.finish_line(LineEnd::Wrap);
+                    }
+                }
+                br.push_piece(item, OBJ);
+                pending_space = None;
+                i += 1;
+            }
+            Tok::Word { .. } => {
+                let mut cluster = Vec::new();
+                while let Some(Tok::Word { item, text }) = toks.get(i) {
+                    cluster.push((*item, text.clone()));
+                    i += 1;
+                }
+                let wraps = ctx.style(br.items[cluster[0].0].owner).white_space.wraps();
+                let cluster_w: f32 = cluster.iter().map(|(it, t)| br.measure(*it, t)).sum();
+                let space_w = pending_space.map(|s| br.measure(s, " ")).unwrap_or(0.0);
+                if br.cur.is_empty() {
+                    br.place_cluster(&cluster, wraps);
+                } else if !wraps || br.cur_w + space_w + cluster_w <= width + 0.01 {
+                    if let Some(s) = pending_space {
+                        br.push_piece(s, " ");
+                    }
+                    br.place_cluster(&cluster, wraps);
+                } else {
+                    br.finish_line(LineEnd::Wrap);
+                    br.place_cluster(&cluster, wraps);
+                }
+                pending_space = None;
+            }
+        }
+    }
+    if !br.cur.is_empty() {
+        br.finish_line(LineEnd::Last);
+    }
+    let lines = std::mem::take(&mut br.lines);
+    let ends = std::mem::take(&mut br.ends);
+    let fonts = br.fonts;
+    let replaced = br.replaced;
+
+    // Strut from the block container.
+    let bst = ctx.style(block);
+    let bfont = ctx.font(block);
+    let bvm = ctx.measurer.metrics(&bfont);
+    let blh = bst.line_height_px();
+    let bhalf = (blh - (bvm.ascent + bvm.descent)) / 2.0;
+    let (strut_a, strut_d) = (bvm.ascent + bhalf, bvm.descent + bhalf);
+
+    let mut deco_cache: HashMap<NodeId, TextDecoration> = HashMap::new();
+    let mut out = Vec::new();
+    let mut top = y;
+    for (mut pieces, end) in lines.into_iter().zip(ends) {
+        // Trim trailing collapsible space.
+        if let Some(last) = pieces.last_mut() {
+            let ws = ctx.style(items[last.item].owner).white_space;
+            if ws.collapses_spaces() {
+                let trimmed = last.text.trim_end_matches(' ').to_string();
+                last.text = trimmed;
+            }
+        }
+        pieces.retain(|p| !p.text.is_empty());
+
+        let mut max_a = strut_a;
+        let mut max_d = strut_d;
+        let mut measured = Vec::new();
+        for p in &pieces {
+            let font = fonts[p.item];
+            let st = ctx.style(items[p.item].owner);
+            if let (Some(r), true) = (&replaced[p.item], p.text == OBJ) {
+                // The image's bottom margin edge sits on the baseline.
+                max_a = max_a.max(r.outer_h);
+                measured.push((
+                    r.outer_w,
+                    crate::text::VMetrics {
+                        ascent: r.outer_h,
+                        descent: 0.0,
+                    },
+                ));
+                continue;
+            }
+            let vm = ctx.measurer.metrics(&font);
+            let half = (st.line_height_px() - (vm.ascent + vm.descent)) / 2.0;
+            max_a = max_a.max(vm.ascent + half);
+            max_d = max_d.max(vm.descent + half);
+            let w = ctx.measurer.width(&p.text, &font);
+            measured.push((w, vm));
+        }
+        let line_h = max_a + max_d;
+        let baseline = top + max_a;
+        let line_w: f32 = measured.iter().map(|(w, _)| *w).sum();
+        let offset = match bst.text_align {
+            TextAlign::Left | TextAlign::Justify => 0.0,
+            TextAlign::Center => ((width - line_w) / 2.0).max(0.0),
+            TextAlign::Right => (width - line_w).max(0.0),
+        };
+        let mut pen = x + offset;
+        let mut fragments = Vec::new();
+        for (p, (w, vm)) in pieces.iter().zip(measured) {
+            let it = &items[p.item];
+            let owner = it.owner;
+            if let (Some(r), true) = (&replaced[p.item], p.text == OBJ) {
+                let border_box = Rect::new(
+                    pen + r.margin[3],
+                    baseline - r.margin[2] - (r.content_h + r.inset[0] + r.inset[2]),
+                    r.content_w + r.inset[1] + r.inset[3],
+                    r.content_h + r.inset[0] + r.inset[2],
+                );
+                let content = Rect::new(
+                    border_box.x + r.inset[3],
+                    border_box.y + r.inset[0],
+                    r.content_w,
+                    r.content_h,
+                );
+                fragments.push(Fragment {
+                    source: it.source,
+                    owner,
+                    inline_path: it.path.clone(),
+                    rect: border_box,
+                    baseline,
+                    text: String::new(),
+                    font: fonts[p.item],
+                    color: ctx.style(owner).color,
+                    decoration: TextDecoration::default(),
+                    image_content: Some(content),
+                });
+                pen += w;
+                continue;
+            }
+            let decoration = *deco_cache.entry(owner).or_insert_with(|| {
+                ctx.doc
+                    .element_path(owner)
+                    .into_iter()
+                    .filter_map(|n| ctx.styles.get(n))
+                    .fold(TextDecoration::default(), |acc, s| {
+                        acc.union(s.text_decoration)
+                    })
+            });
+            fragments.push(Fragment {
+                source: it.source,
+                owner,
+                inline_path: it.path.clone(),
+                rect: Rect::new(pen, baseline - vm.ascent, w, vm.ascent + vm.descent),
+                baseline,
+                text: p.text.clone(),
+                font: fonts[p.item],
+                color: ctx.style(owner).color,
+                decoration,
+                image_content: None,
+            });
+            pen += w;
+        }
+        // Inline boxes: union of fragment rects per inline element.
+        let mut inline_boxes: Vec<InlineBox> = Vec::new();
+        for f in &fragments {
+            for &n in &f.inline_path {
+                match inline_boxes.iter_mut().find(|b| b.node == n) {
+                    Some(b) => b.rect = b.rect.union(&f.rect),
+                    None => inline_boxes.push(InlineBox {
+                        node: n,
+                        rect: f.rect,
+                    }),
+                }
+            }
+        }
+        out.push(LineBox {
+            rect: Rect::new(x, top, width, line_h),
+            baseline,
+            fragments,
+            inline_boxes,
+            end,
+        });
+        top += line_h;
+    }
+    (out, top - y)
+}

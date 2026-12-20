@@ -1,0 +1,664 @@
+# Cognet 0.5
+
+> Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
+> crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
+> demo addresses (`cognet://demo/…`) now all use the new name.
+
+## Download
+
+Builds are on the [Releases](https://github.com/theraghavraman/cognet/releases)
+page:
+
+- **macOS (Apple silicon):** `Cognet-<version>-macos-arm64.zip` holds
+  `Cognet.app`. It is ad-hoc signed, not notarized, so the first time
+  right-click the app and choose **Open** (or run
+  `xattr -dr com.apple.quarantine Cognet.app`).
+- **Linux x86_64** (`.tar.gz`) and **Windows x64** (`.zip`): the `cognet`
+  binary, built by GitHub Actions for each release. On Linux the window needs
+  the X11/Wayland client libraries listed under Setup.
+
+Or build from source as described below.
+
+Cognet is a small desktop browser with an independently written rendering
+engine. Its headline feature is the **inspector**: switch on Inspect, click
+anything on a page, and Cognet shows the element's box and explains how it was
+rendered — the CSS declaration that won each property and where it came from,
+the declarations it beat, what was inherited from which ancestor, which values
+are defaults, and the layout decisions behind the box size. The panel is
+filled from the engine's own data structures, not recomputed.
+
+**New in 0.2: responsive layout.** Cognet evaluates `@media (min-width)` and
+`@media (max-width)` against the page viewport and re-runs the cascade and
+layout when the window is resized, and it lays out a single-line subset of
+Flexbox. The inspector tells you which breakpoint a winning declaration came
+from (condition, line and the viewport width it matched at) and, for a flex
+item, its flex base size, its share of the free space and its resulting size.
+Try it at **`cognet://demo/responsive.html`** (linked from the start page as
+"Responsive cards (v0.2)").
+
+**New in 0.3: images.** `<img>` elements load real PNG and JPEG files, from
+the bundled demo or over HTTPS, and are laid out, painted, hit-tested and
+explained by Cognet's own engine. Sizing follows the HTML `width`/`height`
+attributes, CSS `width`, `height` and `max-width` (CSS wins over the
+attributes), and the image's own aspect ratio when one dimension is
+automatic. Clicking an image in Inspect mode shows its resolved address, load
+status, intrinsic size, rendered size and which inputs decided each
+dimension; an image that fails to load keeps a box with its alt text and the
+inspector says why. Try it at **`cognet://demo/images.html`** (linked from the
+start page as "Images (v0.3)").
+
+**New in 0.4: usability.**
+- **Address bar:** Cmd+L (Ctrl+L), Cmd+A/C/X/V (Ctrl on Windows and Linux),
+  Shift+arrows to select, Option+arrows (Ctrl elsewhere) to move by word,
+  Cmd+arrows to jump to the ends, mouse drag and double-click selection.
+  Pasted addresses lose surrounding whitespace and line breaks. Shortcuts act
+  only on the focused field, and the system clipboard is touched only on an
+  explicit Copy, Cut or Paste.
+- **Find in page:** Cmd+F (Ctrl+F) opens a search field. Matches are
+  highlighted, the bar shows "3 of 12", Enter and Shift+Enter (or Cmd+G and
+  Shift+Cmd+G) move between matches and scroll the active one into view, and
+  Esc closes it. Highlights stay aligned after scrolling, resizing and image
+  loads, and are recomputed for a new page. Try `cognet://demo/find.html`.
+- **Navigation:** links to `#fragments` of the same page scroll without
+  reloading; Back/Forward return to the scroll position you left; Esc stops a
+  page load or, once the page is shown, the remaining image loads; image
+  downloads for a page you've left are abandoned; a mistyped address cancels
+  a load still in progress.
+- **Reading real pages:** code in a font list such as `"Source Code Pro",
+  monospace` now uses the monospace face; screen-reader-only text and skip
+  links (`position: absolute` with a 1px box or a large negative `left`/`top`)
+  are no longer drawn in the page; inline images inside flex columns are
+  painted where their line is. Offline copies: `cognet://demo/reading.html`.
+
+**New in 0.5: select and copy page text.**
+- Drag across page text to select it. Selection runs across words, bold,
+  emphasis, inline code and links, over wrapped lines and across paragraphs.
+  Highlights are placed from Cognet's own line boxes, so they stay on the
+  words after scrolling, resizing and image loads.
+- Cmd+C (Ctrl+C) copies the selection when the page has focus. Copied text
+  follows document order: wrapped lines are joined with spaces, paragraphs
+  and blocks are separated by a blank line, `<br>` gives a line break, and
+  `<pre>` code keeps its indentation. Hidden text (`display: none` and
+  screen-reader-only labels) is never copied.
+- Cmd+A (Ctrl+A) selects the whole page, double-click selects a word, and
+  Shift+click extends the selection (or, with nothing selected, selects from
+  the last plain click). When the address or find field is
+  focused, Cmd+A/C/X/V act on that field exactly as in 0.4.
+- A click on a link still follows it (on release). A drag that starts on a
+  link selects text instead. In Inspect mode a click still selects the
+  element. Going to another page clears the selection.
+- Cmd+W or Cmd+Q closes the window.
+- Try it at **`cognet://demo/select.html`** (linked from the start page as
+  "Select and copy (v0.5)").
+
+No Chromium, Gecko, WebKit, Electron, WebView or third-party HTML/CSS renderer
+is involved. Cognet uses established libraries only for the window (`winit`),
+pixel buffer (`softbuffer`), the system clipboard (`arboard`), 2D fills (`tiny-skia`), font metrics and glyph
+rasterization (`fontdue`), URLs (`url`), HTTP + TLS (`ureq` with `rustls`,
+certificates verified against the operating system's trust store), and
+decoding PNG (`png`) and JPEG (`jpeg-decoder`) bytes into pixels. Everything
+else about images (fetching, limits, sizing, placement, scaling and blending
+the pixels, hit testing and the inspector) is Cognet's own code; no platform
+image decoder is used.
+
+## Setup
+
+You need a Rust toolchain (1.80 or newer; tested with 1.97):
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # if you don't have Rust
+```
+
+On Linux the window needs the usual X11/Wayland client libraries at run time.
+Desktop installs have them; on a minimal Debian or Ubuntu system install:
+
+```sh
+sudo apt install libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6
+```
+
+macOS and Windows need nothing extra.
+
+## Build, test and launch
+
+From the repository root:
+
+```sh
+cargo build --release
+cargo run --release -p cognet-shell            # opens the window on the bundled demo
+cargo run --release -p cognet-shell -- https://example.org/
+./target/release/cognet                        # the same binary, run directly
+```
+
+On a Mac, `scripts/package-macos.sh` wraps the release binary in an ad-hoc
+signed `dist/Cognet.app`.
+
+Checks that CI or a reviewer would run:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The tests are deterministic and offline: they use the bundled demo, fixed
+fixtures, and an HTTP server that the tests start on `127.0.0.1`.
+
+### Headless tools
+
+The same binary can render without a window, which is handy for checking the
+renderer and inspector on a machine with no display:
+
+```sh
+# PNG of the window as it would look, with Inspect on and an element clicked
+./target/release/cognet --screenshot out.png --size 1280x800 --inspect --click 300,400
+
+# Follow a link, go back, type an address (actions run in order)
+./target/release/cognet --screenshot out.png --click 190,162 --back --address cognet://demo/guide/next.html
+
+# The inspector report for an element (by id, or the first element with a tag)
+./target/release/cognet --explain winner cognet://demo/index.html
+
+# The parsed document tree
+./target/release/cognet --dump-tree cognet://demo/malformed.html
+
+# v0.2: inspect a card at a given window size, then resize the window
+./target/release/cognet --screenshot wide.png --size 1280x860 --select card-b cognet://demo/responsive.html
+./target/release/cognet --screenshot narrow.png --size 1280x860 --select card-b --resize 1000x860 cognet://demo/responsive.html
+
+# v0.3: the image demo at two widths, an image's report, and the inspector on a photo
+./target/release/cognet --screenshot images-600.png --size 600x1900 cognet://demo/images.html
+./target/release/cognet --screenshot images-900.png --size 900x1750 cognet://demo/images.html
+./target/release/cognet --explain photo-b --width 600 cognet://demo/images.html
+./target/release/cognet --screenshot inspect.png --size 1300x900 --inspect --select photo-b cognet://demo/images.html
+```
+
+Headless runs load a page's images before rendering, so screenshots and
+`--explain` always show the loaded (or failed) state.
+
+## Demo walkthrough
+
+Cognet opens `cognet://demo/index.html`, which is compiled into the binary, so
+everything below works offline.
+
+1. **Wrapping.** Resize the window. The first card's paragraph re-flows; the
+   yellow box keeps `max-width: 260px`; the long word is split only because it
+   can't fit on an empty line.
+2. **Inspect.** Press **Inspect** (or F12) and click the green line in
+   "Who wins?". The page shows the box model overlay (margin orange, border
+   yellow, padding green, content blue) and the panel explains it:
+   `color: #15803d` won from `#winner` in `<style> block #1, line 5` with
+   specificity (1,0,0); `.rule-demo p` and `p` are listed as overridden.
+   Click the last line of that card to see an overridden `style.css` rule, an
+   invalid declaration reported as ignored, and the winner from the page's
+   `<style>` block. Click the teal line to see a `style` attribute win.
+3. **Inheritance and defaults.** In the last card, click the plain span: its
+   color and font size are listed as inherited from `div.inherit-demo` with the
+   declaration and line that set them; its margins are listed as defaults.
+   Use "Select parent" or a highlighted "from …" line to walk up the tree.
+4. **Nested boxes and lists.** Click the inner, middle and outer boxes to see
+   their padding, borders and margins, and the layout notes (auto width,
+   collapsed margins, centring with `margin: 0 auto`). List items show where
+   their marker was placed.
+5. **Navigation.** Leave Inspect mode (F12) and click "Old guide link
+   (redirects)". `cognet://demo/old-guide` redirects to
+   `cognet://demo/guide/about.html`; the status bar reports the redirect, and the
+   page's relative links resolve against the final address. Use Back, Forward
+   and Reload in the toolbar, or Alt+Left, Alt+Right and F5.
+6. **Errors.** "A broken address" opens a readable error page. "Malformed HTML
+   test" renders a page full of broken markup and CSS without crashing.
+7. **HTTPS.** Click the address bar (or Ctrl+L), type an address such as
+   `example.org`, and press Enter. A bare host name becomes `https://…`. A
+   green "TLS" badge marks a page loaded over a verified connection; a site
+   whose certificate fails verification gets an error page instead.
+
+8. **Responsive cards (v0.2).** Open "Responsive cards (v0.2)" from the start
+   page, or `cognet://demo/responsive.html`. With the page wider than 720px
+   (the green banner says so) the three cards sit in a row; narrow the window
+   until the page is below 720px and they stack (amber banner and accent
+   borders). Turn on Inspect and click card B: in the row layout the panel's
+   "Flex item" section shows `flex-basis: 120px`, the free space, B's share
+   (twice A's, because `flex-grow: 2`) and the resulting width; "Declared"
+   shows `flex-basis: 120px` from `@media (min-width: 720px)` with its line
+   and the viewport width it matched at. Resize the window and the selection,
+   overlay and panel follow the new layout; below the breakpoint the row rules
+   are listed as "not applied". The Inspect panel itself takes width from the
+   page, so opening it can move the page across the breakpoint — the panel
+   shows the viewport width it used.
+
+9. **Images (v0.3).** Open "Images (v0.3)" from the start page, or
+   `cognet://demo/images.html`. The page shows the window first and fills in
+   each picture as it is fetched and decoded in the background.
+   - *Inline image:* the Cognet icon sits in a sentence on the text baseline;
+     inspect it to see `Width from: HTML width attribute (24px)` and the
+     height derived from the PNG's 64:64 ratio.
+   - *Card photos:* the 480×240 JPEG in each card has `max-width: 100%;
+     height: auto`. Resize across 720px of page width: the cards switch
+     between a row and a stack and the photos shrink or grow with them,
+     keeping 2:1. Inspect card B's photo to see the clamp (for example
+     `max-width 100% (229px), clamped from 480px` at 900px) and that the CSS
+     `height: auto` overrides `height="240"`. Resizing reuses the decoded
+     pixels; nothing is fetched again.
+   - *Linked image:* hover the "Open the guide" badge (the status bar shows
+     the link) and click it to open the guide. Its address redirects, and its
+     width attribute scales the 320×96 PNG to 240×72.
+   - *Transparency:* the same PNG on a light and a dark panel; its corners
+     and half-transparent bar show each panel through.
+   - *Broken images:* a missing file, a corrupted PNG and a PNG that claims
+     30000×30000 pixels each keep a box with their alt text. Inspect them to
+     read why (`not found`, `data is damaged`, `up to 8192 px on a side`).
+
+### Controls
+
+| Action | Mouse | Keyboard |
+| --- | --- | --- |
+In this table "Cmd" means Cmd on macOS and Ctrl on Windows and Linux (both
+work everywhere); "Option" means Option on macOS and Ctrl elsewhere.
+
+| Action | Mouse | Keyboard |
+| --- | --- | --- |
+| Back / Forward | ← / → buttons, mouse side buttons | Cmd+[ / Cmd+], Option+Left / Option+Right or Cmd+Left / Cmd+Right (when no field is focused), Backspace / Shift+Backspace |
+| Reload / Stop | ↻ button (✕ while loading) | F5, Cmd+R / Esc (also stops image loads) |
+| Address bar | click it (again to place the caret, drag or double-click to select) | Cmd+L, then Enter to go, Esc to cancel |
+| Edit the address | | Cmd+A, Cmd+C, Cmd+X, Cmd+V; Shift+arrows; Option+arrows by word; Cmd+arrows, Home/End, Up/Down to the ends; Option+Backspace (word), Cmd+Backspace (to start) |
+| Select page text | drag; double-click a word; Shift+click to extend | Cmd+A selects the page, Cmd+C copies (when no field is focused) |
+| Close the window | | Cmd+W, Cmd+Q |
+| Find in page | ▲ ▼ ✕ in the find bar | Cmd+F; Enter / Shift+Enter or Cmd+G / Shift+Cmd+G; Esc closes |
+| Inspect mode | Inspect button | F12, Cmd+Shift+I or Cmd+Option+I; Esc clears the selection |
+| Scroll | wheel (over the panel, scrolls the panel) | arrows, Page Up/Down, Space, Home, End |
+
+## Architecture
+
+```
+crates/
+  cognet-engine/   rendering engine, no window or network code, runs headless
+  cognet-browser/  networking, bundled demo, page loading, history
+  cognet-shell/    the window, custom-drawn controls and the inspector panel (binary: cognet)
+demo/            the bundled demo pages (compiled into the binary)
+assets/fonts/    DejaVu Sans, Sans Bold and Sans Mono (license included)
+```
+
+The engine's pipeline keeps each stage in its own module with its own output
+type, and every stage keys its output by the same `NodeId`:
+
+```
+HTML text ─ html::parse ─────────────▶ dom::Document        (tokenizer + tree builder)
+          ─ style::compute_styles ───▶ style::Styles        (cascade, computed values, why)
+          ─ layout::layout_document ─▶ layout::LayoutTree   (block boxes, line boxes, fragments)
+          ─ display::build_display_list ▶ display::DisplayList (paint commands)
+```
+
+`hit::hit_test` maps a point to a `NodeId` using the layout tree;
+`inspect::explain` reads `Styles` (each property's `Source`: the winning
+declaration, the ancestor it was inherited from, or the initial value, plus
+every matched declaration), the layout box (with its sizing notes) and the
+display list, and builds the report the panel shows. The shell only rasterizes
+the display list and never looks at the DOM to paint.
+
+Images (v0.3) enter the pipeline as data, not code: `cognet-browser`'s
+`images` module resolves each `<img>`'s `src`, fetches it with the page
+fetcher and decodes it into an `image::ImageSet` keyed by `NodeId`.
+`StyledDocument::render_with_images` passes that set to layout, which sizes
+each image (`layout::replaced`), records an `ImageLayoutInfo` for the
+inspector, and places it like any other box or inline fragment; the display
+list gets an `Image` paint command holding a shared reference to the decoded
+pixels, so a resize re-lays out and repaints without decoding again.
+
+## Smoke test (v0.5, about five minutes, on an Apple-silicon Mac)
+
+Install Rust from https://rustup.rs if needed, then clone and run:
+
+```sh
+git clone https://github.com/theraghavraman/cognet.git
+cd cognet
+cargo build --release
+./target/release/cognet cognet://demo/select.html
+```
+
+1. **Select and copy.** Drag from the middle of the first paragraph to the
+   end of the second. The highlight covers bold, code and the link. Press
+   Cmd+C and paste into TextEdit: one line for the first paragraph, a blank
+   line, then the second.
+2. **Whole page.** Press Cmd+A, Cmd+C and paste: the narrow paragraph is one
+   line, the code block keeps its indentation, and the hidden section reads
+   "Visible start, then visible end." with nothing in between.
+3. **Links and Inspect.** Click "a link to the guide": the guide opens. Press
+   Cmd+[: back on the demo with no selection. Drag starting on the link: it
+   gets selected and nothing opens. Press F12 and click a card: the
+   inspector selects it. F12 again to leave Inspect.
+4. **Highlights.** Select a few lines, then resize the window narrow and
+   wide and scroll: the highlight stays on the same words.
+5. **Fields keep their clipboard.** Select page text, press Cmd+L, Cmd+C:
+   the clipboard has the address, not the page text. Press Cmd+F, type a
+   word, Cmd+A, Cmd+C: the clipboard has that word.
+6. **0.4 checks on macOS.** Cmd+L then Cmd+V a pasted address with spaces
+   around it; Cmd+F and Cmd+G on `cognet://demo/find.html`; scroll the start
+   page, open a link, Cmd+[ returns to the same scroll position; in Inspect,
+   resize the window and check the outline follows the element.
+
+## Verifying v0.5
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release
+
+# Drag-select headless and print what Cmd+C would copy
+./target/release/cognet --screenshot select.png --size 1280x900 --drag 380,329,600,400 cognet://demo/select.html
+# Select the whole page and print it
+./target/release/cognet --screenshot select-all.png --size 1280x900 --select-all cognet://demo/select.html
+```
+
+The new tests: `crates/cognet-engine/tests/textmap.rs` (formatted text,
+wrapped lines and resize, words split across lines, paragraph and list
+separators, `<br>` and `<pre>` indentation, hidden text, word and position
+lookup, image reflow, the bundled demo) and
+`crates/cognet-shell/tests/selection.rs` (drag and Cmd+C, select all,
+clipboard focus for the address and find fields, link click on release,
+drag from a link, Inspect clicks, double-click and Shift+click, highlight
+pixels after image reflow, resize and scroll, navigation clearing the
+selection, Cmd+W).
+
+## Smoke test (v0.4, about five minutes)
+
+Build and open the start page:
+
+```sh
+cargo build --release
+./target/release/cognet
+```
+
+1. **Address bar.** Press Cmd+L (Ctrl+L): the address is selected. Press
+   Cmd+C, then Cmd+V somewhere else (a text editor) to see the address.
+   Copy `   cognet://demo/find.html   ` with spaces or a line break from your
+   editor, press Cmd+L, Cmd+V, Enter: the find demo opens. Press Cmd+L,
+   Option+Left twice, Shift+Option+Right: a word is selected. Esc restores
+   the address.
+2. **Find.** On the find demo press Cmd+F and type `lantern`: "1 of 8", with
+   all matches highlighted. Press Enter until "8 of 8" (the page scrolls to the
+   last one), Shift+Enter to go back. Make the window narrow: highlights stay
+   on the words. Esc closes the bar and the arrow keys scroll the page again.
+3. **Navigation.** Go back to the start page (Cmd+[). Click "Jump to lists":
+   the page scrolls without reloading; Cmd+[ returns to the top. Scroll down,
+   open "Images (v0.3)", press Cmd+[: you're back where you were. Open "A
+   broken address": a readable error page. Open "Old guide link
+   (redirects)": the status bar reports the redirect. Press Cmd+R to reload.
+4. **Images and Stop.** Open "Images (v0.3)" and press Esc while pictures are
+   still arriving (on a slow connection): remaining images show their alt text
+   and the status bar says loading was stopped.
+5. **Reading.** Open "Reading fixes (v0.4)": the code is monospace, there is
+   no "Skip to main content" or "Search the docs" text, and the badges sit
+   under the heading. Turn on Inspect and click the button to see the hidden
+   label reported as "visually hidden".
+
+## Verifying v0.4
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release
+
+# Find, headless: open the find bar, type a query, step to the next match
+./target/release/cognet --screenshot find.png --size 1100x800 --find lantern --find-next cognet://demo/find.html
+# prints: find: "lantern" 2 of 8
+
+# The reading fixes, and the inspector on a visually hidden label
+./target/release/cognet --screenshot reading.png --size 1100x1250 cognet://demo/reading.html
+./target/release/cognet --explain search-label cognet://demo/reading.html
+```
+
+The new tests: `crates/cognet-shell/src/textfield.rs` (selection, words,
+paste trimming, cut), `crates/cognet-shell/tests/usability.rs` (Cmd and Ctrl
+shortcuts, clipboard only on explicit actions, keys scoped to the focused
+field, mouse selection, find counts, wrap-around, scroll into view, Esc,
+highlight pixels, results after resize, image reflow and a new document,
+find-bar buttons, same-page fragment links, scroll restore, superseded loads
+and late image results, Stop, a bad address replacing a load),
+`crates/cognet-engine/tests/find.rs` (matching across formatting and line
+wraps, hidden text, new layouts) and `crates/cognet-engine/tests/reading.rs`
+(the three reading fixes, each from a few lines of HTML).
+
+## Verifying v0.3
+
+Run from the repository root:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release
+
+# Image reports for card B's photo and the oversized image at 600px and 900px
+./target/release/cognet --explain photo-b --width 600 cognet://demo/images.html
+./target/release/cognet --explain photo-b --width 900 cognet://demo/images.html
+./target/release/cognet --explain huge --width 600 cognet://demo/images.html
+
+# Screenshots of both layouts
+./target/release/cognet --screenshot images-600.png --size 600x1900 cognet://demo/images.html
+./target/release/cognet --screenshot images-900.png --size 900x1750 cognet://demo/images.html
+
+# The window
+./target/release/cognet cognet://demo/images.html
+```
+
+At 600px card B's photo reports `Rendered content size: 474px × 237px` and
+`Width from: max-width 100% (474px), clamped from 480px`; at 900px the cards
+are in a row and it reports `229px × 114.5px`. `huge` reports `failed: the
+image is 30000×30000 px; Cognet decodes images up to 8192 px on a side` and a
+fallback box sized to its alt text. The 25 image tests cover `src`
+resolution (relative paths, `../`, root paths, scheme-relative, `<base
+href>`, `data:` refused), images over HTTP from a local test server
+(redirects, 404, wrong content, shared URLs fetched once), one-dimension
+sizing from either side, CSS beating the attributes, `max-width` clamping
+(px and %), malformed, truncated and oversized PNG/JPEG data, byte, count and
+pixel budgets, alt-text fallbacks, inline and block image hit testing,
+linked images, the demo photos below, at and above 720px with the same
+decoded pixels, asynchronous loading with stale results dropped, and pixel
+checks of the screenshot (JPEG colours and PNG transparency).
+
+## Verifying v0.2
+
+Run from the repository root:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release
+
+# The inspector report for card B below and above the 720px breakpoint
+./target/release/cognet --explain card-b --width 600 cognet://demo/responsive.html
+./target/release/cognet --explain card-b --width 900 cognet://demo/responsive.html
+```
+
+At 600px the report says `flex: Flex item 2 of 3 in a column container` and
+lists `#card-b { flex-basis: 120px }` as `media not matching`; at 900px it
+says `Flex base size 120px`, `Free space 178px`, `Share 89px … (50%)`,
+`Resulting width 209px`, and `flex-basis: 120px ← … @media (min-width: 720px)
+(line 23): matches at viewport width 900px`. The tests cover widths below, at
+and above the breakpoint (719, 720, 721px), cascade order with media rules,
+flex sizing, a window resize across the breakpoint (selection, overlays and
+hit testing), and that resizing does not refetch style sheets. To check the
+window itself, run `./target/release/cognet cognet://demo/responsive.html` and
+resize it across about 730px wide (Inspect closed) or 1150px (Inspect open).
+
+## Supported HTML and CSS (v0.4)
+
+**HTML.** A WHATWG-style tokenizer (tags, attributes in all quoting styles,
+comments, doctype, character references: numeric plus a common named subset,
+raw text in `style`, `script`, `title`, `textarea`) and a reduced tree builder:
+implied `html`/`head`/`body`; implied end tags for `p`, `li`, `dt`/`dd`,
+headings, table cells and rows, `option`; void elements; nested `a` closed;
+stray end tags ignored; nesting capped at 200 levels. Any input produces a
+tree. Rendered elements: headings, paragraphs, `div` and the sectioning
+elements, links, `ul`/`ol`/`li` (with `ol start`), `dl`/`dt`/`dd`, `pre`,
+`blockquote`, `br`, `hr`, inline formatting (`strong`, `b`, `em`, `code`,
+`span`, `small`, `mark`, `u`, `s`, …). `<img>` is rendered as an image (see
+below); `<input>` shows a text placeholder. `<base href>` is honored for links. Tables are laid out as
+stacked blocks.
+
+**Selectors.** Type, class, ID and universal selectors, compounds
+(`p.note#x`), descendant (`a b`) and child (`a > b`) combinators, selector
+lists. Specificity, source order across sheets, origin and `!important`
+follow CSS rules; `style` attributes rank above all selectors. A rule with an
+unsupported selector (pseudo-classes, attribute selectors, `+`, `~`) is
+dropped, as CSS requires.
+
+**Media queries.** `@media` blocks with comma-separated queries made of an
+optional media type (`all`, `screen` match; `print` and other types don't)
+and `(min-width: Npx)` / `(max-width: Npx)` features joined by `and`; both
+bounds are inclusive. Nested `@media` blocks combine their conditions. The
+viewport is the page area's width in CSS px (window width minus the
+scrollbar and, when open, the Inspect panel). A query using anything else
+(`not`, `orientation`, `resolution`, range syntax such as `(width >= 600px)`,
+`em` units) is unsupported: its block is parsed but never applies, and the
+rules around it are unaffected. Rules inside `@media` keep their source order,
+sheet and line. Other at-rules (`@supports`, `@font-face`, `@import`,
+`@keyframes`, …) are skipped with their blocks.
+
+**Sources.** The user-agent sheet, `<style>` elements, `<link
+rel="stylesheet">` (fetched, 2 MB limit), and `style` attributes. The
+inspector names the source and line of every declaration.
+
+**Properties.**
+
+| Property | Values | Inherited |
+| --- | --- | --- |
+| `display` | `block`, `inline`, `list-item`, `flex`, `none` (`inline-flex` → block-level flex; `grid`, `table*` → block; `inline-block` → inline; each fallback is noted in the inspector) | no |
+| `flex-direction` | `row`, `column` (`*-reverse` is ignored as invalid) | no |
+| `flex-grow` | non-negative number | no |
+| `flex-basis` | `auto`, `content` (as auto), length, % of the container's main size | no |
+| `flex` | shorthand: `none`, `auto`, `<grow>`, `<grow> <shrink>`, `<grow> <basis>`, `<grow> <shrink> <basis>` (shrink is ignored) | no |
+| `gap`, `row-gap`, `column-gap` | fixed lengths (px, em, rem) and `normal`; percentages are invalid | no |
+| `color` | named colors, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`, `currentcolor` | yes |
+| `background-color`, `background` (color part only) | colors | no |
+| `font-size` | px, em, rem, %, pt, keywords, `smaller`, `larger` | yes |
+| `font-weight` | `normal`, `bold`, `bolder`, `lighter`, 1–1000 (≥ 600 renders bold) | yes |
+| `font-family` | the first family Cognet can classify wins: generic families (`monospace`, `serif`, `sans-serif`, `system-ui`), and names that say what they are (`… Mono`, `… Code`, Courier, Consolas, Menlo → mono; Times, Georgia → serif; Helvetica, Arial, `… Sans` → sans). Other named fonts are skipped, so `"Source Code Pro", monospace` is mono; a list of only unknown names renders in sans | yes |
+| `font` | shorthand: weight, size/line-height, family | yes |
+| `line-height` | `normal`, number, length, % | yes |
+| `text-align` | `left`, `right`, `center` (`justify` renders as left) | yes |
+| `text-decoration` | `none`, `underline`, `line-through`, `overline` (drawn on descendants' text) | no |
+| `white-space` | `normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line` | yes |
+| `list-style-type`, `list-style` | disc, circle, square, decimal, alpha, roman, none | yes |
+| `width`, `height`, `max-width` | length, %, `auto` / `none` | no |
+| `position`, `left`, `top` | `static`, `relative`, `absolute`, `fixed`, `sticky`; lengths, %, `auto`. Layout ignores them (normal flow), except that an `absolute`/`fixed` element with a box of 1px or less, or with `left`/`top` at −999px or less, is treated as visually hidden and not drawn; the inspector says so | no |
+| `margin` and longhands | length, %, `auto` (horizontal centring) | no |
+| `padding` and longhands | length, % | no |
+| `border`, `border-{side}`, `border-{width,style,color}` and longhands | widths, styles (all visible styles paint solid), colors | no |
+
+Every property accepts `inherit`, `initial` and `unset`. Lengths: px, em, rem,
+%, pt, pc, in, cm, mm. Invalid declarations are ignored and the next valid
+one wins (the inspector lists them as "invalid value, ignored").
+
+**Layout.** Block formatting with auto widths, explicit and percentage widths,
+`max-width`, auto-margin centring, adjacent-sibling margin collapsing,
+anonymous blocks for mixed inline and block content, list markers outside the
+content box. Inline formatting with whitespace collapsing, greedy line
+breaking at spaces, emergency breaking of words wider than the line,
+baseline alignment, `text-align`, `<br>`, inline backgrounds. The root's or
+body's background fills the canvas.
+
+**Flex layout.** A `display: flex` container lays out its children as flex
+items on one line. Inline-level child elements are blockified; runs of text
+become anonymous items. Each item's flex base size comes from `flex-basis`
+(a length, or a percentage of the container's inner main size), or for
+`auto` from `width`/`height`, or from the content (max-content width in a
+row, content height in a column). Positive free space (available main size
+minus outer bases and gaps) is shared in proportion to `flex-grow`; with a
+total below 1 only that fraction is shared. Items are packed at the start,
+separated by the fixed gap. In a row, items with `height: auto` stretch to
+the tallest item; in a column, items fill the container's width, and grow
+only when the container has a fixed `height`. The inside of each item is laid
+out by the normal block and inline code.
+
+Not supported in flex layout: `flex-shrink` (items keep their base size and
+overflow, which the inspector reports), `flex-wrap` and multi-line
+containers, `justify-content`, `align-items`/`align-self` other than the
+default stretch, `align-content`, `order`, `min-width`/`min-height` automatic
+minimums, `max-width` clamping of flex items, `*-reverse` directions, and
+percentage gaps.
+
+## Images (v0.3)
+
+**Formats.** PNG (all colour types and bit depths, palette and
+transparency, interlaced; the first frame of an animated PNG) and baseline
+and progressive JPEG (grayscale, RGB, CMYK). Files are recognised by their
+first bytes, not by their name or content type. Anything else (GIF, WebP,
+SVG, AVIF, BMP, ICO) fails with "not a PNG or JPEG image".
+
+**Loading.** `src` is resolved against the page's base URL (`<base href>`
+when present), exactly like links. `http:`, `https:`, `file:` and the bundled
+`cognet:` scheme are fetched with the page fetcher: the same redirect policy
+(up to 10), the same TLS verification, the same proxy settings. `data:` URLs
+and other schemes are refused with a reason. An `<img>` with no `src` fails.
+`<img>` elements that use the same URL share one fetch and one decoded
+image. In the window, page loads never wait for images: one background
+thread per page fetches and decodes them in document order and hands each
+result to the window, which re-lays out the page (styles are kept). Results
+for a page you've left are dropped. Headless runs load images before
+rendering.
+
+**Limits.** Per image: 10 MB of encoded data, 8192 px on a side and 16.7
+million pixels (checked from the file header before any pixel memory is
+allocated). Per page: 100 images, 40 MB of encoded data and 50 million
+decoded pixels. An image over a limit fails with a message naming it.
+
+**Sizing.** For each dimension, in order: a width imposed by a flex
+container; the CSS `width`/`height` (px, or % of the containing block for
+width; a percentage height counts as auto, because Cognet's blocks have no
+definite height); the HTML `width`/`height` attributes (`120`, `120px`,
+`50%`), which are presentational hints, so any author CSS value, including
+`auto`, overrides them. If one dimension is still missing, it follows the
+image's aspect ratio; before an image has loaded, the ratio of the two
+attributes reserves space. With neither, the intrinsic size is used. Then
+`max-width` clamps the width and an automatic height follows the ratio; a
+fixed height stays fixed. When both dimensions are set the image is
+stretched to them. Images default to `display: inline`: they sit in the line
+with their bottom margin edge on the baseline, can wrap like a word, and can
+carry margins, borders and padding. With `display: block` they are block
+boxes (and `margin: 0 auto` centres them). In a flex container an image is a
+flex item whose content size is its sized width.
+
+**Painting.** Each image is one `Image` command in the display list,
+scaled into its content box with bilinear filtering and blended over what is
+already drawn, so transparent pixels show the page behind. The window and
+headless screenshots draw from the same display list. Images are clipped to
+the page area and scroll with it. A failed image draws a thin gray border
+and its alt text clipped to its box; `alt=""` marks it decorative and it
+takes no space. Without an `alt` attribute the box says "image".
+
+**Inspector.** The panel's Image section and `--explain` (lines starting
+`image:`) both read the engine's `ImageLayoutInfo`: the `src` as written, the
+resolved address, the load status (format, pixel size, file size,
+transparency; or the failure reason), intrinsic size, the HTML attributes,
+the rendered content size, where the width and height came from, each
+sizing step (overrides, ratio, clamps) and the alt-text fallback.
+
+**Not supported:** `srcset`, `sizes`, `<picture>`, `<source>`, `loading`,
+`decoding`, `crossorigin`, `usemap`, image maps, CSS `background-image`,
+`object-fit`, `object-position`, `aspect-ratio`, `min-width`, `max-height`,
+`vertical-align`, EXIF orientation, colour profiles and gamma, animation,
+progressive display while downloading, and caching images across pages or
+restarts.
+
+## Not in this release
+
+JavaScript, cookies, persistent profiles, history across restarts,
+extensions, media playback, forms, image formats other than PNG and JPEG
+(and the image features listed above), italic text, floats, positioning
+(`position`, `left` and `top` are parsed only to recognise visually hidden
+elements; everything stays in normal flow),
+the flexbox features listed above as unsupported, grid, tables, parent–child
+margin collapsing, media features other than min-/max-width, complex text shaping
+and right-to-left text (CJK text shows as boxes: the bundled fonts have no
+CJK glyphs), selecting image alt text or list markers, find across separate blocks or
+in image alt text, and broad website
+compatibility. Cognet stores nothing on disk and never reads, moves or changes
+any other browser's profile data.
+
+## License
+
+Cognet is MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). The bundled DejaVu fonts are under their own
+permissive license, included in `assets/fonts/DEJAVU-LICENSE.txt`.

@@ -1,0 +1,25 @@
+/* Cognet demo: external style sheet. Line numbers appear in the inspector. */
+body { margin: 0; background-color: #f4f5f7; color: #1f2933; line-height: 1.45; }
+
+.masthead { background-color: #1e293b; color: #f8fafc; padding: 20px 32px; border-bottom: 4px solid #38bdf8; }
+.masthead h1 { margin: 0 0 6px 0; font-size: 30px; }
+.version { color: #38bdf8; font-size: 18px; }
+.tagline { color: #cbd5e1; margin: 0 0 10px 0; }
+.links a { color: #7dd3fc; }
+
+.page { max-width: 760px; margin: 0 auto; padding: 8px 24px 16px 24px; }
+.card { background-color: #ffffff; border: 1px solid #d9dee5; padding: 4px 20px 12px 20px; margin: 16px 0; }
+.card h2 { font-size: 20px; color: #0f172a; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
+
+.narrow { max-width: 260px; background-color: #fef9c3; padding: 8px; }
+.centered { text-align: center; }
+code { background-color: #eef2f7; font-size: 14px; }
+.external { color: #6b7280; }
+
+.outer { color: #7c2d12; background-color: #ffedd5; border: 2px solid #fb923c; padding: 16px; }
+.middle { margin: 12px; border: 2px dashed #a16207; padding: 10px; background-color: #fef3c7; }
+.inner { background-color: #fde68a; padding: 8px; }
+.centered-box { width: 300px; margin: 16px auto 4px auto; padding: 8px; border: 1px solid #94a3b8; background-color: #f1f5f9; }
+
+.inherit-demo { color: #4338ca; font-size: 18px; }
+.foot { text-align: center; color: #64748b; font-size: 13px; padding: 16px; }

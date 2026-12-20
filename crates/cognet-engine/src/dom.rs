@@ -1,0 +1,298 @@
+//! Stage 1 output: the document tree.
+//!
+//! Nodes live in an arena and are addressed by [`NodeId`]. The same `NodeId`
+//! is carried through computed styles, layout boxes and display items, which
+//! is what lets the inspector connect a painted pixel back to the element and
+//! the decisions that produced it.
+
+use std::fmt::Write as _;
+
+/// Stable identifier of a node in a [`Document`]. Index into the arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub usize);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElementData {
+    /// Lower-case tag name.
+    pub tag: String,
+    /// Attributes in source order, names lower-cased, duplicates dropped.
+    pub attrs: Vec<(String, String)>,
+}
+
+impl ElementData {
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        self.attr("id").filter(|v| !v.is_empty())
+    }
+
+    pub fn classes(&self) -> impl Iterator<Item = &str> {
+        self.attr("class").unwrap_or("").split_ascii_whitespace()
+    }
+
+    pub fn has_class(&self, class: &str) -> bool {
+        self.classes().any(|c| c == class)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeData {
+    Document,
+    Doctype(String),
+    Element(ElementData),
+    Text(String),
+    Comment(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    pub data: NodeData,
+}
+
+/// The document tree produced by the HTML tree builder.
+#[derive(Clone, Debug)]
+pub struct Document {
+    pub nodes: Vec<Node>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Document {
+    pub fn new() -> Self {
+        Document {
+            nodes: vec![Node {
+                parent: None,
+                children: Vec::new(),
+                data: NodeData::Document,
+            }],
+        }
+    }
+
+    pub fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id.0]
+    }
+
+    pub fn create(&mut self, data: NodeData) -> NodeId {
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            data,
+        });
+        NodeId(self.nodes.len() - 1)
+    }
+
+    pub fn append(&mut self, parent: NodeId, child: NodeId) {
+        self.nodes[child.0].parent = Some(parent);
+        self.nodes[parent.0].children.push(child);
+    }
+
+    pub fn element(&self, id: NodeId) -> Option<&ElementData> {
+        match &self.nodes.get(id.0)?.data {
+            NodeData::Element(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
+        match &mut self.nodes.get_mut(id.0)?.data {
+            NodeData::Element(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn tag(&self, id: NodeId) -> Option<&str> {
+        self.element(id).map(|e| e.tag.as_str())
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id.0)?.parent
+    }
+
+    /// Nearest element ancestor (not including `id` itself).
+    pub fn parent_element(&self, id: NodeId) -> Option<NodeId> {
+        let mut cur = self.parent(id);
+        while let Some(p) = cur {
+            if self.element(p).is_some() {
+                return Some(p);
+            }
+            cur = self.parent(p);
+        }
+        None
+    }
+
+    /// `id` itself if it is an element, otherwise its parent element.
+    pub fn element_or_parent(&self, id: NodeId) -> Option<NodeId> {
+        if self.element(id).is_some() {
+            Some(id)
+        } else {
+            self.parent_element(id)
+        }
+    }
+
+    /// Element ancestors from the outermost (`html`) down to `id` inclusive.
+    pub fn element_path(&self, id: NodeId) -> Vec<NodeId> {
+        let mut path = Vec::new();
+        let mut cur = self.element_or_parent(id);
+        while let Some(n) = cur {
+            path.push(n);
+            cur = self.parent_element(n);
+        }
+        path.reverse();
+        path
+    }
+
+    /// All nodes in tree order (pre-order), starting at `from`.
+    pub fn descendants(&self, from: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![from];
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            for &c in self.nodes[n.0].children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        out
+    }
+
+    pub fn find_first(&self, tag: &str) -> Option<NodeId> {
+        self.descendants(self.root())
+            .into_iter()
+            .find(|&n| self.tag(n) == Some(tag))
+    }
+
+    pub fn find_all(&self, tag: &str) -> Vec<NodeId> {
+        self.descendants(self.root())
+            .into_iter()
+            .filter(|&n| self.tag(n) == Some(tag))
+            .collect()
+    }
+
+    pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
+        self.descendants(self.root())
+            .into_iter()
+            .find(|&n| self.element(n).and_then(|e| e.id()) == Some(id))
+    }
+
+    pub fn document_element(&self) -> Option<NodeId> {
+        self.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.tag(c) == Some("html"))
+    }
+
+    pub fn body(&self) -> Option<NodeId> {
+        let html = self.document_element()?;
+        self.nodes[html.0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.tag(c) == Some("body"))
+    }
+
+    pub fn text_content(&self, id: NodeId) -> String {
+        let mut s = String::new();
+        for n in self.descendants(id) {
+            if let NodeData::Text(t) = &self.nodes[n.0].data {
+                s.push_str(t);
+            }
+        }
+        s
+    }
+
+    pub fn title(&self) -> Option<String> {
+        let t = self.find_first("title")?;
+        let text = self.text_content(t);
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            None
+        } else {
+            Some(collapsed)
+        }
+    }
+
+    /// Short label such as `div#main.card.wide`.
+    pub fn label(&self, id: NodeId) -> String {
+        match &self.nodes[id.0].data {
+            NodeData::Element(e) => {
+                let mut s = e.tag.clone();
+                if let Some(i) = e.id() {
+                    let _ = write!(s, "#{i}");
+                }
+                for c in e.classes() {
+                    let _ = write!(s, ".{c}");
+                }
+                s
+            }
+            NodeData::Text(_) => "#text".into(),
+            NodeData::Comment(_) => "#comment".into(),
+            NodeData::Doctype(_) => "#doctype".into(),
+            NodeData::Document => "#document".into(),
+        }
+    }
+
+    /// The element's start tag as it would appear in markup, e.g.
+    /// `<a class="nav" href="about.html">`.
+    pub fn start_tag(&self, id: NodeId) -> String {
+        match self.element(id) {
+            Some(e) => {
+                let mut s = format!("<{}", e.tag);
+                for (n, v) in &e.attrs {
+                    if v.is_empty() {
+                        let _ = write!(s, " {n}");
+                    } else {
+                        let _ = write!(s, " {n}=\"{}\"", v.replace('"', "&quot;"));
+                    }
+                }
+                s.push('>');
+                s
+            }
+            None => self.label(id),
+        }
+    }
+
+    /// Indented outline of the tree, used by tests and `--dump-tree`.
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        self.dump_into(self.root(), 0, &mut out);
+        out
+    }
+
+    fn dump_into(&self, id: NodeId, depth: usize, out: &mut String) {
+        let indent = "  ".repeat(depth);
+        match &self.nodes[id.0].data {
+            NodeData::Document => {}
+            NodeData::Doctype(d) => {
+                let _ = writeln!(out, "{indent}<!DOCTYPE {d}>");
+            }
+            NodeData::Element(_) => {
+                let _ = writeln!(out, "{indent}{}", self.start_tag(id));
+            }
+            NodeData::Text(t) => {
+                let _ = writeln!(out, "{indent}\"{}\"", t.escape_debug());
+            }
+            NodeData::Comment(c) => {
+                let _ = writeln!(out, "{indent}<!--{c}-->");
+            }
+        }
+        let child_depth = if id == self.root() { depth } else { depth + 1 };
+        for &c in &self.nodes[id.0].children {
+            self.dump_into(c, child_depth, out);
+        }
+    }
+}

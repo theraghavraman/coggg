@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: select and copy</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  pre { background-color: #f1f5f9; padding: 8px 12px; font-family: "Source Code Pro", monospace; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+  .gone { display: none; }
+  .narrow-col { max-width: 320px; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Select and copy <span class="version">v0.5</span></h1>
+  <p class="tagline">Drag across text to select it, then press Cmd+C (Ctrl+C on Windows and Linux). Double-click selects a word, Cmd+A selects the whole page. A click on a link still follows it; a drag that starts on a link selects instead.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page">
+
+<section class="card" id="formatting">
+  <h2>Formatted text</h2>
+  <p id="p-format">Selection runs across <strong>bold</strong>, <em>emphasis</em>, <code>inline code</code> and <a id="link" href="guide/about.html">a link to the guide</a> as one line of text.</p>
+  <p id="p-second">A second paragraph: copying both keeps a blank line between them.</p>
+</section>
+
+<section class="card" id="wrapping">
+  <h2>Wrapped lines</h2>
+  <p id="p-wrap" class="narrow-col">This paragraph is kept narrow so it wraps over several lines. Copied text joins the lines back with single spaces, exactly as the paragraph was written.</p>
+  <!-- No width or height: when it loads, the text below moves down. -->
+  <p><img id="photo" src="img/card-photo.jpg" alt="Hills at sunset"></p>
+  <p id="p-after">The selection stays on the same words when this text moves after the photo loads or the window is resized.</p>
+</section>
+
+<section class="card" id="code">
+  <h2>A code block</h2>
+  <pre id="code-block">def greet(name):
+    if name:
+        return f"Hello, {name}!"
+    return "Hello!"</pre>
+  <p>Indentation and line breaks inside the block are copied as they are.</p>
+</section>
+
+<section class="card" id="hidden">
+  <h2>Hidden text stays out</h2>
+  <p id="p-hidden">Visible start<span class="sr-only" id="sr-label"> (screen reader label)</span>, then<span class="gone"> never shown</span> visible end.</p>
+</section>
+
+</main>
+</body>
+</html>

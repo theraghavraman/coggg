@@ -1,0 +1,374 @@
+//! Sizing of replaced elements (`<img>`).
+//!
+//! Inputs, in priority order: a width imposed by a flex container, the CSS
+//! `width`/`height` properties, the HTML `width`/`height` attributes
+//! (presentational hints, so any CSS value beats them), the image's
+//! intrinsic size and aspect ratio, and finally `max-width`. When only one
+//! dimension is given, the other follows the intrinsic aspect ratio. Every
+//! decision is written down in [`ImageLayoutInfo::steps`] for the inspector.
+
+use super::Ctx;
+use crate::dom::NodeId;
+use crate::image::{ImageStatus, RgbaImage};
+use crate::style::{format_px as px, Property, Size, Source};
+use std::sync::Arc;
+
+/// What layout decided for one `<img>`, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageLayoutInfo {
+    pub node: NodeId,
+    /// `src` as written, and the resolved URL.
+    pub src: String,
+    pub url: Option<String>,
+    /// Load status in words, e.g. `loaded PNG, 64×64 px, 1.2 KB`.
+    pub status: String,
+    pub loaded: bool,
+    /// Why the image is not shown, when it is not.
+    pub failure: Option<String>,
+    /// Intrinsic size in image pixels, when decoded.
+    pub intrinsic: Option<(u32, u32)>,
+    pub attr_width: Option<String>,
+    pub attr_height: Option<String>,
+    /// Content-box size used for layout and painting (CSS px).
+    pub width: f32,
+    pub height: f32,
+    pub width_source: String,
+    pub height_source: String,
+    pub steps: Vec<String>,
+    /// Alt text drawn in the fallback box, when the image is not shown.
+    pub fallback_text: Option<String>,
+    /// Decoded pixels for painting.
+    pub pixels: Option<Arc<RgbaImage>>,
+}
+
+/// Parse an HTML dimension attribute (`120`, `120px`, `50%`).
+pub fn parse_dimension_attr(value: &str) -> Option<Size> {
+    let s = value.trim();
+    let end = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let n: f32 = s[..end].parse().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    let rest = s[end..].trim();
+    if rest.starts_with('%') {
+        Some(Size::Percent(n))
+    } else {
+        Some(Size::Px(n))
+    }
+}
+
+fn describe_size(s: Size) -> String {
+    match s {
+        Size::Px(v) => px(v),
+        Size::Percent(p) => format!("{p}%"),
+        Size::Auto => "auto".into(),
+    }
+}
+
+fn kb(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f32 / 1024.0)
+    }
+}
+
+/// Size the image `node`. `cb_width` is the containing block's width (None
+/// while measuring max-content, when percentages count as auto).
+/// `forced_width` is a width imposed by a flex container.
+pub(crate) fn size_image(
+    ctx: &Ctx,
+    node: NodeId,
+    cb_width: Option<f32>,
+    forced_width: Option<f32>,
+) -> ImageLayoutInfo {
+    let st = ctx.style(node);
+    let el = ctx.doc.element(node);
+    let attr = |n: &str| el.and_then(|e| e.attr(n)).map(str::to_string);
+    let src = attr("src").unwrap_or_default();
+    let alt = attr("alt");
+    let attr_width = attr("width");
+    let attr_height = attr("height");
+    let entry = ctx.images.get(node);
+    // An author `width: auto` or `height: auto` still beats the attribute,
+    // as in browsers, so "declared" matters, not just the value.
+    let declared = |p: Property| {
+        ctx.styles
+            .node(node)
+            .map(|n| matches!(n.source(p), Source::Declared(_)))
+            .unwrap_or(false)
+    };
+    let css_w = declared(Property::Width);
+    let css_h = declared(Property::Height);
+
+    let (status, loaded, failure, intrinsic, pixels) = match entry.map(|e| &e.status) {
+        Some(ImageStatus::Loaded(img)) => (
+            format!(
+                "loaded {}, {}×{} px, {}{}",
+                img.format.name(),
+                img.width,
+                img.height,
+                kb(img.encoded_bytes),
+                if img.has_alpha {
+                    ", has transparency"
+                } else {
+                    ""
+                }
+            ),
+            true,
+            None,
+            Some((img.width, img.height)),
+            Some(img.clone()),
+        ),
+        Some(ImageStatus::Pending) => (
+            "loading".to_string(),
+            false,
+            Some("still loading".to_string()),
+            None,
+            None,
+        ),
+        Some(ImageStatus::Failed(why)) => (
+            format!("failed: {why}"),
+            false,
+            Some(why.clone()),
+            None,
+            None,
+        ),
+        None => (
+            "not loaded (no image data was given to the engine)".to_string(),
+            false,
+            Some("not loaded".to_string()),
+            None,
+            None,
+        ),
+    };
+
+    let mut steps = Vec::new();
+    let attr_w = attr_width.as_deref().and_then(parse_dimension_attr);
+    let attr_h = attr_height.as_deref().and_then(parse_dimension_attr);
+    if attr_width.is_some() && attr_w.is_none() {
+        steps.push(format!(
+            "width=\"{}\" is not a valid dimension and is ignored",
+            attr_width.as_deref().unwrap_or("")
+        ));
+    }
+    if attr_height.is_some() && attr_h.is_none() {
+        steps.push(format!(
+            "height=\"{}\" is not a valid dimension and is ignored",
+            attr_height.as_deref().unwrap_or("")
+        ));
+    }
+
+    // Width input.
+    let resolve_pct = |p: f32, what: &str| -> (Option<f32>, String) {
+        match cb_width {
+            Some(cb) => (
+                Some(p / 100.0 * cb),
+                format!("{what} {p}% of the containing block's {}", px(cb)),
+            ),
+            None => (
+                None,
+                format!("{what} {p}% counts as auto while measuring content size"),
+            ),
+        }
+    };
+    let (mut w, mut w_src): (Option<f32>, String) = if let Some(f) = forced_width {
+        (Some(f), format!("set by the flex container ({})", px(f)))
+    } else {
+        match st.width {
+            Size::Px(v) => (Some(v), format!("CSS width ({})", px(v))),
+            Size::Percent(p) => resolve_pct(p, "CSS width"),
+            Size::Auto if css_w => (None, String::new()),
+            Size::Auto => match attr_w {
+                Some(Size::Px(v)) => (Some(v), format!("HTML width attribute ({})", px(v))),
+                Some(Size::Percent(p)) => resolve_pct(p, "HTML width attribute"),
+                _ => (None, String::new()),
+            },
+        }
+    };
+    if forced_width.is_some() && attr_w.is_some() {
+        steps.push("The flex container's width overrides the HTML width attribute".into());
+    } else if css_w && attr_w.is_some() {
+        steps.push(format!(
+            "The CSS width ({}) overrides the HTML width attribute",
+            if st.width == Size::Auto {
+                "auto".to_string()
+            } else {
+                describe_size(st.width)
+            }
+        ));
+    }
+
+    // Height input. Percentage heights need a definite containing block
+    // height, which Cognet's block layout never has, so they count as auto.
+    let (h_given, h_src_given): (Option<f32>, String) = match st.height {
+        Size::Px(v) => (Some(v), format!("CSS height ({})", px(v))),
+        Size::Percent(p) => {
+            steps.push(format!(
+                "CSS height {p}% is ignored: the containing block's height is auto"
+            ));
+            match attr_h {
+                Some(Size::Px(v)) => (Some(v), format!("HTML height attribute ({})", px(v))),
+                _ => (None, String::new()),
+            }
+        }
+        Size::Auto if css_h => (None, String::new()),
+        Size::Auto => match attr_h {
+            Some(Size::Px(v)) => (Some(v), format!("HTML height attribute ({})", px(v))),
+            _ => (None, String::new()),
+        },
+    };
+    if css_h && attr_h.is_some() {
+        steps.push(format!(
+            "The CSS height ({}) overrides the HTML height attribute",
+            if st.height == Size::Auto {
+                "auto".to_string()
+            } else {
+                describe_size(st.height)
+            }
+        ));
+    }
+
+    // Aspect ratio: intrinsic, or from both attributes while not loaded.
+    let ratio: Option<(f32, String)> = match intrinsic {
+        Some((iw, ih)) if ih > 0 && iw > 0 => Some((
+            iw as f32 / ih as f32,
+            format!("intrinsic aspect ratio {iw}:{ih}"),
+        )),
+        _ => match (attr_w, attr_h) {
+            (Some(Size::Px(aw)), Some(Size::Px(ah))) if ah > 0.0 && aw > 0.0 => Some((
+                aw / ah,
+                format!(
+                    "aspect ratio from the width and height attributes ({}:{})",
+                    aw, ah
+                ),
+            )),
+            _ => None,
+        },
+    };
+
+    let mut h = h_given;
+    let mut h_src = h_src_given.clone();
+    match (w, h, &ratio) {
+        (Some(_), Some(_), _) => {
+            if let (Some((r, _)), Some(wv), Some(hv)) = (&ratio, w, h) {
+                if intrinsic.is_some() && (wv / hv - r).abs() > 0.02 {
+                    steps.push("Both dimensions are set, so the image is scaled to them without keeping its aspect ratio".into());
+                }
+            }
+        }
+        (Some(wv), None, Some((r, why))) => {
+            h = Some(wv / r);
+            h_src = format!("auto: width {} ÷ {why}", px(wv));
+        }
+        (None, Some(hv), Some((r, why))) => {
+            w = Some(hv * r);
+            w_src = format!("auto: height {} × {why}", px(hv));
+        }
+        (None, None, _) => {
+            if let Some((iw, ih)) = intrinsic {
+                w = Some(iw as f32);
+                h = Some(ih as f32);
+                w_src = format!("intrinsic width ({iw}px)");
+                h_src = format!("intrinsic height ({ih}px)");
+            }
+        }
+        _ => {}
+    }
+
+    // max-width clamps the width; an auto height follows the ratio.
+    if let (Some(wv), Some(mx)) = (w, st.max_width.resolve(cb_width.unwrap_or(f32::INFINITY))) {
+        if mx.is_finite() && wv > mx {
+            let why = match st.max_width {
+                Size::Percent(p) => format!("max-width {p}% ({})", px(mx)),
+                _ => format!("max-width ({})", px(mx)),
+            };
+            steps.push(format!(
+                "{why} clamps the width from {} to {}",
+                px(wv),
+                px(mx)
+            ));
+            w = Some(mx);
+            w_src = format!("{why}, clamped from {}", px(wv));
+            if h_given.is_none() {
+                if let Some((r, why_r)) = &ratio {
+                    h = Some(mx / r);
+                    h_src = format!("auto: clamped width {} ÷ {why_r}", px(mx));
+                }
+            } else {
+                steps.push(
+                    "The height is fixed, so clamping the width changes the aspect ratio".into(),
+                );
+            }
+        }
+    }
+
+    // Fallback when the image is not shown.
+    let mut fallback_text = None;
+    if !loaded {
+        let text = match alt.as_deref() {
+            Some(a) => a.trim().to_string(),
+            None => "image".to_string(),
+        };
+        if alt.as_deref().map(str::trim) == Some("") {
+            steps.push(
+                "alt=\"\" marks the image as decorative, so nothing is shown in its place".into(),
+            );
+        } else {
+            fallback_text = Some(text.clone());
+        }
+        let font = ctx.font(node);
+        let tw = if text.is_empty() || fallback_text.is_none() {
+            0.0
+        } else {
+            ctx.measurer.width(&text, &font) + 8.0
+        };
+        let th = if fallback_text.is_none() {
+            0.0
+        } else {
+            st.line_height_px().max(font.size) + 4.0
+        };
+        match (w, h) {
+            (Some(_), Some(_)) => {
+                steps.push("The image is not shown, so its reserved box shows the alt text".into())
+            }
+            (Some(_), None) => {
+                h = Some(th);
+                h_src = "fallback: one line of alt text (no aspect ratio is known)".into();
+            }
+            (None, Some(_)) => {
+                w = Some(tw);
+                w_src = "fallback: the width of the alt text (no aspect ratio is known)".into();
+            }
+            (None, None) => {
+                w = Some(tw);
+                h = Some(th);
+                w_src = "fallback: the width of the alt text".into();
+                h_src = "fallback: one line of alt text".into();
+            }
+        }
+    }
+
+    let width = w.unwrap_or(0.0).max(0.0);
+    let height = h.unwrap_or(0.0).max(0.0);
+    ImageLayoutInfo {
+        node,
+        src,
+        url: entry.and_then(|e| e.url.clone()),
+        status,
+        loaded,
+        failure,
+        intrinsic,
+        attr_width,
+        attr_height,
+        width,
+        height,
+        width_source: w_src,
+        height_source: h_src,
+        steps,
+        fallback_text,
+        pixels,
+    }
+}
