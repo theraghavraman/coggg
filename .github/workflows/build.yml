@@ -1,0 +1,177 @@
+name: Build
+
+# Every push and pull request: checks, tests and packaged builds for Linux,
+# Windows and macOS (kept as workflow artifacts).
+# A published release (or a manual run with a tag) also attaches the builds
+# to that release.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload to (for example v0.5.1)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: windows-x64
+            os: windows-latest
+          - name: macos-universal
+            os: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Version
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ -n "$TAG" ] && [ "$TAG" != "v$VERSION" ]; then
+            echo "Tag $TAG does not match Cargo.toml version $VERSION" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Clippy (platform code)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            cargo build --release --target aarch64-apple-darwin
+            cargo build --release --target x86_64-apple-darwin
+            mkdir -p target/release
+            lipo -create -output target/release/cognet \
+              target/aarch64-apple-darwin/release/cognet \
+              target/x86_64-apple-darwin/release/cognet
+            lipo -archs target/release/cognet
+          else
+            cargo build --release
+          fi
+
+      - name: Headless smoke test
+        run: |
+          bin=target/release/cognet
+          [ "$RUNNER_OS" = Windows ] && bin=target/release/cognet.exe
+          "$bin" --version | tee version.txt
+          grep -q "cognet $VERSION" version.txt
+          "$bin" --screenshot select.png --size 1280x900 --select-all cognet://demo/select.html > select.txt
+          grep -q "Visible start, then visible end." select.txt
+          grep -q '        return f"Hello, {name}!"' select.txt
+          if grep -Eq "screen reader label|never shown" select.txt; then echo "hidden text was copied" >&2; exit 1; fi
+          "$bin" --find lantern --find-next --screenshot find.png cognet://demo/find.html | tee find.txt
+          grep -q 'find: "lantern" 2 of 8' find.txt
+
+      - name: Window opens (Linux, virtual display)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6
+          set +e
+          xvfb-run -a timeout 8 target/release/cognet cognet://demo/select.html
+          code=$?
+          set -e
+          echo "exit code $code (124 = still running when stopped)"
+          [ "$code" -eq 124 ]
+
+      - name: Window opens (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target/release/cognet.exe -ArgumentList "cognet://demo/select.html" -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { Write-Error "cognet exited with code $($p.ExitCode)"; exit 1 }
+          if ($p.MainWindowTitle -eq "") { $p.Refresh() }
+          Write-Host "window title: $($p.MainWindowTitle)"
+          Stop-Process -Id $p.Id
+
+      - name: Window opens (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          target/release/cognet cognet://demo/select.html &
+          pid=$!
+          sleep 8
+          kill -0 "$pid"
+          kill "$pid"
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          case "$RUNNER_OS" in
+            Linux)
+              name="cognet-$VERSION-linux-x86_64"
+              mkdir -p "dist/$name"
+              cp target/release/cognet README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+              file="$name.tar.gz"
+              ;;
+            Windows)
+              name="cognet-$VERSION-windows-x64"
+              mkdir -p "dist/$name"
+              cp target/release/cognet.exe README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+              (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+              file="$name.zip"
+              ;;
+            macOS)
+              scripts/package-macos.sh
+              file="Cognet-$VERSION-macos-universal.zip"
+              (cd dist && ditto -c -k --keepParent Cognet.app "$file")
+              ;;
+          esac
+          (cd dist && shasum -a 256 "$file" > "$file.sha256")
+          echo "FILE=$file" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ env.FILE }}
+          path: |
+            dist/${{ env.FILE }}
+            dist/${{ env.FILE }}.sha256
+
+      - name: Upload to the release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "dist/$FILE" "dist/$FILE.sha256" --clobber

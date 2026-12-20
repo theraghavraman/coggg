@@ -7,7 +7,8 @@ set -eu
 
 SRC=${1:-"$(cd "$(dirname "$0")/.." && pwd)"}
 OUT=${2:-"$SRC/dist"}
-BIN="$SRC/target/release/cognet"
+# COGNET_BIN overrides the binary to wrap (for example a universal build).
+BIN=${COGNET_BIN:-"$SRC/target/release/cognet"}
 APP="$OUT/Cognet.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$SRC/Cargo.toml" | head -1)
 

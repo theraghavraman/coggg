@@ -11,6 +11,10 @@
 //! `--hover X,Y`, `--scroll PX`, `--back`, `--forward`, `--address TEXT`,
 //! `--select ID` (Inspect an element by id), `--resize WxH`.
 
+// On Windows, a GUI program: no console window opens next to the browser.
+// Started from a terminal, it prints there (see `attach_parent_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use cognet_browser::{
     bundled::DEMO_URL, load_images_sync, load_page, parse_address, Fetcher, ImageLimits,
     ImageLoader, Page,
@@ -70,7 +74,28 @@ fn parse_xy(s: &str) -> Result<(f32, f32), String> {
     ))
 }
 
+/// A Windows GUI program has no console of its own. When it was started from
+/// a terminal, attach to that terminal so `--help`, the headless tools and
+/// errors print there. Started from Explorer there is no parent console and
+/// this does nothing. Output that is redirected to a file works either way.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: AttachConsole takes a plain integer and touches no memory of
+    // ours; failure (no parent console) is reported by its return value,
+    // which is ignored on purpose.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
     if let Err(e) = run() {
         eprintln!("cognet: {e}");
         std::process::exit(2);

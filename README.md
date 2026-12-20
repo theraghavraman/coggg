@@ -9,13 +9,19 @@
 Builds are on the [Releases](https://github.com/theraghavraman/cognet/releases)
 page:
 
-- **macOS (Apple silicon):** `Cognet-<version>-macos-arm64.zip` holds
-  `Cognet.app`. It is ad-hoc signed, not notarized, so the first time
-  right-click the app and choose **Open** (or run
-  `xattr -dr com.apple.quarantine Cognet.app`).
-- **Linux x86_64** (`.tar.gz`) and **Windows x64** (`.zip`): the `cognet`
-  binary, built by GitHub Actions for each release. On Linux the window needs
-  the X11/Wayland client libraries listed under Setup.
+- **macOS (Apple silicon and Intel):** `Cognet-<version>-macos-universal.zip`
+  holds `Cognet.app`. (0.5.0 shipped `…-macos-arm64.zip`, Apple silicon only.)
+  It is ad-hoc signed, not notarized, so the first time right-click the app
+  and choose **Open** (or run `xattr -dr com.apple.quarantine Cognet.app`).
+- **Linux x86_64** (`.tar.gz`): the `cognet` binary. The window needs the
+  X11/Wayland client libraries listed under Setup.
+- **Windows x64** (`.zip`): `cognet.exe`. From 0.5.1 it opens without a
+  console window; run from a terminal, the headless tools still print there.
+
+Each file has a `.sha256` checksum. All builds come from GitHub Actions
+(`.github/workflows/build.yml`), which on every push also runs the format,
+Clippy and test checks, a headless smoke test and a check that the window
+opens, on Linux, Windows and macOS.
 
 Or build from source as described below.
 
