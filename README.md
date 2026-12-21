@@ -1,4 +1,4 @@
-# Cognet 0.6.2
+# Cognet 0.7.0
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -96,6 +96,38 @@ start page as "Images (v0.3)").
 - Cmd+W or Cmd+Q closes the window.
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
+
+**New in 0.7: tabs, history, bookmarks, cookies and a cache.**
+- **Tabs.** Cmd+T opens a new tab (with Cognet's new-tab page of
+  bookmarks and recent pages), Cmd+W closes one, Cmd+Shift+T reopens the
+  last closed tab, Ctrl+Tab / Ctrl+Shift+Tab, Cmd+Shift+] / [ and
+  Cmd+1…9 switch between them. Cmd+click or middle-click opens a link in
+  a new tab behind the current one, where it loads (images included) in
+  the background. Each tab keeps its own Back/Forward history, scroll
+  positions, find bar and inspector selection. With two or more tabs a tab
+  strip appears under the toolbar; middle-click a tab to close it.
+- **History.** Every page you visit is recorded with its title and time.
+  Cmd+Y (Ctrl+H on Windows and Linux) opens `cognet://history`, newest
+  first.
+- **Bookmarks.** The ☆ button or Cmd+D bookmarks the page (★ when it is
+  bookmarked; press again to remove it). Cmd+Shift+B opens
+  `cognet://bookmarks`.
+- **Cookies.** Cognet keeps cookies the way RFC 6265 describes
+  (`Expires`, `Max-Age`, `Domain`, `Path`, `Secure`, `HttpOnly`, and the
+  `__Secure-` / `__Host-` prefixes) and sends them back to the sites that
+  set them. Third-party cookies are blocked: a style sheet or image from
+  another site never sends or receives cookies.
+- **HTTP cache.** Pages, style sheets and images are cached following
+  `Cache-Control`, `Expires` and `Pragma`; stale entries are revalidated
+  with `ETag` / `Last-Modified` and reused on `304 Not Modified`. Reload
+  revalidates everything on the page.
+- **A profile folder.** History, bookmarks, persistent cookies and the
+  cache are kept in `~/Library/Application Support/Cognet` (macOS),
+  `%APPDATA%\Cognet` (Windows) or `~/.local/share/cognet` (Linux), as plain
+  text files. `cognet --private` keeps nothing on disk and `--profile DIR`
+  uses another folder. Cmd+Shift+Backspace clears history, cookies and
+  the cache (bookmarks stay). The headless tools use no profile unless
+  `--profile` is given.
 
 **New in 0.6.2: full flexbox.**
 - **Wrapping.** `flex-wrap: wrap` and `wrap-reverse` break items onto new
@@ -368,7 +400,13 @@ work everywhere); "Option" means Option on macOS and Ctrl elsewhere.
 | Address bar | click it (again to place the caret, drag or double-click to select) | Cmd+L, then Enter to go, Esc to cancel |
 | Edit the address | | Cmd+A, Cmd+C, Cmd+X, Cmd+V; Shift+arrows; Option+arrows by word; Cmd+arrows, Home/End, Up/Down to the ends; Option+Backspace (word), Cmd+Backspace (to start) |
 | Select page text | drag; double-click a word; Shift+click to extend | Cmd+A selects the page, Cmd+C copies (when no field is focused) |
-| Close the window | | Cmd+W, Cmd+Q |
+| New tab / close tab / reopen closed tab | + button in the toolbar or tab strip; × on a tab, middle-click a tab | Cmd+T / Cmd+W (closes the window on the last tab) / Cmd+Shift+T |
+| Switch tabs | click a tab | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Down/Up, Cmd+Shift+] / [, Cmd+1…8, Cmd+9 (last tab) |
+| Open a link in a new tab | Cmd+click or middle-click the link | |
+| Bookmark the page | ☆ button | Cmd+D; Cmd+Shift+B opens the bookmarks |
+| History | | Cmd+Y (Ctrl+H on Windows and Linux) |
+| Clear history, cookies and cache | | Cmd+Shift+Backspace |
+| Quit | | Cmd+Q |
 | Find in page | ▲ ▼ ✕ in the find bar | Cmd+F; Enter / Shift+Enter or Cmd+G / Shift+Cmd+G; Esc closes |
 | Inspect mode | Inspect button | F12, Cmd+Shift+I or Cmd+Option+I; Esc clears the selection |
 | Scroll | wheel (over the panel, scrolls the panel) | arrows, Page Up/Down, Space, Home, End |
@@ -836,7 +874,7 @@ restarts.
 
 ## Not in this release
 
-JavaScript, cookies, persistent profiles, history across restarts,
+JavaScript, sync between devices, importing from other browsers,
 extensions, media playback, forms, image formats other than PNG and JPEG
 (and the image features listed above), scrolling inside `overflow` boxes,
 `position: fixed` and `sticky` staying put while scrolling, gradients and
@@ -848,7 +886,8 @@ margin collapsing, media features other than min-/max-width, complex text shapin
 and right-to-left text (CJK text shows as boxes: the bundled fonts have no
 CJK glyphs), selecting image alt text or list markers, find across separate blocks or
 in image alt text, and broad website
-compatibility. Cognet stores nothing on disk and never reads, moves or changes
+compatibility. Cognet stores only its own profile folder (see 0.7 above)
+and never reads, moves or changes
 any other browser's profile data.
 
 ## License

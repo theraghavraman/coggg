@@ -12,22 +12,23 @@ pub mod textfield;
 pub mod headless {
     use crate::app::{BrowserApp, Key, Mods};
     use crate::canvas::Canvas;
-    use cognet_browser::{load_page, Fetcher, ImageLimits, ImageLoader};
+    use cognet_browser::{load_page_with, Fetcher, ImageLimits, ImageLoader};
 
     /// Run pending page and image loads synchronously until the app is
     /// idle. The window does the same work on background threads.
     pub fn settle(app: &mut BrowserApp, fetcher: &Fetcher) {
         loop {
-            if let Some((generation, url)) = app.take_fetch() {
-                let page = load_page(fetcher, &url);
-                app.finish_load(generation, page);
+            if let Some(job) = app.take_fetch_job() {
+                let page = load_page_with(fetcher, &job.url, job.reload);
+                app.finish_load(job.generation, page);
                 continue;
             }
-            if let Some((generation, jobs)) = app.take_image_jobs() {
-                let mut loader = ImageLoader::new(fetcher.clone(), ImageLimits::default());
-                for job in jobs {
+            if let Some(batch) = app.take_image_batch() {
+                let mut loader = ImageLoader::new(fetcher.clone(), ImageLimits::default())
+                    .for_page(&batch.page_url, batch.reload);
+                for job in batch.jobs {
                     let status = loader.load(&job.url);
-                    app.finish_image(generation, &job.url, status);
+                    app.finish_image(batch.generation, &job.url, status);
                 }
                 continue;
             }

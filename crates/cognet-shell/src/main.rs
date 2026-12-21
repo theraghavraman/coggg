@@ -16,8 +16,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use cognet_browser::{
-    bundled::DEMO_URL, load_images_sync, load_page, parse_address, Fetcher, ImageLimits,
-    ImageLoader, Page,
+    bundled::DEMO_URL, load_images_sync, load_page, load_page_with, parse_address, profile,
+    Fetcher, ImageLimits, ImageLoader, Page,
 };
 use cognet_shell::app::{BrowserApp, CursorKind, Key, Mods};
 use cognet_shell::canvas::Canvas;
@@ -25,8 +25,7 @@ use cognet_shell::clipboard::SystemClipboard;
 use cognet_shell::headless;
 use std::num::NonZeroU32;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -34,18 +33,25 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-const HELP: &str = "Cognet 0.5 - a browser with an independently written rendering engine
+const HELP: &str = "Cognet 0.7 - a browser with an independently written rendering engine
 
 USAGE:
-    cognet [ADDRESS]
+    cognet [--profile DIR | --private] [ADDRESS]
     cognet --screenshot OUT.png [--size WxH] [--inspect] [--click X,Y] [--hover X,Y]
          [--scroll PX] [--back] [--forward] [--address TEXT] [--select ID]
          [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
-         [--drag X1,Y1,X2,Y2] [--select-all] [ADDRESS]
+         [--drag X1,Y1,X2,Y2] [--select-all] [--new-tab ADDRESS] [--bookmark]
+         [--profile DIR] [ADDRESS]
     cognet --explain ELEMENT_ID [--width PX] [ADDRESS]
     cognet --dump-tree [ADDRESS]
 
 ADDRESS defaults to the bundled demo, cognet://demo/index.html.
+
+The window keeps history, bookmarks, cookies and its cache in a profile
+folder (on macOS ~/Library/Application Support/Cognet, on Windows
+%APPDATA%\\Cognet, elsewhere ~/.local/share/cognet). --profile DIR uses
+another folder; --private keeps nothing on disk. The headless tools keep
+nothing on disk unless --profile is given.
 ";
 
 enum Action {
@@ -62,6 +68,8 @@ enum Action {
     FindStep(bool),
     Drag((f32, f32), (f32, f32)),
     SelectAll,
+    NewTab(String),
+    Bookmark,
 }
 
 fn parse_xy(s: &str) -> Result<(f32, f32), String> {
@@ -111,6 +119,8 @@ fn run() -> Result<(), String> {
     let mut width = 1000.0f32;
     let mut actions = Vec::new();
     let mut address: Option<String> = None;
+    let mut profile_dir: Option<std::path::PathBuf> = None;
+    let mut private = false;
     let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -129,6 +139,8 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--screenshot" => screenshot = Some(next(&mut i)?),
+            "--profile" => profile_dir = Some(next(&mut i)?.into()),
+            "--private" => private = true,
             "--explain" => explain = Some(next(&mut i)?),
             "--dump-tree" => dump = true,
             "--width" => width = next(&mut i)?.parse().map_err(|_| "bad --width")?,
@@ -178,6 +190,8 @@ fn run() -> Result<(), String> {
                 actions.push(Action::Drag((n[0], n[1]), (n[2], n[3])));
             }
             "--select-all" => actions.push(Action::SelectAll),
+            "--new-tab" => actions.push(Action::NewTab(next(&mut i)?)),
+            "--bookmark" => actions.push(Action::Bookmark),
             "--find-next" => actions.push(Action::FindStep(true)),
             "--find-prev" => actions.push(Action::FindStep(false)),
             a if a.starts_with("--") => return Err(format!("unknown option {a}\n\n{HELP}")),
@@ -190,8 +204,14 @@ fn run() -> Result<(), String> {
         None => Url::parse(DEMO_URL).expect("demo url"),
     };
 
+    // Headless runs keep nothing on disk unless a profile is named; the
+    // window uses the default profile unless --private is given.
+    let headless_fetcher = || match &profile_dir {
+        Some(d) => Fetcher::with_profile(d),
+        None => Fetcher::new(),
+    };
     if dump || explain.is_some() {
-        let fetcher = Fetcher::new();
+        let fetcher = headless_fetcher();
         let mut page = load_page(&fetcher, &start);
         if explain.is_some() {
             load_images_sync(&fetcher, &mut page);
@@ -217,8 +237,8 @@ fn run() -> Result<(), String> {
     }
 
     if let Some(out) = screenshot {
-        let fetcher = Fetcher::new();
-        let mut app = BrowserApp::new();
+        let fetcher = headless_fetcher();
+        let mut app = BrowserApp::with_fetcher(fetcher.clone());
         app.set_size(size.0 as f32, size.1 as f32);
         app.navigate_to(start);
         headless::settle(&mut app, &fetcher);
@@ -244,6 +264,11 @@ fn run() -> Result<(), String> {
                 Action::FindStep(fwd) => app.find_step(fwd),
                 Action::Drag(a, b) => headless::drag(&mut app, &fetcher, a, b),
                 Action::SelectAll => app.select_all_page(),
+                Action::NewTab(a) => {
+                    let u = parse_address(&a).map_err(|e| e.to_string())?;
+                    app.open_tab(u);
+                }
+                Action::Bookmark => app.toggle_bookmark(),
             }
             headless::settle(&mut app, &fetcher);
         }
@@ -281,19 +306,27 @@ fn run() -> Result<(), String> {
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| format!("could not open a window: {e}"))?;
-    let mut app = BrowserApp::new();
+    let fetcher = if private {
+        Fetcher::new()
+    } else {
+        match profile_dir.or_else(profile::default_dir) {
+            Some(d) => Fetcher::with_profile(&d),
+            None => Fetcher::new(),
+        }
+    };
+    let mut app = BrowserApp::with_fetcher(fetcher.clone());
     // The window uses the system clipboard, opened on the first Copy, Cut
     // or Paste.
     app.set_clipboard(Box::new(SystemClipboard::default()));
     let mut shell = Shell {
         app,
-        fetcher: Fetcher::new(),
+        fetcher,
         proxy: event_loop.create_proxy(),
         win: None,
         mods: Mods::default(),
         start: Some(start),
         title: String::new(),
-        page_generation: Arc::new(AtomicU64::new(0)),
+        live: Arc::new(Mutex::new(Vec::new())),
     };
     event_loop
         .run_app(&mut shell)
@@ -320,34 +353,42 @@ struct Shell {
     mods: Mods,
     start: Option<Url>,
     title: String,
-    /// Generation of the page on screen, shared with image workers.
-    page_generation: Arc<AtomicU64>,
+    /// Generations of the pages shown in the tabs, shared with image
+    /// workers so they can abandon pages that are gone.
+    live: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Shell {
     /// Start background fetches for anything the app asked to load.
     fn pump(&mut self) {
-        while let Some((generation, url)) = self.app.take_fetch() {
+        while let Some(job) = self.app.take_fetch_job() {
             let fetcher = self.fetcher.clone();
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
-                let page = load_page(&fetcher, &url);
-                let _ = proxy.send_event(UserEvent::Loaded(generation, Box::new(page)));
+                let page = load_page_with(&fetcher, &job.url, job.reload);
+                let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
             });
         }
         // Images are fetched and decoded on one worker thread per page, in
         // document order, and each result is sent back as it finishes.
-        if let Some((generation, jobs)) = self.app.take_image_jobs() {
+        while let Some(batch) = self.app.take_image_batch() {
             let fetcher = self.fetcher.clone();
             let proxy = self.proxy.clone();
-            let current = self.page_generation.clone();
+            let live = self.live.clone();
+            let generation = batch.generation;
             std::thread::spawn(move || {
-                let mut loader = ImageLoader::new(fetcher, ImageLimits::default());
+                let mut loader = ImageLoader::new(fetcher, ImageLimits::default())
+                    .for_page(&batch.page_url, batch.reload);
                 let mut done: Vec<Url> = Vec::new();
-                for job in jobs {
-                    // The user navigated away or pressed Stop: abandon the
-                    // rest instead of downloading images nobody will see.
-                    if current.load(Ordering::SeqCst) != generation {
+                for job in batch.jobs {
+                    // The tab navigated away, closed or pressed Stop:
+                    // abandon the rest instead of downloading images nobody
+                    // will see.
+                    let wanted = live
+                        .lock()
+                        .map(|l| l.contains(&generation))
+                        .unwrap_or(false);
+                    if !wanted {
                         break;
                     }
                     if done.contains(&job.url) {
@@ -367,8 +408,9 @@ impl Shell {
     }
 
     fn after_input(&mut self) {
-        self.page_generation
-            .store(self.app.page_generation(), Ordering::SeqCst);
+        if let Ok(mut l) = self.live.lock() {
+            *l = self.app.live_generations();
+        }
         self.pump();
         if let Some(w) = &self.win {
             let icon = match self.app.cursor() {
@@ -407,6 +449,7 @@ fn map_key(k: &WKey) -> Key {
             NamedKey::Space => Key::Space,
             NamedKey::F5 => Key::F5,
             NamedKey::F12 => Key::F12,
+            NamedKey::Tab => Key::Tab,
             _ => Key::Other,
         },
         WKey::Character(s) => {
@@ -487,7 +530,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                     shift: s.shift_key(),
                     meta: s.super_key(),
                 };
-                self.app.set_shift_held(s.shift_key());
+                self.app.set_modifiers(self.mods);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.app
@@ -507,6 +550,10 @@ impl ApplicationHandler<UserEvent> for Shell {
                     MouseButton::Left => {
                         let (x, y) = self.last_mouse();
                         self.app.mouse_down(x, y);
+                    }
+                    MouseButton::Middle => {
+                        let (x, y) = self.last_mouse();
+                        self.app.middle_click(x, y);
                     }
                     MouseButton::Back => self.app.press(cognet_shell::app::Button::Back),
                     MouseButton::Forward => self.app.press(cognet_shell::app::Button::Forward),

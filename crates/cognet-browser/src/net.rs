@@ -4,8 +4,13 @@
 //! at a time, so the final URL is always known.
 
 use crate::bundled;
+use crate::cache::{self, CachedResponse, HttpCache};
+use crate::cookies::{same_site, CookieJar};
+use crate::profile::{self, ProfileData};
 use std::fmt;
 use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use url::Url;
 
@@ -149,11 +154,34 @@ pub struct FetchedBytes {
     pub bytes: Vec<u8>,
 }
 
+/// How one request should treat cookies and the cache.
+#[derive(Clone, Debug, Default)]
+pub struct FetchOptions {
+    /// The page the request is made for. Cookies are only sent and stored
+    /// when the request goes to the same site (third-party cookies are
+    /// blocked). `None` means a top-level navigation.
+    pub first_party: Option<Url>,
+    /// Revalidate cached responses even when they are fresh (Reload).
+    pub reload: bool,
+}
+
+/// State shared by every clone of a [`Fetcher`]: the cookie jar, the HTTP
+/// cache and the profile (history and bookmarks).
+#[derive(Debug)]
+pub struct NetState {
+    cookies: Mutex<CookieJar>,
+    cache: Mutex<HttpCache>,
+    profile: Mutex<ProfileData>,
+    cookie_file: Option<PathBuf>,
+}
+
 /// Network access. Cheap to clone; safe to use from a background thread.
+/// Clones share cookies, the cache and the profile.
 #[derive(Clone)]
 pub struct Fetcher {
     proxied: ureq::Agent,
     direct: ureq::Agent,
+    state: Arc<NetState>,
 }
 
 impl Default for Fetcher {
@@ -163,7 +191,33 @@ impl Default for Fetcher {
 }
 
 impl Fetcher {
+    /// A fetcher that keeps cookies, cache and history in memory only.
     pub fn new() -> Fetcher {
+        Fetcher::with_state(NetState {
+            cookies: Mutex::new(CookieJar::new()),
+            cache: Mutex::new(HttpCache::memory()),
+            profile: Mutex::new(ProfileData::ephemeral()),
+            cookie_file: None,
+        })
+    }
+
+    /// A fetcher that keeps persistent cookies, the HTTP cache, history
+    /// and bookmarks in the profile folder `dir`.
+    pub fn with_profile(dir: &Path) -> Fetcher {
+        let now = profile::now();
+        let cookie_file = dir.join(profile::COOKIES_FILE);
+        let jar = std::fs::read_to_string(&cookie_file)
+            .map(|t| CookieJar::from_text(&t, now))
+            .unwrap_or_default();
+        Fetcher::with_state(NetState {
+            cookies: Mutex::new(jar),
+            cache: Mutex::new(HttpCache::with_dir(&dir.join(profile::CACHE_DIR))),
+            profile: Mutex::new(ProfileData::load(dir)),
+            cookie_file: Some(cookie_file),
+        })
+    }
+
+    fn with_state(state: NetState) -> Fetcher {
         let build = |proxy: bool| {
             ureq::AgentBuilder::new()
                 .redirects(0)
@@ -176,6 +230,43 @@ impl Fetcher {
         Fetcher {
             proxied: build(true),
             direct: build(false),
+            state: Arc::new(state),
+        }
+    }
+
+    /// History and bookmarks.
+    pub fn profile(&self) -> MutexGuard<'_, ProfileData> {
+        self.state.profile.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn cookies(&self) -> MutexGuard<'_, CookieJar> {
+        self.state.cookies.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn cache(&self) -> MutexGuard<'_, HttpCache> {
+        self.state.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether this fetcher writes to a profile folder.
+    pub fn is_persistent(&self) -> bool {
+        self.state.cookie_file.is_some()
+    }
+
+    /// Forget history, cookies and the cache (bookmarks are kept).
+    pub fn clear_browsing_data(&self) {
+        self.profile().clear_history();
+        self.cookies().clear();
+        self.cache().clear();
+        self.save_cookies();
+    }
+
+    fn save_cookies(&self) {
+        if let Some(path) = &self.state.cookie_file {
+            let text = self.cookies().to_text(profile::now());
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
         }
     }
 
@@ -195,7 +286,17 @@ impl Fetcher {
 
     /// Fetch a document, following redirects.
     pub fn fetch(&self, url: &Url) -> Result<Fetched, NavError> {
-        let f = self.fetch_limited(url, MAX_PAGE_BYTES, "text/html,text/plain;q=0.9,*/*;q=0.1")?;
+        self.fetch_with(url, &FetchOptions::default())
+    }
+
+    /// Fetch a document with explicit cookie and cache options.
+    pub fn fetch_with(&self, url: &Url, opts: &FetchOptions) -> Result<Fetched, NavError> {
+        let f = self.fetch_limited(
+            url,
+            MAX_PAGE_BYTES,
+            "text/html,text/plain;q=0.9,*/*;q=0.1",
+            opts,
+        )?;
         Ok(Fetched {
             requested: f.requested,
             final_url: f.final_url,
@@ -208,7 +309,16 @@ impl Fetcher {
 
     /// Fetch a style sheet (smaller size limit).
     pub fn fetch_stylesheet(&self, url: &Url) -> Result<String, NavError> {
-        let f = self.fetch_limited(url, MAX_SHEET_BYTES, "text/css,*/*;q=0.1")?;
+        self.fetch_stylesheet_with(url, &FetchOptions::default())
+    }
+
+    /// Fetch a style sheet for a page (`opts.first_party`).
+    pub fn fetch_stylesheet_with(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+    ) -> Result<String, NavError> {
+        let f = self.fetch_limited(url, MAX_SHEET_BYTES, "text/css,*/*;q=0.1", opts)?;
         if f.status >= 400 {
             return Err(NavError::Http(f.status));
         }
@@ -218,18 +328,45 @@ impl Fetcher {
     /// Fetch an image's bytes with the same redirect and TLS policy as
     /// pages, reading at most `limit` bytes.
     pub fn fetch_bytes(&self, url: &Url, limit: u64) -> Result<FetchedBytes, NavError> {
-        self.fetch_limited(url, limit, "image/png,image/jpeg,image/*;q=0.8,*/*;q=0.1")
+        self.fetch_bytes_with(url, limit, &FetchOptions::default())
     }
 
-    fn fetch_limited(&self, url: &Url, limit: u64, accept: &str) -> Result<FetchedBytes, NavError> {
+    /// Fetch an image for a page (`opts.first_party`).
+    pub fn fetch_bytes_with(
+        &self,
+        url: &Url,
+        limit: u64,
+        opts: &FetchOptions,
+    ) -> Result<FetchedBytes, NavError> {
+        self.fetch_limited(
+            url,
+            limit,
+            "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,image/*;q=0.8,*/*;q=0.1",
+            opts,
+        )
+    }
+
+    fn fetch_limited(
+        &self,
+        url: &Url,
+        limit: u64,
+        accept: &str,
+        opts: &FetchOptions,
+    ) -> Result<FetchedBytes, NavError> {
         let requested = url.clone();
         let mut current = url.clone();
         let mut redirects = Vec::new();
         loop {
             let step = match current.scheme() {
-                "cognet" => bundled::get(&current),
+                "cognet" => match current.host_str() {
+                    Some(host @ ("history" | "bookmarks" | "newtab")) => {
+                        let html = self.profile().internal_page(host).unwrap_or_default();
+                        Ok(Step::ok("text/html", html.as_bytes()))
+                    }
+                    _ => bundled::get(&current),
+                },
                 "file" => fetch_file(&current, limit),
-                "http" | "https" => self.fetch_http(&current, limit, accept),
+                "http" | "https" => self.fetch_http(&current, limit, accept, opts),
                 s => Err(NavError::UnsupportedScheme(s.to_string())),
             }?;
             match step {
@@ -261,19 +398,83 @@ impl Fetcher {
         }
     }
 
-    fn fetch_http(&self, url: &Url, limit: u64, accept: &str) -> Result<Step, NavError> {
-        let resp = match self
+    fn fetch_http(
+        &self,
+        url: &Url,
+        limit: u64,
+        accept: &str,
+        opts: &FetchOptions,
+    ) -> Result<Step, NavError> {
+        let now = profile::now();
+        // Cache: a fresh entry needs no network; a stale one with a
+        // validator becomes a conditional request.
+        let cached = self.cache().lookup(url.as_str());
+        if let Some(c) = &cached {
+            if c.is_fresh(now) && !opts.reload {
+                return cached_step(c, limit, &self.state);
+            }
+        }
+        // Third-party cookies are blocked: only a request for the page's own
+        // site (or a top-level navigation) sends or stores cookies.
+        let cookies_allowed = opts
+            .first_party
+            .as_ref()
+            .map_or(true, |fp| same_site(fp, url));
+        let mut req = self
             .agent_for(url)
             .get(url.as_str())
             .set("Accept", accept)
-            .set("Accept-Language", "en")
-            .call()
-        {
+            .set("Accept-Language", "en");
+        if cookies_allowed {
+            if let Some(h) = self.cookies().header_for(url, now) {
+                req = req.set("Cookie", &h);
+            }
+        }
+        if let Some(c) = cached.as_ref().filter(|c| c.has_validator()) {
+            if let Some(e) = &c.etag {
+                req = req.set("If-None-Match", e);
+            }
+            if let Some(lm) = &c.last_modified {
+                req = req.set("If-Modified-Since", lm);
+            }
+        }
+        let resp = match req.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
             Err(ureq::Error::Transport(t)) => return Err(classify_transport(&t, url)),
         };
         let status = resp.status();
+        let set_cookies: Vec<String> = resp
+            .all("set-cookie")
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if !set_cookies.is_empty() && cookies_allowed {
+            {
+                let mut jar = self.cookies();
+                for sc in &set_cookies {
+                    let _ = jar.store(url, sc, now);
+                }
+            }
+            self.save_cookies();
+        }
+        let headers = cache::Headers {
+            cache_control: resp.header("cache-control").map(str::to_string),
+            pragma: resp.header("pragma").map(str::to_string),
+            expires: resp.header("expires").map(str::to_string),
+            date: resp.header("date").map(str::to_string),
+            etag: resp.header("etag").map(str::to_string),
+            last_modified: resp.header("last-modified").map(str::to_string),
+            vary: resp.header("vary").map(str::to_string),
+            set_cookie: !set_cookies.is_empty(),
+        };
+        if status == 304 {
+            if let Some(c) = cached {
+                let fresh = cache::policy(200, &headers, now).map_or(0, |p| p.fresh_secs);
+                let refreshed = self.cache().refresh(&c.url, now + fresh, now).unwrap_or(c);
+                return cached_step(&refreshed, limit, &self.state);
+            }
+        }
         if (300..400).contains(&status) && status != 304 {
             if let Some(loc) = resp.header("location") {
                 return Ok(Step::Redirect(loc.trim().to_string()));
@@ -293,12 +494,41 @@ impl Fetcher {
         if bytes.len() as u64 > limit {
             return Err(NavError::TooLarge);
         }
+        match cache::policy(status, &headers, now) {
+            Some(p) => self.cache().store(CachedResponse {
+                url: url.to_string(),
+                status,
+                content_type: content_type.clone(),
+                body: bytes.clone(),
+                stored: now,
+                fresh_until: now + p.fresh_secs,
+                etag: p.etag,
+                last_modified: p.last_modified,
+            }),
+            None => {
+                if cached.is_some() {
+                    self.cache().remove(url.as_str());
+                }
+            }
+        }
         Ok(Step::Done {
             status,
             content_type,
             body: bytes,
         })
     }
+}
+
+fn cached_step(c: &CachedResponse, limit: u64, state: &NetState) -> Result<Step, NavError> {
+    if c.body.len() as u64 > limit {
+        return Err(NavError::TooLarge);
+    }
+    state.cache.lock().unwrap_or_else(|e| e.into_inner()).hits += 1;
+    Ok(Step::Done {
+        status: c.status,
+        content_type: c.content_type.clone(),
+        body: c.body.clone(),
+    })
 }
 
 pub(crate) enum Step {

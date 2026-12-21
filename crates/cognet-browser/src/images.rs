@@ -350,6 +350,7 @@ pub struct ImageLoader {
     used_pixels: u64,
     loaded: usize,
     cache: Vec<(Url, ImageStatus)>,
+    opts: crate::FetchOptions,
 }
 
 impl ImageLoader {
@@ -361,7 +362,18 @@ impl ImageLoader {
             used_pixels: 0,
             loaded: 0,
             cache: Vec::new(),
+            opts: Default::default(),
         }
+    }
+
+    /// Load images for the page at `first_party` (third-party cookies are
+    /// blocked); `reload` revalidates cached images.
+    pub fn for_page(mut self, first_party: &Url, reload: bool) -> ImageLoader {
+        self.opts = crate::FetchOptions {
+            first_party: Some(first_party.clone()),
+            reload,
+        };
+        self
     }
 
     /// Fetch and decode one image. Never panics; failures are statuses.
@@ -387,7 +399,7 @@ impl ImageLoader {
             return ImageStatus::Failed("the page's image download budget is used up".into());
         }
         let limit = self.limits.max_bytes.min(remaining);
-        let fetched = match self.fetcher.fetch_bytes(url, limit) {
+        let fetched = match self.fetcher.fetch_bytes_with(url, limit, &self.opts) {
             Ok(f) => f,
             Err(NavError::TooLarge) => {
                 return ImageStatus::Failed(format!(
@@ -424,7 +436,8 @@ impl ImageLoader {
 
 /// Load every planned image synchronously (headless use and tests).
 pub fn load_images_sync(fetcher: &Fetcher, page: &mut Page) {
-    let mut loader = ImageLoader::new(fetcher.clone(), ImageLimits::default());
+    let mut loader =
+        ImageLoader::new(fetcher.clone(), ImageLimits::default()).for_page(&page.url, false);
     let requests = std::mem::take(&mut page.image_requests);
     for r in requests {
         let status = loader.load(&r.url);

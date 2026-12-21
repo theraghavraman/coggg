@@ -7,14 +7,17 @@
 //! synchronously for tests and headless use.
 
 pub mod bundled;
+pub mod cache;
+pub mod cookies;
 pub mod images;
 pub mod net;
+pub mod profile;
 
 use cognet_engine::css::Stylesheet;
 use cognet_engine::style::{sheet_sources, style_element_sheet, SheetSource};
 use cognet_engine::{css, html, NodeId, StyledDocument};
 pub use images::{load_images_sync, ImageLimits, ImageLoader, ImageRequest};
-pub use net::{parse_address, Fetcher, NavError};
+pub use net::{parse_address, FetchOptions, Fetcher, NavError};
 use url::Url;
 
 /// A loaded page: the final URL after redirects, and the styled document.
@@ -108,6 +111,16 @@ impl Page {
 /// Build a page from HTML that has already been fetched. Linked style
 /// sheets are fetched with `fetcher` when one is given.
 pub fn page_from_html(url: &Url, html_text: &str, fetcher: Option<&Fetcher>) -> Page {
+    page_from_html_with(url, html_text, fetcher, false)
+}
+
+/// Like [`page_from_html`]; `reload` revalidates cached style sheets.
+pub fn page_from_html_with(
+    url: &Url,
+    html_text: &str,
+    fetcher: Option<&Fetcher>,
+    reload: bool,
+) -> Page {
     let doc = html::parse(html_text);
     let mut base_page = Page {
         url: url.clone(),
@@ -145,7 +158,11 @@ pub fn page_from_html(url: &Url, html_text: &str, fetcher: Option<&Fetcher>) -> 
                     .and_then(|mut s| s.next_back().map(str::to_string))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| sheet_url.to_string());
-                match fetcher.map(|f| f.fetch_stylesheet(&sheet_url)) {
+                let opts = FetchOptions {
+                    first_party: Some(url.clone()),
+                    reload,
+                };
+                match fetcher.map(|f| f.fetch_stylesheet_with(&sheet_url, &opts)) {
                     Some(Ok(text)) => {
                         log.push(format!("Loaded style sheet {sheet_url}"));
                         sheets.push(css::parse_stylesheet(
@@ -205,7 +222,17 @@ h1 {{ font-size: 24px; margin: 0 0 12px 0; }}
 
 /// Fetch and build a page. Never fails: failures become an error page.
 pub fn load_page(fetcher: &Fetcher, url: &Url) -> Page {
-    let fetched = match fetcher.fetch(url) {
+    load_page_with(fetcher, url, false)
+}
+
+/// Like [`load_page`]; `reload` revalidates the page and its style sheets
+/// even when the cache holds fresh copies.
+pub fn load_page_with(fetcher: &Fetcher, url: &Url, reload: bool) -> Page {
+    let opts = FetchOptions {
+        first_party: None,
+        reload,
+    };
+    let fetched = match fetcher.fetch_with(url, &opts) {
         Ok(f) => f,
         Err(e) => return error_page(url, &e),
     };
@@ -236,7 +263,7 @@ pub fn load_page(fetcher: &Fetcher, url: &Url) -> Page {
         p.redirects = fetched.redirects;
         return p;
     }
-    let mut page = page_from_html(&fetched.final_url, &html_text, Some(fetcher));
+    let mut page = page_from_html_with(&fetched.final_url, &html_text, Some(fetcher), reload);
     page.requested = fetched.requested;
     page.redirects = fetched.redirects;
     page.status = Some(fetched.status);
@@ -378,10 +405,15 @@ impl Default for Tab {
 
 impl Tab {
     pub fn new() -> Tab {
+        Tab::with_fetcher(Fetcher::new())
+    }
+
+    /// A tab sharing cookies, cache and profile with `fetcher`'s clones.
+    pub fn with_fetcher(fetcher: Fetcher) -> Tab {
         Tab {
             nav: Navigation::default(),
             page: None,
-            fetcher: Fetcher::new(),
+            fetcher,
         }
     }
 
@@ -391,9 +423,14 @@ impl Tab {
         let Some(url) = self.nav.target(&req) else {
             return false;
         };
-        let mut page = load_page(&self.fetcher, &url);
+        let mut page = load_page_with(&self.fetcher, &url, req == NavRequest::Reload);
         load_images_sync(&self.fetcher, &mut page);
         self.nav.commit(&req, &page);
+        if !page.is_error() {
+            self.fetcher
+                .profile()
+                .record_visit(page.url.as_str(), &page.title, profile::now());
+        }
         self.page = Some(page);
         true
     }

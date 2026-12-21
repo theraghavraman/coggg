@@ -6,7 +6,7 @@ use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::panel::{self, PLine, Row};
 use crate::textfield::TextField;
 use cognet_browser::{
-    bundled::DEMO_URL, parse_address, ImageRequest, NavRequest, Navigation, Page,
+    bundled::DEMO_URL, parse_address, profile, Fetcher, ImageRequest, NavRequest, Navigation, Page,
 };
 use cognet_engine::find::{find_text, TextMatch};
 use cognet_engine::image::ImageStatus;
@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 pub const TOOLBAR_H: f32 = 48.0;
+/// Height of the tab strip under the toolbar, shown with two or more tabs.
+pub const TABSTRIP_H: f32 = 34.0;
+/// The page a new tab opens.
+pub const NEW_TAB_URL: &str = "cognet://newtab";
+/// Most recently closed tabs kept for Reopen Closed Tab.
+const MAX_CLOSED_TABS: usize = 20;
 pub const STATUS_H: f32 = 24.0;
 pub const SCROLLBAR_W: f32 = 10.0;
 const PANEL_W: f32 = 420.0;
@@ -37,6 +43,10 @@ pub enum Button {
     Forward,
     Reload,
     Inspect,
+    /// The star: bookmark the page (or remove the bookmark).
+    Bookmark,
+    /// Open a new tab.
+    NewTab,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +67,7 @@ pub enum Key {
     Space,
     F5,
     F12,
+    Tab,
     Other,
 }
 
@@ -104,6 +115,8 @@ struct PagePress {
     anchor: Option<TextPos>,
     link: Option<Result<Url, String>>,
     dragged: bool,
+    /// Cmd/Ctrl was held: a link opens in a new background tab.
+    new_tab: bool,
 }
 
 /// Mouse movement, in window pixels, before a press counts as a drag.
@@ -149,6 +162,85 @@ struct Loading {
     url: Url,
 }
 
+/// A page load the host should run: its generation, address, and whether
+/// it is a Reload (which revalidates cached responses).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchJob {
+    pub generation: u64,
+    pub url: Url,
+    pub reload: bool,
+}
+
+/// A page's images for the host to load: the page's generation, its
+/// address (images are loaded for it, so third-party cookies are blocked)
+/// and whether it was a Reload.
+#[derive(Clone, Debug)]
+pub struct ImageBatch {
+    pub generation: u64,
+    pub page_url: Url,
+    pub reload: bool,
+    pub jobs: Vec<ImageRequest>,
+}
+
+/// Everything that belongs to one tab. The active tab's state lives in
+/// [`BrowserApp`]'s own fields; the other tabs' state is kept here and
+/// swapped in when they are selected.
+struct TabState {
+    nav: Navigation,
+    page: Option<Page>,
+    rendering: Option<(f32, Rendering)>,
+    address_text: String,
+    scroll_y: f32,
+    selected: Option<NodeId>,
+    explanation: Option<Explanation>,
+    loading: Option<Loading>,
+    pending_fetch: Option<(u64, Url, bool)>,
+    pending_images: Option<(u64, Vec<ImageRequest>, bool)>,
+    page_generation: u64,
+    page_serial: u64,
+    find: Option<FindBar>,
+    scroll_memory: HashMap<(usize, String), f32>,
+    text_map: Option<TextMap>,
+    page_selection: Option<(TextPos, TextPos)>,
+    page_caret: Option<TextPos>,
+    status_message: Option<String>,
+    pending_fragment: Option<String>,
+}
+
+impl TabState {
+    fn fresh() -> TabState {
+        TabState {
+            nav: Navigation::default(),
+            page: None,
+            rendering: None,
+            address_text: String::new(),
+            scroll_y: 0.0,
+            selected: None,
+            explanation: None,
+            loading: None,
+            pending_fetch: None,
+            pending_images: None,
+            page_generation: 0,
+            page_serial: 0,
+            find: None,
+            scroll_memory: HashMap::new(),
+            text_map: None,
+            page_selection: None,
+            page_caret: None,
+            status_message: None,
+            pending_fragment: None,
+        }
+    }
+}
+
+/// What a point in the tab strip is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabHit {
+    Tab(usize),
+    Close(usize),
+    NewTab,
+}
+
 pub struct BrowserApp {
     pub fonts: FontSet,
     pub nav: Navigation,
@@ -172,12 +264,12 @@ pub struct BrowserApp {
     pressed_button: Option<Button>,
     mouse: (f32, f32),
     loading: Option<Loading>,
-    pending_fetch: Option<(u64, Url)>,
+    pending_fetch: Option<(u64, Url, bool)>,
     generation: u64,
     /// Generation of the page now shown, so late image results for an
     /// earlier page are ignored.
     page_generation: u64,
-    pending_images: Option<(u64, Vec<ImageRequest>)>,
+    pending_images: Option<(u64, Vec<ImageRequest>, bool)>,
     /// Bumped whenever a different document is shown (including Cognet's own
     /// error pages), so per-document state such as find results is redone.
     page_serial: u64,
@@ -201,12 +293,32 @@ pub struct BrowserApp {
     pub quit_requested: bool,
     pub status_message: Option<String>,
     pending_fragment: Option<String>,
+    /// One slot per tab, in strip order. The active tab's slot is `None`
+    /// (its state is in the fields above).
+    tabs: Vec<Option<TabState>>,
+    active: usize,
+    /// Addresses of recently closed tabs, newest last.
+    closed_tabs: Vec<Url>,
+    /// Cookies, cache, history and bookmarks (shared with the host's
+    /// loaders when it uses a clone of this fetcher).
+    pub fetcher: Fetcher,
+    /// Cmd (macOS) or Ctrl is held: link clicks open background tabs.
+    primary_held: bool,
+    hover_tab: Option<TabHit>,
 }
 
 impl Default for BrowserApp {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Pages that can be bookmarked: anything but Cognet's error pages and its
+/// own history/bookmarks/new-tab pages.
+fn bookmarkable(p: &Page) -> bool {
+    let own_page = p.url.scheme() == "cognet"
+        && matches!(p.url.host_str(), Some("history" | "bookmarks" | "newtab"));
+    !p.is_error() && !own_page
 }
 
 fn rect_contains(r: Rect, (x, y): (f32, f32)) -> bool {
@@ -306,6 +418,12 @@ fn edit_field(f: &mut TextField, clip: &mut dyn Clipboard, key: &Key, mods: Mods
 
 impl BrowserApp {
     pub fn new() -> BrowserApp {
+        BrowserApp::with_fetcher(Fetcher::new())
+    }
+
+    /// A browser whose history, bookmarks, cookies and cache live in
+    /// `fetcher` (use [`Fetcher::with_profile`] to keep them on disk).
+    pub fn with_fetcher(fetcher: Fetcher) -> BrowserApp {
         BrowserApp {
             fonts: FontSet::new(),
             nav: Navigation::default(),
@@ -347,6 +465,12 @@ impl BrowserApp {
             quit_requested: false,
             status_message: None,
             pending_fragment: None,
+            tabs: vec![None],
+            active: 0,
+            closed_tabs: Vec::new(),
+            fetcher,
+            primary_held: false,
+            hover_tab: None,
         }
     }
 
@@ -367,24 +491,70 @@ impl BrowserApp {
         }
     }
 
+    /// Height of the toolbar plus the tab strip (shown with 2+ tabs).
+    pub fn chrome_height(&self) -> f32 {
+        if self.tabs.len() > 1 {
+            TOOLBAR_H + TABSTRIP_H
+        } else {
+            TOOLBAR_H
+        }
+    }
+
     /// The page viewport in window coordinates (excluding the scrollbar).
     pub fn page_rect(&self) -> Rect {
+        let top = self.chrome_height();
         Rect::new(
             0.0,
-            TOOLBAR_H,
+            top,
             (self.width - self.panel_width() - SCROLLBAR_W).max(100.0),
-            self.height - TOOLBAR_H - STATUS_H,
+            self.height - top - STATUS_H,
         )
     }
 
     fn panel_rect(&self) -> Rect {
         let pw = self.panel_width();
-        Rect::new(
-            self.width - pw,
-            TOOLBAR_H,
-            pw,
-            self.height - TOOLBAR_H - STATUS_H,
-        )
+        let top = self.chrome_height();
+        Rect::new(self.width - pw, top, pw, self.height - top - STATUS_H)
+    }
+
+    /// Each tab's rectangle in the strip with its close button, and the
+    /// strip's "+" button.
+    fn tab_rects(&self) -> (Vec<(Rect, Rect)>, Rect) {
+        let n = self.tabs.len().max(1);
+        let plus_w = 30.0;
+        let avail = (self.width - 16.0 - plus_w - 8.0).max(60.0);
+        let w = (avail / n as f32).clamp(48.0, 220.0);
+        let y = TOOLBAR_H + 3.0;
+        let h = TABSTRIP_H - 6.0;
+        let rects = (0..n)
+            .map(|i| {
+                let r = Rect::new(8.0 + i as f32 * w, y, w - 4.0, h);
+                let c = Rect::new(r.right() - 22.0, r.y + (h - 18.0) / 2.0, 18.0, 18.0);
+                (r, c)
+            })
+            .collect();
+        let plus = Rect::new(8.0 + n as f32 * w, y, plus_w, h);
+        (rects, plus)
+    }
+
+    /// What a window point is over in the tab strip.
+    pub fn tab_hit(&self, p: (f32, f32)) -> Option<TabHit> {
+        if self.tabs.len() < 2 || p.1 < TOOLBAR_H || p.1 >= TOOLBAR_H + TABSTRIP_H {
+            return None;
+        }
+        let (rects, plus) = self.tab_rects();
+        if rect_contains(plus, p) {
+            return Some(TabHit::NewTab);
+        }
+        rects.iter().enumerate().find_map(|(i, (r, c))| {
+            if rect_contains(*c, p) && self.tabs.len() > 1 {
+                Some(TabHit::Close(i))
+            } else if rect_contains(*r, p) {
+                Some(TabHit::Tab(i))
+            } else {
+                None
+            }
+        })
     }
 
     fn button_rect(&self, b: Button) -> Rect {
@@ -393,11 +563,13 @@ impl BrowserApp {
             Button::Forward => Rect::new(44.0, 8.0, 32.0, 32.0),
             Button::Reload => Rect::new(80.0, 8.0, 32.0, 32.0),
             Button::Inspect => Rect::new(self.width - 104.0, 8.0, 96.0, 32.0),
+            Button::Bookmark => Rect::new(self.width - 144.0, 8.0, 32.0, 32.0),
+            Button::NewTab => Rect::new(self.width - 180.0, 8.0, 32.0, 32.0),
         }
     }
 
     fn address_rect(&self) -> Rect {
-        Rect::new(122.0, 8.0, (self.width - 122.0 - 116.0).max(80.0), 32.0)
+        Rect::new(122.0, 8.0, (self.width - 122.0 - 188.0).max(80.0), 32.0)
     }
 
     // ---------------------------------------------------------------- rendering
@@ -478,12 +650,13 @@ impl BrowserApp {
         }
         self.generation += 1;
         self.status_message = None;
+        let reload = req == NavRequest::Reload;
         self.loading = Some(Loading {
             generation: self.generation,
             request: req,
             url: url.clone(),
         });
-        self.pending_fetch = Some((self.generation, url.clone()));
+        self.pending_fetch = Some((self.generation, url.clone(), reload));
         if !self.address.focused {
             self.address.set_text(url.as_str());
         }
@@ -496,7 +669,43 @@ impl BrowserApp {
     /// Image loads the host should run off the event thread for the page
     /// just shown: (page generation, requests).
     pub fn take_image_jobs(&mut self) -> Option<(u64, Vec<ImageRequest>)> {
-        self.pending_images.take()
+        self.take_image_batch().map(|b| (b.generation, b.jobs))
+    }
+
+    /// The next page's images to load, from any tab.
+    pub fn take_image_batch(&mut self) -> Option<ImageBatch> {
+        let url_of = |p: &Option<Page>| p.as_ref().map(|p| p.url.clone());
+        if let Some((g, jobs, reload)) = self.pending_images.take() {
+            if let Some(page_url) = url_of(&self.page) {
+                return Some(ImageBatch {
+                    generation: g,
+                    page_url,
+                    reload,
+                    jobs,
+                });
+            }
+        }
+        for t in self.tabs.iter_mut().flatten() {
+            if let Some((g, jobs, reload)) = t.pending_images.take() {
+                if let Some(page_url) = url_of(&t.page) {
+                    return Some(ImageBatch {
+                        generation: g,
+                        page_url,
+                        reload,
+                        jobs,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Generations of the pages shown in every tab: image work for any
+    /// other generation is stale and can be abandoned.
+    pub fn live_generations(&self) -> Vec<u64> {
+        let mut v = vec![self.page_generation];
+        v.extend(self.tabs.iter().flatten().map(|t| t.page_generation));
+        v
     }
 
     /// An image finished loading or failed. Results for a page that is no
@@ -505,6 +714,10 @@ impl BrowserApp {
     /// re-explained from the new layout.
     pub fn finish_image(&mut self, page_generation: u64, url: &Url, status: ImageStatus) {
         if page_generation != self.page_generation {
+            // It may belong to a tab in the background.
+            if let Some(i) = self.tab_where(|t| t.page_generation == page_generation) {
+                self.with_tab(i, |app| app.finish_image(page_generation, url, status));
+            }
             return;
         }
         let Some(page) = self.page.as_mut() else {
@@ -518,7 +731,24 @@ impl BrowserApp {
 
     /// The fetch the host should perform next (generation, url).
     pub fn take_fetch(&mut self) -> Option<(u64, Url)> {
-        self.pending_fetch.take()
+        self.take_fetch_job().map(|j| (j.generation, j.url))
+    }
+
+    /// The next page load to run, from any tab.
+    pub fn take_fetch_job(&mut self) -> Option<FetchJob> {
+        let job = |(generation, url, reload)| FetchJob {
+            generation,
+            url,
+            reload,
+        };
+        if let Some(f) = self.pending_fetch.take() {
+            return Some(job(f));
+        }
+        self.tabs
+            .iter_mut()
+            .flatten()
+            .find_map(|t| t.pending_fetch.take())
+            .map(job)
     }
 
     pub fn is_loading(&self) -> bool {
@@ -542,13 +772,33 @@ impl BrowserApp {
     /// A fetch finished. Stale generations (stopped or superseded) are
     /// dropped.
     pub fn finish_load(&mut self, generation: u64, mut page: Page) {
-        let Some(loading) = &self.loading else { return };
-        if loading.generation != generation {
+        let active_match = self
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.generation == generation);
+        if !active_match {
+            // A tab in the background finished loading.
+            if let Some(i) = self.tab_where(|t| {
+                t.loading
+                    .as_ref()
+                    .is_some_and(|l| l.generation == generation)
+            }) {
+                self.with_tab(i, |app| app.finish_load(generation, page));
+            }
             return;
         }
         self.page_generation = generation;
+        let reload = self
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.request == NavRequest::Reload);
         let jobs = std::mem::take(&mut page.image_requests);
-        self.pending_images = (!jobs.is_empty()).then_some((generation, jobs));
+        self.pending_images = (!jobs.is_empty()).then_some((generation, jobs, reload));
+        if !page.is_error() {
+            self.fetcher
+                .profile()
+                .record_visit(page.url.as_str(), &page.title, profile::now());
+        }
         let loading = self.loading.take().unwrap();
         let keep_scroll = loading.request == NavRequest::Reload;
         let restore = matches!(loading.request, NavRequest::Back | NavRequest::Forward);
@@ -711,6 +961,306 @@ impl BrowserApp {
         }
     }
 
+    // ---------------------------------------------------------------- tabs
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active_tab(&self) -> usize {
+        self.active
+    }
+
+    /// Title and loading state of tab `i`, for the tab strip.
+    pub fn tab_info(&self, i: usize) -> (String, bool) {
+        let (page, loading) = if i == self.active {
+            (self.page.as_ref(), self.loading.is_some())
+        } else {
+            match self.tabs.get(i).and_then(|t| t.as_ref()) {
+                Some(t) => (t.page.as_ref(), t.loading.is_some()),
+                None => (None, false),
+            }
+        };
+        let title = match page {
+            Some(p) if !p.title.trim().is_empty() => p.title.clone(),
+            Some(p) => p.url.to_string(),
+            None if loading => "Loading…".into(),
+            None => "New tab".into(),
+        };
+        (title, loading)
+    }
+
+    fn tab_where(&self, f: impl Fn(&TabState) -> bool) -> Option<usize> {
+        self.tabs.iter().position(|t| t.as_ref().is_some_and(&f))
+    }
+
+    /// Move the active tab's state out of the app's fields.
+    fn stash(&mut self) -> TabState {
+        TabState {
+            nav: std::mem::take(&mut self.nav),
+            page: self.page.take(),
+            rendering: self.rendering.take(),
+            address_text: if self.address.focused {
+                self.address.text.clone()
+            } else {
+                self.page
+                    .as_ref()
+                    .map(|_| self.address.text.clone())
+                    .unwrap_or_else(|| self.address.text.clone())
+            },
+            scroll_y: self.scroll_y,
+            selected: self.selected.take(),
+            explanation: self.explanation.take(),
+            loading: self.loading.take(),
+            pending_fetch: self.pending_fetch.take(),
+            pending_images: self.pending_images.take(),
+            page_generation: self.page_generation,
+            page_serial: self.page_serial,
+            find: self.find.take(),
+            scroll_memory: std::mem::take(&mut self.scroll_memory),
+            text_map: self.text_map.take(),
+            page_selection: self.page_selection.take(),
+            page_caret: self.page_caret.take(),
+            status_message: self.status_message.take(),
+            pending_fragment: self.pending_fragment.take(),
+        }
+    }
+
+    /// Make `t` the state shown in the app's fields.
+    fn unstash(&mut self, t: TabState) {
+        self.nav = t.nav;
+        self.page = t.page;
+        self.rendering = t.rendering;
+        self.address.set_text(&t.address_text);
+        self.scroll_y = t.scroll_y;
+        self.selected = t.selected;
+        self.explanation = t.explanation;
+        self.loading = t.loading;
+        self.pending_fetch = t.pending_fetch;
+        self.pending_images = t.pending_images;
+        self.page_generation = t.page_generation;
+        self.page_serial = t.page_serial;
+        self.find = t.find;
+        self.scroll_memory = t.scroll_memory;
+        self.text_map = t.text_map;
+        self.page_selection = t.page_selection;
+        self.page_caret = t.page_caret;
+        self.status_message = t.status_message;
+        self.pending_fragment = t.pending_fragment;
+        self.page_press = None;
+        self.hover_node = None;
+        self.hover_link = None;
+        self.drag = None;
+    }
+
+    /// Run `f` with tab `i` temporarily in the app's fields (to finish a
+    /// load or an image for a tab in the background).
+    fn with_tab<R>(&mut self, i: usize, f: impl FnOnce(&mut BrowserApp) -> R) -> R {
+        if i == self.active {
+            return f(self);
+        }
+        let focused = self.address.focused;
+        let typed = self.address.text.clone();
+        let current = self.stash();
+        let other = self.tabs[i].take().expect("background tab state");
+        self.unstash(other);
+        self.address.focused = false;
+        let r = f(self);
+        let other = self.stash();
+        self.tabs[i] = Some(other);
+        self.unstash(current);
+        self.address.set_text(&typed);
+        self.address.focused = focused;
+        r
+    }
+
+    /// Show tab `i`.
+    pub fn select_tab(&mut self, i: usize) {
+        if i == self.active || i >= self.tabs.len() {
+            return;
+        }
+        self.remember_scroll();
+        let current = self.stash();
+        self.tabs[self.active] = Some(current);
+        let next = self.tabs[i].take().expect("tab state");
+        self.active = i;
+        self.address.blur();
+        self.unstash(next);
+        if let Some(p) = &self.page {
+            if self.loading.is_none() {
+                let u = p.url.to_string();
+                self.address.set_text(&u);
+            }
+        }
+        self.relayout_panel();
+        self.clamp_scroll();
+    }
+
+    /// Select the next (`1`) or previous (`-1`) tab, wrapping around.
+    pub fn cycle_tab(&mut self, delta: i32) {
+        let n = self.tabs.len() as i32;
+        if n < 2 {
+            return;
+        }
+        let i = (self.active as i32 + delta).rem_euclid(n) as usize;
+        self.select_tab(i);
+    }
+
+    /// Open a tab next to the active one and show it, loading `url`.
+    pub fn open_tab(&mut self, url: Url) {
+        self.remember_scroll();
+        let current = self.stash();
+        self.tabs[self.active] = Some(current);
+        let at = self.active + 1;
+        self.tabs.insert(at, None);
+        self.active = at;
+        self.address.blur();
+        self.unstash(TabState::fresh());
+        self.navigate_to(url);
+        self.relayout_panel();
+    }
+
+    /// Cmd+T / Ctrl+T: a new tab with the address bar ready for typing.
+    pub fn open_new_tab(&mut self) {
+        self.open_tab(Url::parse(NEW_TAB_URL).expect("new tab url"));
+        self.address.set_text("");
+        self.focus_address();
+    }
+
+    /// Open one of Cognet's own pages (history, bookmarks) in a new tab,
+    /// or reload it if the active tab already shows it.
+    pub fn open_internal(&mut self, address: &str) {
+        let Ok(url) = Url::parse(address) else { return };
+        if self.page.as_ref().is_some_and(|p| p.url == url) {
+            return self.request(NavRequest::Reload);
+        }
+        self.open_tab(url);
+    }
+
+    /// Cmd/Ctrl+click or middle-click on a link: open it in a new tab
+    /// behind the active one.
+    pub fn open_in_background(&mut self, url: Url) {
+        let at = self.active + 1;
+        self.tabs.insert(at, Some(TabState::fresh()));
+        self.with_tab(at, |app| app.navigate_to(url.clone()));
+        self.status_message = Some(format!("Opened {url} in a new tab"));
+    }
+
+    /// Close tab `i`; closing the last tab closes the window.
+    pub fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.quit_requested = true;
+            return;
+        }
+        let url = if i == self.active {
+            self.page.as_ref().map(|p| p.url.clone())
+        } else {
+            self.tabs[i]
+                .as_ref()
+                .and_then(|t| t.page.as_ref())
+                .map(|p| p.url.clone())
+        };
+        if let Some(u) = url {
+            self.closed_tabs.push(u);
+            if self.closed_tabs.len() > MAX_CLOSED_TABS {
+                self.closed_tabs.remove(0);
+            }
+        }
+        if i == self.active {
+            self.tabs.remove(i);
+            let next = i.min(self.tabs.len() - 1);
+            let state = self.tabs[next].take().expect("tab state");
+            self.active = next;
+            self.address.blur();
+            self.unstash(state);
+            if let Some(p) = &self.page {
+                if self.loading.is_none() {
+                    let u = p.url.to_string();
+                    self.address.set_text(&u);
+                }
+            }
+            self.relayout_panel();
+        } else {
+            self.tabs.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            }
+        }
+        self.hover_tab = None;
+        self.clamp_scroll();
+    }
+
+    /// Cmd+Shift+T / Ctrl+Shift+T: reopen the most recently closed tab.
+    pub fn reopen_closed_tab(&mut self) {
+        if let Some(u) = self.closed_tabs.pop() {
+            self.open_tab(u);
+        }
+    }
+
+    /// Track the modifier keys (Cmd/Ctrl+click opens a background tab;
+    /// Shift+click extends a selection).
+    pub fn set_modifiers(&mut self, mods: Mods) {
+        self.primary_held = mods.primary();
+        self.shift_held = mods.shift;
+    }
+
+    /// Middle button: close a tab in the strip, or open a link in a new
+    /// background tab.
+    pub fn middle_click(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        match self.tab_hit((x, y)) {
+            Some(TabHit::Tab(i)) | Some(TabHit::Close(i)) => return self.close_tab(i),
+            Some(TabHit::NewTab) => return self.open_new_tab(),
+            None => {}
+        }
+        if self.inspect {
+            return;
+        }
+        let Some(node) = self.hit((x, y)) else { return };
+        match self.page.as_ref().and_then(|p| p.link_target(node)) {
+            Some(Ok(url)) => self.open_in_background(url),
+            Some(Err(msg)) => self.status_message = Some(msg),
+            None => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- profile
+
+    /// Whether the page shown is bookmarked.
+    pub fn is_bookmarked(&self) -> bool {
+        match &self.page {
+            Some(p) if bookmarkable(p) => self.fetcher.profile().is_bookmarked(p.url.as_str()),
+            _ => false,
+        }
+    }
+
+    /// Cmd+D / Ctrl+D or the star: bookmark the page, or remove its
+    /// bookmark.
+    pub fn toggle_bookmark(&mut self) {
+        let Some(p) = self.page.as_ref().filter(|p| bookmarkable(p)) else {
+            return;
+        };
+        let on = self
+            .fetcher
+            .profile()
+            .toggle_bookmark(p.url.as_str(), &p.title, profile::now());
+        self.status_message = Some(if on {
+            format!("Bookmarked \"{}\"", p.title)
+        } else {
+            format!("Removed the bookmark for \"{}\"", p.title)
+        });
+    }
+
+    /// Cmd+Shift+Backspace / Ctrl+Shift+Backspace: forget history,
+    /// cookies and the cache (bookmarks stay).
+    pub fn clear_browsing_data(&mut self) {
+        self.fetcher.clear_browsing_data();
+        self.status_message = Some("Cleared history, cookies and the cache".into());
+    }
+
     // ---------------------------------------------------------------- inspector
 
     pub fn set_inspect(&mut self, on: bool) {
@@ -799,6 +1349,8 @@ impl BrowserApp {
             Button::Forward,
             Button::Reload,
             Button::Inspect,
+            Button::Bookmark,
+            Button::NewTab,
         ]
         .into_iter()
         .find(|&b| rect_contains(self.button_rect(b), p))
@@ -809,7 +1361,8 @@ impl BrowserApp {
             Button::Back => self.nav.history.can_go_back(),
             Button::Forward => self.nav.history.can_go_forward(),
             Button::Reload => self.page.is_some() || self.loading.is_some(),
-            Button::Inspect => true,
+            Button::Inspect | Button::NewTab => true,
+            Button::Bookmark => self.page.as_ref().is_some_and(bookmarkable),
         }
     }
 
@@ -831,6 +1384,8 @@ impl BrowserApp {
                 let on = !self.inspect;
                 self.set_inspect(on);
             }
+            Button::Bookmark => self.toggle_bookmark(),
+            Button::NewTab => self.open_new_tab(),
         }
     }
 
@@ -882,6 +1437,7 @@ impl BrowserApp {
             }
         }
         self.hover_button = self.button_at((x, y));
+        self.hover_tab = self.tab_hit((x, y));
         self.panel_hover = self.panel_line_at((x, y)).filter(|&l| {
             self.panel_lines
                 .get(l)
@@ -923,6 +1479,7 @@ impl BrowserApp {
             || (self.hover_link.is_some() && !self.inspect)
             || self.panel_hover.is_some()
             || self.hover_button.is_some_and(|b| self.button_enabled(b))
+            || self.hover_tab.is_some()
         {
             CursorKind::Pointer
         } else if !self.inspect && self.over_page_text(self.mouse) {
@@ -942,6 +1499,14 @@ impl BrowserApp {
     pub fn mouse_down(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
         self.pressed_button = None;
+        if let Some(hit) = self.tab_hit((x, y)) {
+            match hit {
+                TabHit::Tab(i) => self.select_tab(i),
+                TabHit::Close(i) => self.close_tab(i),
+                TabHit::NewTab => self.open_new_tab(),
+            }
+            return;
+        }
         if let Some(b) = self.button_at((x, y)) {
             self.address.blur();
             self.pressed_button = Some(b);
@@ -1022,6 +1587,7 @@ impl BrowserApp {
             return;
         };
         self.rendering();
+        let new_tab = self.primary_held;
         let node = self.hit((x, y));
         let link = node.and_then(|n| self.page.as_ref().and_then(|p| p.link_target(n)));
         let pos = self
@@ -1046,6 +1612,7 @@ impl BrowserApp {
                     anchor: Some(a),
                     link: None,
                     dragged: true,
+                    new_tab: false,
                 });
                 return;
             }
@@ -1059,6 +1626,7 @@ impl BrowserApp {
             anchor: pos,
             link,
             dragged: false,
+            new_tab,
         });
     }
 
@@ -1073,6 +1641,7 @@ impl BrowserApp {
             return;
         }
         match press.link {
+            Some(Ok(url)) if press.new_tab => self.open_in_background(url),
             Some(Ok(url)) => self.navigate_to(url),
             Some(Err(msg)) => self.status_message = Some(msg),
             None => self.page_caret = press.anchor,
@@ -1177,9 +1746,37 @@ impl BrowserApp {
         if let Key::Char(c) = &key {
             if mods.primary() {
                 match c.to_ascii_lowercase().as_str() {
-                    "w" | "q" => {
+                    "q" => {
                         self.quit_requested = true;
                         return;
+                    }
+                    "w" => {
+                        let i = self.active;
+                        return self.close_tab(i);
+                    }
+                    "t" if mods.shift => return self.reopen_closed_tab(),
+                    "t" => return self.open_new_tab(),
+                    "d" => return self.toggle_bookmark(),
+                    "y" => return self.open_internal("cognet://history"),
+                    // Ctrl+H on Windows and Linux (Cmd+H hides the app on a Mac).
+                    "h" if mods.ctrl && !mods.meta => {
+                        return self.open_internal("cognet://history")
+                    }
+                    "b" | "o" if mods.shift => return self.open_internal("cognet://bookmarks"),
+                    "}" => return self.cycle_tab(1),
+                    "{" => return self.cycle_tab(-1),
+                    "]" if mods.shift => return self.cycle_tab(1),
+                    "[" if mods.shift => return self.cycle_tab(-1),
+                    d @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8") => {
+                        let i: usize = d.parse().unwrap_or(1);
+                        if i <= self.tabs.len() {
+                            self.select_tab(i - 1);
+                        }
+                        return;
+                    }
+                    "9" => {
+                        let last = self.tabs.len() - 1;
+                        return self.select_tab(last);
                     }
                     // With the page focused, Copy and Select All act on the
                     // page text; in a field they edit the field (below).
@@ -1204,6 +1801,12 @@ impl BrowserApp {
             }
         }
         match key {
+            Key::Tab if mods.ctrl => return self.cycle_tab(if mods.shift { -1 } else { 1 }),
+            Key::PageDown if mods.ctrl => return self.cycle_tab(1),
+            Key::PageUp if mods.ctrl => return self.cycle_tab(-1),
+            Key::Backspace | Key::Delete if mods.primary() && mods.shift => {
+                return self.clear_browsing_data()
+            }
             Key::F5 => return self.press(Button::Reload),
             Key::F12 => return self.press(Button::Inspect),
             // Option/Alt+arrows and Cmd+arrows go Back/Forward only when no
@@ -1453,6 +2056,7 @@ impl BrowserApp {
         self.draw_page(canvas);
         self.draw_find_bar(canvas);
         self.draw_toolbar(canvas);
+        self.draw_tab_strip(canvas);
         if self.inspect {
             self.draw_panel(canvas);
         }
@@ -1642,6 +2246,7 @@ impl BrowserApp {
             mono: false,
             italic: false,
         };
+        let bookmarked = self.is_bookmarked();
         for (b, glyph) in [
             (Button::Back, "←"),
             (Button::Forward, "→"),
@@ -1649,16 +2254,20 @@ impl BrowserApp {
                 Button::Reload,
                 if self.loading.is_some() { "✕" } else { "↻" },
             ),
+            (Button::NewTab, "+"),
+            (Button::Bookmark, if bookmarked { "★" } else { "☆" }),
         ] {
             let r = self.button_rect(b);
             let enabled = self.button_enabled(b);
             if enabled && self.hover_button == Some(b) {
                 canvas.rounded_rect(r, 6.0, rgb(0xdde3ea), None);
             }
-            let color = if enabled {
-                rgb(0x1f2937)
-            } else {
+            let color = if !enabled {
                 rgb(0xb6bec9)
+            } else if b == Button::Bookmark && bookmarked {
+                rgb(0xd97706)
+            } else {
+                rgb(0x1f2937)
             };
             let gw = self.fonts.width(glyph, &icon_font);
             canvas.draw_text(
@@ -1747,6 +2356,97 @@ impl BrowserApp {
             f,
             fg,
             bar,
+        );
+    }
+
+    fn draw_tab_strip(&self, canvas: &mut Canvas) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let strip = Rect::new(0.0, TOOLBAR_H, self.width, TABSTRIP_H);
+        canvas.fill_rect(strip, rgb(0xe2e8f0), strip);
+        canvas.fill_rect(
+            Rect::new(0.0, strip.bottom() - 1.0, self.width, 1.0),
+            rgb(0xcbd5e1),
+            strip,
+        );
+        let f = FontSpec {
+            size: 13.0,
+            bold: false,
+            mono: false,
+            italic: false,
+        };
+        let (rects, plus) = self.tab_rects();
+        for (i, (r, close)) in rects.iter().enumerate() {
+            let active = i == self.active;
+            let hovered =
+                matches!(self.hover_tab, Some(TabHit::Tab(j)) | Some(TabHit::Close(j)) if j == i);
+            let bg = if active {
+                rgb(0xffffff)
+            } else if hovered {
+                rgb(0xf1f5f9)
+            } else {
+                rgb(0xe2e8f0)
+            };
+            canvas.rounded_rect(*r, 7.0, bg, (active || hovered).then_some(rgb(0xcbd5e1)));
+            let (title, loading) = self.tab_info(i);
+            let mut x = r.x + 10.0;
+            if loading {
+                canvas.draw_text(&self.fonts, "•", x, r.y + 18.0, f, rgb(0x2563eb), *r);
+                x += 10.0;
+            }
+            // Fit the title before the close button.
+            let room = close.x - x - 6.0;
+            let mut shown = title.clone();
+            if self.fonts.width(&shown, &f) > room {
+                let mut chars: Vec<char> = title.chars().collect();
+                while !chars.is_empty()
+                    && self
+                        .fonts
+                        .width(&format!("{}…", chars.iter().collect::<String>()), &f)
+                        > room
+                {
+                    chars.pop();
+                }
+                shown = format!("{}…", chars.iter().collect::<String>());
+            }
+            let clip = Rect::new(r.x, r.y, (close.x - r.x).max(0.0), r.height);
+            canvas.draw_text(
+                &self.fonts,
+                &shown,
+                x,
+                r.y + 18.0,
+                f,
+                if active { rgb(0x0f172a) } else { rgb(0x334155) },
+                clip,
+            );
+            if self.hover_tab == Some(TabHit::Close(i)) {
+                canvas.rounded_rect(*close, 9.0, rgb(0xcbd5e1), None);
+            }
+            let cw = self.fonts.width("×", &f);
+            canvas.draw_text(
+                &self.fonts,
+                "×",
+                close.x + (close.width - cw) / 2.0,
+                close.y + 14.0,
+                f,
+                rgb(0x475569),
+                *close,
+            );
+        }
+        if self.hover_tab == Some(TabHit::NewTab) {
+            canvas.rounded_rect(plus, 7.0, rgb(0xf1f5f9), None);
+        }
+        let pf = FontSpec { size: 18.0, ..f };
+        let pw = self.fonts.width("+", &pf);
+        canvas.draw_text(
+            &self.fonts,
+            "+",
+            plus.x + (plus.width - pw) / 2.0,
+            plus.y + 20.0,
+            pf,
+            rgb(0x334155),
+            strip,
         );
     }
 
