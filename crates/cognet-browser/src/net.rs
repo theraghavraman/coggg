@@ -39,6 +39,8 @@ pub enum NavError {
     UnsupportedContent(String),
     TooLarge,
     Http(u16),
+    /// The engine hit a bug on this page; the page was stopped.
+    EngineCrash(String),
     Other(String),
 }
 
@@ -58,6 +60,7 @@ impl NavError {
             NavError::UnsupportedContent(_) => "Cognet can't display this content",
             NavError::TooLarge => "The page is too large",
             NavError::Http(_) => "The server returned an error",
+            NavError::EngineCrash(_) => "Cognet stopped this page",
             NavError::Other(_) => "The page could not be loaded",
         }
     }
@@ -90,6 +93,7 @@ impl fmt::Display for NavError {
             ),
             NavError::TooLarge => write!(f, "Cognet stops reading pages larger than 8 MB."),
             NavError::Http(c) => write!(f, "HTTP status {c} with an empty response."),
+            NavError::EngineCrash(d) => write!(f, "{d}"),
             NavError::Other(d) => write!(f, "{d}"),
         }
     }

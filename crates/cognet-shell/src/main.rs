@@ -321,6 +321,13 @@ fn run() -> Result<(), String> {
             None => Fetcher::new(),
         }
     };
+    // A bug in the engine stops one page, not the browser (see
+    // cognet_browser::crash). Reports go to the profile, never in private
+    // mode.
+    cognet_browser::crash::install_hook();
+    if let Some(d) = fetcher.profile().dir() {
+        cognet_browser::crash::set_report_dir(d);
+    }
     let mut app = BrowserApp::with_fetcher(fetcher.clone());
     // The window uses the system clipboard, opened on the first Copy, Cut
     // or Paste.
@@ -528,6 +535,37 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        self.guarded("handling a finished download", |shell| shell.on_user_event(event));
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::CloseRequested) {
+            event_loop.exit();
+            return;
+        }
+        let mut quit = false;
+        self.guarded("responding to input", |shell| {
+            quit = shell.on_window_event(event);
+        });
+        if quit {
+            event_loop.exit();
+        }
+    }
+}
+
+impl Shell {
+    /// Run an event handler; a bug in the engine on the current page
+    /// replaces that page with Cognet's crash page and keeps the window open.
+    fn guarded(&mut self, stage: &str, f: impl FnOnce(&mut Shell)) {
+        let url = self.app.current_url();
+        let r = cognet_browser::crash::guard(stage, url.as_ref(), || f(self));
+        if let Err(c) = r {
+            self.app.page_crashed(&c);
+            self.after_input();
+        }
+    }
+
+    fn on_user_event(&mut self, event: UserEvent) {
         match event {
             UserEvent::Loaded(generation, page) => {
                 self.app.finish_load(generation, *page);
@@ -540,10 +578,10 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    /// Returns true when the window should close.
+    fn on_window_event(&mut self, event: WindowEvent) -> bool {
         let scale = self.scale();
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 self.app
                     .set_size(size.width as f32 / scale, size.height as f32 / scale);
@@ -612,22 +650,23 @@ impl ApplicationHandler<UserEvent> for Shell {
                     }
                     self.app.key(map_key(&event.logical_key), self.mods);
                     if self.app.quit_requested {
-                        event_loop.exit();
-                        return;
+                        return true;
                     }
                     self.after_input();
                 }
             }
             WindowEvent::RedrawRequested => {
-                let Some(w) = self.win.as_mut() else { return };
+                let Some(w) = self.win.as_mut() else {
+                    return false;
+                };
                 let size = w.window.inner_size();
                 let (Some(pw), Some(ph)) =
                     (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
                 else {
-                    return;
+                    return false;
                 };
                 if w.surface.resize(pw, ph).is_err() {
-                    return;
+                    return false;
                 }
                 let scale = w.window.scale_factor() as f32;
                 w.canvas.resize(size.width, size.height, scale);
@@ -644,10 +683,9 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             _ => {}
         }
+        false
     }
-}
 
-impl Shell {
     fn last_mouse(&self) -> (f32, f32) {
         self.app.mouse_position()
     }

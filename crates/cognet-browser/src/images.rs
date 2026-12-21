@@ -413,7 +413,14 @@ impl ImageLoader {
         if let Some((_, s)) = self.cache.iter().find(|(u, _)| u == url) {
             return s.clone();
         }
-        let status = self.load_uncached(url);
+        // A damaged or hostile image must not take the page down: a bug in
+        // a decoder becomes a failed image.
+        let status = match crate::crash::guard("decoding an image", Some(url), || {
+            self.load_uncached(url)
+        }) {
+            Ok(s) => s,
+            Err(c) => ImageStatus::Failed(format!("Cognet hit a bug decoding this image ({})", c.detail)),
+        };
         self.cache.push((url.clone(), status.clone()));
         status
     }

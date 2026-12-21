@@ -9,6 +9,7 @@
 pub mod bundled;
 pub mod cache;
 pub mod cookies;
+pub mod crash;
 pub mod images;
 pub mod net;
 pub mod profile;
@@ -238,7 +239,19 @@ pub fn load_page_with(fetcher: &Fetcher, url: &Url, reload: bool) -> Page {
 }
 
 /// Like [`load_page_with`]; `post` sends a form's body as a POST.
+///
+/// A bug in the engine while building the page is caught and shown as
+/// [`crash::crash_page`] instead of taking the browser down.
 pub fn load_page_opts(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<PostData>) -> Page {
+    match crash::guard("loading the page", Some(url), || {
+        load_page_unguarded(fetcher, url, reload, post)
+    }) {
+        Ok(p) => p,
+        Err(c) => crash::crash_page(url, &c),
+    }
+}
+
+fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<PostData>) -> Page {
     let opts = FetchOptions {
         first_party: None,
         reload,

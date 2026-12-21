@@ -612,10 +612,32 @@ impl BrowserApp {
         };
         if stale {
             let page = self.page.as_ref()?;
-            let r = page.render(w, &self.fonts);
+            let url = page.url.clone();
+            let fonts = &self.fonts;
+            // A bug in the engine on this page shows Cognet's crash page in
+            // its place instead of closing the browser.
+            let built = cognet_browser::crash::guard("laying out the page", Some(&url), || {
+                let r = page.render(w, fonts);
+                let map = TextMap::build(&r.layout);
+                (r, map)
+            });
+            let (r, map) = match built {
+                Ok(v) => v,
+                Err(c) => {
+                    if self.page.as_ref().is_some_and(|p| {
+                        matches!(p.error, Some(cognet_browser::NavError::EngineCrash(_)))
+                    }) {
+                        // The crash page itself failed: show nothing.
+                        self.page = None;
+                        return None;
+                    }
+                    self.page_crashed(&c);
+                    return self.rendering();
+                }
+            };
             // Selection positions are in text, not pixels, so they stay on
             // the same words in the new layout.
-            self.text_map = Some(TextMap::build(&r.layout));
+            self.text_map = Some(map);
             self.rendering = Some((w, r));
             if let Some(sel) = self.selected {
                 self.select(Some(sel));
@@ -868,6 +890,34 @@ impl BrowserApp {
         }
         self.apply_fragment();
         self.clamp_scroll();
+    }
+
+    /// The engine hit a bug while showing or using the current page. The
+    /// page is replaced by Cognet's crash page (same address, so Reload
+    /// tries again); other tabs, history and the window are untouched.
+    pub fn page_crashed(&mut self, crash: &cognet_browser::crash::Crash) {
+        let url = self
+            .page
+            .as_ref()
+            .map(|p| p.url.clone())
+            .or_else(|| self.nav.history.current().cloned())
+            .unwrap_or_else(|| Url::parse("cognet://newtab/").expect("static url"));
+        self.page = Some(cognet_browser::crash::crash_page(&url, crash));
+        self.pending_images = None;
+        self.page_serial += 1;
+        self.rendering = None;
+        self.text_map = None;
+        self.clear_page_selection();
+        self.selected = None;
+        self.explanation = None;
+        self.hover_node = None;
+        self.hover_link = None;
+        self.page_press = None;
+        self.control_focus = None;
+        self.dropdown = None;
+        self.scroll_y = 0.0;
+        self.status_message = Some("Cognet stopped this page after an engine error".into());
+        self.relayout_panel();
     }
 
     /// A link to a `#fragment` of the page already shown (or Back/Forward
@@ -2061,6 +2111,11 @@ impl BrowserApp {
 
     /// Generation of the page now shown; image work for any other
     /// generation is stale and can be abandoned.
+    /// The address of the page shown in the active tab.
+    pub fn current_url(&self) -> Option<Url> {
+        self.page.as_ref().map(|p| p.url.clone())
+    }
+
     pub fn page_generation(&self) -> u64 {
         self.page_generation
     }
