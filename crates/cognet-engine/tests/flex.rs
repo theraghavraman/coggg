@@ -76,17 +76,18 @@ fn total_grow_below_one_hands_out_a_fraction() {
 }
 
 #[test]
-fn overflow_does_not_shrink() {
+fn overflowing_items_shrink() {
     let css = "#c { display: flex } #a, #b, #d { flex-basis: 200px; flex-grow: 1 }";
     let (s, r) = render(css, THREE, 500.0);
-    assert_eq!(bx(&r, &s, "d").dims.content.width, 200.0);
+    let w = bx(&r, &s, "d").dims.content.width;
+    assert!((w - 500.0 / 3.0).abs() < 0.01, "{w}");
     let f = bx(&r, &s, "d").flex_item.clone().unwrap();
     assert_eq!(f.free_space, -100.0);
-    assert_eq!(f.share, 0.0);
+    assert!((f.share + 100.0 / 3.0).abs() < 0.01);
     assert!(bx(&r, &s, "c")
         .notes
         .iter()
-        .any(|n| n.contains("flex-shrink is not supported")));
+        .any(|n| n.contains("shrink in proportion to flex-shrink")));
 }
 
 #[test]
@@ -187,7 +188,7 @@ fn explanation_carries_flex_numbers_from_layout() {
         "{text}"
     );
     assert!(
-        text.contains("Share 150px = free space × flex-grow 2 / 4 (50%)"),
+        text.contains("Grew by 150px: free space × flex-grow 2 / 4 (50%)"),
         "{text}"
     );
     assert!(text.contains("Resulting width 250px"), "{text}");

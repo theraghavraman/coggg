@@ -1,4 +1,4 @@
-# Cognet 0.6.1
+# Cognet 0.6.2
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -96,6 +96,35 @@ start page as "Images (v0.3)").
 - Cmd+W or Cmd+Q closes the window.
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
+
+**New in 0.6.2: full flexbox.**
+- **Wrapping.** `flex-wrap: wrap` and `wrap-reverse` break items onto new
+  lines (rows or columns) when the line is full; `align-content` spreads
+  the lines (`stretch` by default, `flex-start`, `flex-end`, `center`,
+  `space-between`, `space-around`, `space-evenly`).
+- **Shrinking.** Items that don't fit shrink in proportion to
+  `flex-shrink` × flex base size. Grow and shrink use the standard
+  freeze-and-repeat loop, so an item that hits its `min-*` or `max-*` size
+  stops and the others take the rest. Items can't shrink below their
+  content's minimum width (or content height in a column) unless
+  `min-width: 0` or `overflow` says so, as in other browsers.
+- **Alignment.** `justify-content` (all six values), `align-items` and
+  `align-self` (`stretch`, `flex-start`, `flex-end`, `center`,
+  `baseline`), and auto margins, which take free space before
+  `justify-content` does (`margin-left: auto` pushes an item to the end,
+  `margin: auto` centres it both ways).
+- **Order and direction.** `order`, `row-reverse` and `column-reverse`,
+  plus the `flex-flow`, `place-content`, `place-items` and `place-self`
+  shorthands. The `flex` shorthand now sets `flex-shrink` too.
+- **Min and max sizes.** `min-width`, `min-height` and `max-height` now
+  work on all blocks, not only flex items.
+- **Absolutely positioned children** of a flex container are no longer
+  flex items: they are placed against their containing block.
+- **Inspector.** A flex item shows its base size, its hypothetical size
+  after min/max, the free space on its line, how much it grew or shrank and
+  why, any min/max size that stopped it, and how it was aligned.
+- Try it at **`cognet://demo/flexbox.html`** (linked from the start page as
+  "Flexbox (v0.6.2)").
 
 **New in 0.6.1: floats, positioning, rounded corners and background
 images.**
@@ -610,10 +639,17 @@ inspector names the source and line of every declaration.
 | `caption-side` | `top`, `bottom` | yes |
 | `vertical-align` | `baseline`, `top`, `middle`, `bottom` in table cells (other values are accepted and act as `baseline`) | no |
 | `table-layout` | `auto`, `fixed` | no |
-| `flex-direction` | `row`, `column` (`*-reverse` is ignored as invalid) | no |
-| `flex-grow` | non-negative number | no |
+| `flex-direction` | `row`, `column`, `row-reverse`, `column-reverse` | no |
+| `flex-wrap` | `nowrap`, `wrap`, `wrap-reverse` | no |
+| `flex-flow` | shorthand: direction and wrap | no |
+| `flex-grow`, `flex-shrink` | non-negative number | no |
 | `flex-basis` | `auto`, `content` (as auto), length, % of the container's main size | no |
-| `flex` | shorthand: `none`, `auto`, `<grow>`, `<grow> <shrink>`, `<grow> <basis>`, `<grow> <shrink> <basis>` (shrink is ignored) | no |
+| `flex` | shorthand: `none`, `auto`, `initial`, `<grow>`, `<grow> <shrink>`, `<grow> <basis>`, `<grow> <shrink> <basis>` | no |
+| `order` | integer | no |
+| `justify-content` | `flex-start`/`start`/`left`, `flex-end`/`end`/`right`, `center`, `space-between`, `space-around`, `space-evenly`, `normal` | no |
+| `align-items`, `align-self` | `stretch`/`normal`, `flex-start`/`start`, `flex-end`/`end`, `center`, `baseline`; `align-self` also `auto` | no |
+| `align-content` | as `justify-content`, plus `stretch` (the default) | no |
+| `place-content`, `place-items`, `place-self` | shorthands (the `justify-*` half of `place-items`/`place-self` is for grid and is ignored) | no |
 | `gap`, `row-gap`, `column-gap` | fixed lengths (px, em, rem) and `normal`; percentages are invalid | no |
 | `color` | named colors, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`, `currentcolor` | yes |
 | `background-color`, `background` (color, first image, repeat, position, size) | colors | no |
@@ -627,6 +663,7 @@ inspector names the source and line of every declaration.
 | `white-space` | `normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line` | yes |
 | `list-style-type`, `list-style` | disc, circle, square, decimal, alpha, roman, none | yes |
 | `width`, `height`, `max-width` | length, %, `auto` / `none` | no |
+| `min-width`, `min-height`, `max-height` | length, %, `auto` / `none` (percentage heights need a fixed-height container) | no |
 | `position`, `left`, `top`, `right`, `bottom` | `static`, `relative`, `absolute`, `fixed` (placed like absolute, scrolls with the page), `sticky` (laid out as relative without offsets); lengths, %, `auto`. An `absolute`/`fixed` element with a box of 1px or less, or with `left`/`top` at −999px or less, is treated as visually hidden (screen-reader text) and not drawn; the inspector says so | no |
 | `z-index` | integer, `auto` | no |
 | `float` | `none`, `left`, `right` | no |
@@ -653,25 +690,33 @@ breaking at spaces, emergency breaking of words wider than the line,
 baseline alignment, `text-align`, `<br>`, inline backgrounds. The root's or
 body's background fills the canvas.
 
-**Flex layout.** A `display: flex` container lays out its children as flex
-items on one line. Inline-level child elements are blockified; runs of text
-become anonymous items. Each item's flex base size comes from `flex-basis`
-(a length, or a percentage of the container's inner main size), or for
-`auto` from `width`/`height`, or from the content (max-content width in a
-row, content height in a column). Positive free space (available main size
-minus outer bases and gaps) is shared in proportion to `flex-grow`; with a
-total below 1 only that fraction is shared. Items are packed at the start,
-separated by the fixed gap. In a row, items with `height: auto` stretch to
-the tallest item; in a column, items fill the container's width, and grow
-only when the container has a fixed `height`. The inside of each item is laid
-out by the normal block and inline code.
+**Flex layout.** A `display: flex` container lays out its in-flow children
+as flex items, following CSS Flexbox's algorithm. Inline-level child
+elements are blockified; runs of text become anonymous items; absolutely
+positioned children are placed against their containing block instead.
+Items are sorted by `order`. Each item's flex base size comes from
+`flex-basis` (a length, or a percentage of the container's inner main
+size), or for `auto` from `width`/`height`, or from the content
+(max-content width in a row, content height in a column); clamping it by
+the min and max sizes gives the hypothetical size. With `flex-wrap` the
+items are broken into lines that fit the main size. On each line, positive
+free space is shared by `flex-grow` (with a total below 1 only that
+fraction is shared) and negative free space is taken back by `flex-shrink`
+× base size, freezing items at their min/max sizes and repeating. An item's
+automatic minimum (`min-width: auto` with `overflow: visible`) is its
+content's min-content width in a row and its content height in a column.
+Auto margins then take the line's remaining space, or `justify-content`
+places the items. Lines are as tall as their tallest item (or as the
+container, for one line in a fixed-size container) and are spread by
+`align-content`; items are placed in their line by `align-self` /
+`align-items`, with `stretch` growing items whose cross size is `auto`.
+The inside of each item is laid out by the normal block and inline code.
 
-Not supported in flex layout: `flex-shrink` (items keep their base size and
-overflow, which the inspector reports), `flex-wrap` and multi-line
-containers, `justify-content`, `align-items`/`align-self` other than the
-default stretch, `align-content`, `order`, `min-width`/`min-height` automatic
-minimums, `max-width` clamping of flex items, `*-reverse` directions, and
-percentage gaps.
+Not supported in flex layout: `display: inline-flex` as an inline box (it
+is laid out as a block-level flex container), percentage gaps, `last
+baseline`, `safe`/`unsafe` overflow alignment (both are accepted and treated
+as the plain keyword), and percentage heights inside items of an
+auto-height container.
 
 ## Tables (v0.6)
 
@@ -796,7 +841,7 @@ extensions, media playback, forms, image formats other than PNG and JPEG
 (and the image features listed above), scrolling inside `overflow` boxes,
 `position: fixed` and `sticky` staying put while scrolling, gradients and
 multiple background layers, rounded clipping of images and children,
-the flexbox features listed above as unsupported, grid, table column
+the few flexbox details listed above as unsupported, grid, table column
 backgrounds, `empty-cells`, generated content (`::before`/`::after`),
 `display: inline-block`, parent–child
 margin collapsing, media features other than min-/max-width, complex text shaping

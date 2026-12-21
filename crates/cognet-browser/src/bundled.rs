@@ -12,6 +12,7 @@ pub const FIND_DEMO_URL: &str = "cognet://demo/find.html";
 pub const SELECT_DEMO_URL: &str = "cognet://demo/select.html";
 pub const TABLES_DEMO_URL: &str = "cognet://demo/tables.html";
 pub const LAYOUT_DEMO_URL: &str = "cognet://demo/layout.html";
+pub const FLEXBOX_DEMO_URL: &str = "cognet://demo/flexbox.html";
 
 const FILES: &[(&str, &str, &str)] = &[
     (
@@ -48,6 +49,11 @@ const FILES: &[(&str, &str, &str)] = &[
         "/layout.html",
         "text/html",
         include_str!("../../../demo/layout.html"),
+    ),
+    (
+        "/flexbox.html",
+        "text/html",
+        include_str!("../../../demo/flexbox.html"),
     ),
     (
         "/tables.html",

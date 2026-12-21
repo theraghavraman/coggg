@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-browser"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "cognet-engine",
  "jpeg-decoder",
@@ -238,14 +238,14 @@ dependencies = [
 
 [[package]]
 name = "cognet-engine"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "fontdue",
 ]
 
 [[package]]
 name = "cognet-shell"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "arboard",
  "cognet-browser",

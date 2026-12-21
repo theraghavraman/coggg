@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: flexbox</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .row { display: flex; gap: 8px; padding: 8px; border: 1px dashed #94a3b8; border-radius: 8px; margin-bottom: 12px; }
+  .row > div { padding: 6px 10px; background-color: #dbeafe; border-radius: 6px; }
+  .nav { display: flex; align-items: center; gap: 14px; padding: 10px 14px; background-color: #1e293b; color: white; border-radius: 10px; }
+  .nav .brand { font-weight: bold; }
+  .nav .push { margin-left: auto; background-color: #2563eb; padding: 4px 12px; border-radius: 14px; }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px 8px; }
+  .tags span { display: block; padding: 2px 10px; border-radius: 12px; background-color: #ede9fe; }
+  .shrink { display: flex; width: 360px; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px; }
+  .shrink div { flex: 0 1 200px; min-width: 0; padding: 4px; background-color: #fee2e2; margin: 2px; }
+  .shrink .wide { flex-basis: 400px; background-color: #fde68a; }
+  .center { display: flex; justify-content: center; align-items: center; height: 120px; background-color: #f1f5f9; border-radius: 10px; }
+  .center div { padding: 10px 18px; background-color: #22c55e; color: white; border-radius: 8px; }
+  .order { display: flex; gap: 8px; }
+  .order div { padding: 6px 12px; background-color: #e0f2fe; border-radius: 6px; }
+  .order .first { order: -1; background-color: #bbf7d0; }
+  .reverse { display: flex; flex-direction: row-reverse; gap: 8px; }
+  .reverse div { padding: 6px 12px; background-color: #fce7f3; border-radius: 6px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 10px; }
+  .grid .tile { flex: 1 1 160px; min-height: 60px; padding: 10px; background-color: #ecfccb; border-radius: 8px; }
+  .baseline { display: flex; align-items: baseline; gap: 12px; }
+  .baseline .big { font-size: 32px; }
+  .columns { display: flex; flex-flow: column wrap; height: 110px; align-content: flex-start; gap: 6px 16px; }
+  .columns div { width: 120px; padding: 4px 8px; background-color: #ffedd5; border-radius: 6px; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Flexbox <span class="version">v0.6.2</span></h1>
+  <p class="tagline">Wrapping, shrinking, <code>justify-content</code>, <code>align-items</code>, <code>align-self</code>, <code>align-content</code>, <code>order</code>, reversed directions and auto margins. Turn on Inspect and click a flex item to see its base size, how much it grew or shrank, and why.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page">
+
+<section class="card" id="nav-bar">
+  <h2>A navigation bar</h2>
+  <p>Items are centred vertically with <code>align-items: center</code>; the button's <code>margin-left: auto</code> pushes it to the far end.</p>
+  <div class="nav" id="nav"><span class="brand">Cognet</span><span>Docs</span><span>Blog</span><span class="push" id="nav-button">Download</span></div>
+</section>
+
+<section class="card" id="wrapping">
+  <h2>Wrapping</h2>
+  <p>With <code>flex-wrap: wrap</code> the tags move to a new line when the row is full. Make the window narrower to watch them wrap.</p>
+  <div class="tags" id="tags"><span>HTML parser</span><span>CSS cascade</span><span>Block layout</span><span>Inline layout</span><span>Tables</span><span>Floats</span><span>Positioning</span><span>Flexbox</span><span>Display list</span><span>Inspector</span></div>
+  <p>Tiles with <code>flex: 1 1 160px</code> share each line and wrap when they would get narrower than 160px:</p>
+  <div class="grid" id="tile-grid"><div class="tile">One</div><div class="tile">Two</div><div class="tile">Three</div><div class="tile">Four</div><div class="tile">Five</div></div>
+</section>
+
+<section class="card" id="shrinking">
+  <h2>Shrinking</h2>
+  <p>These items ask for 200px, 400px and 200px in a 360px row. They shrink in proportion to <code>flex-shrink</code> × base size, so the wide one gives up twice as much.</p>
+  <div class="shrink" id="shrink"><div>200px</div><div class="wide" id="shrink-wide">400px</div><div>200px</div></div>
+</section>
+
+<section class="card" id="centring">
+  <h2>Centring</h2>
+  <div class="center"><div id="centred">Centred both ways</div></div>
+</section>
+
+<section class="card" id="ordering">
+  <h2>Order and direction</h2>
+  <p>The green item comes last in the HTML; <code>order: -1</code> puts it first.</p>
+  <div class="order"><div>Second</div><div>Third</div><div class="first" id="ordered-first">First (order: -1)</div></div>
+  <p><code>flex-direction: row-reverse</code> lays items out from the right:</p>
+  <div class="reverse"><div>One</div><div>Two</div><div>Three</div></div>
+</section>
+
+<section class="card" id="justify">
+  <h2>justify-content</h2>
+  <div class="row" style="justify-content: flex-start"><div>flex-start</div><div>B</div><div>C</div></div>
+  <div class="row" style="justify-content: center"><div>center</div><div>B</div><div>C</div></div>
+  <div class="row" style="justify-content: space-between"><div>space-between</div><div>B</div><div>C</div></div>
+  <div class="row" style="justify-content: space-around"><div>space-around</div><div>B</div><div>C</div></div>
+  <div class="row" style="justify-content: space-evenly"><div>space-evenly</div><div>B</div><div>C</div></div>
+  <div class="row" style="justify-content: flex-end"><div>flex-end</div><div>B</div><div>C</div></div>
+</section>
+
+<section class="card" id="cross">
+  <h2>Cross-axis alignment</h2>
+  <div class="row" style="height: 70px; align-items: flex-start"><div>flex-start</div><div style="align-self: center">align-self: center</div><div style="align-self: flex-end">align-self: flex-end</div><div style="align-self: stretch">stretch</div></div>
+  <p>Baseline alignment lines up the first lines of text:</p>
+  <div class="baseline"><span class="big">Big</span><span>small text</span><span style="font-size: 20px">medium</span></div>
+</section>
+
+<section class="card" id="column-wrap">
+  <h2>Columns that wrap</h2>
+  <p><code>flex-flow: column wrap</code> in a 110px-tall box starts a new column when one is full.</p>
+  <div class="columns"><div>Monday</div><div>Tuesday</div><div>Wednesday</div><div>Thursday</div><div>Friday</div><div>Saturday</div><div>Sunday</div></div>
+</section>
+
+</main>
+</body>
+</html>
