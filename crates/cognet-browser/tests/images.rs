@@ -163,7 +163,9 @@ fn src_resolves_against_the_page_and_base_href() {
     );
     // data: URLs are images written into the page (Cognet 0.8).
     assert_eq!(
-        resolve_src(&p, "data:image/png;base64,AAAA").unwrap().scheme(),
+        resolve_src(&p, "data:image/png;base64,AAAA")
+            .unwrap()
+            .scheme(),
         "data"
     );
     assert!(resolve_src(&p, "javascript:alert(1)").is_err());

@@ -61,7 +61,6 @@ const FILES: &[(&str, &str, &str)] = &[
         "text/html",
         include_str!("../../../demo/media.html"),
     ),
-
     (
         "/tables.html",
         "text/html",
