@@ -16,7 +16,7 @@
 
 use super::{
     flex::max_content_width, horizontal_extras, inline, layout_block, min_content_width, BoxKind,
-    BuildBlock, BuildChild, Ctx, Dimensions, Edges, InlineItem, LayoutBox, Rect,
+    BuildBlock, BuildChild, Ctx, Dimensions, Edges, InlineItem, Layer, LayoutBox, Rect,
 };
 use crate::css::values::Color;
 use crate::dom::NodeId;
@@ -1141,6 +1141,7 @@ pub(crate) fn layout_table(
                     notes: vec!["Anonymous table cell around a block that isn't a cell".into()],
                     flex_item: None,
                     border_colors: None,
+                    layer: Layer::Normal,
                 }
             }
             CellSrc::Inline(items, style) => {
@@ -1158,6 +1159,7 @@ pub(crate) fn layout_table(
                     notes: vec!["Anonymous table cell around text".into()],
                     flex_item: None,
                     border_colors: None,
+                    layer: Layer::Normal,
                 }
             }
         };
@@ -1368,6 +1370,7 @@ pub(crate) fn layout_table(
             )],
             flex_item: None,
             border_colors: None,
+            layer: Layer::Normal,
         }));
     }
     let mut children = caption_boxes;
@@ -1402,6 +1405,7 @@ pub(crate) fn layout_table(
                     )],
                     flex_item: None,
                     border_colors: None,
+                    layer: Layer::Normal,
                 });
             }
             None => table_children.extend(rows),
@@ -1445,6 +1449,7 @@ pub(crate) fn layout_table(
         } else {
             None
         },
+        layer: Layer::Normal,
     };
     if grid.captions.is_empty() {
         let mut tb = table_box;
@@ -1490,6 +1495,7 @@ pub(crate) fn layout_table(
         ],
         flex_item: None,
         border_colors: None,
+        layer: Layer::Normal,
     }
 }
 

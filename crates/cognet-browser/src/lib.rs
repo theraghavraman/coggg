@@ -94,9 +94,10 @@ impl Page {
             .render_with_images(viewport_width, measurer, &self.images)
     }
 
-    /// Record a finished image load for every `<img>` that uses `url`.
+    /// Record a finished image load for every `<img>` and background image
+    /// that uses `url`.
     pub fn set_image_status(&mut self, url: &Url, status: cognet_engine::image::ImageStatus) {
-        for entry in self.images.entries.values_mut() {
+        for entry in self.images.all_mut() {
             if entry.url.as_deref() == Some(url.as_str()) {
                 entry.status = status.clone();
             }

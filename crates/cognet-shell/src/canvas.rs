@@ -140,6 +140,151 @@ impl Canvas {
         );
     }
 
+    /// Add a rounded rectangle (physical px) with per-corner radii
+    /// (top-left, top-right, bottom-right, bottom-left) to a path.
+    fn add_rounded(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: [f32; 4]) {
+        let lim = |v: f32| v.max(0.0).min(w / 2.0).min(h / 2.0);
+        let [tl, tr, br, bl] = r.map(lim);
+        let k = 0.552_284_8;
+        pb.move_to(x + tl, y);
+        pb.line_to(x + w - tr, y);
+        pb.cubic_to(
+            x + w - tr + k * tr,
+            y,
+            x + w,
+            y + tr - k * tr,
+            x + w,
+            y + tr,
+        );
+        pb.line_to(x + w, y + h - br);
+        pb.cubic_to(
+            x + w,
+            y + h - br + k * br,
+            x + w - br + k * br,
+            y + h,
+            x + w - br,
+            y + h,
+        );
+        pb.line_to(x + bl, y + h);
+        pb.cubic_to(
+            x + bl - k * bl,
+            y + h,
+            x,
+            y + h - bl + k * bl,
+            x,
+            y + h - bl,
+        );
+        pb.line_to(x, y + tl);
+        pb.cubic_to(x, y + tl - k * tl, x + tl - k * tl, y, x + tl, y);
+        pb.close();
+    }
+
+    /// A mask that lets drawing through only inside `clip` (logical px).
+    fn clip_mask(&self, clip: Rect) -> Option<tiny_skia::Mask> {
+        let s = self.scale;
+        let mut mask = tiny_skia::Mask::new(self.pixmap.width(), self.pixmap.height())?;
+        let rect = tiny_skia::Rect::from_xywh(
+            clip.x * s,
+            clip.y * s,
+            (clip.width * s).max(0.0),
+            (clip.height * s).max(0.0),
+        )?;
+        let path = PathBuilder::from_rect(rect);
+        mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
+        Some(mask)
+    }
+
+    /// Fill a rounded rectangle (CSS `border-radius`), clipped.
+    pub fn fill_rounded(&mut self, r: Rect, radii: [f32; 4], c: Color, clip: Rect) {
+        if c.a == 0 || intersect(r, clip).is_none() {
+            return;
+        }
+        let s = self.scale;
+        let mut pb = PathBuilder::new();
+        Self::add_rounded(
+            &mut pb,
+            r.x * s,
+            r.y * s,
+            r.width * s,
+            r.height * s,
+            radii.map(|v| v * s),
+        );
+        let Some(path) = pb.finish() else { return };
+        let Some(mask) = self.clip_mask(clip) else {
+            return;
+        };
+        let mut p = Self::paint(c);
+        p.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &p,
+            FillRule::Winding,
+            Transform::identity(),
+            Some(&mask),
+        );
+    }
+
+    /// Fill the ring of a rounded border: `r` minus `r` shrunk by `widths`
+    /// (top, right, bottom, left), with inner radii reduced by the widths.
+    pub fn fill_rounded_ring(
+        &mut self,
+        r: Rect,
+        radii: [f32; 4],
+        widths: [f32; 4],
+        c: Color,
+        clip: Rect,
+    ) {
+        if c.a == 0 || intersect(r, clip).is_none() {
+            return;
+        }
+        let s = self.scale;
+        let [t, rt, b, l] = widths;
+        let mut pb = PathBuilder::new();
+        Self::add_rounded(
+            &mut pb,
+            r.x * s,
+            r.y * s,
+            r.width * s,
+            r.height * s,
+            radii.map(|v| v * s),
+        );
+        let inner = Rect::new(
+            r.x + l,
+            r.y + t,
+            (r.width - l - rt).max(0.0),
+            (r.height - t - b).max(0.0),
+        );
+        if inner.width > 0.0 && inner.height > 0.0 {
+            let ir = [
+                (radii[0] - t.max(l)).max(0.0),
+                (radii[1] - t.max(rt)).max(0.0),
+                (radii[2] - b.max(rt)).max(0.0),
+                (radii[3] - b.max(l)).max(0.0),
+            ];
+            Self::add_rounded(
+                &mut pb,
+                inner.x * s,
+                inner.y * s,
+                inner.width * s,
+                inner.height * s,
+                ir.map(|v| v * s),
+            );
+        }
+        let Some(path) = pb.finish() else { return };
+        let Some(mask) = self.clip_mask(clip) else {
+            return;
+        };
+        let mut p = Self::paint(c);
+        p.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &p,
+            FillRule::EvenOdd,
+            Transform::identity(),
+            Some(&mask),
+        );
+    }
+
     /// Anti-aliased rounded rectangle (no clipping; used for controls).
     pub fn rounded_rect(&mut self, r: Rect, radius: f32, fill: Color, stroke: Option<Color>) {
         let s = self.scale;

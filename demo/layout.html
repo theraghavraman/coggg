@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: floats and positioning</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .stage { position: relative; border: 2px solid #334155; border-radius: 14px; padding: 14px; background-color: #f8fafc; }
+  .badge { position: absolute; top: -12px; right: -12px; background-color: #dc2626; color: white; padding: 2px 10px; border-radius: 12px; font-weight: bold; z-index: 2; }
+  .photo { float: left; width: 140px; margin: 0 14px 8px 0; border-radius: 8px; }
+  .aside { float: right; width: 180px; margin: 0 0 8px 14px; padding: 8px 10px; background-color: #fef3c7; border: 1px solid #fcd34d; border-radius: 8px; }
+  .after { clear: both; background-color: #dcfce7; padding: 6px 10px; border-radius: 6px; }
+  .nudge { position: relative; left: 24px; top: 4px; background-color: #fee2e2; padding: 4px 8px; }
+  .clipped { overflow: hidden; height: 48px; border: 1px dashed #94a3b8; padding: 4px 8px; }
+  .bfc { overflow: hidden; background-color: #ede9fe; padding: 6px 10px; border-radius: 6px; }
+  .tile { height: 60px; background: #e0f2fe url(img/guide-badge.png) repeat-x left center / auto 40px; border-radius: 6px; }
+  .pill { display: block; width: 220px; padding: 8px 14px; border-radius: 20px; background-color: #1e3a8a; color: white; text-align: center; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Floats and positioning <span class="version">v0.6.1</span></h1>
+  <p class="tagline">Floats with text flowing around them, <code>clear</code>, relative and absolute positioning with <code>z-index</code>, <code>overflow: hidden</code>, rounded corners and background images. Turn on Inspect and click any box to see where it was placed and why.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page">
+
+<section class="card" id="floats">
+  <h2>Floats</h2>
+  <div class="stage" id="stage">
+    <span class="badge" id="badge">new</span>
+    <img class="photo" id="photo" src="img/card-photo.jpg" alt="A photo">
+    <div class="aside" id="aside">A right float. Lines beside it get shorter, and they get their full width back below it.</div>
+    <p id="wrap">This paragraph flows around both floats. Each line box is shortened to the space between the floats beside it, so the text reads like a magazine column. Floats are taken out of the normal flow: the paragraph itself still starts at the left edge, only its lines move. Keep reading and the lines get their full width back once they pass the bottom of the floats.</p>
+    <div class="after" id="after"><code>clear: both</code> puts this box below both floats.</div>
+  </div>
+</section>
+
+<section class="card" id="positioning">
+  <h2>Positioning</h2>
+  <p class="nudge" id="nudge"><code>position: relative; left: 24px; top: 4px</code> moves this box without changing the space it takes.</p>
+  <p>The red badge on the box above is <code>position: absolute</code> against its positioned parent, with <code>z-index: 2</code> so it paints over the border.</p>
+</section>
+
+<section class="card" id="overflow">
+  <h2>Overflow and formatting contexts</h2>
+  <div class="clipped" id="clipped">This box has <code>overflow: hidden</code> and a fixed height, so the lines that don't fit are clipped.<br>Second line.<br>Third line, hidden.<br>Fourth line, hidden.</div>
+  <p></p>
+  <div class="photo" style="height:60px;background-color:#bfdbfe" id="blue"></div>
+  <div class="bfc" id="bfc">With <code>overflow: hidden</code> this box makes its own formatting context, so it sits beside the float instead of under it.</div>
+</section>
+
+<section class="card" id="backgrounds">
+  <h2>Rounded corners and background images</h2>
+  <div class="tile" id="tile"></div>
+  <p></p>
+  <div class="pill" id="pill">border-radius: 20px</div>
+</section>
+
+</main>
+</body>
+</html>

@@ -8,6 +8,7 @@
 //! the sizing decisions that were made, for the inspector.
 
 mod flex;
+mod float;
 mod inline;
 mod replaced;
 mod table;
@@ -18,7 +19,8 @@ pub use replaced::{parse_dimension_attr, ImageLayoutInfo};
 use crate::css::values::Color;
 use crate::dom::{Document, NodeData, NodeId};
 use crate::style::{
-    format_px as px, ComputedStyle, Display, ListStyle, Size, Styles, TextDecoration,
+    format_px as px, Clear, ComputedStyle, Display, ListStyle, Overflow, Position, Size, Styles,
+    TextDecoration,
 };
 use crate::text::{FontSpec, TextMeasurer};
 
@@ -207,6 +209,22 @@ pub struct LayoutBox {
     /// left). Set on table cells in the collapsed border model, where the
     /// winning border of each edge may come from a neighbour.
     pub border_colors: Option<[Color; 4]>,
+    /// How the box is painted relative to normal-flow content.
+    pub layer: Layer,
+}
+
+/// Painting layer of a box: floats paint over the in-flow blocks around
+/// them, positioned boxes over everything in their stacking context
+/// (ordered by `z-index`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Normal,
+    Float,
+    /// A positioned box (relative, absolute, fixed or sticky) with its
+    /// z-index (`auto` counts as 0).
+    Positioned {
+        z: i32,
+    },
 }
 
 impl LayoutBox {
@@ -275,6 +293,8 @@ pub struct LayoutTree {
     pub height: f32,
     /// How each `<img>` was sized, keyed by element.
     pub images: std::collections::HashMap<NodeId, ImageLayoutInfo>,
+    /// Loaded background images, keyed by element.
+    pub backgrounds: std::collections::HashMap<NodeId, std::sync::Arc<crate::image::RgbaImage>>,
 }
 
 impl LayoutTree {
@@ -303,13 +323,13 @@ impl LayoutTree {
 // ---------------------------------------------------------------------------
 // Box generation
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum BuildChild {
     Block(BuildBlock),
     Inline(Vec<InlineItem>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct BuildBlock {
     pub node: NodeId,
     pub children: Vec<BuildChild>,
@@ -426,6 +446,17 @@ fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineIte
     }
 }
 
+/// Insert an out-of-flow block before the current inline run without
+/// splitting the run.
+fn flush_run_keep(
+    _styles: &Styles,
+    out: &mut Vec<BuildChild>,
+    _run: &mut [InlineItem],
+    b: BuildBlock,
+) {
+    out.push(BuildChild::Block(b));
+}
+
 fn collect(
     doc: &Document,
     styles: &Styles,
@@ -450,6 +481,17 @@ fn collect(
                 match st.display {
                     _ if st.hidden => {}
                     Display::None => {}
+                    // Floats and absolutely positioned elements are
+                    // blockified and leave the line they're on: when they
+                    // sit in inline content, the run around them stays one
+                    // piece and they are placed at its start.
+                    _ if st.is_floated() || st.is_out_of_flow() => {
+                        if run.is_empty() && path.is_empty() {
+                            out.push(BuildChild::Block(build_block(doc, styles, child)));
+                        } else {
+                            flush_run_keep(styles, out, run, build_block(doc, styles, child));
+                        }
+                    }
                     d if is_block_level(d) || blockify => {
                         flush_run(styles, out, run);
                         out.push(BuildChild::Block(build_block(doc, styles, child)));
@@ -506,6 +548,21 @@ pub(crate) struct Ctx<'a> {
     pub images: &'a crate::image::ImageSet,
     /// Sizing results per `<img>`; the last layout of an element wins.
     pub image_info: std::cell::RefCell<std::collections::HashMap<NodeId, ImageLayoutInfo>>,
+    /// Floats of the block formatting contexts being laid out, innermost
+    /// last.
+    pub(crate) floats: std::cell::RefCell<Vec<float::FloatCtx>>,
+    /// Absolutely positioned boxes waiting for their containing block to
+    /// finish, innermost containing block last.
+    pub(crate) abs: std::cell::RefCell<Vec<Vec<AbsPending>>>,
+}
+
+/// An absolutely positioned box found during layout, with its static
+/// position (where it would have been in normal flow).
+#[derive(Clone, Debug)]
+pub(crate) struct AbsPending {
+    pub block: BuildBlock,
+    pub static_x: f32,
+    pub static_y: f32,
 }
 
 impl Ctx<'_> {
@@ -529,6 +586,19 @@ impl Ctx<'_> {
 
     pub fn style(&self, n: NodeId) -> &ComputedStyle {
         self.styles.get(n).expect("element has a computed style")
+    }
+
+    /// Space left by floats for a line `h` tall at `y` in a container from
+    /// `x` and `w` wide: (offset from `x`, width).
+    pub(crate) fn float_band(&self, y: f32, h: f32, x: f32, w: f32) -> (f32, f32) {
+        let f = self.floats.borrow();
+        match f.last() {
+            Some(fc) if !fc.boxes.is_empty() => {
+                let (l, r) = fc.band(y, y + h, x, x + w);
+                (l - x, (r - l).max(0.0))
+            }
+            _ => (0.0, w),
+        }
     }
 
     pub fn font(&self, n: NodeId) -> FontSpec {
@@ -556,6 +626,7 @@ pub fn layout_document(
             viewport_width,
             height: 0.0,
             images: Default::default(),
+            backgrounds: Default::default(),
         };
     };
     let ctx = Ctx {
@@ -564,6 +635,8 @@ pub fn layout_document(
         measurer,
         images,
         image_info: Default::default(),
+        floats: Default::default(),
+        abs: Default::default(),
     };
     let build = build_block(doc, styles, html);
     let mut root = layout_block(&ctx, &build, 0.0, viewport_width, 0.0, 0, None);
@@ -580,6 +653,14 @@ pub fn layout_document(
         viewport_width,
         height,
         images: ctx.image_info.into_inner(),
+        backgrounds: images
+            .backgrounds
+            .iter()
+            .filter_map(|(n, e)| match &e.status {
+                crate::image::ImageStatus::Loaded(img) => Some((*n, img.clone())),
+                _ => None,
+            })
+            .collect(),
     }
 }
 
@@ -751,6 +832,23 @@ pub(crate) fn layout_block(
     let x = cb_x + margin[3] + border[3] + pad[3];
     let content_y = y + margin[0] + border[0] + pad[0];
 
+    // A block formatting context keeps its own floats; a positioned box is
+    // the containing block of the absolutely positioned boxes inside it.
+    let establishes_bfc = depth == 0
+        || forced_width.is_some()
+        || st.is_floated()
+        || st.is_out_of_flow()
+        || st.overflow != Overflow::Visible
+        || st.display == Display::Flex
+        || replaced.is_some();
+    let abs_cb = depth == 0 || st.is_positioned();
+    if establishes_bfc {
+        ctx.floats.borrow_mut().push(Default::default());
+    }
+    if abs_cb {
+        ctx.abs.borrow_mut().push(Vec::new());
+    }
+
     let mut children = Vec::new();
     let mut lines = Vec::new();
     let mut cursor = content_y;
@@ -775,6 +873,48 @@ pub(crate) fn layout_block(
                     continue;
                 }
                 let cst = ctx.style(cb.node);
+                if !cb.anon_table && cst.is_out_of_flow() {
+                    // Laid out once its containing block is done; fixed
+                    // boxes belong to the root.
+                    let pending = AbsPending {
+                        block: cb.clone(),
+                        static_x: x,
+                        static_y: cursor,
+                    };
+                    let mut abs = ctx.abs.borrow_mut();
+                    let list = if cst.position == Position::Fixed {
+                        abs.first_mut()
+                    } else {
+                        abs.last_mut()
+                    };
+                    if let Some(l) = list {
+                        l.push(pending);
+                    }
+                    continue;
+                }
+                if !cb.anon_table && cst.is_floated() {
+                    children.push(layout_float(ctx, cb, x, content_w, cursor, depth + 1));
+                    continue;
+                }
+                let mut clearance_note = None;
+                if !cb.anon_table && cst.clear != Clear::None {
+                    let cy = ctx
+                        .floats
+                        .borrow()
+                        .last()
+                        .and_then(|f| f.clear_y(cst.clear));
+                    if let Some(cy) = cy {
+                        if cy > cursor {
+                            clearance_note = Some(format!(
+                                "clear: {} moves the box down {} to below the floats",
+                                format!("{:?}", cst.clear).to_ascii_lowercase(),
+                                px(cy - cursor)
+                            ));
+                            cursor = cy;
+                            prev_mb = None;
+                        }
+                    }
+                }
                 let cmt = if cb.anon_table {
                     0.0
                 } else {
@@ -787,7 +927,28 @@ pub(crate) fn layout_block(
                     }
                     None => (cursor, None),
                 };
-                let mut lb = layout_block(ctx, cb, x, content_w, y_start, depth + 1, None);
+                // A block that makes its own formatting context (a table,
+                // overflow other than visible, a flex container) is placed
+                // beside floats rather than under them.
+                let child_bfc = cb.anon_table
+                    || cst.overflow != Overflow::Visible
+                    || matches!(cst.display, Display::Flex | Display::Table);
+                let (cx, cw) = if child_bfc {
+                    let (off, w) = ctx.float_band(y_start + cmt, 1.0, x, content_w);
+                    (x + off, w)
+                } else {
+                    (x, content_w)
+                };
+                let mut lb = layout_block(ctx, cb, cx, cw, y_start, depth + 1, None);
+                if cw < content_w - 0.5 {
+                    lb.notes.push(format!(
+                        "Placed beside floats: it makes its own formatting context, so it gets the {} left between them",
+                        px(cw)
+                    ));
+                }
+                if let Some(n) = clearance_note {
+                    lb.notes.push(n);
+                }
                 if let Some((a, b2, c)) = collapsed {
                     if a != 0.0 && b2 != 0.0 {
                         lb.notes.push(format!(
@@ -800,6 +961,25 @@ pub(crate) fn layout_block(
                 }
                 cursor = lb.dims.margin_box().bottom();
                 prev_mb = Some(lb.dims.margin.bottom);
+                if !cb.anon_table && cst.is_positioned() {
+                    // Relative offsets move the box after layout; the space
+                    // it takes in the flow stays where it was.
+                    let (dx, dy) = relative_offset(cst, content_w);
+                    if cst.position == Position::Relative && (dx != 0.0 || dy != 0.0) {
+                        lb.translate(dx, dy);
+                        lb.notes.push(format!(
+                            "position: relative moves it by ({}, {}) without changing the space it takes",
+                            px(dx),
+                            px(dy)
+                        ));
+                    }
+                    if cst.position == Position::Sticky {
+                        lb.notes.push("position: sticky is laid out like relative without offsets: Cognet doesn't stick boxes while scrolling".into());
+                    }
+                    lb.layer = Layer::Positioned {
+                        z: cst.z_index.unwrap_or(0),
+                    };
+                }
                 children.push(lb);
             }
             BuildChild::Inline(items) => {
@@ -820,6 +1000,7 @@ pub(crate) fn layout_block(
                         notes: vec!["Anonymous block wrapping inline content".into()],
                         flex_item: None,
                         border_colors: None,
+                        layer: Layer::Normal,
                     });
                 }
                 cursor += h;
@@ -828,6 +1009,18 @@ pub(crate) fn layout_block(
         }
     }
 
+    if establishes_bfc {
+        let fc = ctx.floats.borrow_mut().pop().unwrap_or_default();
+        if let Some(fb) = fc.bottom() {
+            if fb > cursor && st.height == Size::Auto && replaced.is_none() {
+                notes.push(format!(
+                    "Its floats reach {} further down than its content: as a block formatting context it grows to contain them",
+                    px(fb - cursor)
+                ));
+                cursor = fb;
+            }
+        }
+    }
     let mut content_h = cursor - content_y;
     if let Some(r) = &replaced {
         content_h = r.height;
@@ -873,10 +1066,189 @@ pub(crate) fn layout_block(
         notes,
         flex_item: None,
         border_colors: None,
+        layer: Layer::Normal,
     };
     if st.display == Display::ListItem && st.list_style_type != ListStyle::None {
         lb.marker = Some(make_marker(ctx, b.node, &lb));
     }
+    if abs_cb {
+        let pending = ctx.abs.borrow_mut().pop().unwrap_or_default();
+        let pb = lb.dims.padding_box();
+        for p in pending {
+            let ab = layout_abs(ctx, &p, pb, depth + 1, depth == 0);
+            lb.children.push(ab);
+        }
+    }
+    lb
+}
+
+/// `left`/`top` (or `right`/`bottom`) offsets of a relatively positioned
+/// box. Percentages of an auto height are ignored.
+fn relative_offset(st: &ComputedStyle, cb_w: f32) -> (f32, f32) {
+    let dx = match (st.left.resolve(cb_w), st.right.resolve(cb_w)) {
+        (Some(l), _) => l,
+        (None, Some(r)) => -r,
+        _ => 0.0,
+    };
+    let dy = match (st.top, st.bottom) {
+        (Size::Px(t), _) => t,
+        (_, Size::Px(b)) => -b,
+        _ => 0.0,
+    };
+    (dx, dy)
+}
+
+/// Shrink-to-fit width (content box) for floats and absolutely positioned
+/// boxes with `width: auto`: their max-content width, but no wider than the
+/// space available and no narrower than their min-content width.
+fn shrink_to_fit(ctx: &Ctx, b: &BuildBlock, avail: f32, depth: usize) -> f32 {
+    let st = ctx.style(b.node);
+    let (extras, margins) = horizontal_extras(st, avail);
+    let pref = flex::max_content_width(ctx, b, depth);
+    let min = min_content_width(ctx, b, depth);
+    pref.min((avail - extras - margins).max(min)).max(0.0)
+}
+
+/// Lay out a float and place it in the current formatting context.
+fn layout_float(
+    ctx: &Ctx,
+    b: &BuildBlock,
+    cb_x: f32,
+    cb_w: f32,
+    cursor: f32,
+    depth: usize,
+) -> LayoutBox {
+    let st = ctx.style(b.node);
+    let left = st.float == crate::style::Float::Left;
+    let forced = if ctx.is_image(b.node)
+        || st.display == Display::Table
+        || st.width.resolve(cb_w).is_some()
+    {
+        None
+    } else {
+        let w = shrink_to_fit(ctx, b, cb_w, depth);
+        Some((
+            w,
+            "shrink-to-fit: a float with width auto is as wide as its content needs, up to the containing block".to_string(),
+        ))
+    };
+    let mut lb = layout_block(ctx, b, cb_x, cb_w, cursor, depth, forced);
+    // A float's auto margins are zero.
+    let mb = lb.dims.margin_box();
+    let (fx, fy) = {
+        let mut floats = ctx.floats.borrow_mut();
+        match floats.last_mut() {
+            Some(fc) => fc.place(mb.width, mb.height, left, cursor, cb_x, cb_x + cb_w),
+            None => (if left { cb_x } else { cb_x + cb_w - mb.width }, cursor),
+        }
+    };
+    lb.translate(fx - mb.x, fy - mb.y);
+    lb.notes.push(format!(
+        "float: {}: taken out of the flow and placed at the {} edge{}; lines beside it are shortened",
+        if left { "left" } else { "right" },
+        if left { "left" } else { "right" },
+        if fy > cursor + 0.5 {
+            format!(", moved down {} to fit beside earlier floats", px(fy - cursor))
+        } else {
+            String::new()
+        }
+    ));
+    lb.layer = if st.is_positioned() {
+        Layer::Positioned {
+            z: st.z_index.unwrap_or(0),
+        }
+    } else {
+        Layer::Float
+    };
+    if st.position == Position::Relative {
+        let (dx, dy) = relative_offset(st, cb_w);
+        lb.translate(dx, dy);
+    }
+    lb
+}
+
+/// Lay out an absolutely positioned box against its containing block's
+/// padding box `cb`.
+fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) -> LayoutBox {
+    let b = &p.block;
+    let st = ctx.style(b.node);
+    let left = st.left.resolve(cb.width);
+    let right = st.right.resolve(cb.width);
+    let top = st.top.resolve(cb.height);
+    let bottom = st.bottom.resolve(cb.height);
+    let (extras, margins) = horizontal_extras(st, cb.width);
+    let forced = if ctx.is_image(b.node)
+        || st.display == Display::Table
+        || st.width.resolve(cb.width).is_some()
+    {
+        None
+    } else if let (Some(l), Some(r)) = (left, right) {
+        Some((
+            (cb.width - l - r - extras - margins).max(0.0),
+            "left and right are both set, so the box fills the space between them".to_string(),
+        ))
+    } else {
+        let avail = cb.width - left.unwrap_or(0.0) - right.unwrap_or(0.0);
+        Some((
+            shrink_to_fit(ctx, b, avail, depth),
+            "shrink-to-fit: an absolutely positioned box with width auto is as wide as its content needs".to_string(),
+        ))
+    };
+    let mut lb = layout_block(ctx, b, 0.0, cb.width, 0.0, depth, forced);
+    if let (Some(t), Some(bo), Size::Auto) = (top, bottom, st.height) {
+        let d = &lb.dims;
+        let v_extra = d.padding.top
+            + d.padding.bottom
+            + d.border.top
+            + d.border.bottom
+            + d.margin.top
+            + d.margin.bottom;
+        lb.dims.content.height = (cb.height - t - bo - v_extra).max(0.0);
+    }
+    let mb = lb.dims.margin_box();
+    let x = match (left, right) {
+        (Some(l), _) => cb.x + l,
+        (None, Some(r)) => cb.right() - r - mb.width,
+        _ => p.static_x,
+    };
+    let y = match (top, bottom) {
+        (Some(t), _) => cb.y + t,
+        (None, Some(bo)) => cb.bottom() - bo - mb.height,
+        _ => p.static_y,
+    };
+    lb.translate(x - mb.x, y - mb.y);
+    let cb_name = if root_cb {
+        "the root element".to_string()
+    } else {
+        "its nearest positioned ancestor".to_string()
+    };
+    lb.notes.push(format!(
+        "position: {}: taken out of the flow and placed against {} ({} × {} padding box){}",
+        if st.position == Position::Fixed {
+            "fixed"
+        } else {
+            "absolute"
+        },
+        cb_name,
+        px(cb.width),
+        px(cb.height),
+        match (
+            left.is_some() || right.is_some(),
+            top.is_some() || bottom.is_some()
+        ) {
+            (false, false) =>
+                ", at its static position (where it would have been in the flow)".to_string(),
+            (false, true) => ", horizontally at its static position".to_string(),
+            (true, false) => ", vertically at its static position".to_string(),
+            _ => String::new(),
+        }
+    ));
+    if st.position == Position::Fixed {
+        lb.notes.push("position: fixed is placed against the page and scrolls with it: Cognet doesn't pin boxes to the window yet".into());
+    }
+    lb.layer = Layer::Positioned {
+        z: st.z_index.unwrap_or(0),
+    };
     lb
 }
 
