@@ -40,7 +40,11 @@ fn a_crashed_page_is_replaced_and_the_other_tabs_live_on() {
         "cognet://demo/tables.html",
         "same address, so Reload tries the page again"
     );
-    assert!(app.status_text().contains("stopped"), "{}", app.status_text());
+    assert!(
+        app.status_text().contains("stopped"),
+        "{}",
+        app.status_text()
+    );
     // The crash page itself renders, and the window still draws.
     assert!(app.rendering().is_some());
     let _ = headless::frame(&mut app, 1280, 800);

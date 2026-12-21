@@ -10,6 +10,7 @@ pub mod bundled;
 pub mod cache;
 pub mod cookies;
 pub mod crash;
+pub mod downloads;
 pub mod images;
 pub mod net;
 pub mod profile;
@@ -42,6 +43,9 @@ pub struct Page {
     pub image_requests: Vec<ImageRequest>,
     /// The forms as the page first had them, for reset buttons.
     pub form_defaults: cognet_engine::forms::FormDefaults,
+    /// Set when this load saved a file to the downloads folder; the page is
+    /// then Cognet's "Downloaded" page.
+    pub download: Option<downloads::DownloadInfo>,
 }
 
 fn escape(s: &str) -> String {
@@ -137,6 +141,7 @@ pub fn page_from_html_with(
         images: Default::default(),
         image_requests: Vec::new(),
         form_defaults: Default::default(),
+        download: None,
     };
     // Temporarily hold the doc to resolve <base>.
     base_page.styled.doc = doc;
@@ -261,6 +266,13 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<
         Ok(f) => f,
         Err(e) => return error_page(url, &e),
     };
+    if let Some(d) = fetched.download {
+        let mut p = page_from_html(&fetched.final_url, &downloads::finished_page_html(&d), None);
+        p.requested = fetched.requested;
+        p.redirects = fetched.redirects;
+        p.download = Some(d);
+        return p;
+    }
     let ct = fetched
         .content_type
         .split(';')
@@ -270,6 +282,20 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<
         .to_string();
     let html_text = if ct.is_empty() || ct == "text/html" || ct == "application/xhtml+xml" {
         fetched.body.clone()
+    } else if ct.starts_with("image/") {
+        // An image opened on its own: show it centred on a dark page, as
+        // other browsers do. The image itself comes from the cache.
+        let name = fetched
+            .final_url
+            .path_segments()
+            .and_then(|mut s| s.next_back().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fetched.final_url.to_string());
+        format!(
+            "<!DOCTYPE html><html><head><title>{t}</title><style>body {{ margin: 0; background-color: #0e0e10; }} div {{ text-align: center; padding: 16px; }} img {{ max-width: 100%; }}</style></head><body><div><img src=\"{u}\" alt=\"{t}\"></div></body></html>",
+            t = escape(&name),
+            u = escape(fetched.final_url.as_str())
+        )
     } else if ct.starts_with("text/") {
         format!(
             "<!DOCTYPE html><title>{}</title><pre style=\"white-space: pre-wrap; margin: 8px\">{}</pre>",

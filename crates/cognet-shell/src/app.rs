@@ -845,6 +845,33 @@ impl BrowserApp {
             }
             return;
         }
+        // A link that turned out to be a file: it was saved to the
+        // downloads folder. Stay on the page and say so in the status bar.
+        let showing_page = self
+            .page
+            .as_ref()
+            .is_some_and(|p| p.url.as_str() != "cognet://newtab" && !p.is_error());
+        if let (Some(d), true) = (&page.download, showing_page) {
+            let folder = d
+                .path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            self.status_message = Some(format!(
+                "Downloaded {} ({}) to {}",
+                d.file_name,
+                cognet_browser::downloads::format_size(d.bytes),
+                folder
+            ));
+            self.loading = None;
+            if let Some(p) = &self.page {
+                if !self.address.focused {
+                    let u = p.url.to_string();
+                    self.address.set_text(&u);
+                }
+            }
+            return;
+        }
         self.page_generation = generation;
         let reload = self
             .loading

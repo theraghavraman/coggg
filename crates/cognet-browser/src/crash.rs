@@ -103,7 +103,7 @@ fn write_report(stage: &str, url: Option<&Url>, detail: &str) -> Option<PathBuf>
         version = env!("CARGO_PKG_VERSION"),
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
-        addr = url.map(|u| redact(u)).unwrap_or_else(|| "-".into()),
+        addr = url.map(redact).unwrap_or_else(|| "-".into()),
     );
     std::fs::write(&path, text).ok()?;
     prune(dir, 50);

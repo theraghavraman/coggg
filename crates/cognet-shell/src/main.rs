@@ -36,13 +36,13 @@ use winit::window::{CursorIcon, Window, WindowId};
 const HELP: &str = "Cognet 1.0 - a browser with an independently written rendering engine
 
 USAGE:
-    cognet [--profile DIR | --private] [ADDRESS]
+    cognet [--profile DIR | --private] [--download-dir DIR] [ADDRESS]
     cognet --screenshot OUT.png [--size WxH] [--inspect] [--click X,Y] [--hover X,Y]
          [--scroll PX] [--back] [--forward] [--address TEXT] [--select ID]
          [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
          [--drag X1,Y1,X2,Y2] [--select-all] [--new-tab ADDRESS] [--bookmark]
          [--type TEXT] [--key Enter|Tab|Shift+Tab|Space|Up|Down|...]
-         [--profile DIR] [ADDRESS]
+         [--profile DIR] [--download-dir DIR] [ADDRESS]
     cognet --explain ELEMENT_ID [--width PX] [ADDRESS]
     cognet --dump-tree [ADDRESS]
 
@@ -53,6 +53,11 @@ folder (on macOS ~/Library/Application Support/Cognet, on Windows
 %APPDATA%\\Cognet, elsewhere ~/.local/share/cognet). --profile DIR uses
 another folder; --private keeps nothing on disk. The headless tools keep
 nothing on disk unless --profile is given.
+
+Links to files Cognet doesn't display (zip, PDF, installers) are saved to
+your Downloads folder (COGNET_DOWNLOAD_DIR or --download-dir picks
+another); headless runs save them only with --download-dir. Cognet never
+opens or runs a downloaded file. cognet://downloads lists them.
 ";
 
 enum Action {
@@ -124,6 +129,7 @@ fn run() -> Result<(), String> {
     let mut address: Option<String> = None;
     let mut profile_dir: Option<std::path::PathBuf> = None;
     let mut private = false;
+    let mut download_dir: Option<std::path::PathBuf> = None;
     let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -144,6 +150,7 @@ fn run() -> Result<(), String> {
             "--screenshot" => screenshot = Some(next(&mut i)?),
             "--profile" => profile_dir = Some(next(&mut i)?.into()),
             "--private" => private = true,
+            "--download-dir" => download_dir = Some(next(&mut i)?.into()),
             "--explain" => explain = Some(next(&mut i)?),
             "--dump-tree" => dump = true,
             "--width" => width = next(&mut i)?.parse().map_err(|_| "bad --width")?,
@@ -211,9 +218,14 @@ fn run() -> Result<(), String> {
 
     // Headless runs keep nothing on disk unless a profile is named; the
     // window uses the default profile unless --private is given.
-    let headless_fetcher = || match &profile_dir {
-        Some(d) => Fetcher::with_profile(d),
-        None => Fetcher::new(),
+    let headless_fetcher = || {
+        let f = match &profile_dir {
+            Some(d) => Fetcher::with_profile(d),
+            None => Fetcher::new(),
+        };
+        // Headless runs save files only when asked to.
+        f.set_download_dir(download_dir.clone());
+        f
     };
     if dump || explain.is_some() {
         let fetcher = headless_fetcher();
@@ -328,6 +340,7 @@ fn run() -> Result<(), String> {
     if let Some(d) = fetcher.profile().dir() {
         cognet_browser::crash::set_report_dir(d);
     }
+    fetcher.set_download_dir(download_dir.or_else(cognet_browser::downloads::default_dir));
     let mut app = BrowserApp::with_fetcher(fetcher.clone());
     // The window uses the system clipboard, opened on the first Copy, Cut
     // or Paste.
@@ -535,7 +548,9 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        self.guarded("handling a finished download", |shell| shell.on_user_event(event));
+        self.guarded("handling a finished download", |shell| {
+            shell.on_user_event(event)
+        });
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

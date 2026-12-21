@@ -89,7 +89,7 @@ impl fmt::Display for NavError {
             NavError::NotFound(p) => write!(f, "There is no page at {p}."),
             NavError::UnsupportedContent(t) => write!(
                 f,
-                "The server sent \"{t}\". Cognet v0.1 displays HTML and plain text only."
+                "The server sent \"{t}\", which Cognet doesn't display. In the window, files like this are saved to your Downloads folder."
             ),
             NavError::TooLarge => write!(f, "Cognet stops reading pages larger than 8 MB."),
             NavError::Http(c) => write!(f, "HTTP status {c} with an empty response."),
@@ -147,6 +147,9 @@ pub struct Fetched {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    /// Set when the response was saved to the downloads folder instead of
+    /// being read (`body` is then empty).
+    pub download: Option<crate::downloads::DownloadInfo>,
 }
 
 /// A response body as raw bytes (images).
@@ -158,6 +161,8 @@ pub struct FetchedBytes {
     pub status: u16,
     pub content_type: String,
     pub bytes: Vec<u8>,
+    /// Set when the response was saved to the downloads folder.
+    pub download: Option<crate::downloads::DownloadInfo>,
 }
 
 /// How one request should treat cookies and the cache.
@@ -188,6 +193,11 @@ pub struct NetState {
     cache: Mutex<HttpCache>,
     profile: Mutex<ProfileData>,
     cookie_file: Option<PathBuf>,
+    profile_dir: Option<PathBuf>,
+    /// Where page loads that aren't displayable are saved; `None` shows an
+    /// error page instead (headless runs, unless asked).
+    download_dir: Mutex<Option<PathBuf>>,
+    downloads: Mutex<Vec<crate::downloads::DownloadInfo>>,
 }
 
 /// Network access. Cheap to clone; safe to use from a background thread.
@@ -213,6 +223,9 @@ impl Fetcher {
             cache: Mutex::new(HttpCache::memory()),
             profile: Mutex::new(ProfileData::ephemeral()),
             cookie_file: None,
+            profile_dir: None,
+            download_dir: Mutex::new(None),
+            downloads: Mutex::new(Vec::new()),
         })
     }
 
@@ -229,6 +242,9 @@ impl Fetcher {
             cache: Mutex::new(HttpCache::with_dir(&dir.join(profile::CACHE_DIR))),
             profile: Mutex::new(ProfileData::load(dir)),
             cookie_file: Some(cookie_file),
+            profile_dir: Some(dir.to_path_buf()),
+            download_dir: Mutex::new(None),
+            downloads: Mutex::new(crate::downloads::load_list(dir)),
         })
     }
 
@@ -260,6 +276,43 @@ impl Fetcher {
 
     pub fn cache(&self) -> MutexGuard<'_, HttpCache> {
         self.state.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Save non-displayable page loads (zips, PDFs, …) to `dir`.
+    pub fn set_download_dir(&self, dir: Option<PathBuf>) {
+        *self
+            .state
+            .download_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    pub fn download_dir(&self) -> Option<PathBuf> {
+        self.state
+            .download_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Finished downloads, oldest first.
+    pub fn downloads(&self) -> Vec<crate::downloads::DownloadInfo> {
+        self.state
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_download(&self, d: &crate::downloads::DownloadInfo) {
+        self.state
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(d.clone());
+        if let Some(dir) = &self.state.profile_dir {
+            crate::downloads::append_to_list(dir, d);
+        }
     }
 
     /// Whether this fetcher writes to a profile folder.
@@ -319,6 +372,7 @@ impl Fetcher {
             status: f.status,
             content_type: f.content_type,
             body: String::from_utf8_lossy(&f.bytes).into_owned(),
+            download: f.download,
         })
     }
 
@@ -392,6 +446,10 @@ impl Fetcher {
                         let html = self.profile().internal_page(host).unwrap_or_default();
                         Ok(Step::ok("text/html", html.as_bytes()))
                     }
+                    Some("downloads") => {
+                        let html = crate::downloads::list_page_html(&self.downloads());
+                        Ok(Step::ok("text/html", html.as_bytes()))
+                    }
                     _ => bundled::get(&current, post.as_ref()),
                 },
                 "file" => fetch_file(&current, limit),
@@ -425,6 +483,18 @@ impl Fetcher {
                         status,
                         content_type,
                         bytes: body,
+                        download: None,
+                    })
+                }
+                Step::Downloaded(d) => {
+                    return Ok(FetchedBytes {
+                        requested,
+                        final_url: current,
+                        redirects,
+                        status: 200,
+                        content_type: d.content_type.clone(),
+                        bytes: Vec::new(),
+                        download: Some(d),
                     })
                 }
             }
@@ -533,6 +603,22 @@ impl Fetcher {
             .header("content-type")
             .unwrap_or("text/html")
             .to_ascii_lowercase();
+        // A page load that isn't something Cognet shows (or that the server
+        // marks as an attachment) is streamed to the downloads folder.
+        let disposition = resp.header("content-disposition").map(str::to_string);
+        if accept.starts_with("text/html")
+            && (200..300).contains(&status)
+            && crate::downloads::is_download(&content_type, disposition.as_deref())
+        {
+            if let Some(dir) = self.download_dir() {
+                let name =
+                    crate::downloads::file_name_for(url, disposition.as_deref(), &content_type);
+                let mut reader = resp.into_reader();
+                let d = crate::downloads::save(&mut reader, &dir, url, &name, &content_type, now)?;
+                self.record_download(&d);
+                return Ok(Step::Downloaded(d));
+            }
+        }
         let mut bytes = Vec::new();
         resp.into_reader()
             .take(limit + 1)
@@ -583,6 +669,8 @@ fn cached_step(c: &CachedResponse, limit: u64, state: &NetState) -> Result<Step,
 pub(crate) enum Step {
     /// Location and status.
     Redirect(String, u16),
+    /// Saved to the downloads folder.
+    Downloaded(crate::downloads::DownloadInfo),
     Done {
         status: u16,
         content_type: String,
