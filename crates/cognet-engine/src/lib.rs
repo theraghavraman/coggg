@@ -19,11 +19,13 @@ pub mod css;
 pub mod display;
 pub mod dom;
 pub mod find;
+pub mod forms;
 pub mod hit;
 pub mod html;
 pub mod image;
 pub mod inspect;
 pub mod layout;
+mod paint_control;
 pub mod style;
 pub mod text;
 pub mod textmap;
@@ -133,6 +135,20 @@ impl StyledDocument {
         ));
         *cache = Some((sig, styles.clone()));
         styles
+    }
+
+    /// Forget the cached cascade after the document changed in a way
+    /// selectors can see (a ticked box, a chosen option, a field that
+    /// became empty). The next rendering runs the cascade again.
+    pub fn restyle(&mut self) {
+        let fresh = Arc::new(style::compute_styles(
+            &self.doc,
+            self.sheets.clone(),
+            style::DEFAULT_VIEWPORT_WIDTH,
+        ));
+        let sig = style::media_signature(&self.sheets, style::DEFAULT_VIEWPORT_WIDTH);
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((sig, fresh.clone()));
+        self.styles = fresh;
     }
 
     /// Stages 2 to 4 at a viewport width, with no image data (every

@@ -27,8 +27,9 @@ fn parses_rules_comments_and_line_numbers() {
         None,
     );
     // Since v0.2 the @media block is parsed: its rule is kept, linked to an
-    // unsupported (never matching) media query. The :hover rule is dropped.
-    assert_eq!(sheet.rules.len(), 3);
+    // unsupported (never matching) media query. Since v0.9 the :hover rule
+    // is kept too; it just never matches.
+    assert_eq!(sheet.rules.len(), 4);
     assert_eq!(sheet.rules[2].media, Some(0));
     assert!(sheet.media[0].is_unsupported());
     let r0 = &sheet.rules[0];
@@ -63,8 +64,12 @@ fn selector_specificity() {
     assert!(s(".a") > s("div p span"));
     assert!(s("div.a") > s(".a"));
     assert_eq!(s("ul li > a").types, 3);
-    assert!(parse_selector("a:hover").is_none());
-    assert!(parse_selector("a[href]").is_none());
+    assert_eq!(s("a:hover").classes, 1);
+    assert_eq!(s("a[href]").classes, 1);
+    assert_eq!(s(":where(#x) a").types, 1);
+    assert_eq!(s(":where(#x) a").ids, 0);
+    assert_eq!(s(":not(#x, .y)").ids, 1);
+    assert!(parse_selector("a:bogus").is_none());
     assert!(parse_selector("> a").is_none());
 }
 

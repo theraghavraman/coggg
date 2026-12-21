@@ -7,12 +7,14 @@
 //! [`NodeId`] it came from, and block boxes keep human-readable notes about
 //! the sizing decisions that were made, for the inspector.
 
+mod control;
 mod flex;
 mod float;
 mod inline;
 mod replaced;
 mod table;
 
+pub use control::{control_name, ControlPaint, PLACEHOLDER, SELECT_ARROW_W};
 pub use flex::FlexItemInfo;
 pub use replaced::{parse_dimension_attr, ImageLayoutInfo};
 
@@ -363,6 +365,14 @@ fn is_block_level(d: Display) -> bool {
 }
 
 fn build_block(doc: &Document, styles: &Styles, node: NodeId) -> BuildBlock {
+    // A form control draws its own content (a button's label included).
+    if crate::forms::is_rendered_control(doc, node) {
+        return BuildBlock {
+            node,
+            children: Vec::new(),
+            anon_table: false,
+        };
+    }
     let mut children = Vec::new();
     let mut run = Vec::new();
     let display = styles.get(node).map(|s| s.display);
@@ -512,19 +522,13 @@ fn collect(
                                 path: p,
                                 kind: ItemKind::Replaced,
                             }),
-                            "input" => {
-                                let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
-                                if ty != "hidden" {
-                                    let v = el
-                                        .attr("value")
-                                        .or(el.attr("placeholder"))
-                                        .unwrap_or("")
-                                        .to_string();
+                            "input" | "textarea" | "select" | "button" => {
+                                if crate::forms::is_rendered_control(doc, child) {
                                     run.push(InlineItem {
                                         source: child,
                                         owner: child,
                                         path: p,
-                                        kind: ItemKind::Text(format!("[{v}]")),
+                                        kind: ItemKind::Replaced,
                                     });
                                 }
                             }
@@ -566,8 +570,9 @@ pub(crate) struct AbsPending {
 }
 
 impl Ctx<'_> {
+    /// A replaced element: an `<img>` or a form control Cognet draws.
     pub fn is_image(&self, n: NodeId) -> bool {
-        self.doc.tag(n) == Some("img")
+        self.doc.tag(n) == Some("img") || crate::forms::is_rendered_control(self.doc, n)
     }
 
     /// Size an image and remember the result for the inspector.
@@ -577,7 +582,11 @@ impl Ctx<'_> {
         cb_width: Option<f32>,
         forced: Option<f32>,
     ) -> ImageLayoutInfo {
-        let info = replaced::size_image(self, n, cb_width, forced);
+        let info = if self.doc.tag(n) == Some("img") {
+            replaced::size_image(self, n, cb_width, forced)
+        } else {
+            control::size_control(self, n, cb_width, forced)
+        };
         if cb_width.is_some() || forced.is_some() {
             self.image_info.borrow_mut().insert(n, info.clone());
         }

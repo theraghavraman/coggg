@@ -97,6 +97,41 @@ start page as "Images (v0.3)").
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
 
+**New in 0.9: forms.**
+- **Controls drawn by Cognet:** text, search, email and password fields,
+  text areas, tick boxes, radio buttons, drop-downs and list boxes
+  (`<select multiple>`), buttons (`<button>`, submit, reset, image),
+  sliders, colour wells and file pickers. Each is sized from its font and
+  its `size`, `cols` and `rows`, and CSS `width`, `height`, padding,
+  borders, rounded corners and colours style it. Turn on Inspect and click
+  one to see how its size was decided.
+- **Using them:** click a field and type (the usual caret, selection,
+  Cmd+A/C/X/V and word moves work; passwords can't be copied out). Tab and
+  Shift+Tab move between controls. Space ticks a box; arrows move between
+  radio buttons, step a slider or change a drop-down's choice; Enter or
+  Space opens a drop-down's list. Clicking a `<label>` acts on its control.
+  Reset buttons put the form back as the page had it.
+- **Submitting:** a submit button, or Enter in a field, sends the form.
+  GET puts the fields in the address; POST sends them
+  `application/x-www-form-urlencoded` (or `text/plain`), never from the
+  cache, and a 301, 302 or 303 after a POST is followed with a GET, as
+  browsers do. `formaction`, `formmethod`, `formtarget=_blank` and the
+  `form` attribute work. Required fields that are empty stop the submit
+  and the status bar says which one, unless the form has `novalidate`.
+  Files can't be chosen yet, and `multipart/form-data` forms are sent
+  url-encoded without files.
+- **More selectors:** attribute selectors (`[type=email]`, `^=`, `$=`,
+  `*=`, `~=`, `|=`, with the `i` flag), the `+` and `~` combinators,
+  `:first-child`, `:last-child`, `:nth-child()`, `:nth-of-type()` and their
+  relatives, `:root`, `:empty`, `:not()`, `:is()`, `:where()`, `:link`,
+  and the form states `:checked`, `:disabled`, `:enabled`, `:required`,
+  `:optional`, `:placeholder-shown`, `:read-only` and `:read-write`, which
+  follow what you type and tick. Rules with `:hover`, `:focus` and other
+  states Cognet doesn't track now load but never match; rules with
+  pseudo-elements (`::before`) load and match nothing.
+- Try it at **`cognet://demo/forms.html`** (linked from the start page as
+  "Forms (v0.9)"); it sends to a bundled page that shows what was sent.
+
 **New in 0.8: GIF, WebP, SVG and text in more scripts.**
 - **GIF**, including animation: frames are composited with their
   disposal rules and play in the window (screenshots show the first
@@ -330,6 +365,9 @@ renderer and inspector on a machine with no display:
 ./target/release/cognet --screenshot images-900.png --size 900x1750 cognet://demo/images.html
 ./target/release/cognet --explain photo-b --width 600 cognet://demo/images.html
 ./target/release/cognet --screenshot inspect.png --size 1300x900 --inspect --select photo-b cognet://demo/images.html
+
+# v0.9: click a field, type, press Enter (the form is sent; the screenshot shows the answer)
+./target/release/cognet --screenshot sent.png --click 260,327 --type "rust browsers" --key Enter cognet://demo/forms.html
 ```
 
 Headless runs load a page's images before rendering, so screenshots and
@@ -665,11 +703,13 @@ below); `<input>` shows a text placeholder. `<base href>` is honored for links. 
 HTML table insertion modes and are laid out as tables (see below).
 
 **Selectors.** Type, class, ID and universal selectors, compounds
-(`p.note#x`), descendant (`a b`) and child (`a > b`) combinators, selector
-lists. Specificity, source order across sheets, origin and `!important`
-follow CSS rules; `style` attributes rank above all selectors. A rule with an
-unsupported selector (pseudo-classes, attribute selectors, `+`, `~`) is
-dropped, as CSS requires.
+(`p.note#x`), attribute selectors, the descendant (`a b`), child
+(`a > b`), next-sibling (`a + b`) and subsequent-sibling (`a ~ b`)
+combinators, structural, logical (`:not`, `:is`, `:where`) and form
+pseudo-classes (see 0.9 above), selector lists. Specificity, source order
+across sheets, origin and `!important` follow CSS rules; `style`
+attributes rank above all selectors. A rule with a selector Cognet can't
+parse is dropped, as CSS requires.
 
 **Media queries.** `@media` blocks with comma-separated queries made of an
 optional media type (`all`, `screen` match; `print` and other types don't)
@@ -896,7 +936,7 @@ restarts.
 ## Not in this release
 
 JavaScript, sync between devices, importing from other browsers,
-extensions, media playback, forms, AVIF and other image formats beyond
+extensions, media playback, uploading files from forms, AVIF and other image formats beyond
 PNG, JPEG, GIF, WebP and SVG (and the image features listed above), scrolling inside `overflow` boxes,
 `position: fixed` and `sticky` staying put while scrolling, gradients and
 multiple background layers, rounded clipping of images and children,

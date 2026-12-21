@@ -224,6 +224,33 @@ impl Canvas {
         );
     }
 
+    /// Stroke connected line segments (round joins and caps).
+    pub fn stroke_polyline(&mut self, points: &[(f32, f32)], width: f32, c: Color, clip: Rect) {
+        if c.a == 0 || points.len() < 2 {
+            return;
+        }
+        let s = self.scale;
+        let mut pb = PathBuilder::new();
+        pb.move_to(points[0].0 * s, points[0].1 * s);
+        for &(x, y) in &points[1..] {
+            pb.line_to(x * s, y * s);
+        }
+        let Some(path) = pb.finish() else { return };
+        let Some(mask) = self.clip_mask(clip) else {
+            return;
+        };
+        let mut p = Self::paint(c);
+        p.anti_alias = true;
+        let stroke = tiny_skia::Stroke {
+            width: width * s,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Default::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &p, &stroke, Transform::identity(), Some(&mask));
+    }
+
     /// Fill the ring of a rounded border: `r` minus `r` shrunk by `widths`
     /// (top, right, bottom, left), with inner radii reduced by the widths.
     pub fn fill_rounded_ring(

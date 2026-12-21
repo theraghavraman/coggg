@@ -1,0 +1,644 @@
+//! HTML forms: what kind of control an element is, its current value, the
+//! form it belongs to, and what submitting that form sends.
+//!
+//! Live state is kept in the document itself: a typed value is the
+//! `value` attribute of an `<input>` (or the text of a `<textarea>`), a
+//! ticked box has `checked`, a chosen option has `selected`. That way
+//! selectors such as `:checked` and `:placeholder-shown`, layout and the
+//! inspector all see what the user did. The page's original state is kept
+//! in [`FormDefaults`] so a reset button can restore it.
+
+use crate::dom::{Document, NodeId};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlType {
+    /// Single-line text: text, search, email, url, tel, number and the
+    /// date and time types (typed as text).
+    Text,
+    Password,
+    Checkbox,
+    Radio,
+    /// `<input type=submit>` or `<button>` (whose default type is submit).
+    Submit,
+    Reset,
+    /// A button that does nothing without scripts.
+    Button,
+    /// `<input type=image>`: a submit button drawn as its `alt` text.
+    ImageButton,
+    File,
+    Hidden,
+    Range,
+    Color,
+    TextArea,
+    Select,
+}
+
+impl ControlType {
+    /// Typed into with the keyboard.
+    pub fn is_text_entry(self) -> bool {
+        matches!(
+            self,
+            ControlType::Text | ControlType::Password | ControlType::TextArea
+        )
+    }
+
+    pub fn is_button(self) -> bool {
+        matches!(
+            self,
+            ControlType::Submit
+                | ControlType::Reset
+                | ControlType::Button
+                | ControlType::ImageButton
+        )
+    }
+}
+
+/// The control type of `node`, if it is a form control.
+pub fn control_type(doc: &Document, node: NodeId) -> Option<ControlType> {
+    let el = doc.element(node)?;
+    let ty = || el.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+    Some(match el.tag.as_str() {
+        "input" => match ty().as_str() {
+            "password" => ControlType::Password,
+            "checkbox" => ControlType::Checkbox,
+            "radio" => ControlType::Radio,
+            "submit" => ControlType::Submit,
+            "reset" => ControlType::Reset,
+            "button" => ControlType::Button,
+            "image" => ControlType::ImageButton,
+            "file" => ControlType::File,
+            "hidden" => ControlType::Hidden,
+            "range" => ControlType::Range,
+            "color" => ControlType::Color,
+            _ => ControlType::Text,
+        },
+        "button" => match ty().as_str() {
+            "reset" => ControlType::Reset,
+            "button" => ControlType::Button,
+            _ => ControlType::Submit,
+        },
+        "textarea" => ControlType::TextArea,
+        "select" => ControlType::Select,
+        _ => return None,
+    })
+}
+
+/// Drawn by Cognet itself rather than from child boxes (everything but a
+/// hidden input; a `<button>` is drawn as a box with its text as label).
+pub fn is_rendered_control(doc: &Document, node: NodeId) -> bool {
+    control_type(doc, node).is_some_and(|t| t != ControlType::Hidden)
+}
+
+/// Disabled by its own attribute or by a disabled `<fieldset>` around it.
+pub fn is_disabled(doc: &Document, node: NodeId) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    if el.attr("disabled").is_some() {
+        return true;
+    }
+    let mut cur = doc.parent_element(node);
+    while let Some(p) = cur {
+        if doc.tag(p) == Some("fieldset")
+            && doc.element(p).and_then(|e| e.attr("disabled")).is_some()
+        {
+            return true;
+        }
+        cur = doc.parent_element(p);
+    }
+    false
+}
+
+pub fn is_readonly(doc: &Document, node: NodeId) -> bool {
+    doc.element(node)
+        .is_some_and(|e| e.attr("readonly").is_some())
+}
+
+/// The `<form>` a control belongs to: the one its `form` attribute names,
+/// else the nearest enclosing one.
+pub fn form_owner(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if let Some(id) = doc.element(node).and_then(|e| e.attr("form")) {
+        return doc
+            .get_element_by_id(id)
+            .filter(|&f| doc.tag(f) == Some("form"));
+    }
+    let mut cur = doc.parent_element(node);
+    while let Some(p) = cur {
+        if doc.tag(p) == Some("form") {
+            return Some(p);
+        }
+        cur = doc.parent_element(p);
+    }
+    None
+}
+
+/// Every control in the document, in tree order.
+pub fn all_controls(doc: &Document) -> Vec<NodeId> {
+    doc.descendants(doc.root())
+        .into_iter()
+        .filter(|&n| control_type(doc, n).is_some())
+        .collect()
+}
+
+/// The controls of `form`, in tree order.
+pub fn form_controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
+    all_controls(doc)
+        .into_iter()
+        .filter(|&c| form_owner(doc, c) == Some(form))
+        .collect()
+}
+
+/// Controls Tab moves between, in tree order.
+pub fn focusable_controls(doc: &Document) -> Vec<NodeId> {
+    all_controls(doc)
+        .into_iter()
+        .filter(|&c| {
+            control_type(doc, c) != Some(ControlType::Hidden)
+                && !is_disabled(doc, c)
+                && doc
+                    .element(c)
+                    .and_then(|e| e.attr("tabindex"))
+                    .and_then(|t| t.trim().parse::<i32>().ok())
+                    .map_or(true, |t| t >= 0)
+        })
+        .collect()
+}
+
+/// One `<option>` of a `<select>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectOption {
+    pub node: NodeId,
+    pub label: String,
+    pub value: String,
+    pub selected: bool,
+    pub disabled: bool,
+    /// Label of the `<optgroup>` it is in.
+    pub group: Option<String>,
+}
+
+fn collapse(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The options of a `<select>`, in order. When none has `selected`, the
+/// first enabled one counts as selected (for a single-choice list).
+pub fn select_options(doc: &Document, select: NodeId) -> Vec<SelectOption> {
+    let mut out = Vec::new();
+    for n in doc.descendants(select) {
+        if doc.tag(n) != Some("option") {
+            continue;
+        }
+        let el = doc.element(n).unwrap();
+        let text = collapse(&doc.text_content(n));
+        let label = el
+            .attr("label")
+            .map(str::to_string)
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| text.clone());
+        let value = el.attr("value").map(str::to_string).unwrap_or(text);
+        let group_el = doc
+            .parent_element(n)
+            .filter(|&p| doc.tag(p) == Some("optgroup"));
+        let group = group_el.and_then(|g| {
+            doc.element(g)
+                .and_then(|e| e.attr("label"))
+                .map(str::to_string)
+        });
+        let disabled = el.attr("disabled").is_some()
+            || group_el
+                .is_some_and(|g| doc.element(g).is_some_and(|e| e.attr("disabled").is_some()));
+        out.push(SelectOption {
+            node: n,
+            label,
+            value,
+            selected: el.attr("selected").is_some(),
+            disabled,
+            group,
+        });
+    }
+    let multiple = is_multiple(doc, select);
+    if !multiple {
+        // Only the last `selected` counts in a single-choice list.
+        if let Some(last) = out.iter().rposition(|o| o.selected) {
+            for (i, o) in out.iter_mut().enumerate() {
+                o.selected = i == last;
+            }
+        } else if let Some(first) = out.iter_mut().find(|o| !o.disabled) {
+            first.selected = true;
+        }
+    }
+    out
+}
+
+pub fn is_multiple(doc: &Document, select: NodeId) -> bool {
+    doc.element(select)
+        .is_some_and(|e| e.attr("multiple").is_some())
+}
+
+/// Rows a `<select>` shows: 1 for a drop-down, `size` (default 4 with
+/// `multiple`) for a list box.
+pub fn select_rows(doc: &Document, select: NodeId) -> usize {
+    let size = doc
+        .element(select)
+        .and_then(|e| e.attr("size"))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&s| s > 0);
+    match size {
+        Some(s) => s,
+        None if is_multiple(doc, select) => 4,
+        None => 1,
+    }
+}
+
+/// Choose option `index` of a `<select>` (single choice: the others are
+/// cleared; multiple: toggled).
+pub fn choose_option(doc: &mut Document, select: NodeId, index: usize) {
+    let opts = select_options(doc, select);
+    let Some(o) = opts.get(index) else { return };
+    if o.disabled {
+        return;
+    }
+    if is_multiple(doc, select) {
+        if o.selected {
+            doc.remove_attr(o.node, "selected");
+        } else {
+            doc.set_attr(o.node, "selected", "");
+        }
+        return;
+    }
+    for (i, opt) in opts.iter().enumerate() {
+        if i == index {
+            doc.set_attr(opt.node, "selected", "");
+        } else {
+            doc.remove_attr(opt.node, "selected");
+        }
+    }
+}
+
+/// The value a control shows or submits now.
+pub fn value(doc: &Document, node: NodeId) -> String {
+    match control_type(doc, node) {
+        Some(ControlType::TextArea) => {
+            let t = doc.text_content(node);
+            // The parser drops one newline right after `<textarea>`.
+            t.strip_prefix('\n').map(str::to_string).unwrap_or(t)
+        }
+        Some(ControlType::Select) => select_options(doc, node)
+            .into_iter()
+            .find(|o| o.selected)
+            .map(|o| o.value)
+            .unwrap_or_default(),
+        Some(ControlType::Checkbox | ControlType::Radio) => doc
+            .element(node)
+            .and_then(|e| e.attr("value"))
+            .unwrap_or("on")
+            .to_string(),
+        Some(ControlType::Color) => doc
+            .element(node)
+            .and_then(|e| e.attr("value"))
+            .filter(|v| v.len() == 7 && v.starts_with('#'))
+            .unwrap_or("#000000")
+            .to_ascii_lowercase(),
+        Some(ControlType::Range) => {
+            let el = doc.element(node).unwrap();
+            let num = |n: &str, d: f64| {
+                el.attr(n)
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .unwrap_or(d)
+            };
+            let (min, max) = (num("min", 0.0), num("max", 100.0));
+            let v = num("value", min + (max - min) / 2.0).clamp(min, max.max(min));
+            if v.fract() == 0.0 {
+                format!("{}", v as i64)
+            } else {
+                format!("{v}")
+            }
+        }
+        Some(_) => doc
+            .element(node)
+            .and_then(|e| e.attr("value"))
+            .unwrap_or("")
+            .to_string(),
+        None => String::new(),
+    }
+}
+
+/// Set a text control's value (typing, or a reset).
+pub fn set_value(doc: &mut Document, node: NodeId, value: &str) {
+    match control_type(doc, node) {
+        Some(ControlType::TextArea) => doc.set_text_children(node, value),
+        Some(_) => doc.set_attr(node, "value", value),
+        None => {}
+    }
+}
+
+pub fn is_checked(doc: &Document, node: NodeId) -> bool {
+    doc.element(node)
+        .is_some_and(|e| e.attr("checked").is_some())
+}
+
+/// Tick or untick a checkbox or radio button. Ticking a radio button
+/// unticks the others in its group (same name, same form).
+pub fn set_checked(doc: &mut Document, node: NodeId, on: bool) {
+    if !on {
+        doc.remove_attr(node, "checked");
+        return;
+    }
+    if control_type(doc, node) == Some(ControlType::Radio) {
+        for other in radio_group(doc, node) {
+            if other != node {
+                doc.remove_attr(other, "checked");
+            }
+        }
+    }
+    doc.set_attr(node, "checked", "");
+}
+
+/// The radio buttons in `node`'s group, including itself.
+pub fn radio_group(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let name = doc
+        .element(node)
+        .and_then(|e| e.attr("name"))
+        .unwrap_or("")
+        .to_string();
+    if name.is_empty() {
+        return vec![node];
+    }
+    let form = form_owner(doc, node);
+    all_controls(doc)
+        .into_iter()
+        .filter(|&c| {
+            control_type(doc, c) == Some(ControlType::Radio)
+                && form_owner(doc, c) == form
+                && doc.element(c).and_then(|e| e.attr("name")) == Some(name.as_str())
+        })
+        .collect()
+}
+
+/// What a label is for: the control its `for` names, else the first
+/// control inside it.
+pub fn label_target(doc: &Document, label: NodeId) -> Option<NodeId> {
+    if let Some(id) = doc.element(label).and_then(|e| e.attr("for")) {
+        return doc
+            .get_element_by_id(id)
+            .filter(|&c| control_type(doc, c).is_some());
+    }
+    doc.descendants(label)
+        .into_iter()
+        .find(|&c| c != label && control_type(doc, c).is_some_and(|t| t != ControlType::Hidden))
+}
+
+/// The label a button shows.
+pub fn button_label(doc: &Document, node: NodeId) -> String {
+    let el = match doc.element(node) {
+        Some(e) => e,
+        None => return String::new(),
+    };
+    if el.tag == "button" {
+        return collapse(&doc.text_content(node));
+    }
+    if let Some(v) = el.attr("value") {
+        return v.to_string();
+    }
+    match control_type(doc, node) {
+        Some(ControlType::Submit) => "Submit".into(),
+        Some(ControlType::Reset) => "Reset".into(),
+        Some(ControlType::ImageButton) => el.attr("alt").unwrap_or("Submit").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The shown name of a file input with nothing chosen.
+pub const NO_FILE: &str = "No file chosen";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+}
+
+/// What submitting a form sends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Submission {
+    pub method: Method,
+    /// `action` as written (empty: the page's own address).
+    pub action: String,
+    /// The form data set: (name, value) pairs in tree order.
+    pub pairs: Vec<(String, String)>,
+    /// `enctype` (only `application/x-www-form-urlencoded` and
+    /// `text/plain` are encoded as such; `multipart/form-data` sends the
+    /// same pairs url-encoded, without files).
+    pub enctype: String,
+    /// `target=_blank`: open in a new tab.
+    pub new_tab: bool,
+}
+
+/// Build the submission for `form`, sent by `submitter` (a submit button,
+/// or `None` for implicit submission with Enter).
+pub fn submission(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Submission {
+    let fel = doc.element(form);
+    let sel = submitter.and_then(|s| doc.element(s));
+    // A button's formaction / formmethod / formenctype / formtarget win.
+    let attr = |form_name: &str, button_name: &str| -> Option<String> {
+        sel.and_then(|e| e.attr(button_name))
+            .or_else(|| fel.and_then(|e| e.attr(form_name)))
+            .map(str::to_string)
+    };
+    let method = match attr("method", "formmethod")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "post" => Method::Post,
+        _ => Method::Get,
+    };
+    let enctype = attr("enctype", "formenctype")
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| e == "multipart/form-data" || e == "text/plain")
+        .unwrap_or_else(|| "application/x-www-form-urlencoded".into());
+    let new_tab =
+        attr("target", "formtarget").is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
+    Submission {
+        method,
+        action: attr("action", "formaction").unwrap_or_default(),
+        pairs: form_data(doc, form, submitter),
+        enctype,
+        new_tab,
+    }
+}
+
+/// The form data set (HTML "constructing the entry list").
+pub fn form_data(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for c in form_controls(doc, form) {
+        if is_disabled(doc, c) {
+            continue;
+        }
+        let Some(ty) = control_type(doc, c) else {
+            continue;
+        };
+        let el = doc.element(c).unwrap();
+        let name = el.attr("name").unwrap_or("").to_string();
+        if ty == ControlType::ImageButton {
+            if Some(c) == submitter {
+                let p = if name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{name}.")
+                };
+                out.push((format!("{p}x"), "0".into()));
+                out.push((format!("{p}y"), "0".into()));
+            }
+            continue;
+        }
+        if name.is_empty() {
+            continue;
+        }
+        match ty {
+            ControlType::Submit | ControlType::Reset | ControlType::Button => {
+                if ty == ControlType::Submit && Some(c) == submitter {
+                    out.push((name, value(doc, c)));
+                }
+            }
+            ControlType::Checkbox | ControlType::Radio => {
+                if is_checked(doc, c) {
+                    out.push((name, value(doc, c)));
+                }
+            }
+            ControlType::Select => {
+                for o in select_options(doc, c) {
+                    if o.selected && !o.disabled {
+                        out.push((name.clone(), o.value));
+                    }
+                }
+            }
+            ControlType::File => out.push((name, String::new())),
+            ControlType::TextArea => {
+                // Newlines are normalised to CRLF on submission.
+                let v = value(doc, c).replace("\r\n", "\n").replace('\n', "\r\n");
+                out.push((name, v));
+            }
+            _ => {
+                if name == "_charset_" && ty == ControlType::Hidden {
+                    out.push((name, "UTF-8".into()));
+                } else {
+                    out.push((name, value(doc, c)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `application/x-www-form-urlencoded` serialisation.
+pub fn urlencode(pairs: &[(String, String)]) -> String {
+    fn enc(s: &str, out: &mut String) {
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                    out.push(b as char)
+                }
+                b' ' => out.push('+'),
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        enc(k, &mut out);
+        out.push('=');
+        enc(v, &mut out);
+    }
+    out
+}
+
+/// `text/plain` serialisation.
+pub fn plain_encode(pairs: &[(String, String)]) -> String {
+    pairs.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect()
+}
+
+/// A control's state as the page first had it.
+#[derive(Clone, Debug, PartialEq)]
+enum Saved {
+    Value(Option<String>),
+    Checked(bool),
+    Options(Vec<bool>),
+}
+
+/// The page's original form state, for reset buttons.
+#[derive(Clone, Debug, Default)]
+pub struct FormDefaults {
+    saved: HashMap<NodeId, Saved>,
+}
+
+impl FormDefaults {
+    pub fn snapshot(doc: &Document) -> FormDefaults {
+        let mut saved = HashMap::new();
+        for c in all_controls(doc) {
+            let s = match control_type(doc, c) {
+                Some(ControlType::Checkbox | ControlType::Radio) => {
+                    Saved::Checked(is_checked(doc, c))
+                }
+                Some(ControlType::Select) => Saved::Options(
+                    doc.descendants(c)
+                        .into_iter()
+                        .filter(|&o| doc.tag(o) == Some("option"))
+                        .map(|o| doc.element(o).is_some_and(|e| e.attr("selected").is_some()))
+                        .collect(),
+                ),
+                Some(ControlType::TextArea) => Saved::Value(Some(value(doc, c))),
+                Some(_) => Saved::Value(
+                    doc.element(c)
+                        .and_then(|e| e.attr("value"))
+                        .map(str::to_string),
+                ),
+                None => continue,
+            };
+            saved.insert(c, s);
+        }
+        FormDefaults { saved }
+    }
+
+    /// Put every control of `form` back as the page had it.
+    pub fn reset(&self, doc: &mut Document, form: NodeId) {
+        for c in form_controls(doc, form) {
+            match self.saved.get(&c) {
+                Some(Saved::Checked(on)) => {
+                    if *on {
+                        doc.set_attr(c, "checked", "");
+                    } else {
+                        doc.remove_attr(c, "checked");
+                    }
+                }
+                Some(Saved::Options(sel)) => {
+                    let opts: Vec<NodeId> = doc
+                        .descendants(c)
+                        .into_iter()
+                        .filter(|&o| doc.tag(o) == Some("option"))
+                        .collect();
+                    for (o, on) in opts.into_iter().zip(sel) {
+                        if *on {
+                            doc.set_attr(o, "selected", "");
+                        } else {
+                            doc.remove_attr(o, "selected");
+                        }
+                    }
+                }
+                Some(Saved::Value(Some(v))) => set_value(doc, c, v),
+                Some(Saved::Value(None)) => {
+                    if control_type(doc, c) == Some(ControlType::TextArea) {
+                        doc.set_text_children(c, "");
+                    } else {
+                        doc.remove_attr(c, "value");
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}

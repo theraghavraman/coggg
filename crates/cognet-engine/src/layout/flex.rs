@@ -150,12 +150,7 @@ pub(crate) fn max_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 
                 widths.push(max_content_width(ctx, cb, depth + 1) + extras + margins);
             }
             BuildChild::Inline(items) => {
-                let (lines, _) = inline::layout_lines(ctx, items, b.node, 0.0, 0.0, 1.0e7);
-                let w = lines
-                    .iter()
-                    .map(|l| l.fragments.iter().map(|f| f.rect.width).sum::<f32>())
-                    .fold(0.0, f32::max);
-                widths.push(w);
+                widths.push(inline_max_width(ctx, items, b.node));
             }
         }
     }
@@ -233,11 +228,35 @@ fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> LayoutBox {
     }
 }
 
-fn inline_max_width(ctx: &Ctx, items: &[super::InlineItem], node: NodeId) -> f32 {
+pub(crate) fn inline_max_width(ctx: &Ctx, items: &[super::InlineItem], node: NodeId) -> f32 {
     let (lines, _) = inline::layout_lines(ctx, items, node, 0.0, 0.0, 1.0e7);
+    // The line's extent, from its first box's left margin edge to its last
+    // box's right margin edge (an inline image's or control's margins
+    // included). Measured by edges, not summed, so it holds for any
+    // text-align.
     lines
         .iter()
-        .map(|l| l.fragments.iter().map(|f| f.rect.width).sum::<f32>())
+        .map(|l| {
+            let (mut left, mut right) = (f32::MAX, f32::MIN);
+            for f in &l.fragments {
+                let (ml, mr) = if f.image_content.is_some() {
+                    let st = ctx.style(f.owner);
+                    (
+                        st.margin[3].resolve(0.0).unwrap_or(0.0),
+                        st.margin[1].resolve(0.0).unwrap_or(0.0),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                left = left.min(f.rect.x - ml);
+                right = right.max(f.rect.right() + mr);
+            }
+            if l.fragments.is_empty() {
+                0.0
+            } else {
+                (right - left).max(0.0)
+            }
+        })
         .fold(0.0, f32::max)
 }
 

@@ -46,6 +46,12 @@ pub enum Paint {
         widths: [f32; 4],
         color: Color,
     },
+    /// Connected line segments (a tick mark, a drop-down arrow).
+    Polyline {
+        points: Vec<(f32, f32)>,
+        width: f32,
+        color: Color,
+    },
     /// Text clipped to `clip` (an image's alt-text fallback).
     ClippedText {
         clip: Rect,
@@ -83,6 +89,21 @@ impl DisplayItem {
             | Paint::RoundedBorder { rect, .. } => *rect,
             Paint::Image { rect, .. } => *rect,
             Paint::ClippedText { clip, .. } => *clip,
+            Paint::Polyline { points, width, .. } => {
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for &(x, y) in points {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+                Rect::new(
+                    x0 - width,
+                    y0 - width,
+                    x1 - x0 + 2.0 * width,
+                    y1 - y0 + 2.0 * width,
+                )
+            }
             Paint::Text {
                 x,
                 baseline,
@@ -144,6 +165,78 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
     }
 }
 
+/// Background and borders of an inline replaced box (border box `bb`).
+fn paint_inline_box(
+    node: NodeId,
+    st: &ComputedStyle,
+    bb: Rect,
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayItem>,
+) {
+    let radii: [f32; 4] = std::array::from_fn(|i| {
+        st.border_radius[i]
+            .resolve(bb.width)
+            .unwrap_or(0.0)
+            .min(bb.width / 2.0)
+            .min(bb.height / 2.0)
+            .max(0.0)
+    });
+    let rounded = radii.iter().any(|r| *r > 0.0);
+    if !st.background_color.is_transparent() {
+        out.push(DisplayItem {
+            node: Some(node),
+            paint: if rounded {
+                Paint::RoundedRect {
+                    rect: bb,
+                    radii,
+                    color: st.background_color,
+                }
+            } else {
+                Paint::Rect {
+                    rect: bb,
+                    color: st.background_color,
+                }
+            },
+            clip,
+        });
+    }
+    let bw = st.used_border();
+    if rounded && bw[0] > 0.0 && !st.border_color[0].is_transparent() {
+        out.push(DisplayItem {
+            node: Some(node),
+            paint: Paint::RoundedBorder {
+                rect: bb,
+                radii,
+                widths: bw,
+                color: st.border_color[0],
+            },
+            clip,
+        });
+        return;
+    }
+    let sides = [
+        (Rect::new(bb.x, bb.y, bb.width, bw[0]), st.border_color[0]),
+        (
+            Rect::new(bb.right() - bw[1], bb.y, bw[1], bb.height),
+            st.border_color[1],
+        ),
+        (
+            Rect::new(bb.x, bb.bottom() - bw[2], bb.width, bw[2]),
+            st.border_color[2],
+        ),
+        (Rect::new(bb.x, bb.y, bw[3], bb.height), st.border_color[3]),
+    ];
+    for (rect, color) in sides {
+        if rect.width > 0.0 && rect.height > 0.0 && !color.is_transparent() {
+            out.push(DisplayItem {
+                node: Some(node),
+                paint: Paint::Rect { rect, color },
+                clip,
+            });
+        }
+    }
+}
+
 /// Paint an image's pixels, or its alt-text fallback box, into `content`.
 fn paint_image(
     node: NodeId,
@@ -154,6 +247,10 @@ fn paint_image(
     out: &mut Vec<DisplayItem>,
 ) {
     let Some(info) = info else { return };
+    if let Some(c) = &info.control {
+        crate::paint_control::paint_control(node, content, c, clip, out);
+        return;
+    }
     if content.width <= 0.0 || content.height <= 0.0 {
         return;
     }
@@ -397,31 +494,10 @@ impl Painter<'_> {
             }
             for f in &line.fragments {
                 if let Some(content) = f.image_content {
-                    // Inline image: its borders, then pixels or fallback.
+                    // Inline image or control: its background and borders,
+                    // then pixels, fallback or the control's content.
                     if let Some(st) = self.styles.get(f.owner) {
-                        let bw = st.used_border();
-                        let bb = f.rect;
-                        let sides = [
-                            (Rect::new(bb.x, bb.y, bb.width, bw[0]), st.border_color[0]),
-                            (
-                                Rect::new(bb.right() - bw[1], bb.y, bw[1], bb.height),
-                                st.border_color[1],
-                            ),
-                            (
-                                Rect::new(bb.x, bb.bottom() - bw[2], bb.width, bw[2]),
-                                st.border_color[2],
-                            ),
-                            (Rect::new(bb.x, bb.y, bw[3], bb.height), st.border_color[3]),
-                        ];
-                        for (rect, color) in sides {
-                            if rect.width > 0.0 && rect.height > 0.0 && !color.is_transparent() {
-                                out.push(DisplayItem {
-                                    node: Some(f.owner),
-                                    paint: Paint::Rect { rect, color },
-                                    clip,
-                                });
-                            }
-                        }
+                        paint_inline_box(f.owner, st, f.rect, clip, out);
                     }
                     paint_image(
                         f.owner,

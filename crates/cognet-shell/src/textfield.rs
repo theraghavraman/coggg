@@ -83,6 +83,19 @@ impl TextField {
         self.cursor += clean.len();
     }
 
+    /// Type text keeping line breaks (a text area); other control
+    /// characters are dropped.
+    pub fn insert_multiline(&mut self, s: &str) {
+        self.delete_selection();
+        let clean: String = s
+            .replace("\r\n", "\n")
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect();
+        self.text.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+    }
+
     /// Paste text: surrounding whitespace is trimmed and line breaks inside
     /// (a URL wrapped across lines in a mail, say) are removed, then the
     /// result is inserted like typed text.

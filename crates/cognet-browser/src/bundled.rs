@@ -1,7 +1,7 @@
 //! The bundled demo, served from `cognet://demo/`. Everything needed to check
 //! rendering, link navigation, redirects and the inspector works offline.
 
-use crate::net::{NavError, Step};
+use crate::net::{NavError, PostData, Step};
 use url::Url;
 
 pub const DEMO_URL: &str = "cognet://demo/index.html";
@@ -14,12 +14,18 @@ pub const TABLES_DEMO_URL: &str = "cognet://demo/tables.html";
 pub const LAYOUT_DEMO_URL: &str = "cognet://demo/layout.html";
 pub const FLEXBOX_DEMO_URL: &str = "cognet://demo/flexbox.html";
 pub const MEDIA_DEMO_URL: &str = "cognet://demo/media.html";
+pub const FORMS_DEMO_URL: &str = "cognet://demo/forms.html";
 
 const FILES: &[(&str, &str, &str)] = &[
     (
         "/index.html",
         "text/html",
         include_str!("../../../demo/index.html"),
+    ),
+    (
+        "/forms.html",
+        "text/html",
+        include_str!("../../../demo/forms.html"),
     ),
     (
         "/style.css",
@@ -149,7 +155,7 @@ const REDIRECTS: &[(&str, &str)] = &[
     ("/img/badge-latest.png", "guide-badge.png"),
 ];
 
-pub(crate) fn get(url: &Url) -> Result<Step, NavError> {
+pub(crate) fn get(url: &Url, post: Option<&PostData>) -> Result<Step, NavError> {
     if url.host_str() != Some("demo") {
         return Err(NavError::NotFound(url.to_string()));
     }
@@ -158,8 +164,11 @@ pub(crate) fn get(url: &Url) -> Result<Step, NavError> {
     } else {
         url.path()
     };
+    if path == "/echo" {
+        return Ok(Step::ok("text/html", echo_page(url, post).as_bytes()));
+    }
     if let Some((_, loc)) = REDIRECTS.iter().find(|(p, _)| *p == path) {
-        return Ok(Step::Redirect(loc.to_string()));
+        return Ok(Step::Redirect(loc.to_string(), 301));
     }
     match FILES.iter().find(|(p, _, _)| *p == path) {
         Some((_, ct, body)) => Ok(Step::ok(ct, body.as_bytes())),
@@ -168,6 +177,59 @@ pub(crate) fn get(url: &Url) -> Result<Step, NavError> {
             None => Err(NavError::NotFound(url.to_string())),
         },
     }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// `cognet://demo/echo`: shows what a form sent, so the forms demo works
+/// offline.
+fn echo_page(url: &Url, post: Option<&PostData>) -> String {
+    let (method, pairs): (&str, Vec<(String, String)>) = match post {
+        Some(p) => (
+            "POST",
+            url::form_urlencoded::parse(&p.body)
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect(),
+        ),
+        None => (
+            "GET",
+            url.query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect(),
+        ),
+    };
+    let rows: String = pairs
+        .iter()
+        .map(|(k, v)| format!("<tr><th>{}</th><td>{}</td></tr>", esc(k), esc(v)))
+        .collect();
+    let body = if pairs.is_empty() {
+        "<p>The form sent no fields.</p>".to_string()
+    } else {
+        format!("<table id=\"sent\">{rows}</table>")
+    };
+    let raw = match post {
+        Some(p) => format!(
+            "<p>Body ({}): <code>{}</code></p>",
+            esc(&p.content_type),
+            esc(&String::from_utf8_lossy(&p.body))
+        ),
+        None => format!(
+            "<p>Query: <code>{}</code></p>",
+            esc(url.query().unwrap_or(""))
+        ),
+    };
+    format!(
+        r#"<!DOCTYPE html><html><head><title>Form received ({method})</title><link rel="stylesheet" href="style.css">
+<style>table {{ border-collapse: collapse; }} th, td {{ border: 1px solid #cbd5e1; padding: 6px 10px; text-align: left; }} th {{ background-color: #f1f5f9; }}</style></head>
+<body><header class="masthead"><h1>Form received</h1><p class="tagline">Cognet sent this form with <b id="method">{method}</b>.</p>
+<nav class="links"><a href="forms.html">Back to the forms demo</a></nav></header>
+<main class="page"><section class="card">{body}{raw}</section></main></body></html>"#
+    )
 }
 
 /// Paths of all bundled files, for tests.

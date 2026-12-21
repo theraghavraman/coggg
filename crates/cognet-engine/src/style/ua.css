@@ -4,7 +4,7 @@
 html, body, address, blockquote, center, dd, details, dialog, dir, div, dl, dt,
 fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header,
 hgroup, hr, legend, main, menu, nav, ol, p, pre, section, article, aside,
-summary, ul, li, option, optgroup {
+summary, ul, li {
   display: block;
 }
 
@@ -65,4 +65,21 @@ caption { text-align: center; }
 
 hr { border-top: 1px solid #a0a0a0; margin-top: 0.5em; margin-bottom: 0.5em; }
 fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0; }
-button { border: 1px solid #767676; padding: 1px 6px; background-color: #efefef; }
+/* Form controls (drawn by Cognet; see layout/control.rs). */
+input, textarea, select, button { font-size: 13.333px; font-family: sans-serif; font-weight: normal; font-style: normal; color: black; line-height: normal; text-align: start; }
+input, textarea { background-color: white; border: 1px solid #767676; border-radius: 2px; padding: 1px 2px; }
+textarea { font-family: monospace; padding: 2px; }
+input[type=hidden] { display: none; }
+input[type=checkbox], input[type=radio] { border: 0; padding: 0; background-color: transparent; margin: 3px 3px 3px 4px; }
+input[type=radio] { margin: 3px 3px 0 5px; }
+input[type=range] { border: 0; padding: 0; background-color: transparent; margin: 2px; }
+input[type=file] { border: 0; padding: 0; background-color: transparent; }
+input[type=color] { background-color: #efefef; padding: 1px 2px; border-radius: 3px; }
+button, input[type=submit], input[type=reset], input[type=button], input[type=image] {
+  border: 1px solid #767676; border-radius: 3px; padding: 1px 6px; background-color: #efefef;
+}
+select { background-color: white; border: 1px solid #767676; border-radius: 3px; padding: 0 0 0 4px; }
+select[multiple], select[size] { padding: 0; border-radius: 0; }
+input:disabled, textarea:disabled, select:disabled { background-color: #fafafa; border-color: #c4c4c4; }
+button:disabled, input[type=submit]:disabled, input[type=reset]:disabled, input[type=button]:disabled { background-color: #f6f6f6; border-color: #c4c4c4; }
+option, optgroup { display: none; }

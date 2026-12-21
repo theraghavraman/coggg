@@ -12,14 +12,14 @@ pub mod textfield;
 pub mod headless {
     use crate::app::{BrowserApp, Key, Mods};
     use crate::canvas::Canvas;
-    use cognet_browser::{load_page_with, Fetcher, ImageLimits, ImageLoader};
+    use cognet_browser::{load_page_opts, Fetcher, ImageLimits, ImageLoader};
 
     /// Run pending page and image loads synchronously until the app is
     /// idle. The window does the same work on background threads.
     pub fn settle(app: &mut BrowserApp, fetcher: &Fetcher) {
         loop {
             if let Some(job) = app.take_fetch_job() {
-                let page = load_page_with(fetcher, &job.url, job.reload);
+                let page = load_page_opts(fetcher, &job.url, job.reload, job.post);
                 app.finish_load(job.generation, page);
                 continue;
             }
@@ -83,6 +83,48 @@ pub mod headless {
             },
         );
         app.key(Key::Char(query.into()), Mods::default());
+    }
+
+    /// Type text into whatever has the keyboard (a page's form field).
+    pub fn type_text(app: &mut BrowserApp, fetcher: &Fetcher, text: &str) {
+        for c in text.chars() {
+            let key = if c == ' ' {
+                Key::Space
+            } else {
+                Key::Char(c.to_string())
+            };
+            app.key(key, Mods::default());
+        }
+        settle(app, fetcher);
+    }
+
+    /// Press a named key: Enter, Tab, Shift+Tab, Space, Escape, Up, Down,
+    /// Left, Right, Backspace.
+    pub fn press_key(app: &mut BrowserApp, fetcher: &Fetcher, name: &str) -> Result<(), String> {
+        let mut mods = Mods::default();
+        let mut k = name;
+        if let Some(rest) = name.strip_prefix("Shift+") {
+            mods.shift = true;
+            k = rest;
+        }
+        let key = match k.to_ascii_lowercase().as_str() {
+            "enter" => Key::Enter,
+            "tab" => Key::Tab,
+            "space" => Key::Space,
+            "escape" | "esc" => Key::Escape,
+            "up" => Key::Up,
+            "down" => Key::Down,
+            "left" => Key::Left,
+            "right" => Key::Right,
+            "backspace" => Key::Backspace,
+            "delete" => Key::Delete,
+            "home" => Key::Home,
+            "end" => Key::End,
+            _ => return Err(format!("unknown key {name}")),
+        };
+        app.key(key, mods);
+        settle(app, fetcher);
+        Ok(())
     }
 
     /// Draw a frame of the given logical size.

@@ -39,6 +39,8 @@ pub struct ImageLayoutInfo {
     pub fallback_text: Option<String>,
     /// Decoded pixels for painting.
     pub pixels: Option<Arc<RgbaImage>>,
+    /// For a form control: what to draw in it.
+    pub control: Option<Box<super::ControlPaint>>,
 }
 
 /// Parse an HTML dimension attribute (`120`, `120px`, `50%`).
@@ -375,5 +377,6 @@ pub(crate) fn size_image(
         steps,
         fallback_text,
         pixels,
+        control: None,
     }
 }

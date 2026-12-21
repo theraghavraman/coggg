@@ -44,6 +44,9 @@ struct ReplacedBox {
     inset: [f32; 4],
     content_w: f32,
     content_h: f32,
+    /// How far the bottom margin edge hangs below the baseline: 0 for an
+    /// image; a one-line control lines its text up with the line's text.
+    below: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -248,7 +251,19 @@ pub(crate) fn layout_lines(
             let margin: [f32; 4] =
                 std::array::from_fn(|i| st.margin[i].resolve(width).unwrap_or(0.0));
             let inset: [f32; 4] = std::array::from_fn(|i| pad[i] + b[i]);
+            let below = match &info.control {
+                Some(c)
+                    if c.lines.len() == 1
+                        && c.rows.is_empty()
+                        && c.kind != crate::forms::ControlType::TextArea =>
+                {
+                    let text_top = (info.height - c.line_height) / 2.0;
+                    (info.height - text_top - c.baseline).max(0.0) + inset[2] + margin[2]
+                }
+                _ => 0.0,
+            };
             Some(ReplacedBox {
+                below,
                 outer_w: info.width + inset[1] + inset[3] + margin[1] + margin[3],
                 outer_h: info.height + inset[0] + inset[2] + margin[0] + margin[2],
                 margin,
@@ -389,13 +404,15 @@ pub(crate) fn layout_lines(
             let font = fonts[p.item];
             let st = ctx.style(items[p.item].owner);
             if let (Some(r), true) = (&replaced[p.item], p.text == OBJ) {
-                // The image's bottom margin edge sits on the baseline.
-                max_a = max_a.max(r.outer_h);
+                // The image's bottom margin edge sits on the baseline (a
+                // control's text baseline does).
+                max_a = max_a.max(r.outer_h - r.below);
+                max_d = max_d.max(r.below);
                 measured.push((
                     r.outer_w,
                     crate::text::VMetrics {
-                        ascent: r.outer_h,
-                        descent: 0.0,
+                        ascent: r.outer_h - r.below,
+                        descent: r.below,
                     },
                 ));
                 continue;
@@ -423,7 +440,7 @@ pub(crate) fn layout_lines(
             if let (Some(r), true) = (&replaced[p.item], p.text == OBJ) {
                 let border_box = Rect::new(
                     pen + r.margin[3],
-                    baseline - r.margin[2] - (r.content_h + r.inset[0] + r.inset[2]),
+                    baseline + r.below - r.margin[2] - (r.content_h + r.inset[0] + r.inset[2]),
                     r.content_w + r.inset[1] + r.inset[3],
                     r.content_h + r.inset[0] + r.inset[2],
                 );

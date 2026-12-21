@@ -403,6 +403,7 @@ impl ImageLoader {
         self.opts = crate::FetchOptions {
             first_party: Some(first_party.clone()),
             reload,
+            ..Default::default()
         };
         self
     }

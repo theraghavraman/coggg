@@ -165,6 +165,15 @@ pub struct FetchOptions {
     pub first_party: Option<Url>,
     /// Revalidate cached responses even when they are fresh (Reload).
     pub reload: bool,
+    /// Send a POST with this body instead of a GET (a form submission).
+    pub post: Option<PostData>,
+}
+
+/// The body of a POST request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostData {
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 /// State shared by every clone of a [`Fetcher`]: the cookie jar, the HTTP
@@ -358,14 +367,28 @@ impl Fetcher {
         let requested = url.clone();
         let mut current = url.clone();
         let mut redirects = Vec::new();
+        // A POST's body goes with the first request; after a redirect the
+        // request becomes a GET (as browsers do for 301, 302 and 303), except
+        // for 307 and 308, which repeat the POST.
+        let mut post = opts.post.clone();
         loop {
+            let hop_opts;
+            let opts = if post != opts.post {
+                hop_opts = FetchOptions {
+                    post: post.clone(),
+                    ..opts.clone()
+                };
+                &hop_opts
+            } else {
+                opts
+            };
             let step = match current.scheme() {
                 "cognet" => match current.host_str() {
                     Some(host @ ("history" | "bookmarks" | "newtab")) => {
                         let html = self.profile().internal_page(host).unwrap_or_default();
                         Ok(Step::ok("text/html", html.as_bytes()))
                     }
-                    _ => bundled::get(&current),
+                    _ => bundled::get(&current, post.as_ref()),
                 },
                 "file" => fetch_file(&current, limit),
                 "data" => fetch_data(&current, limit),
@@ -373,7 +396,10 @@ impl Fetcher {
                 s => Err(NavError::UnsupportedScheme(s.to_string())),
             }?;
             match step {
-                Step::Redirect(location) => {
+                Step::Redirect(location, status) => {
+                    if !matches!(status, 307 | 308) {
+                        post = None;
+                    }
                     if redirects.len() >= MAX_REDIRECTS {
                         return Err(NavError::TooManyRedirects);
                     }
@@ -411,7 +437,14 @@ impl Fetcher {
         let now = profile::now();
         // Cache: a fresh entry needs no network; a stale one with a
         // validator becomes a conditional request.
-        let cached = self.cache().lookup(url.as_str());
+        // A POST is never answered from the cache, and makes any cached
+        // copy of the address stale.
+        let cached = if opts.post.is_some() {
+            self.cache().remove(url.as_str());
+            None
+        } else {
+            self.cache().lookup(url.as_str())
+        };
         if let Some(c) = &cached {
             if c.is_fresh(now) && !opts.reload {
                 return cached_step(c, limit, &self.state);
@@ -423,11 +456,16 @@ impl Fetcher {
             .first_party
             .as_ref()
             .map_or(true, |fp| same_site(fp, url));
-        let mut req = self
-            .agent_for(url)
-            .get(url.as_str())
-            .set("Accept", accept)
-            .set("Accept-Language", "en");
+        let agent = self.agent_for(url);
+        let mut req = match &opts.post {
+            Some(p) => agent
+                .post(url.as_str())
+                .set("Content-Type", &p.content_type)
+                .set("Origin", &url.origin().ascii_serialization()),
+            None => agent.get(url.as_str()),
+        }
+        .set("Accept", accept)
+        .set("Accept-Language", "en");
         if cookies_allowed {
             if let Some(h) = self.cookies().header_for(url, now) {
                 req = req.set("Cookie", &h);
@@ -441,7 +479,11 @@ impl Fetcher {
                 req = req.set("If-Modified-Since", lm);
             }
         }
-        let resp = match req.call() {
+        let sent = match &opts.post {
+            Some(p) => req.send_bytes(&p.body),
+            None => req.call(),
+        };
+        let resp = match sent {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
             Err(ureq::Error::Transport(t)) => return Err(classify_transport(&t, url)),
@@ -480,7 +522,7 @@ impl Fetcher {
         }
         if (300..400).contains(&status) && status != 304 {
             if let Some(loc) = resp.header("location") {
-                return Ok(Step::Redirect(loc.trim().to_string()));
+                return Ok(Step::Redirect(loc.trim().to_string(), status));
             }
         }
         let content_type = resp
@@ -497,7 +539,7 @@ impl Fetcher {
         if bytes.len() as u64 > limit {
             return Err(NavError::TooLarge);
         }
-        match cache::policy(status, &headers, now) {
+        match cache::policy(status, &headers, now).filter(|_| opts.post.is_none()) {
             Some(p) => self.cache().store(CachedResponse {
                 url: url.to_string(),
                 status,
@@ -535,7 +577,8 @@ fn cached_step(c: &CachedResponse, limit: u64, state: &NetState) -> Result<Step,
 }
 
 pub(crate) enum Step {
-    Redirect(String),
+    /// Location and status.
+    Redirect(String, u16),
     Done {
         status: u16,
         content_type: String,

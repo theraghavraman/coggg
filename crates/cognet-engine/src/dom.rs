@@ -151,6 +151,36 @@ impl Document {
         .any(|p| rest.contains(p))
     }
 
+    /// Set (or add) an attribute on an element. Used for live form
+    /// state: a typed value, a ticked box, a chosen option.
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        if let Some(el) = self.element_mut(id) {
+            match el.attrs.iter_mut().find(|(n, _)| n == name) {
+                Some((_, v)) => *v = value.to_string(),
+                None => el.attrs.push((name.to_string(), value.to_string())),
+            }
+        }
+    }
+
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) {
+        if let Some(el) = self.element_mut(id) {
+            el.attrs.retain(|(n, _)| n != name);
+        }
+    }
+
+    /// Replace an element's children with one text node (a `<textarea>`'s
+    /// value). The old children stay in the arena, detached.
+    pub fn set_text_children(&mut self, id: NodeId, text: &str) {
+        let old = std::mem::take(&mut self.nodes[id.0].children);
+        for c in old {
+            self.nodes[c.0].parent = None;
+        }
+        if !text.is_empty() {
+            let t = self.create(NodeData::Text(text.to_string()));
+            self.append(id, t);
+        }
+    }
+
     pub fn element(&self, id: NodeId) -> Option<&ElementData> {
         match &self.nodes.get(id.0)?.data {
             NodeData::Element(e) => Some(e),
