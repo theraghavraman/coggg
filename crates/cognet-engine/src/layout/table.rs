@@ -1140,7 +1140,9 @@ pub(crate) fn layout_table(
                 }
             }
             CellSrc::Inline(items, style) => {
+                let mark = ctx.inline_mark();
                 let (lines, h) = inline::layout_lines(ctx, items, style, x, 0.0, w);
+                let blocks = ctx.take_inline_blocks(mark);
                 LayoutBox {
                     node: None,
                     kind: BoxKind::Anonymous,
@@ -1148,7 +1150,7 @@ pub(crate) fn layout_table(
                         content: Rect::new(x, 0.0, w, h),
                         ..Default::default()
                     },
-                    children: Vec::new(),
+                    children: blocks,
                     lines,
                     marker: None,
                     notes: vec!["Anonymous table cell around text".into()],

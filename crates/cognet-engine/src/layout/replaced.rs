@@ -65,6 +65,7 @@ fn describe_size(s: Size) -> String {
     match s {
         Size::Px(v) => px(v),
         Size::Percent(p) => format!("{p}%"),
+        Size::Calc(p, n) => format!("calc({p}% + {})", px(n)),
         Size::Auto => "auto".into(),
     }
 }
@@ -187,6 +188,16 @@ pub(crate) fn size_image(
         match st.width {
             Size::Px(v) => (Some(v), format!("CSS width ({})", px(v))),
             Size::Percent(p) => resolve_pct(p, "CSS width"),
+            Size::Calc(p, n) => match cb_width {
+                Some(cb) => (
+                    Some(p / 100.0 * cb + n),
+                    format!("CSS width calc({p}% + {}) of {}", px(n), px(cb)),
+                ),
+                None => (
+                    None,
+                    "calc() counts as auto while measuring content size".into(),
+                ),
+            },
             Size::Auto if css_w => (None, String::new()),
             Size::Auto => match attr_w {
                 Some(Size::Px(v)) => (Some(v), format!("HTML width attribute ({})", px(v))),
@@ -212,9 +223,10 @@ pub(crate) fn size_image(
     // height, which Cognet's block layout never has, so they count as auto.
     let (h_given, h_src_given): (Option<f32>, String) = match st.height {
         Size::Px(v) => (Some(v), format!("CSS height ({})", px(v))),
-        Size::Percent(p) => {
+        Size::Percent(_) | Size::Calc(..) => {
+            let p = describe_size(st.height);
             steps.push(format!(
-                "CSS height {p}% is ignored: the containing block's height is auto"
+                "CSS height {p} is ignored: the containing block's height is auto"
             ));
             match attr_h {
                 Some(Size::Px(v)) => (Some(v), format!("HTML height attribute ({})", px(v))),

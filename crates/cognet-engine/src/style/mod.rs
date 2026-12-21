@@ -18,6 +18,7 @@ use crate::css::{
 use crate::dom::{Document, NodeData, NodeId};
 
 pub mod hints;
+pub mod vars;
 
 pub const UA_STYLESHEET: &str = include_str!("ua.css");
 
@@ -123,6 +124,9 @@ properties! {
     MinWidth => "min-width", inherited: false, initial: "auto";
     MinHeight => "min-height", inherited: false, initial: "auto";
     MaxHeight => "max-height", inherited: false, initial: "none";
+    BoxSizing => "box-sizing", inherited: false, initial: "content-box";
+    GridTemplateColumns => "grid-template-columns", inherited: false, initial: "none";
+    GridColumn => "grid-column", inherited: false, initial: "auto";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +150,9 @@ pub enum Display {
     TableCaption,
     TableColumn,
     TableColumnGroup,
+    /// A grid container (columns from `grid-template-columns`, items
+    /// placed row by row).
+    Grid,
     None,
 }
 
@@ -465,6 +472,8 @@ pub enum Size {
     Auto,
     Px(f32),
     Percent(f32),
+    /// `calc(P% + Npx)`.
+    Calc(f32, f32),
 }
 
 impl Size {
@@ -473,7 +482,13 @@ impl Size {
             Size::Auto => None,
             Size::Px(v) => Some(v),
             Size::Percent(p) => Some(containing * p / 100.0),
+            Size::Calc(p, n) => Some(containing * p / 100.0 + n),
         }
+    }
+
+    /// Depends on the containing block's size.
+    pub fn is_relative(self) -> bool {
+        matches!(self, Size::Percent(_) | Size::Calc(..))
     }
 }
 
@@ -516,6 +531,17 @@ pub struct ComputedStyle {
     pub align_self: Option<ItemAlign>,
     pub align_content: ContentAlign,
     pub order: i32,
+    /// `box-sizing: border-box`: width and height include padding and
+    /// border.
+    pub border_box: bool,
+    /// An atomic inline box: `inline-block`, `inline-flex`, `inline-table`
+    /// (`display` then says how its inside is laid out).
+    pub inline_level: bool,
+    /// `grid-template-columns` as written (parsed by grid layout, which
+    /// knows the container width).
+    pub grid_template_columns: String,
+    /// `grid-column` as written.
+    pub grid_column: String,
     /// `Size::Auto` is `auto`: 0 for blocks, the content's minimum for
     /// flex items.
     pub min_width: Size,
@@ -587,6 +613,10 @@ impl ComputedStyle {
             align_self: None,
             align_content: ContentAlign::Stretch,
             order: 0,
+            border_box: false,
+            inline_level: false,
+            grid_template_columns: "none".into(),
+            grid_column: "auto".into(),
             min_width: Size::Auto,
             min_height: Size::Auto,
             max_height: Size::Auto,
@@ -729,6 +759,8 @@ pub struct NodeStyle {
     /// Declarations whose selector matched but whose `@media` condition
     /// did not match the viewport, so they took no part in the cascade.
     pub inactive: Vec<Matched>,
+    /// Custom properties (`--x`) in effect, inherited and declared.
+    pub custom: vars::CustomProps,
 }
 
 impl NodeStyle {
@@ -786,7 +818,11 @@ impl Styles {
     /// Matched declarations for `prop`, highest priority first.
     pub fn candidates(&self, node: &NodeStyle, prop: Property) -> Vec<usize> {
         let mut idx: Vec<usize> = (0..node.matched.len())
-            .filter(|&i| self.declaration(&node.matched[i]).property == prop.name())
+            .filter(|&i| {
+                let d = self.declaration(&node.matched[i]);
+                d.property == prop.name()
+                    || (d.value.contains("var(") && shorthand_covers(&d.property, prop.name()))
+            })
             .collect();
         idx.sort_by(|&a, &b| {
             self.cascade_key(&node.matched[b])
@@ -953,6 +989,7 @@ pub fn compute_styles(
     sheets.extend(author_sheets);
     let page_sheet_count = sheets.len();
 
+    let index = RuleIndex::build(&sheets[..page_sheet_count]);
     let mut nodes: Vec<Option<NodeStyle>> = vec![None; doc.nodes.len()];
     let initial = ComputedStyle::initial();
     let root_font_size = std::cell::Cell::new(16.0f32);
@@ -986,8 +1023,10 @@ pub fn compute_styles(
         // but recorded separately so the inspector can explain them.
         let mut matched = Vec::new();
         let mut inactive = Vec::new();
-        for (si, sheet) in sheets.iter().enumerate().take(page_sheet_count) {
-            for (ri, rule) in sheet.rules.iter().enumerate() {
+        for (si, ri) in index.candidates(el) {
+            let sheet = &sheets[si];
+            {
+                let rule = &sheet.rules[ri];
                 let active = sheet.media_matches(rule.media, viewport_width);
                 let best = rule
                     .selectors
@@ -1063,15 +1102,72 @@ pub fn compute_styles(
         let parent_computed = parent_style.map(|p| &p.computed).unwrap_or(&initial);
 
         let styles_view = StylesView { sheets: &sheets };
+        // Custom properties: the parent's, then this element's own in
+        // cascade order (later wins). Shared with the parent when the
+        // element declares none.
+        let parent_custom: vars::CustomProps =
+            parent_style.map(|p| p.custom.clone()).unwrap_or_default();
+        let mut own: Vec<usize> = (0..matched.len())
+            .filter(|&i| styles_view.decl(&matched[i]).property.starts_with("--"))
+            .collect();
+        let custom: vars::CustomProps = if own.is_empty() {
+            parent_custom
+        } else {
+            own.sort_by(|&a, &b| {
+                styles_view
+                    .key(&matched[a])
+                    .cmp(&styles_view.key(&matched[b]))
+            });
+            let mut map = (*parent_custom).clone();
+            for i in own {
+                let d = styles_view.decl(&matched[i]);
+                let v = d.value.trim();
+                if v.eq_ignore_ascii_case("initial") {
+                    map.remove(&d.property);
+                } else if v.eq_ignore_ascii_case("inherit") || v.eq_ignore_ascii_case("unset") {
+                    match parent_custom.get(&d.property) {
+                        Some(pv) => map.insert(d.property.clone(), pv.clone()),
+                        None => map.remove(&d.property),
+                    };
+                } else {
+                    match vars::substitute(v, &map) {
+                        Some(sv) => map.insert(d.property.clone(), sv),
+                        None => map.remove(&d.property),
+                    };
+                }
+            }
+            std::sync::Arc::new(map)
+        };
         let mut cs = initial.clone();
         let mut sources: Vec<(Property, Source)> = Vec::with_capacity(Property::ALL.len());
         let mut notes = Vec::new();
 
+        // Declarations by the property they set (a shorthand using var()
+        // counts for each of its longhands).
+        let mut by_prop: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, m) in matched.iter().enumerate() {
+            let d = styles_view.decl(m);
+            if d.property.starts_with("--") {
+                continue;
+            }
+            if d.value.contains("var(") {
+                if let Some(longs) = shorthand_longhands(&d.property) {
+                    for l in longs {
+                        if let Some(p) = Property::from_name(&l) {
+                            by_prop.entry(p.name()).or_default().push(i);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Some(p) = Property::from_name(&d.property) {
+                by_prop.entry(p.name()).or_default().push(i);
+            }
+        }
         for &prop in COMPUTE_ORDER {
             let mut source = None;
-            let mut cands: Vec<usize> = (0..matched.len())
-                .filter(|&i| styles_view.decl(&matched[i]).property == prop.name())
-                .collect();
+            let mut cands: Vec<usize> = by_prop.remove(prop.name()).unwrap_or_default();
             cands.sort_by(|&a, &b| {
                 styles_view
                     .key(&matched[b])
@@ -1079,12 +1175,63 @@ pub fn compute_styles(
             });
             for ci in cands {
                 let d = styles_view.decl(&matched[ci]);
+                // var(): substitute, then take this property's part of a
+                // shorthand. A missing variable makes the declaration
+                // invalid at computed-value time: the property is unset.
+                let value: std::borrow::Cow<str> = if d.value.contains("var(") {
+                    let sub = vars::substitute(&d.value, &custom);
+                    let part = sub.and_then(|v| {
+                        if d.property == prop.name() {
+                            Some(v)
+                        } else {
+                            crate::css::expand_shorthand(Declaration {
+                                property: d.property.clone(),
+                                value: v,
+                                important: d.important,
+                                line: d.line,
+                                shorthand: None,
+                            })
+                            .into_iter()
+                            .find(|l| l.property == prop.name())
+                            .map(|l| l.value)
+                        }
+                    });
+                    match part {
+                        Some(v) => v.into(),
+                        None => {
+                            notes.push(format!(
+                                "{}: {} uses a custom property that isn't set, so {} is unset",
+                                d.property,
+                                d.value,
+                                prop.name()
+                            ));
+                            break;
+                        }
+                    }
+                } else {
+                    d.value.as_str().into()
+                };
+                // Viewport units and math functions become lengths.
+                let em = if prop == Property::FontSize {
+                    parent_computed.font_size
+                } else {
+                    cs.font_size
+                };
+                let value = vars::resolve_units(
+                    &value,
+                    &vars::UnitCtx {
+                        em,
+                        rem: root_font_size.get(),
+                        vw: viewport_width,
+                        vh: vars::ASSUMED_VIEWPORT_HEIGHT,
+                    },
+                );
                 let mut scratch = cs.clone();
                 let ctx = Ctx {
                     parent: parent_computed,
                     root_font_size: root_font_size.get(),
                 };
-                if apply_value(prop, &d.value, &mut scratch, &ctx, &mut notes) {
+                if apply_value(prop, &value, &mut scratch, &ctx, &mut notes) {
                     cs = scratch;
                     source = Some(Source::Declared(ci));
                     break;
@@ -1140,6 +1287,9 @@ pub fn compute_styles(
                 cs.border_width[i] = 0.0;
             }
         }
+        if cs.border_box && cs.display != Display::Table {
+            apply_border_box(&mut cs, &mut notes);
+        }
         if cs.display != Display::None {
             if let Some(why) = cs.visually_hidden() {
                 notes.push(format!(
@@ -1155,6 +1305,7 @@ pub fn compute_styles(
             root_font_size.set(cs.font_size);
         }
         nodes[id.0] = Some(NodeStyle {
+            custom,
             computed: cs,
             matched,
             sources,
@@ -1167,6 +1318,161 @@ pub fn compute_styles(
         viewport_width,
         nodes,
     }
+}
+
+/// Rules bucketed by the rightmost compound of each of their selectors (its
+/// ID, else a class, else its tag), so an element is only tested against
+/// rules that could match it.
+struct RuleIndex {
+    by_id: std::collections::HashMap<String, Vec<(usize, usize)>>,
+    by_class: std::collections::HashMap<String, Vec<(usize, usize)>>,
+    by_tag: std::collections::HashMap<String, Vec<(usize, usize)>>,
+    universal: Vec<(usize, usize)>,
+}
+
+impl RuleIndex {
+    fn build(sheets: &[Stylesheet]) -> RuleIndex {
+        let mut ix = RuleIndex {
+            by_id: Default::default(),
+            by_class: Default::default(),
+            by_tag: Default::default(),
+            universal: Vec::new(),
+        };
+        for (si, sheet) in sheets.iter().enumerate() {
+            for (ri, rule) in sheet.rules.iter().enumerate() {
+                let mut seen: Vec<u8> = Vec::new();
+                for sel in &rule.selectors {
+                    let Some(last) = sel.compounds.last() else {
+                        continue;
+                    };
+                    let (map, key) = if let Some(id) = &last.id {
+                        (&mut ix.by_id, id.clone())
+                    } else if let Some(c) = last.classes.first() {
+                        (&mut ix.by_class, c.clone())
+                    } else if let Some(t) = &last.tag {
+                        (&mut ix.by_tag, t.clone())
+                    } else {
+                        if !seen.contains(&0) {
+                            ix.universal.push((si, ri));
+                            seen.push(0);
+                        }
+                        continue;
+                    };
+                    let v = map.entry(key).or_default();
+                    if v.last() != Some(&(si, ri)) {
+                        v.push((si, ri));
+                    }
+                }
+            }
+        }
+        ix
+    }
+
+    /// Rules that may match `el`, each once, in cascade source order.
+    fn candidates(&self, el: &crate::dom::ElementData) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = self.universal.clone();
+        if let Some(v) = self.by_tag.get(&el.tag) {
+            out.extend_from_slice(v);
+        }
+        if let Some(v) = el.id().and_then(|id| self.by_id.get(id)) {
+            out.extend_from_slice(v);
+        }
+        for c in el.classes() {
+            if let Some(v) = self.by_class.get(c) {
+                out.extend_from_slice(v);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// `box-sizing: border-box`: the width and height properties include
+/// padding and border, so take those off to get the content box that
+/// layout works with (a percentage padding stays a percentage).
+fn apply_border_box(cs: &mut ComputedStyle, notes: &mut Vec<String>) {
+    let split = |s: Size| match s {
+        Size::Px(v) => (0.0, v),
+        Size::Percent(p) => (p, 0.0),
+        Size::Calc(p, n) => (p, n),
+        Size::Auto => (0.0, 0.0),
+    };
+    let (hp1, hn1) = split(cs.padding[1]);
+    let (hp3, hn3) = split(cs.padding[3]);
+    let h_pct = hp1 + hp3;
+    let h_px = hn1 + hn3 + cs.border_width[1] + cs.border_width[3];
+    // Vertical percentages refer to the containing block's width, which
+    // a height can't express, so only fixed padding counts.
+    let v_px =
+        split(cs.padding[0]).1 + split(cs.padding[2]).1 + cs.border_width[0] + cs.border_width[2];
+    let shrink = |s: Size, pct: f32, px: f32| -> Size {
+        match s {
+            Size::Auto => Size::Auto,
+            Size::Px(v) if pct == 0.0 => Size::Px((v - px).max(0.0)),
+            Size::Px(v) => Size::Calc(-pct, v - px),
+            Size::Percent(p) if pct == 0.0 && px == 0.0 => Size::Percent(p),
+            Size::Percent(p) => Size::Calc(p - pct, -px),
+            Size::Calc(p, n) => Size::Calc(p - pct, n - px),
+        }
+    };
+    if h_pct == 0.0 && h_px == 0.0 && v_px == 0.0 {
+        return;
+    }
+    let before = cs.width;
+    cs.width = shrink(cs.width, h_pct, h_px);
+    cs.min_width = shrink(cs.min_width, h_pct, h_px);
+    cs.max_width = shrink(cs.max_width, h_pct, h_px);
+    // flex-basis is taken as a width (row containers are the common case).
+    cs.flex_basis = shrink(cs.flex_basis, h_pct, h_px);
+    cs.height = shrink(cs.height, 0.0, v_px);
+    cs.min_height = shrink(cs.min_height, 0.0, v_px);
+    cs.max_height = shrink(cs.max_height, 0.0, v_px);
+    if before != Size::Auto {
+        notes.push(format!(
+            "box-sizing: border-box: width {} includes padding and border, so the content box is {}",
+            fmt_size(before, "auto"),
+            fmt_size(cs.width, "auto")
+        ));
+    }
+}
+
+/// The longhands a shorthand sets (`margin` → `margin-top`, …), or `None`
+/// when `name` is not a shorthand.
+fn shorthand_longhands(name: &str) -> Option<Vec<String>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static LONGS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
+    }
+    if name.starts_with("--") {
+        return None;
+    }
+    let list = LONGS.with(|c| {
+        c.borrow_mut()
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                crate::css::expand_shorthand(Declaration {
+                    property: name.to_string(),
+                    value: "initial".into(),
+                    important: false,
+                    line: 0,
+                    shorthand: None,
+                })
+                .into_iter()
+                .map(|d| d.property)
+                .filter(|p| p != name)
+                .collect()
+            })
+            .clone()
+    });
+    (!list.is_empty()).then_some(list)
+}
+
+/// Whether `shorthand` sets `longhand` (`margin` sets `margin-top`).
+fn shorthand_covers(shorthand: &str, longhand: &str) -> bool {
+    shorthand != longhand
+        && shorthand_longhands(shorthand).is_some_and(|l| l.iter().any(|p| p == longhand))
 }
 
 struct StylesView<'a> {
@@ -1231,6 +1537,9 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::AlignSelf,
     Property::AlignContent,
     Property::Order,
+    Property::BoxSizing,
+    Property::GridTemplateColumns,
+    Property::GridColumn,
     Property::MinWidth,
     Property::MinHeight,
     Property::MaxHeight,
@@ -1281,7 +1590,10 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
     use Property::*;
     let i = side_index(p);
     match p {
-        Display => cs.display = from.display,
+        Display => {
+            cs.display = from.display;
+            cs.inline_level = from.inline_level;
+        }
         Color => cs.color = from.color,
         BackgroundColor => cs.background_color = from.background_color,
         FontSize => cs.font_size = from.font_size,
@@ -1316,6 +1628,9 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         AlignSelf => cs.align_self = from.align_self,
         AlignContent => cs.align_content = from.align_content,
         Order => cs.order = from.order,
+        BoxSizing => cs.border_box = from.border_box,
+        GridTemplateColumns => cs.grid_template_columns = from.grid_template_columns.clone(),
+        GridColumn => cs.grid_column = from.grid_column.clone(),
         MinWidth => cs.min_width = from.min_width,
         MinHeight => cs.min_height = from.min_height,
         MaxHeight => cs.max_height = from.max_height,
@@ -1368,6 +1683,7 @@ fn resolve_len(l: Length, font_size: f32, root: f32) -> Size {
         Length::Em(v) => Size::Px(v * font_size),
         Length::Rem(v) => Size::Px(v * root),
         Length::Percent(p) => Size::Percent(p),
+        Length::Calc(p, n) => Size::Calc(p, n),
     }
 }
 
@@ -1405,24 +1721,19 @@ fn apply_value(
     let fs = cs.font_size;
     match prop {
         Display => {
+            cs.inline_level = matches!(
+                v.as_str(),
+                "inline-block" | "inline-flex" | "inline-table" | "inline-grid"
+            );
             cs.display = match v.as_str() {
                 "block" => self::Display::Block,
                 "inline" => self::Display::Inline,
                 "list-item" => self::Display::ListItem,
                 "none" => self::Display::None,
                 "flex" => self::Display::Flex,
-                "inline-flex" => {
-                    notes.push("display: inline-flex is not supported; laid out as a block-level flex container".into());
-                    self::Display::Flex
-                }
+                "inline-flex" => self::Display::Flex,
                 "table" => self::Display::Table,
-                "inline-table" => {
-                    notes.push(
-                        "display: inline-table is not supported; laid out as a block-level table"
-                            .into(),
-                    );
-                    self::Display::Table
-                }
+                "inline-table" => self::Display::Table,
                 "table-row-group" => self::Display::TableRowGroup,
                 "table-header-group" => self::Display::TableHeaderGroup,
                 "table-footer-group" => self::Display::TableFooterGroup,
@@ -1431,11 +1742,10 @@ fn apply_value(
                 "table-caption" => self::Display::TableCaption,
                 "table-column" => self::Display::TableColumn,
                 "table-column-group" => self::Display::TableColumnGroup,
-                "inline-block" | "inline-grid" => {
-                    notes.push(format!("display: {v} is not supported; laid out as inline"));
-                    self::Display::Inline
-                }
-                "grid" | "flow-root" | "contents" | "run-in" => {
+                "inline-block" => self::Display::Block,
+                "inline-grid" | "grid" => self::Display::Grid,
+                "flow-root" => self::Display::Block,
+                "contents" | "run-in" => {
                     notes.push(format!("display: {v} is not supported; laid out as block"));
                     self::Display::Block
                 }
@@ -1480,6 +1790,7 @@ fn apply_value(
                     Some(Length::Em(e)) => e * pfs,
                     Some(Length::Rem(r)) => r * ctx.root_font_size,
                     Some(Length::Percent(p)) => p / 100.0 * pfs,
+                    Some(Length::Calc(p, n)) => p / 100.0 * pfs + n,
                     None => return false,
                 },
             };
@@ -1963,6 +2274,13 @@ fn apply_value(
                 cs.align_self = a;
             }
         }
+        GridTemplateColumns => cs.grid_template_columns = v.clone(),
+        GridColumn => cs.grid_column = v.clone(),
+        BoxSizing => match v.as_str() {
+            "border-box" => cs.border_box = true,
+            "content-box" => cs.border_box = false,
+            _ => return false,
+        },
         Order => match v.parse::<i32>() {
             Ok(n) => cs.order = n,
             Err(_) => return false,
@@ -2140,6 +2458,7 @@ fn fmt_size(s: Size, auto: &str) -> String {
         Size::Auto => auto.to_string(),
         Size::Px(v) => format_px(v),
         Size::Percent(p) => format!("{p}%"),
+        Size::Calc(p, n) => format!("calc({p}% + {})", format_px(n)),
     }
 }
 
@@ -2156,11 +2475,19 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
     use Property::*;
     let i = side_index(prop);
     match prop {
+        Display if cs.inline_level => match cs.display {
+            self::Display::Flex => "inline-flex",
+            self::Display::Grid => "inline-grid",
+            self::Display::Table => "inline-table",
+            _ => "inline-block",
+        }
+        .into(),
         Display => match cs.display {
             self::Display::Block => "block",
             self::Display::Inline => "inline",
             self::Display::ListItem => "list-item",
             self::Display::Flex => "flex",
+            self::Display::Grid => "grid",
             self::Display::Table => "table",
             self::Display::TableRowGroup => "table-row-group",
             self::Display::TableHeaderGroup => "table-header-group",
@@ -2248,6 +2575,14 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         AlignItems => cs.align_items.css().into(),
         AlignSelf => cs.align_self.map_or("auto", |a| a.css()).into(),
         Order => cs.order.to_string(),
+        BoxSizing => if cs.border_box {
+            "border-box"
+        } else {
+            "content-box"
+        }
+        .into(),
+        GridTemplateColumns => cs.grid_template_columns.clone(),
+        GridColumn => cs.grid_column.clone(),
         MinWidth => fmt_size(cs.min_width, "auto"),
         MinHeight => fmt_size(cs.min_height, "auto"),
         MaxHeight => fmt_size(cs.max_height, "none"),

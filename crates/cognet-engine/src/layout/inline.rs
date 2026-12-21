@@ -60,7 +60,7 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
     for (idx, it) in items.iter().enumerate() {
         match &it.kind {
             ItemKind::Break => toks.push(Tok::Break),
-            ItemKind::Replaced => toks.push(Tok::Replaced { item: idx }),
+            ItemKind::Replaced | ItemKind::InlineBlock(_) => toks.push(Tok::Replaced { item: idx }),
             ItemKind::Text(t) => {
                 let ws = ctx.style(it.owner).white_space;
                 for c in t.chars() {
@@ -131,8 +131,23 @@ pub(crate) fn min_content_width(ctx: &Ctx, items: &[InlineItem]) -> f32 {
             }
             Tok::Replaced { item } => {
                 let it = &items[*item];
-                let info = ctx.size_image(it.owner, None, None);
                 let st = ctx.style(it.owner);
+                if let ItemKind::InlineBlock(b) = &it.kind {
+                    let (ex, mg) = super::horizontal_extras(st, 0.0);
+                    let w = if let crate::style::Size::Px(w) = st.width {
+                        w + ex + mg
+                    } else {
+                        super::min_content_width(ctx, b, 1) + ex + mg
+                    };
+                    if wraps(*item) {
+                        best = best.max(run).max(w);
+                        run = 0.0;
+                    } else {
+                        run += w;
+                    }
+                    continue;
+                }
+                let info = ctx.size_image(it.owner, None, None);
                 let b = st.used_border();
                 let extra = st.padding[1].resolve(0.0).unwrap_or(0.0)
                     + st.padding[3].resolve(0.0).unwrap_or(0.0)
@@ -236,10 +251,62 @@ pub(crate) fn layout_lines(
 ) -> (Vec<LineBox>, f32) {
     let toks = tokenize(ctx, items);
     let fonts: Vec<FontSpec> = items.iter().map(|it| ctx.font(it.owner)).collect();
+    // Inline-blocks are laid out on their own first (shrink-to-fit unless
+    // they have a width), then placed on the line like an image.
+    let blocks: Vec<Option<super::LayoutBox>> = items
+        .iter()
+        .map(|it| {
+            let ItemKind::InlineBlock(b) = &it.kind else {
+                return None;
+            };
+            let st = ctx.style(it.owner);
+            let avail = if width >= 1.0e6 { 1.0e6 } else { width };
+            let forced = if ctx.is_image(b.node)
+                || st.display == crate::style::Display::Table
+                || st.width.resolve(avail).is_some()
+            {
+                None
+            } else {
+                Some((
+                    super::shrink_to_fit(ctx, b, avail, 1),
+                    "shrink-to-fit: an inline-block with width auto is as wide as its content needs, up to the line".to_string(),
+                ))
+            };
+            Some(super::layout_block(ctx, b, 0.0, avail, 0.0, 1, forced))
+        })
+        .collect();
     // Size inline images against the line width (their containing block).
     let replaced: Vec<Option<ReplacedBox>> = items
         .iter()
-        .map(|it| {
+        .enumerate()
+        .map(|(idx, it)| {
+            if let Some(lb) = &blocks[idx] {
+                let d = &lb.dims;
+                let mb = d.margin_box();
+                let bb = d.border_box();
+                // Baseline: the last line box inside, else the bottom
+                // margin edge.
+                let below = match last_baseline(lb) {
+                    Some(b) if ctx.style(it.owner).overflow == crate::style::Overflow::Visible => {
+                        (mb.bottom() - b).max(0.0)
+                    }
+                    _ => 0.0,
+                };
+                return Some(ReplacedBox {
+                    below,
+                    outer_w: mb.width,
+                    outer_h: mb.height,
+                    margin: [d.margin.top, d.margin.right, d.margin.bottom, d.margin.left],
+                    inset: [
+                        d.content.y - bb.y,
+                        bb.right() - d.content.right(),
+                        bb.bottom() - d.content.bottom(),
+                        d.content.x - bb.x,
+                    ],
+                    content_w: d.content.width,
+                    content_h: d.content.height,
+                });
+            }
             if !matches!(it.kind, ItemKind::Replaced) {
                 return None;
             }
@@ -450,6 +517,15 @@ pub(crate) fn layout_lines(
                     r.content_w,
                     r.content_h,
                 );
+                let is_block = blocks[p.item].is_some();
+                if let Some(lb) = &blocks[p.item] {
+                    if !measuring {
+                        let mut placed = lb.clone();
+                        let old = placed.dims.border_box();
+                        placed.translate(border_box.x - old.x, border_box.y - old.y);
+                        ctx.inline_blocks.borrow_mut().push(placed);
+                    }
+                }
                 fragments.push(Fragment {
                     source: it.source,
                     owner,
@@ -460,7 +536,9 @@ pub(crate) fn layout_lines(
                     font: fonts[p.item],
                     color: ctx.style(owner).color,
                     decoration: TextDecoration::default(),
-                    image_content: Some(content),
+                    // An inline-block paints itself (its box is a child of
+                    // the block holding the line).
+                    image_content: (!is_block).then_some(content),
                 });
                 pen += w;
                 continue;
@@ -511,4 +589,16 @@ pub(crate) fn layout_lines(
         top += line_h;
     }
     (out, top - y)
+}
+
+/// The baseline of the last line box inside `lb` (absolute y).
+fn last_baseline(lb: &super::LayoutBox) -> Option<f32> {
+    for c in lb.children.iter().rev() {
+        if c.layer == super::Layer::Normal {
+            if let Some(b) = last_baseline(c) {
+                return Some(b);
+            }
+        }
+    }
+    lb.lines.last().map(|l| l.baseline)
 }

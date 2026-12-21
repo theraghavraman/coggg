@@ -10,6 +10,7 @@
 mod control;
 mod flex;
 mod float;
+mod grid;
 mod inline;
 mod replaced;
 mod table;
@@ -347,6 +348,9 @@ pub(crate) enum ItemKind {
     Break,
     /// An inline replaced element (`<img>`): an atomic box on the line.
     Replaced,
+    /// An `inline-block` (or `inline-flex`, `inline-table`): a block laid
+    /// out on its own and placed on the line as one box.
+    InlineBlock(Box<BuildBlock>),
 }
 
 #[derive(Debug, Clone)]
@@ -360,7 +364,7 @@ pub(crate) struct InlineItem {
 fn is_block_level(d: Display) -> bool {
     matches!(
         d,
-        Display::Block | Display::ListItem | Display::Flex | Display::Table
+        Display::Block | Display::ListItem | Display::Flex | Display::Grid | Display::Table
     ) || d.is_table_part()
 }
 
@@ -378,7 +382,7 @@ fn build_block(doc: &Document, styles: &Styles, node: NodeId) -> BuildBlock {
     let display = styles.get(node).map(|s| s.display);
     // Children of a flex container are flex items: inline-level child
     // elements are blockified (laid out as blocks).
-    let blockify = display == Some(Display::Flex);
+    let blockify = matches!(display, Some(Display::Flex | Display::Grid));
     collect(doc, styles, node, &[], &mut children, &mut run, blockify);
     flush_run(styles, &mut children, &mut run);
     // Stray table parts (a row or cell whose parent isn't the matching table
@@ -439,7 +443,7 @@ fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineIte
         return;
     }
     let only_collapsible_space = run.iter().all(|it| match &it.kind {
-        ItemKind::Break | ItemKind::Replaced => false,
+        ItemKind::Break | ItemKind::Replaced | ItemKind::InlineBlock(_) => false,
         ItemKind::Text(t) => {
             let collapses = styles
                 .get(it.owner)
@@ -502,6 +506,16 @@ fn collect(
                             flush_run_keep(styles, out, run, build_block(doc, styles, child));
                         }
                     }
+                    _ if st.inline_level && !blockify => {
+                        // The path stops at the parent: the inline-block
+                        // paints its own background, not as an inline box.
+                        run.push(InlineItem {
+                            source: child,
+                            owner: child,
+                            path: path.to_vec(),
+                            kind: ItemKind::InlineBlock(Box::new(build_block(doc, styles, child))),
+                        });
+                    }
                     d if is_block_level(d) || blockify => {
                         flush_run(styles, out, run);
                         out.push(BuildChild::Block(build_block(doc, styles, child)));
@@ -558,6 +572,9 @@ pub(crate) struct Ctx<'a> {
     /// Absolutely positioned boxes waiting for their containing block to
     /// finish, innermost containing block last.
     pub(crate) abs: std::cell::RefCell<Vec<Vec<AbsPending>>>,
+    /// Inline-blocks placed by `inline::layout_lines`, waiting for the box
+    /// that holds their line to take them.
+    pub(crate) inline_blocks: std::cell::RefCell<Vec<LayoutBox>>,
 }
 
 /// An absolutely positioned box found during layout, with its static
@@ -570,6 +587,18 @@ pub(crate) struct AbsPending {
 }
 
 impl Ctx<'_> {
+    /// How many inline-blocks are waiting (see [`Ctx::take_inline_blocks`]).
+    pub(crate) fn inline_mark(&self) -> usize {
+        self.inline_blocks.borrow().len()
+    }
+
+    /// The inline-blocks placed since `mark`.
+    pub(crate) fn take_inline_blocks(&self, mark: usize) -> Vec<LayoutBox> {
+        let mut v = self.inline_blocks.borrow_mut();
+        let n = mark.min(v.len());
+        v.split_off(n)
+    }
+
     /// A replaced element: an `<img>` or a form control Cognet draws.
     pub fn is_image(&self, n: NodeId) -> bool {
         self.doc.tag(n) == Some("img") || crate::forms::is_rendered_control(self.doc, n)
@@ -646,6 +675,7 @@ pub fn layout_document(
         image_info: Default::default(),
         floats: Default::default(),
         abs: Default::default(),
+        inline_blocks: Default::default(),
     };
     let build = build_block(doc, styles, html);
     let mut root = layout_block(&ctx, &build, 0.0, viewport_width, 0.0, 0, None);
@@ -872,6 +902,7 @@ pub(crate) fn layout_block(
         || st.is_out_of_flow()
         || st.overflow != Overflow::Visible
         || st.display == Display::Flex
+        || st.display == Display::Grid
         || replaced.is_some();
     let abs_cb = depth == 0 || st.is_positioned();
     if establishes_bfc {
@@ -886,8 +917,14 @@ pub(crate) fn layout_block(
     let mut cursor = content_y;
     let mut prev_mb: Option<f32> = None;
     let direct_inline = b.children.len() == 1 && matches!(b.children[0], BuildChild::Inline(_));
-    let is_flex = st.display == Display::Flex;
-    if is_flex {
+    let is_grid = st.display == Display::Grid && replaced.is_none();
+    let is_flex = st.display == Display::Flex || is_grid;
+    if is_grid {
+        let out = grid::layout_grid(ctx, b, x, content_y, content_w, depth);
+        children = out.children;
+        cursor = content_y + out.content_height;
+        notes.extend(out.notes);
+    } else if is_flex {
         #[allow(clippy::redundant_closure_call)]
         (|| {
             let definite_h = match st.height {
@@ -1036,9 +1073,12 @@ pub(crate) fn layout_block(
             BuildChild::Inline(items) => {
                 #[allow(clippy::redundant_closure_call)]
                 (|| {
+                    let mark = ctx.inline_mark();
                     let (ls, h) = inline::layout_lines(ctx, items, b.node, x, cursor, content_w);
+                    let blocks = ctx.take_inline_blocks(mark);
                     if direct_inline {
                         lines = ls;
+                        children.extend(blocks);
                     } else {
                         children.push(LayoutBox {
                             node: None,
@@ -1047,7 +1087,7 @@ pub(crate) fn layout_block(
                                 content: Rect::new(x, cursor, content_w, h),
                                 ..Default::default()
                             },
-                            children: Vec::new(),
+                            children: blocks,
                             lines: ls,
                             marker: None,
                             notes: vec!["Anonymous block wrapping inline content".into()],
@@ -1095,7 +1135,7 @@ pub(crate) fn layout_block(
                     ));
                     content_h = h;
                 }
-                Size::Percent(_) => notes.push(format!(
+                Size::Percent(_) | Size::Calc(..) => notes.push(format!(
                 "Height {}: percentage height ignored because the containing block's height is auto",
                 px(content_h)
             )),
@@ -1179,7 +1219,7 @@ fn relative_offset(st: &ComputedStyle, cb_w: f32) -> (f32, f32) {
 /// Shrink-to-fit width (content box) for floats and absolutely positioned
 /// boxes with `width: auto`: their max-content width, but no wider than the
 /// space available and no narrower than their min-content width.
-fn shrink_to_fit(ctx: &Ctx, b: &BuildBlock, avail: f32, depth: usize) -> f32 {
+pub(crate) fn shrink_to_fit(ctx: &Ctx, b: &BuildBlock, avail: f32, depth: usize) -> f32 {
     let st = ctx.style(b.node);
     let (extras, margins) = horizontal_extras(st, avail);
     let pref = flex::max_content_width(ctx, b, depth);
@@ -1350,7 +1390,7 @@ pub(crate) fn min_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 
         // can be squeezed to nothing: its minimum contribution is 0
         // (CSS Sizing 3, compressible replaced elements).
         let st = ctx.style(b.node);
-        if matches!(st.width, Size::Percent(_)) || matches!(st.max_width, Size::Percent(_)) {
+        if st.width.is_relative() || st.max_width.is_relative() {
             return 0.0;
         }
         return ctx.size_image(b.node, None, None).width;

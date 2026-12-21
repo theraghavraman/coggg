@@ -210,7 +210,7 @@ fn sides(row: bool) -> ((usize, usize), (usize, usize)) {
     }
 }
 
-fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> LayoutBox {
+pub(crate) fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> LayoutBox {
     LayoutBox {
         node: None,
         kind: BoxKind::Anonymous,
@@ -570,6 +570,10 @@ pub(crate) fn layout_flex(
                     p / 100.0 * width,
                     format!("flex-basis: {p}% of the container's {} width", px(width)),
                 ),
+                Some((Size::Calc(p, n), _)) => (
+                    p / 100.0 * width + n,
+                    format!("flex-basis: calc({p}% + {}) of the container's {} width", px(n), px(width)),
+                ),
                 Some((Size::Auto, w)) => match w.resolve(width) {
                     Some(w) => (
                         w,
@@ -668,21 +672,24 @@ pub(crate) fn layout_flex(
                     Some((cw, format!("Width {why}"))),
                 ),
                 BuildChild::Inline(inl) => {
+                    let mark = ctx.inline_mark();
                     let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, cw);
-                    anonymous_box(lines, cw, h)
+                    let mut a = anonymous_box(lines, cw, h);
+                    a.children = ctx.take_inline_blocks(mark);
+                    a
                 }
             };
             let content_h = lb.dims.content.height;
             let (base, src) = match (ist.map(|s| (s.flex_basis, s.height)), definite_height) {
                 (Some((Size::Px(v), _)), _) => (v, format!("flex-basis: {}", px(v))),
-                (Some((Size::Percent(p), _)), Some(h)) => (
-                    p / 100.0 * h,
-                    format!("flex-basis: {p}% of the container's {} height", px(h)),
+                (Some((s @ (Size::Percent(_) | Size::Calc(..)), _)), Some(h)) => (
+                    s.resolve(h).unwrap_or(0.0),
+                    format!("flex-basis: a percentage of the container's {} height", px(h)),
                 ),
-                (Some((Size::Percent(p), _)), None) => (
+                (Some((Size::Percent(_) | Size::Calc(..), _)), None) => (
                     content_h,
                     format!(
-                        "flex-basis: {p}% of an auto height cannot be resolved, so the content height ({}) is used",
+                        "flex-basis: a percentage of an auto height cannot be resolved, so the content height ({}) is used",
                         px(content_h)
                     ),
                 ),
@@ -795,8 +802,11 @@ pub(crate) fn layout_flex(
                     layout_block(ctx, cb, 0.0, width, 0.0, depth + 1, Some((main, why)))
                 }
                 BuildChild::Inline(inl) => {
+                    let mark = ctx.inline_mark();
                     let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, main);
-                    anonymous_box(lines, main, h)
+                    let mut a = anonymous_box(lines, main, h);
+                    a.children = ctx.take_inline_blocks(mark);
+                    a
                 }
             };
             it.lb = Some(lb);

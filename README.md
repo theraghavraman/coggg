@@ -1,4 +1,4 @@
-# Cognet 0.8.0
+# Cognet 1.0.0
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -96,6 +96,39 @@ start page as "Images (v0.3)").
 - Cmd+W or Cmd+Q closes the window.
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
+
+**New in 1.0: the CSS real sites use, and a site check.**
+- **Custom properties and `var()`**, with fallbacks, inherited like any
+  inherited property, in shorthands too (`padding: var(--pad)`). A
+  variable that isn't set makes its declaration unset, as CSS says.
+- **`calc()`, `min()`, `max()` and `clamp()`** in any length. A `calc()`
+  that mixes a percentage with lengths (`calc(100% - 40px)`) is resolved
+  by layout against the containing block.
+- **Viewport units:** `vw`, `vh`, `vmin`, `vmax` (and `svh`, `lvh`, `dvh`).
+  Styles are worked out per window width, so `vh` uses an 800px tall
+  viewport.
+- **`box-sizing: border-box`**, including the common `* { box-sizing:
+  border-box }`.
+- **`display: inline-block`, `inline-flex` and `inline-table`**: laid out as
+  their own box, as wide as their content needs, and placed on the line
+  with their last line of text on the line's baseline (navigation bars,
+  buttons, badges).
+- **CSS grid, the common subset:** `grid-template-columns` with lengths,
+  percentages, `fr`, `auto`, `minmax()` and `repeat()` (including
+  `auto-fill` and `auto-fit`), `grid-column: span N` and `a / b`, `gap`, and
+  rows as tall as their tallest item with items stretched to fill them.
+  Row templates, named areas and `grid-row` aren't supported yet; items
+  fill the rows in order.
+- **Faster styling:** rules are indexed by the ID, class or tag of their
+  last selector part, so the cascade on a 40,000-element page went from
+  about 720 ms to 220 ms. `cargo run --release -p cognet-engine --example
+  bench` times each stage.
+- **Site check:** `scripts/site-check.sh` loads the 22 sites in
+  `docs/sites.txt` and writes a report with a screenshot of each;
+  `docs/site-checks.md` says what to look for and what isn't expected to
+  work yet (JavaScript, web fonts and the rest listed below).
+- Try it at **`cognet://demo/modern.html`** (linked from the start page as
+  "Modern CSS (v1.0)").
 
 **New in 0.9: forms.**
 - **Controls drawn by Cognet:** text, search, email and password fields,
@@ -937,16 +970,16 @@ restarts.
 
 JavaScript, sync between devices, importing from other browsers,
 extensions, media playback, uploading files from forms, AVIF and other image formats beyond
-PNG, JPEG, GIF, WebP and SVG (and the image features listed above), scrolling inside `overflow` boxes,
+PNG, JPEG, GIF, WebP and SVG (and the image features listed above), scrolling inside `overflow` boxes, web fonts, grid row templates and named areas,
 `position: fixed` and `sticky` staying put while scrolling, gradients and
 multiple background layers, rounded clipping of images and children,
-the few flexbox details listed above as unsupported, grid, table column
+the few flexbox details listed above as unsupported, table column
 backgrounds, `empty-cells`, generated content (`::before`/`::after`),
-`display: inline-block`, parent–child
+parent–child
 margin collapsing, media features other than min-/max-width, complex text shaping
 and right-to-left text (characters outside the bundled fonts need a system
 font that has them), selecting image alt text or list markers, find across separate blocks or
-in image alt text, and broad website
+in image alt text, `:hover` and `:focus` styles, shadows, transforms and animations, and broad website
 compatibility. Cognet stores only its own profile folder (see 0.7 above)
 and never reads, moves or changes
 any other browser's profile data.

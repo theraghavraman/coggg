@@ -216,6 +216,11 @@ pub(crate) fn size_control(
                     format!("CSS width {p}% of the containing block's {}", px(cb)),
                 )
             }),
+            Size::Calc(..) => cb_width.and_then(|cb| {
+                st.width
+                    .resolve(cb)
+                    .map(|w| (w, format!("CSS width {} (calc)", px(w))))
+            }),
             Size::Auto => None,
         });
     let (mut width, mut w_src) = match declared_w {
