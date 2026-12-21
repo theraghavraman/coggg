@@ -232,6 +232,11 @@ pub enum Layer {
     Positioned {
         z: i32,
     },
+    /// `position: fixed` (2.0): painted against the window, so it stays put
+    /// while the page scrolls.
+    Fixed {
+        z: i32,
+    },
 }
 
 impl LayoutBox {
@@ -1386,11 +1391,18 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
             _ => String::new(),
         }
     ));
-    if st.position == Position::Fixed {
-        lb.notes.push("position: fixed is placed against the page and scrolls with it: Cognet doesn't pin boxes to the window yet".into());
-    }
-    lb.layer = Layer::Positioned {
-        z: st.z_index.unwrap_or(0),
+    lb.layer = if st.position == Position::Fixed {
+        lb.notes.push(
+            "position: fixed is placed against the window and stays put while the page scrolls"
+                .into(),
+        );
+        Layer::Fixed {
+            z: st.z_index.unwrap_or(0),
+        }
+    } else {
+        Layer::Positioned {
+            z: st.z_index.unwrap_or(0),
+        }
     };
     lb
 }

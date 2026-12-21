@@ -9,13 +9,39 @@ use crate::layout::{LayoutBox, LayoutTree};
 
 /// The element under (`x`, `y`), in document coordinates.
 pub fn hit_test(layout: &LayoutTree, x: f32, y: f32) -> Option<NodeId> {
-    let root = layout.root.as_ref()?;
-    hit_box(root, x, y).or(root.node)
+    hit_test_scrolled(layout, x, y, 0.0)
 }
 
-fn hit_box(b: &LayoutBox, x: f32, y: f32) -> Option<NodeId> {
+/// Like [`hit_test`] for a page scrolled by `scroll` px: `position: fixed`
+/// boxes stay in the window, so they are tested at `y - scroll`, first.
+pub fn hit_test_scrolled(layout: &LayoutTree, x: f32, y: f32, scroll: f32) -> Option<NodeId> {
+    let root = layout.root.as_ref()?;
+    let mut fixed = Vec::new();
+    collect_fixed(root, &mut fixed);
+    for f in fixed.iter().rev() {
+        if let Some(n) = hit_box(f, x, y - scroll, true) {
+            return Some(n);
+        }
+    }
+    hit_box(root, x, y, false).or(root.node)
+}
+
+fn collect_fixed<'a>(b: &'a LayoutBox, out: &mut Vec<&'a LayoutBox>) {
+    for c in &b.children {
+        if matches!(c.layer, crate::layout::Layer::Fixed { .. }) {
+            out.push(c);
+        } else {
+            collect_fixed(c, out);
+        }
+    }
+}
+
+fn hit_box(b: &LayoutBox, x: f32, y: f32, top: bool) -> Option<NodeId> {
+    if !top && matches!(b.layer, crate::layout::Layer::Fixed { .. }) {
+        return None;
+    }
     for c in b.children.iter().rev() {
-        if let Some(n) = hit_box(c, x, y) {
+        if let Some(n) = hit_box(c, x, y, false) {
             return Some(n);
         }
     }

@@ -679,8 +679,9 @@ impl BrowserApp {
 
     pub fn hit(&mut self, window_point: (f32, f32)) -> Option<NodeId> {
         let (dx, dy) = self.to_doc(window_point)?;
+        let scroll = self.scroll_y;
         let r = self.rendering()?;
-        cognet_engine::hit::hit_test(&r.layout, dx, dy)
+        cognet_engine::hit::hit_test_scrolled(&r.layout, dx, dy, scroll)
     }
 
     // ---------------------------------------------------------------- navigation
@@ -2262,7 +2263,17 @@ impl BrowserApp {
             .anim_clock
             .map_or(0, |c| c.elapsed().as_millis() as u64);
         let mut next_frame: Option<u64> = None;
-        for item in &dl.items {
+        // Fixed boxes (2.0) are painted last and don't scroll.
+        let fixed_visible = Rect::new(0.0, 0.0, pr.width, pr.height);
+        let page_oy = oy;
+        for (item, is_fixed) in dl
+            .items
+            .iter()
+            .map(|i| (i, false))
+            .chain(dl.fixed.iter().map(|i| (i, true)))
+        {
+            let oy = if is_fixed { pr.y } else { page_oy };
+            let visible = if is_fixed { fixed_visible } else { visible };
             if !item.bounds().intersects(&visible) {
                 continue;
             }

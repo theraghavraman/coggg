@@ -173,6 +173,9 @@ impl DisplayItem {
 #[derive(Clone, Debug)]
 pub struct DisplayList {
     pub items: Vec<DisplayItem>,
+    /// `position: fixed` content (2.0), in window coordinates as laid out
+    /// at scroll 0: painted over the page without scrolling.
+    pub fixed: Vec<DisplayItem>,
     /// Canvas background (from the root element, or body if the root has
     /// none).
     pub canvas: Color,
@@ -198,18 +201,25 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         _ => (Color::WHITE, None),
     };
     let mut items = Vec::new();
+    let mut fixed = Vec::new();
     if let Some(root) = &layout.root {
         let p = Painter {
             styles,
             skip_bg,
             images: &layout.images,
             backgrounds: &layout.backgrounds,
+            fixed: std::cell::RefCell::new(Vec::new()),
         };
         p.paint_stack(root, None, &mut items);
+        let mut layers = p.fixed.into_inner();
+        layers.sort_by_key(|(z, _)| *z);
+        fixed = layers.into_iter().flat_map(|(_, v)| v).collect();
     }
     apply_visibility_and_opacity(doc, styles, &mut items);
+    apply_visibility_and_opacity(doc, styles, &mut fixed);
     DisplayList {
         items,
+        fixed,
         canvas,
         width: layout.viewport_width,
         height: layout.height,
@@ -358,6 +368,8 @@ struct Painter<'a> {
     skip_bg: Option<NodeId>,
     images: &'a HashMap<NodeId, ImageLayoutInfo>,
     backgrounds: &'a HashMap<NodeId, Arc<RgbaImage>>,
+    /// Fixed layers found while painting: (z-index, their paint).
+    fixed: std::cell::RefCell<Vec<(i32, Vec<DisplayItem>)>>,
 }
 
 fn clip_with(a: Option<Rect>, b: Rect) -> Option<Rect> {
@@ -408,6 +420,12 @@ impl Painter<'_> {
                 }
                 Layer::Positioned { z } => {
                     positioned.push((z, b));
+                    return;
+                }
+                Layer::Fixed { z } => {
+                    let mut own = Vec::new();
+                    self.paint_stack(b, None, &mut own);
+                    self.fixed.borrow_mut().push((z, own));
                     return;
                 }
             }

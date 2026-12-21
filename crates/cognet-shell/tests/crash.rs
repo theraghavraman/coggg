@@ -58,3 +58,32 @@ fn a_crashed_page_is_replaced_and_the_other_tabs_live_on() {
     assert!(app.page.as_ref().unwrap().error.is_none());
     assert_eq!(app.tab_count(), 2);
 }
+
+#[test]
+fn fixed_boxes_stay_in_the_window_while_scrolling() {
+    let (mut app, f) = app();
+    headless::type_address(&mut app, &f, "cognet://demo/effects.html");
+    let pr = app.page_rect();
+    let node = app
+        .page
+        .as_ref()
+        .unwrap()
+        .styled
+        .doc
+        .get_element_by_id("pinned")
+        .unwrap();
+    let r = app.rendering().unwrap().clone();
+    assert!(
+        !r.display.fixed.is_empty(),
+        "fixed content is painted apart"
+    );
+    let b = r.layout.find(node).unwrap().dims.border_box();
+    let (x, y) = (pr.x + b.x + 5.0, pr.y + b.y + 5.0);
+    assert_eq!(app.hit((x, y)), Some(node));
+    app.scroll_by(400.0);
+    assert_eq!(
+        app.hit((x, y)),
+        Some(node),
+        "still under the pointer after scrolling"
+    );
+}
