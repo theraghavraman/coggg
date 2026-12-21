@@ -474,6 +474,30 @@ fn register_natives(ctx: &mut Context) {
         note_inserted_scripts(h, child);
         Ok(JsValue::undefined())
     }));
+    native!(ctx, "__c_scrollTop", 1, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        Ok(JsValue::from(
+            h.doc.scroll.get(&id).copied().unwrap_or(0.0) as f64
+        ))
+    }));
+    native!(ctx, "__c_setScrollTop", 2, |_, a, ctx| {
+        let v = a.get_or_undefined(1).to_number(ctx)?;
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            // Layout keeps it within the content; until then it reads back
+            // as set.
+            h.doc.scroll.insert(
+                id,
+                if v.is_finite() {
+                    v.max(0.0) as f32
+                } else {
+                    0.0
+                },
+            );
+            h.out.mutated = true;
+            Ok(JsValue::undefined())
+        })
+    });
     native!(ctx, "__c_detach", 1, |_, a, _| host(|h| {
         let id = arg_id(h, a, 0)?;
         if h.doc.parent(id).is_some() {

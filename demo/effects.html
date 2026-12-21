@@ -37,12 +37,15 @@
   input.field:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.3); }
   .panel:target { background: #fef9c3; border-color: #facc15; }
   .pinned { position: fixed; top: 12px; right: 16px; z-index: 10; background: #0f172a; color: white; padding: 6px 12px; border-radius: 999px; font-size: 13px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3); }
+  .scrollbox { height: 140px; overflow: auto; border: 2px solid #e2e8f0; border-radius: 8px; padding: 6px 12px; }
+  .scrollbox p { margin: 6px 0; }
+  .tag { padding: 2px 8px; margin-right: 4px; border-radius: 999px; background: #e0e7ff; color: #3730a3; font-size: 13px; }
   .panel { border: 2px solid #e2e8f0; padding: 10px; border-radius: 8px; margin-top: 8px; }
 </style>
 </head>
 <body>
 <header class="masthead">
-  <h1>Effects and interaction <span class="version">v2.0 beta</span></h1>
+  <h1>Effects and interaction <span class="version">v2.0</span></h1>
   <p class="tagline">Hover and focus styles, <code>::before</code> and <code>::after</code>, gradients, shadows, opacity, visibility and text-transform, drawn by Cognet's own engine. Turn on Inspect and click anything to see where it came from.</p>
   <nav class="links"><a href="index.html">Back to the demo</a></nav>
 </header>
@@ -88,6 +91,27 @@
   <p><input class="field" id="field" placeholder="Click here: the border turns blue"></p>
   <p><a href="#panel">Jump to the panel</a> and it lights up through <code>:target</code>.</p>
   <div class="panel" id="panel">The panel</div>
+</section>
+<section class="card">
+  <h2>Scrolling boxes and inline tags</h2>
+  <p>Tags with padding: <span class="tag">rust</span><span class="tag">browser</span><span class="tag">engine</span></p>
+  <div class="scrollbox" id="scrollbox">
+    <p>Message 1: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 2: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 3: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 4: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 5: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 6: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 7: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 8: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 9: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 10: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 11: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 12: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 13: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 14: the box scrolls with the mouse wheel, and the page stays put.</p>
+    <p>Message 15: the box scrolls with the mouse wheel, and the page stays put.</p>
+  </div>
 </section>
 </main>
 </body>

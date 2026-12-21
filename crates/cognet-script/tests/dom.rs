@@ -225,3 +225,23 @@ fn inserted_scripts_run_and_external_ones_are_requested() {
     assert_eq!(doc.text_content(p), "inline ran");
     assert_eq!(out.load_scripts, vec!["/lib.js".to_string()]);
 }
+
+#[test]
+fn scripts_scroll_boxes() {
+    let (mut ps, mut doc) = page("<div id=b style='height:20px;overflow:auto'><p>x</p></div>");
+    assert_eq!(
+        eval(&mut ps, &mut doc, "document.getElementById('b').scrollTop"),
+        "0"
+    );
+    eval(
+        &mut ps,
+        &mut doc,
+        "const b = document.getElementById('b'); b.scrollTop = 40; b.scrollBy(0, 5)",
+    );
+    assert_eq!(
+        eval(&mut ps, &mut doc, "document.getElementById('b').scrollTop"),
+        "45"
+    );
+    let b = doc.get_element_by_id("b").unwrap();
+    assert_eq!(doc.scroll.get(&b).copied(), Some(45.0));
+}

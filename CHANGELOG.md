@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.0-rc.1
+
+Release candidate: JavaScript.
+
+- Page scripts run through the Boa script engine on Cognet's own document
+  tree: DOM, events (click, keys, input, change, submit, load), timers,
+  storage, location and history, cookies (not HttpOnly), console.
+- `fetch` and `XMLHttpRequest` with same-origin and CORS rules, cookies only
+  to the page's own site, no mixed content, no access from public pages to
+  the local network.
+- Runaway scripts are stopped; `--no-js` / `COGNET_NO_JS=1` turns scripts off;
+  `--eval` and `--wait` for headless testing.
+- `overflow: auto` / `scroll` boxes scroll with the wheel and from scripts
+  (`scrollTop`), with a scroll bar; scrolled-out content can't be clicked.
+- Horizontal padding, margins and borders on inline elements.
+- New demo: `cognet://demo/script.html`.
+- Building needs Rust 1.91 or newer.
+
 ## 2.0.0-beta.1
 
 Beta: the first release meant for people outside development to try.

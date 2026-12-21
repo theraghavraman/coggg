@@ -1873,11 +1873,41 @@ impl BrowserApp {
         if self.inspect && self.panel_rect().contains(self.mouse.0, self.mouse.1) {
             let max = (self.panel_height - self.panel_content_rect().height).max(0.0);
             self.panel_scroll = (self.panel_scroll + dy).clamp(0.0, max);
-        } else {
+        } else if !self.scroll_box(dy) {
             self.scroll_by(dy);
         }
         let (x, y) = self.mouse;
         self.mouse_move(x, y);
+    }
+
+    /// Scroll the scrolling box (`overflow: auto` or `scroll`) under the
+    /// mouse, if there is one that can still move that way.
+    fn scroll_box(&mut self, dy: f32) -> bool {
+        let Some((x, y)) = self.to_doc(self.mouse) else {
+            return false;
+        };
+        let Some(r) = self.rendering() else {
+            return false;
+        };
+        let Some(node) = cognet_engine::hit::scroller_at(&r.layout, x, y, dy) else {
+            return false;
+        };
+        let (offset, max) = r
+            .layout
+            .scrollers
+            .iter()
+            .find(|s| s.node == node)
+            .map(|s| (s.offset, s.max))
+            .unwrap_or((0.0, 0.0));
+        let Some(page) = self.page.as_mut() else {
+            return false;
+        };
+        page.styled
+            .doc
+            .scroll
+            .insert(node, (offset + dy).clamp(0.0, max));
+        self.rendering = None;
+        true
     }
 
     /// The field that has keyboard focus, if any.

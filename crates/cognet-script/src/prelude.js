@@ -8,7 +8,7 @@
   for (const k of ["nodeType", "tag", "parent", "children", "text", "setText", "getAttr",
     "setAttr", "removeAttr", "attrNames", "create", "createText", "insert", "detach", "clone",
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
-    "env", "out", "fetch"]) {
+    "env", "out", "fetch", "scrollTop", "setScrollTop"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -430,12 +430,14 @@
     get clientHeight() { return this.offsetHeight; }
     get scrollWidth() { return this.offsetWidth; }
     get scrollHeight() { return this.offsetHeight; }
-    get scrollTop() { return 0; }
-    set scrollTop(v) {}
+    get scrollTop() { return nat.scrollTop(this[ID]); }
+    set scrollTop(v) { nat.setScrollTop(this[ID], Number(v) || 0); }
     get scrollLeft() { return 0; }
     set scrollLeft(v) {}
     scrollIntoView() { const r = nat.rect(this[ID]); if (r) out("scroll", r[4]); }
-    scrollTo() {} scroll() {} scrollBy() {}
+    scrollTo(x, y) { this.scrollTop = typeof x === "object" ? (x.top || 0) : Number(y) || 0; }
+    scroll(x, y) { this.scrollTo(x, y); }
+    scrollBy(x, y) { this.scrollTop += typeof x === "object" ? (x.top || 0) : Number(y) || 0; }
     focus() { out("focus", this[ID]); }
     blur() {}
     click() {

@@ -208,6 +208,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             skip_bg,
             images: &layout.images,
             backgrounds: &layout.backgrounds,
+            scrollers: &layout.scrollers,
             fixed: std::cell::RefCell::new(Vec::new()),
         };
         p.paint_stack(root, None, &mut items);
@@ -368,6 +369,7 @@ struct Painter<'a> {
     skip_bg: Option<NodeId>,
     images: &'a HashMap<NodeId, ImageLayoutInfo>,
     backgrounds: &'a HashMap<NodeId, Arc<RgbaImage>>,
+    scrollers: &'a [crate::layout::Scroller],
     /// Fixed layers found while painting: (z-index, their paint).
     fixed: std::cell::RefCell<Vec<(i32, Vec<DisplayItem>)>>,
 }
@@ -465,6 +467,40 @@ impl Painter<'_> {
             self.paint_flow(c, child_clip, false, out, floats, positioned);
         }
         self.paint_lines(b, child_clip, out);
+        self.paint_scroll_thumb(b, clip, out);
+    }
+
+    /// A thin bar at the right of a scrolling box that shows how far its
+    /// content is scrolled.
+    fn paint_scroll_thumb(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
+        let Some(node) = b.node else {
+            return;
+        };
+        let Some(s) = self.scrollers.iter().find(|s| s.node == node) else {
+            return;
+        };
+        if s.max <= 0.5 || s.rect.height < 12.0 {
+            return;
+        }
+        let track = s.rect.height - 4.0;
+        let len = (track * s.rect.height / (s.rect.height + s.max))
+            .max(16.0)
+            .min(track);
+        let y = s.rect.y + 2.0 + (track - len) * (s.offset / s.max);
+        out.push(DisplayItem {
+            node: Some(node),
+            paint: Paint::RoundedRect {
+                rect: Rect::new(s.rect.right() - 6.0, y, 4.0, len),
+                radii: [2.0; 4],
+                color: Color {
+                    r: 120,
+                    g: 120,
+                    b: 120,
+                    a: 150,
+                },
+            },
+            clip,
+        });
     }
 
     fn paint_background_and_borders(
@@ -604,8 +640,36 @@ impl Painter<'_> {
     fn paint_lines(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
         for line in &b.lines {
             for ib in &line.inline_boxes {
+                // An image or form control paints its own box below.
+                let replaced = line
+                    .fragments
+                    .iter()
+                    .any(|f| f.owner == ib.node && f.image_content.is_some());
+                if replaced {
+                    continue;
+                }
                 if let Some(st) = self.styles.get(ib.node) {
-                    if !st.background_color.is_transparent() {
+                    let bw = st.used_border();
+                    let pt = st.padding[0].resolve(0.0).unwrap_or(0.0) + bw[0];
+                    let pb = st.padding[2].resolve(0.0).unwrap_or(0.0) + bw[2];
+                    let decorated = bw.iter().any(|w| *w > 0.0)
+                        || pt > 0.0
+                        || pb > 0.0
+                        || st
+                            .border_radius
+                            .iter()
+                            .any(|r| r.resolve(1.0).is_some_and(|v| v > 0.0));
+                    if decorated {
+                        // Vertical padding and borders spread past the
+                        // line's text without moving it (CSS 2 10.6.1).
+                        let rect = Rect::new(
+                            ib.rect.x,
+                            ib.rect.y - pt,
+                            ib.rect.width,
+                            ib.rect.height + pt + pb,
+                        );
+                        paint_inline_box(ib.node, st, rect, clip, out);
+                    } else if !st.background_color.is_transparent() {
                         out.push(DisplayItem {
                             node: Some(ib.node),
                             paint: Paint::Rect {

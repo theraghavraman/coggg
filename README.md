@@ -1,4 +1,4 @@
-# Cognet 2.0.0-beta.1
+# Cognet 2.0.0-rc.1
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -128,6 +128,42 @@ start page as "Images (v0.3)").
   lowercase, capitalize).
 - **`position: fixed`** boxes stay in the window while the page scrolls, and
   clicks reach them where they are drawn.
+
+**New in 2.0 release candidate: JavaScript.**
+- **Page scripts run.** Inline and external classic `<script>` elements run
+  in order after the page loads, through the Boa script engine. Scripts change Cognet's own document
+  tree, so the layout, the painting and the inspector stay Cognet's own, and
+  Inspect still explains every box a script makes.
+- **The DOM most pages use:** `document.querySelector`/`All`, `getElementById`,
+  creating, inserting, moving and removing elements, `textContent`,
+  `innerHTML`/`outerHTML`, `insertAdjacentHTML`, attributes, `classList`,
+  `dataset`, `style`, `closest`, `matches`, element sizes and positions.
+- **Events:** clicks, key presses, typing (`input`, `change`), form `submit`,
+  `DOMContentLoaded` and `load`, with capture and bubbling,
+  `preventDefault()` and `stopPropagation()`, and `on…` attributes.
+- **Timers and the rest:** `setTimeout`, `setInterval`,
+  `requestAnimationFrame`, `localStorage`/`sessionStorage` (for the page's
+  session), `location`, `history.pushState`, `document.cookie` (never
+  `HttpOnly` cookies), `URL`, `console` (shown with `--eval` and in headless
+  runs), `matchMedia`, `alert` (shown in the status bar).
+- **Network requests from scripts:** `fetch`, `XMLHttpRequest`, `Headers`,
+  `FormData` and `AbortController`. A page can read its own site's replies,
+  and another site's only when that site allows it (CORS). Cookies go only
+  to the page's own site, `https` pages can't load `http`, and a public page
+  can't reach your own computer or local network.
+- **Safe by design:** scripts can't read files, can't open windows, and a
+  runaway loop or deep recursion is stopped (the page shows the error in its
+  console) instead of freezing the browser. `--no-js` (or `COGNET_NO_JS=1`)
+  turns scripts off. `--eval CODE` runs a line in the page for testing.
+- **Scrolling boxes.** `overflow: auto` and `overflow: scroll` boxes scroll
+  with the mouse wheel (the box first, then the page once the box reaches
+  its end), show a thin bar, and keep content that is scrolled out of view
+  from being clicked. Scripts can read and set `scrollTop`.
+- **Padding, margins and borders on inline text** (tags, badges, highlighted
+  words) now take room on the line and paint around the text.
+- Try it at **`cognet://demo/script.html`** (a counter, tabs, a to-do list,
+  form checks, a `fetch` and timers) and the new last section of
+  **`cognet://demo/effects.html`**.
 - Try it at **`cognet://demo/effects.html`** (linked from the start page as
   "Effects and interaction (v2.0)").
 
@@ -375,7 +411,7 @@ image decoder is used.
 
 ## Setup
 
-You need a Rust toolchain (1.80 or newer; tested with 1.97):
+You need a Rust toolchain (1.91 or newer; tested with 1.97):
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # if you don't have Rust
@@ -1012,9 +1048,12 @@ restarts.
 
 ## Not in this release
 
-JavaScript (the next stage), sync between devices, importing from other browsers,
+Parts of JavaScript that need more than the document tree (`<canvas>`,
+WebGL, Web Workers, WebSockets, service workers, `<iframe>` pages, layout
+reads that reflow mid-script) and JavaScript modules (`type="module"`
+scripts are skipped), sync between devices, importing from other browsers,
 extensions, media playback, uploading files from forms, AVIF and other image formats beyond
-PNG, JPEG, GIF, WebP and SVG (and the image features listed above), scrolling inside `overflow` boxes, web fonts, grid row templates and named areas,
+PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, web fonts, grid row templates and named areas,
 `position: sticky` staying put while scrolling, multiple background layers, rounded clipping of images and children,
 the few flexbox details listed above as unsupported, table column
 backgrounds, `empty-cells`, `counter()` in generated content,

@@ -84,6 +84,9 @@ pub struct Document {
     pub nodes: Vec<Node>,
     /// Pointer, focus and fragment state for dynamic pseudo-classes.
     pub state: DynamicState,
+    /// How far each scrolling box (`overflow: auto` or `scroll`) has been
+    /// scrolled down, in px. Layout clamps it to the content.
+    pub scroll: std::collections::HashMap<NodeId, f32>,
 }
 
 impl Default for Document {
@@ -101,6 +104,7 @@ impl Document {
                 data: NodeData::Document,
             }],
             state: DynamicState::default(),
+            scroll: Default::default(),
         }
     }
 

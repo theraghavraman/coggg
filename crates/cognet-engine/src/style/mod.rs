@@ -248,8 +248,11 @@ pub enum Clear {
 pub enum Overflow {
     Visible,
     Hidden,
-    /// `scroll`, `auto` and `clip`: clipped like `hidden`.
+    /// `clip`: clipped like `hidden`.
     Clip,
+    /// `scroll` and `auto`: clipped, and the reader can scroll the content
+    /// (Cognet 2.0).
+    Scroll,
 }
 
 /// `background-repeat`
@@ -2237,7 +2240,8 @@ fn apply_value(
             cs.overflow = match v.as_str() {
                 "visible" => self::Overflow::Visible,
                 "hidden" => self::Overflow::Hidden,
-                "scroll" | "auto" | "clip" | "overlay" => self::Overflow::Clip,
+                "scroll" | "auto" | "overlay" => self::Overflow::Scroll,
+                "clip" => self::Overflow::Clip,
                 _ => return false,
             };
         }
@@ -2892,7 +2896,8 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         Overflow => match cs.overflow {
             self::Overflow::Visible => "visible",
             self::Overflow::Hidden => "hidden",
-            self::Overflow::Clip => "hidden (scroll, auto and clip are clipped too)",
+            self::Overflow::Clip => "clip",
+            self::Overflow::Scroll => "auto (the content scrolls inside the box)",
         }
         .into(),
         BorderTopLeftRadius => fmt_size(cs.border_radius[0], "0px"),

@@ -87,3 +87,82 @@ fn fixed_boxes_stay_in_the_window_while_scrolling() {
         "still under the pointer after scrolling"
     );
 }
+
+#[test]
+fn the_mouse_wheel_scrolls_a_box_before_the_page() {
+    let (mut app, f) = app();
+    headless::type_address(&mut app, &f, "cognet://demo/effects.html");
+    let node = app
+        .page
+        .as_ref()
+        .unwrap()
+        .styled
+        .doc
+        .get_element_by_id("scrollbox")
+        .unwrap();
+    let rect = {
+        let r = app.rendering().unwrap();
+        r.layout
+            .scrollers
+            .iter()
+            .find(|s| s.node == node)
+            .unwrap()
+            .rect
+    };
+    // Scroll the page so the box is in view, then put the mouse on it.
+    let pr = app.page_rect();
+    app.scroll_by(rect.y - 100.0);
+    let page_scroll = app.scroll_y;
+    app.mouse_move(pr.x + rect.x + 20.0, pr.y + rect.y - page_scroll + 20.0);
+    app.wheel(48.0);
+    let moved = app
+        .page
+        .as_ref()
+        .unwrap()
+        .styled
+        .doc
+        .scroll
+        .get(&node)
+        .copied();
+    assert_eq!(moved, Some(48.0));
+    assert_eq!(app.scroll_y, page_scroll, "the page stays put");
+    // The box stops at its end; going back up moves the box, not the page.
+    for _ in 0..40 {
+        app.wheel(48.0);
+    }
+    let max = {
+        let r = app.rendering().unwrap();
+        r.layout
+            .scrollers
+            .iter()
+            .find(|s| s.node == node)
+            .unwrap()
+            .max
+    };
+    let at = app
+        .page
+        .as_ref()
+        .unwrap()
+        .styled
+        .doc
+        .scroll
+        .get(&node)
+        .copied()
+        .unwrap();
+    assert!((at - max).abs() < 0.5, "{at} {max}");
+    let page_now = app.scroll_y;
+    app.mouse_move(pr.x + rect.x + 20.0, pr.y + rect.y - page_now + 20.0);
+    app.wheel(-48.0);
+    let back = app
+        .page
+        .as_ref()
+        .unwrap()
+        .styled
+        .doc
+        .scroll
+        .get(&node)
+        .copied()
+        .unwrap();
+    assert!((back - (max - 48.0)).abs() < 0.5, "{back}");
+    assert_eq!(app.scroll_y, page_now);
+}

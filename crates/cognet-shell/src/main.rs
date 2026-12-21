@@ -33,7 +33,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-const HELP: &str = "Cognet 2.0 beta - a browser with an independently written rendering engine
+const HELP: &str =
+    "Cognet 2.0 release candidate - a browser with an independently written rendering engine
 
 USAGE:
     cognet [--profile DIR | --private] [--download-dir DIR] [--no-js] [ADDRESS]

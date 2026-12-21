@@ -176,3 +176,103 @@ fn opacity_visibility_and_text_transform() {
     assert!(t.contains("LOUD"), "{t}");
     assert!(t.contains("Two Words"), "{t}");
 }
+
+#[test]
+fn inline_padding_margin_and_border_take_room_on_the_line() {
+    let s = doc(r#"<style>
+        p { font-size: 10px }
+        .tag { padding: 0 8px; margin-left: 5px; border: 2px solid red; background: yellow }
+        </style><p>ab<span class=tag id=t>cd</span>ef</p><p>ab<span>cd</span>ef</p>"#);
+    let r = s.render(800.0, &FixedMeasurer);
+    let texts: Vec<(String, f32)> = r
+        .display
+        .items
+        .iter()
+        .filter_map(|i| match &i.paint {
+            Paint::Text { text, x, .. } => Some((text.clone(), *x)),
+            _ => None,
+        })
+        .collect();
+    let x_of = |t: &str, nth: usize| {
+        texts
+            .iter()
+            .filter(|(s, _)| s == t)
+            .nth(nth)
+            .map(|(_, x)| *x)
+            .unwrap()
+    };
+    // margin 5 + border 2 + padding 8 before "cd"; the same after it.
+    let shift = x_of("cd", 0) - x_of("cd", 1);
+    assert!((shift - 15.0).abs() < 0.5, "{texts:?}");
+    let shift_after = x_of("ef", 0) - x_of("ef", 1);
+    assert!((shift_after - 25.0).abs() < 0.5, "{texts:?}");
+    // The background covers padding and border but not the margin.
+    let t = id(&s, "t");
+    let bg = r
+        .display
+        .items
+        .iter()
+        .find_map(|i| match &i.paint {
+            Paint::Rect { rect, color } if i.node == Some(t) && color.g > 200 && color.b < 50 => {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("background painted");
+    assert!(
+        (bg.x - (x_of("cd", 0) - 10.0)).abs() < 0.5,
+        "{bg:?} {texts:?}"
+    );
+    assert!(r.display.items.iter().any(|i| i.node == Some(t)
+        && matches!(i.paint, Paint::Rect { color, .. } if color.r > 200 && color.g < 50)));
+}
+
+#[test]
+fn overflow_auto_boxes_scroll_their_content() {
+    let mut s = doc(r#"<style>
+        body { margin: 0 } p { margin: 0; height: 20px }
+        #box { height: 50px; overflow: auto }
+        </style><div id=box><p id=a>a</p><p>b</p><p>c</p><p id=d>d</p><p>e</p></div><p id=after>after</p>"#);
+    let boxn = id(&s, "box");
+    let r = s.render(800.0, &FixedMeasurer);
+    let sc = r
+        .layout
+        .scrollers
+        .iter()
+        .find(|x| x.node == boxn)
+        .expect("scroller");
+    assert!((sc.max - 50.0).abs() < 0.5, "{sc:?}");
+    assert_eq!(sc.offset, 0.0);
+    // The box keeps its height; the page doesn't grow with its content.
+    assert_eq!(
+        cognet_engine::hit::hit_test(&r.layout, 5.0, 55.0),
+        Some(id(&s, "after"))
+    );
+    // Scrolled by 30px: "d" (at 60px) shows at 30px, "a" can't be clicked.
+    s.doc.scroll.insert(boxn, 30.0);
+    let r = s.render(800.0, &FixedMeasurer);
+    let d = r.layout.find(id(&s, "d")).unwrap();
+    assert!((d.dims.content.y - 30.0).abs() < 0.5, "{:?}", d.dims);
+    assert_eq!(
+        cognet_engine::hit::hit_test(&r.layout, 5.0, 35.0),
+        Some(id(&s, "d"))
+    );
+    assert_eq!(
+        cognet_engine::hit::scroller_at(&r.layout, 5.0, 10.0, 10.0),
+        Some(boxn)
+    );
+    // Past the end it stops at the end, and a bar shows where it is.
+    s.doc.scroll.insert(boxn, 999.0);
+    let r = s.render(800.0, &FixedMeasurer);
+    let sc = r.layout.scrollers.iter().find(|x| x.node == boxn).unwrap();
+    assert_eq!(sc.offset, sc.max);
+    assert_eq!(
+        cognet_engine::hit::scroller_at(&r.layout, 5.0, 10.0, 10.0),
+        None
+    );
+    assert!(r
+        .display
+        .items
+        .iter()
+        .any(|i| i.node == Some(boxn) && matches!(i.paint, Paint::RoundedRect { .. })));
+}

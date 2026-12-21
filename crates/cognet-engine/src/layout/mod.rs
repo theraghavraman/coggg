@@ -307,6 +307,65 @@ pub struct LayoutTree {
     pub images: std::collections::HashMap<NodeId, ImageLayoutInfo>,
     /// Loaded background images, keyed by element.
     pub backgrounds: std::collections::HashMap<NodeId, std::sync::Arc<crate::image::RgbaImage>>,
+    /// Boxes whose content scrolls (`overflow: auto` or `scroll`), parents
+    /// before their descendants.
+    pub scrollers: Vec<Scroller>,
+}
+
+/// A box whose content can scroll, after layout.
+#[derive(Clone, Debug)]
+pub struct Scroller {
+    pub node: NodeId,
+    /// The padding box: where the content shows.
+    pub rect: Rect,
+    /// How far the content is scrolled (already applied to the layout).
+    pub offset: f32,
+    /// The furthest it can scroll.
+    pub max: f32,
+}
+
+/// Measure every scrolling box and move its content up by the document's
+/// scroll offset for it.
+fn apply_box_scroll(doc: &Document, styles: &Styles, b: &mut LayoutBox, out: &mut Vec<Scroller>) {
+    let st = b.node.and_then(|n| styles.get(n));
+    if let (Some(node), Some(st)) = (b.node, st) {
+        if st.overflow == crate::style::Overflow::Scroll {
+            let pb = b.dims.padding_box();
+            let mut bottom = pb.y;
+            for c in &b.children {
+                if !matches!(c.layer, Layer::Fixed { .. }) {
+                    bottom = bottom.max(c.dims.margin_box().bottom());
+                }
+            }
+            for l in &b.lines {
+                bottom = bottom.max(l.rect.bottom());
+            }
+            let max = (bottom + b.dims.padding.bottom - pb.bottom()).max(0.0);
+            let offset = doc
+                .scroll
+                .get(&node)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, max);
+            if offset > 0.0 {
+                let dims = b.dims;
+                let marker = b.marker.clone();
+                b.translate(0.0, -offset);
+                // The box itself stays; only what is inside it moves.
+                b.dims = dims;
+                b.marker = marker;
+            }
+            out.push(Scroller {
+                node,
+                rect: pb,
+                offset,
+                max,
+            });
+        }
+    }
+    for c in &mut b.children {
+        apply_box_scroll(doc, styles, c, out);
+    }
 }
 
 impl LayoutTree {
@@ -360,6 +419,13 @@ pub(crate) enum ItemKind {
     /// An `inline-block` (or `inline-flex`, `inline-table`): a block laid
     /// out on its own and placed on the line as one box.
     InlineBlock(Box<BuildBlock>),
+    /// The start or end edge of an inline element with horizontal margin,
+    /// padding or border: `pad` covers padding + border (inside the
+    /// element's box), otherwise it is the margin (outside it).
+    Edge {
+        start: bool,
+        pad: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -453,6 +519,7 @@ fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineIte
     }
     let only_collapsible_space = run.iter().all(|it| match &it.kind {
         ItemKind::Break | ItemKind::Replaced | ItemKind::InlineBlock(_) => false,
+        ItemKind::Edge { .. } => false,
         ItemKind::Text(t) => {
             let collapses = styles
                 .get(it.owner)
@@ -478,6 +545,17 @@ fn flush_run_keep(
     b: BuildBlock,
 ) {
     out.push(BuildChild::Block(b));
+}
+
+/// Whether an inline element has horizontal margin, and horizontal
+/// padding or border, that take room on its line.
+fn inline_edges(st: &crate::style::ComputedStyle) -> (bool, bool) {
+    let nonzero = |s: &crate::style::Size| s.resolve(100.0).is_some_and(|v| v != 0.0);
+    let b = st.used_border();
+    (
+        nonzero(&st.margin[1]) || nonzero(&st.margin[3]),
+        nonzero(&st.padding[1]) || nonzero(&st.padding[3]) || b[1] > 0.0 || b[3] > 0.0,
+    )
 }
 
 fn collect(
@@ -576,7 +654,28 @@ fn collect(
                                     });
                                 }
                             }
-                            _ => collect(doc, styles, child, &p, out, run, false),
+                            _ => {
+                                let (has_margin, has_pad) = inline_edges(st);
+                                let edge = |start: bool, pad: bool, path: &[NodeId]| InlineItem {
+                                    source: child,
+                                    owner: child,
+                                    path: path.to_vec(),
+                                    kind: ItemKind::Edge { start, pad },
+                                };
+                                if has_margin {
+                                    run.push(edge(true, false, path));
+                                }
+                                if has_pad {
+                                    run.push(edge(true, true, &p));
+                                }
+                                collect(doc, styles, child, &p, out, run, false);
+                                if has_pad {
+                                    run.push(edge(false, true, &p));
+                                }
+                                if has_margin {
+                                    run.push(edge(false, false, path));
+                                }
+                            }
                         }
                     }
                 }
@@ -695,6 +794,7 @@ pub fn layout_document(
             height: 0.0,
             images: Default::default(),
             backgrounds: Default::default(),
+            scrollers: Vec::new(),
         };
     };
     let ctx = Ctx {
@@ -717,7 +817,10 @@ pub fn layout_document(
         ),
     );
     let height = root.dims.margin_box().bottom();
+    let mut scrollers = Vec::new();
+    apply_box_scroll(doc, styles, &mut root, &mut scrollers);
     LayoutTree {
+        scrollers,
         root: Some(root),
         viewport_width,
         height,

@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-browser"
-version = "2.0.0-beta.1"
+version = "2.0.0-rc.1"
 dependencies = [
  "cognet-engine",
  "gif",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-engine"
-version = "2.0.0-beta.1"
+version = "2.0.0-rc.1"
 dependencies = [
  "fontdue",
  "ttf-parser",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-script"
-version = "2.0.0-beta.1"
+version = "2.0.0-rc.1"
 dependencies = [
  "boa_engine",
  "cognet-engine",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-shell"
-version = "2.0.0-beta.1"
+version = "2.0.0-rc.1"
 dependencies = [
  "arboard",
  "cognet-browser",
