@@ -1,0 +1,162 @@
+//! Page scripts against Cognet's document tree.
+
+use cognet_engine::dom::Document;
+use cognet_engine::html;
+use cognet_script::{collect_scripts, Env, EventInit, PageScript, ScriptSource};
+
+fn env() -> Env {
+    Env {
+        url: "https://example.com/dir/page.html?q=1#top".into(),
+        viewport: (1000.0, 800.0),
+        ..Default::default()
+    }
+}
+
+fn page(html_text: &str) -> (PageScript, Document) {
+    (PageScript::new(), html::parse(html_text))
+}
+
+fn eval(ps: &mut PageScript, doc: &mut Document, code: &str) -> String {
+    let (v, out) = ps.eval(doc, env(), code);
+    assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+    v
+}
+
+#[test]
+fn scripts_read_and_change_the_tree() {
+    let (mut ps, mut doc) = page(r#"<title>T</title><div id=a class="x y"><p>one</p><p>two</p></div>"#);
+    assert_eq!(eval(&mut ps, &mut doc, "document.title"), "T");
+    assert_eq!(eval(&mut ps, &mut doc, "document.querySelectorAll('#a p').length"), "2");
+    assert_eq!(eval(&mut ps, &mut doc, "document.getElementById('a').classList.contains('y')"), "true");
+    let (_, out) = ps.eval(
+        &mut doc,
+        env(),
+        "const p = document.createElement('p'); p.textContent = 'three'; p.className = 'new';
+         document.getElementById('a').appendChild(p);
+         document.querySelector('p').remove();
+         document.title = 'Changed'",
+    );
+    assert!(out.mutated);
+    let a = doc.get_element_by_id("a").unwrap();
+    assert_eq!(doc.text_content(a), "twothree");
+    assert_eq!(doc.title().as_deref(), Some("Changed"));
+    // The same node is the same object.
+    assert_eq!(eval(&mut ps, &mut doc, "document.body.firstChild === document.getElementById('a')"), "true");
+}
+
+#[test]
+fn inner_html_style_dataset_and_attributes() {
+    let (mut ps, mut doc) = page("<div id=a data-user-id=7></div>");
+    eval(
+        &mut ps,
+        &mut doc,
+        "const a = document.getElementById('a');
+         a.innerHTML = '<b>bold</b> &amp; <i>it</i><script>window.ran = 1</script>';
+         a.style.backgroundColor = 'red'; a.style.marginTop = '4px';
+         a.setAttribute('title', 'hi'); a.dataset.state = 'open'; a.hidden = true;",
+    );
+    let a = doc.get_element_by_id("a").unwrap();
+    let el = doc.element(a).unwrap();
+    assert_eq!(el.attr("style"), Some("background-color: red; margin-top: 4px"));
+    assert_eq!(el.attr("data-state"), Some("open"));
+    assert!(el.attr("hidden").is_some());
+    assert_eq!(doc.text_content(a).trim_end_matches("window.ran = 1"), "bold & it");
+    assert_eq!(eval(&mut ps, &mut doc, "typeof window.ran"), "undefined", "innerHTML scripts don't run");
+    assert_eq!(eval(&mut ps, &mut doc, "document.getElementById('a').dataset.userId"), "7");
+    assert_eq!(
+        eval(&mut ps, &mut doc, "document.getElementById('a').innerHTML.slice(0, 20)"),
+        "<b>bold</b> &amp; <i"
+    );
+}
+
+#[test]
+fn events_bubble_and_can_be_prevented() {
+    let (mut ps, mut doc) = page(r#"<div id=outer><a id=link href="/x">go</a></div><button id=b onclick="document.body.dataset.inline='1'">b</button>"#);
+    eval(
+        &mut ps,
+        &mut doc,
+        "window.log = [];
+         document.getElementById('outer').addEventListener('click', e => log.push('outer:' + e.target.id));
+         document.getElementById('link').addEventListener('click', e => { log.push('link'); e.preventDefault(); });
+         document.addEventListener('click', () => log.push('doc'), true);",
+    );
+    let link = doc.get_element_by_id("link").unwrap();
+    let out = ps.dispatch(&mut doc, env(), link, "click", &EventInit::default());
+    assert!(out.default_prevented);
+    assert_eq!(eval(&mut ps, &mut doc, "log.join(',')"), "doc,link,outer:link");
+    let b = doc.get_element_by_id("b").unwrap();
+    let out = ps.dispatch(&mut doc, env(), b, "click", &EventInit::default());
+    assert!(!out.default_prevented);
+    assert_eq!(eval(&mut ps, &mut doc, "document.body.dataset.inline"), "1");
+}
+
+#[test]
+fn page_scripts_run_in_order_and_fire_load_events() {
+    let mut doc = html::parse(
+        r#"<p id=out></p>
+        <script>var order = ['a']; document.addEventListener('DOMContentLoaded', () => order.push('ready'));
+        window.addEventListener('load', () => { order.push('load'); document.getElementById('out').textContent = order.join(','); });</script>
+        <script type="module">order.push('module')</script>
+        <script>order.push('b')</script>"#,
+    );
+    let scripts: Vec<ScriptSource> = collect_scripts(&mut doc)
+        .into_iter()
+        .map(|(_, url, text)| ScriptSource { url, text })
+        .collect();
+    assert_eq!(scripts.len(), 2, "modules are skipped");
+    let mut ps = PageScript::new();
+    let out = ps.run(&mut doc, env(), &scripts);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let p = doc.get_element_by_id("out").unwrap();
+    assert_eq!(doc.text_content(p), "a,b,ready,load");
+}
+
+#[test]
+fn timers_run_when_due() {
+    let (mut ps, mut doc) = page("<p id=p>0</p>");
+    eval(
+        &mut ps,
+        &mut doc,
+        "let n = 0; const id = setInterval(() => { n++; document.getElementById('p').textContent = n; if (n === 3) clearInterval(id); }, 100);
+         setTimeout(() => document.body.dataset.done = 'yes', 250);",
+    );
+    assert_eq!(ps.next_timer(), Some(100.0));
+    for t in [100.0, 200.0, 300.0, 400.0] {
+        let mut e = env();
+        e.now_ms = t;
+        ps.run_timers(&mut doc, e);
+    }
+    let p = doc.get_element_by_id("p").unwrap();
+    assert_eq!(doc.text_content(p), "3");
+    assert_eq!(ps.next_timer(), None);
+    assert_eq!(eval(&mut ps, &mut doc, "document.body.dataset.done"), "yes");
+}
+
+#[test]
+fn location_cookies_and_errors() {
+    let (mut ps, mut doc) = page("<p>x</p>");
+    assert_eq!(eval(&mut ps, &mut doc, "location.pathname + location.search + location.hash"), "/dir/page.html?q=1#top");
+    assert_eq!(eval(&mut ps, &mut doc, "new URL('../a?b=2', location.href).href"), "https://example.com/a?b=2");
+    let (_, out) = ps.eval(&mut doc, env(), "document.cookie = 'theme=dark; path=/'; location.href = 'next.html'");
+    assert_eq!(out.set_cookies, vec!["theme=dark; path=/".to_string()]);
+    assert_eq!(out.navigate, Some(("https://example.com/dir/next.html".into(), false)));
+    let (_, out) = ps.eval(&mut doc, env(), "undefinedFunction()");
+    assert!(out.errors[0].contains("ReferenceError"), "{:?}", out.errors);
+    let (_, out) = ps.eval(&mut doc, env(), "while (true) {}");
+    assert!(!out.errors.is_empty(), "runaway loops are stopped");
+}
+
+#[test]
+fn inserted_scripts_run_and_external_ones_are_requested() {
+    let (mut ps, mut doc) = page("<p id=p></p>");
+    let (_, out) = ps.eval(
+        &mut doc,
+        env(),
+        "const s = document.createElement('script'); s.textContent = 'document.getElementById(\"p\").textContent = \"inline ran\"';
+         document.body.appendChild(s);
+         const e = document.createElement('script'); e.src = '/lib.js'; document.head.appendChild(e);",
+    );
+    let p = doc.get_element_by_id("p").unwrap();
+    assert_eq!(doc.text_content(p), "inline ran");
+    assert_eq!(out.load_scripts, vec!["/lib.js".to_string()]);
+}

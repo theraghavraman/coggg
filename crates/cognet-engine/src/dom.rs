@@ -417,6 +417,109 @@ impl Document {
         }
     }
 
+    /// Take `id` out of its parent (it stays in the arena, detached).
+    pub fn detach(&mut self, id: NodeId) {
+        if let Some(p) = self.nodes[id.0].parent.take() {
+            self.nodes[p.0].children.retain(|&c| c != id);
+        }
+    }
+
+    /// Whether `a` is `b` or one of its ancestors.
+    pub fn contains(&self, a: NodeId, b: NodeId) -> bool {
+        let mut cur = Some(b);
+        while let Some(n) = cur {
+            if n == a {
+                return true;
+            }
+            cur = self.parent(n);
+        }
+        false
+    }
+
+    /// Copy `node` and its subtree from `src` into this document (detached);
+    /// returns the copy's id.
+    pub fn import(&mut self, src: &Document, node: NodeId) -> NodeId {
+        let copy = self.create(src.node(node).data.clone());
+        for &c in &src.node(node).children {
+            if src.is_generated(c) {
+                continue;
+            }
+            let cc = self.import(src, c);
+            self.append(copy, cc);
+        }
+        copy
+    }
+
+    /// Serialize the children of `id` as HTML (`innerHTML`).
+    pub fn inner_html(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        for &c in &self.nodes[id.0].children {
+            self.serialize_into(c, &mut out);
+        }
+        out
+    }
+
+    /// Serialize `id` itself as HTML (`outerHTML`).
+    pub fn outer_html(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize_into(id, &mut out);
+        out
+    }
+
+    fn serialize_into(&self, id: NodeId, out: &mut String) {
+        if self.is_generated(id) {
+            return;
+        }
+        match &self.nodes[id.0].data {
+            NodeData::Document => {
+                for &c in &self.nodes[id.0].children {
+                    self.serialize_into(c, out);
+                }
+            }
+            NodeData::Doctype(d) => {
+                let _ = write!(out, "<!DOCTYPE {d}>");
+            }
+            NodeData::Comment(c) => {
+                let _ = write!(out, "<!--{c}-->");
+            }
+            NodeData::Text(t) => {
+                let raw = self
+                    .parent(id)
+                    .and_then(|p| self.tag(p))
+                    .is_some_and(|t| matches!(t, "script" | "style"));
+                if raw {
+                    out.push_str(t);
+                } else {
+                    out.push_str(
+                        &t.replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;")
+                            .replace('\u{a0}', "&nbsp;"),
+                    );
+                }
+            }
+            NodeData::Element(e) => {
+                out.push('<');
+                out.push_str(&e.tag);
+                for (n, v) in &e.attrs {
+                    let _ = write!(
+                        out,
+                        " {n}=\"{}\"",
+                        v.replace('&', "&amp;").replace('"', "&quot;")
+                    );
+                }
+                out.push('>');
+                if crate::html::is_void(&e.tag) {
+                    return;
+                }
+                for &c in &self.nodes[id.0].children {
+                    self.serialize_into(c, out);
+                }
+                let _ = write!(out, "</{}>", e.tag);
+            }
+        }
+    }
+
     /// Indented outline of the tree, used by tests and `--dump-tree`.
     pub fn dump(&self) -> String {
         let mut out = String::new();

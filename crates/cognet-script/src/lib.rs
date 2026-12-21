@@ -1,0 +1,923 @@
+//! # Cognet scripts (2.0)
+//!
+//! Page JavaScript runs in the Boa interpreter, one context per tab. The
+//! DOM, events, timers, `location`, storage and the rest of the web API
+//! surface are Cognet's own: a JavaScript prelude ([`PRELUDE`]) builds them
+//! on a small set of native functions (`__c_*`) that read and change the
+//! engine's [`Document`] directly. Nothing here can touch files, the
+//! network or other tabs: a script can only change its own page, ask for a
+//! navigation, and ask for more scripts to be loaded, which the shell
+//! decides about.
+//!
+//! The document is lent to the context for the length of each entry point
+//! ([`PageScript::run`], [`PageScript::dispatch`], [`PageScript::run_timers`])
+//! and handed back with an [`Outcome`] saying what happened (whether the tree
+//! changed, a navigation, alerts, console output, errors).
+
+use boa_engine::{
+    js_string, Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue,
+    NativeFunction, Source,
+};
+use cognet_engine::css::selector::{parse_selector_list, Selector};
+use cognet_engine::dom::{Document, ElementData, NodeData, NodeId};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// The JavaScript side of the web API.
+pub const PRELUDE: &str = include_str!("prelude.js");
+
+/// Most loop iterations in one loop, and deepest recursion, before a
+/// script is stopped.
+pub const LOOP_LIMIT: u64 = 20_000_000;
+pub const RECURSION_LIMIT: usize = 800;
+
+/// A script to run: inline text, or text fetched from `url`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptSource {
+    pub url: Option<String>,
+    pub text: String,
+}
+
+/// What the page sees of the world while a script runs.
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    pub url: String,
+    /// Window size in CSS px.
+    pub viewport: (f32, f32),
+    pub scroll_y: f32,
+    /// Border boxes in document coordinates, from the last layout.
+    pub rects: HashMap<NodeId, [f32; 4]>,
+    /// `document.cookie` as the page may read it.
+    pub cookie: String,
+    /// Milliseconds since the page's scripts started.
+    pub now_ms: f64,
+    /// The element with focus, if any.
+    pub focus: Option<NodeId>,
+}
+
+/// What an entry point did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outcome {
+    /// The document tree or attributes changed: restyle and lay out again.
+    pub mutated: bool,
+    /// `location` was set: (address as written, replace).
+    pub navigate: Option<(String, bool)>,
+    pub reload: bool,
+    /// `history.back()` (-1) / `forward()` (+1).
+    pub history: Option<i32>,
+    /// `history.pushState`/`replaceState` changed the address shown.
+    pub url_change: Option<String>,
+    pub alerts: Vec<String>,
+    pub console: Vec<String>,
+    pub errors: Vec<String>,
+    /// For [`PageScript::dispatch`]: the page called `preventDefault()`.
+    pub default_prevented: bool,
+    /// Cookies the page set through `document.cookie`.
+    pub set_cookies: Vec<String>,
+    /// External scripts the page added (`<script src>` inserted by script).
+    pub load_scripts: Vec<String>,
+    /// `window.scrollTo` / `scrollIntoView`: document y to scroll to.
+    pub scroll_to: Option<f32>,
+    /// `element.focus()`.
+    pub focus: Option<NodeId>,
+    /// `element.click()` on a link or submit button: run its default action.
+    pub activate: Option<NodeId>,
+}
+
+impl Outcome {
+    fn merge(&mut self, o: Outcome) {
+        self.mutated |= o.mutated;
+        if o.navigate.is_some() {
+            self.navigate = o.navigate;
+        }
+        self.reload |= o.reload;
+        if o.history.is_some() {
+            self.history = o.history;
+        }
+        if o.url_change.is_some() {
+            self.url_change = o.url_change;
+        }
+        self.alerts.extend(o.alerts);
+        self.console.extend(o.console);
+        self.errors.extend(o.errors);
+        self.default_prevented |= o.default_prevented;
+        self.set_cookies.extend(o.set_cookies);
+        self.load_scripts.extend(o.load_scripts);
+        if o.scroll_to.is_some() {
+            self.scroll_to = o.scroll_to;
+        }
+        if o.focus.is_some() {
+            self.focus = o.focus;
+        }
+        if o.activate.is_some() {
+            self.activate = o.activate;
+        }
+    }
+}
+
+/// Keyboard and pointer details of an event the shell dispatches.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventInit {
+    pub key: String,
+    pub client_x: f32,
+    pub client_y: f32,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+struct Host {
+    doc: Document,
+    env: Env,
+    out: Outcome,
+    /// Inline `<script>` elements inserted by script, to run next.
+    pending_inline: Vec<String>,
+}
+
+thread_local! {
+    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+}
+
+fn host<R>(f: impl FnOnce(&mut Host) -> JsResult<R>) -> JsResult<R> {
+    HOST.with(|h| {
+        let mut b = h.borrow_mut();
+        match b.as_mut() {
+            Some(host) => f(host),
+            None => Err(JsNativeError::typ()
+                .with_message("the page is not available")
+                .into()),
+        }
+    })
+}
+
+fn type_err(msg: &str) -> JsError {
+    JsNativeError::typ().with_message(msg.to_string()).into()
+}
+
+fn arg_str(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<String> {
+    Ok(args
+        .get_or_undefined(i)
+        .to_string(ctx)?
+        .to_std_string_escaped())
+}
+
+fn arg_id(h: &Host, args: &[JsValue], i: usize) -> JsResult<NodeId> {
+    let v = args.get_or_undefined(i).as_number().unwrap_or(-1.0);
+    if v < 0.0 || v.fract() != 0.0 || (v as usize) >= h.doc.nodes.len() {
+        return Err(type_err("not a node"));
+    }
+    Ok(NodeId(v as usize))
+}
+
+fn s(v: &str) -> JsValue {
+    JsValue::from(JsString::from(v))
+}
+
+fn array(values: impl IntoIterator<Item = JsValue>, ctx: &mut Context) -> JsValue {
+    boa_engine::object::builtins::JsArray::from_iter(values, ctx).into()
+}
+
+fn ids_array(ids: &[NodeId], ctx: &mut Context) -> JsValue {
+    array(ids.iter().map(|id| JsValue::from(id.0 as f64)), ctx)
+}
+
+fn strings_array(v: &[String], ctx: &mut Context) -> JsValue {
+    array(v.iter().map(|x| s(x)), ctx)
+}
+
+fn parse_sel(sel: &str) -> JsResult<Vec<Selector>> {
+    parse_selector_list(sel).ok_or_else(|| {
+        JsNativeError::syntax()
+            .with_message(format!("'{sel}' is not a valid selector"))
+            .into()
+    })
+}
+
+fn visible_children(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    doc.node(id)
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| !doc.is_generated(c))
+        .collect()
+}
+
+fn matching(doc: &Document, root: NodeId, sels: &[Selector], first: bool) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for n in doc.descendants(root).into_iter().skip(1) {
+        if doc.element(n).is_none() || doc.is_generated(n) {
+            continue;
+        }
+        if sels.iter().any(|s| s.matches(doc, n)) {
+            out.push(n);
+            if first {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `id` is in the document (not detached).
+fn connected(doc: &Document, id: NodeId) -> bool {
+    doc.contains(doc.root(), id)
+}
+
+/// Inserting a `<script>` runs it (inline now, `src` once loaded).
+fn note_inserted_scripts(h: &mut Host, id: NodeId) {
+    if !connected(&h.doc, id) {
+        return;
+    }
+    for n in h.doc.descendants(id) {
+        if h.doc.tag(n) != Some("script") {
+            continue;
+        }
+        let el = h.doc.element(n).unwrap();
+        if el.attr("data-cognet-ran").is_some() || !runnable_type(el.attr("type")) {
+            continue;
+        }
+        let src = el.attr("src").map(str::to_string);
+        h.doc.set_attr(n, "data-cognet-ran", "");
+        match src {
+            Some(src) => h.out.load_scripts.push(src),
+            None => {
+                let text = h.doc.text_content(n);
+                h.pending_inline.push(text);
+            }
+        }
+    }
+}
+
+/// Classic scripts only: no modules, no data blocks.
+pub fn runnable_type(t: Option<&str>) -> bool {
+    match t.map(|t| t.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(t) => matches!(
+            t.as_str(),
+            "" | "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+                | "text/jscript"
+        ),
+    }
+}
+
+macro_rules! native {
+    ($ctx:expr, $name:literal, $len:expr, $f:expr) => {
+        $ctx.register_global_builtin_callable(
+            js_string!($name),
+            $len,
+            NativeFunction::from_fn_ptr($f),
+        )
+        .expect("register native");
+    };
+}
+
+fn register_natives(ctx: &mut Context) {
+    native!(ctx, "__c_nodeType", 1, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        Ok(JsValue::from(match &h.doc.node(id).data {
+            NodeData::Element(_) => 1,
+            NodeData::Text(_) => 3,
+            NodeData::Comment(_) => 8,
+            NodeData::Document => 9,
+            NodeData::Doctype(_) => 10,
+        }))
+    }));
+    native!(ctx, "__c_tag", 1, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        Ok(match h.doc.tag(id) {
+            Some(t) => s(t),
+            None => JsValue::null(),
+        })
+    }));
+    native!(ctx, "__c_parent", 1, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        Ok(JsValue::from(
+            h.doc.parent(id).map_or(-1.0, |p| p.0 as f64),
+        ))
+    }));
+    native!(ctx, "__c_children", 1, |_, a, ctx| {
+        let ids = host(|h| {
+            let id = arg_id(h, a, 0)?;
+            Ok(visible_children(&h.doc, id))
+        })?;
+        Ok(ids_array(&ids, ctx))
+    });
+    native!(ctx, "__c_text", 1, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        Ok(match &h.doc.node(id).data {
+            NodeData::Text(t) | NodeData::Comment(t) => s(t),
+            NodeData::Document | NodeData::Doctype(_) => JsValue::null(),
+            NodeData::Element(_) => s(&h.doc.text_content(id)),
+        })
+    }));
+    native!(ctx, "__c_setText", 2, |_, a, ctx| {
+        let text = arg_str(a, 1, ctx)?;
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            match &mut h.doc.nodes[id.0].data {
+                NodeData::Text(t) | NodeData::Comment(t) => *t = text,
+                NodeData::Element(_) => h.doc.set_text_children(id, &text),
+                _ => {}
+            }
+            h.out.mutated = true;
+            Ok(JsValue::undefined())
+        })
+    });
+    native!(ctx, "__c_getAttr", 2, |_, a, ctx| {
+        let name = arg_str(a, 1, ctx)?.to_ascii_lowercase();
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            Ok(match h.doc.element(id).and_then(|e| e.attr(&name)) {
+                Some(v) => s(v),
+                None => JsValue::null(),
+            })
+        })
+    });
+    native!(ctx, "__c_setAttr", 3, |_, a, ctx| {
+        let name = arg_str(a, 1, ctx)?.to_ascii_lowercase();
+        let value = arg_str(a, 2, ctx)?;
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '=' || c == '>') {
+            return Err(JsNativeError::error()
+                .with_message(format!("'{name}' is not a valid attribute name"))
+                .into());
+        }
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            let old = h.doc.element(id).and_then(|e| e.attr(&name)).map(str::to_string);
+            if old.as_deref() != Some(value.as_str()) {
+                h.doc.set_attr(id, &name, &value);
+                h.out.mutated = true;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    native!(ctx, "__c_removeAttr", 2, |_, a, ctx| {
+        let name = arg_str(a, 1, ctx)?.to_ascii_lowercase();
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            if h.doc.element(id).and_then(|e| e.attr(&name)).is_some() {
+                h.doc.remove_attr(id, &name);
+                h.out.mutated = true;
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+    native!(ctx, "__c_attrNames", 1, |_, a, ctx| {
+        let names = host(|h| {
+            let id = arg_id(h, a, 0)?;
+            Ok(h.doc
+                .element(id)
+                .map(|e| e.attrs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>())
+                .unwrap_or_default())
+        })?;
+        Ok(strings_array(&names, ctx))
+    });
+    native!(ctx, "__c_create", 1, |_, a, ctx| {
+        let tag = arg_str(a, 0, ctx)?.to_ascii_lowercase();
+        if tag.is_empty() || tag.starts_with(':') || tag.contains(char::is_whitespace) {
+            return Err(JsNativeError::error()
+                .with_message(format!("'{tag}' is not a valid tag name"))
+                .into());
+        }
+        host(|h| {
+            let id = h.doc.create(NodeData::Element(ElementData {
+                tag,
+                attrs: Vec::new(),
+            }));
+            Ok(JsValue::from(id.0 as f64))
+        })
+    });
+    native!(ctx, "__c_createText", 2, |_, a, ctx| {
+        let text = arg_str(a, 0, ctx)?;
+        let comment = a.get_or_undefined(1).to_boolean();
+        host(|h| {
+            let id = h.doc.create(if comment {
+                NodeData::Comment(text)
+            } else {
+                NodeData::Text(text)
+            });
+            Ok(JsValue::from(id.0 as f64))
+        })
+    });
+    native!(ctx, "__c_insert", 3, |_, a, _| host(|h| {
+        // insert(parent, child, before | -1)
+        let parent = arg_id(h, a, 0)?;
+        let child = arg_id(h, a, 1)?;
+        if h.doc.contains(child, parent) {
+            return Err(JsNativeError::error()
+                .with_message("HierarchyRequestError: the new child contains the parent")
+                .into());
+        }
+        if matches!(h.doc.node(parent).data, NodeData::Text(_) | NodeData::Comment(_)) {
+            return Err(type_err("HierarchyRequestError: text nodes have no children"));
+        }
+        h.doc.detach(child);
+        let before = a.get_or_undefined(2).as_number().unwrap_or(-1.0);
+        if before >= 0.0 && (before as usize) < h.doc.nodes.len() {
+            let b = NodeId(before as usize);
+            if h.doc.parent(b) != Some(parent) {
+                return Err(type_err("NotFoundError: the reference node is not a child"));
+            }
+            h.doc.insert_before(parent, child, b);
+        } else {
+            // Keep a generated ::after last.
+            let after = h.doc.node(parent).children.iter().copied().find(|&c| {
+                h.doc.generated_pseudo(c) == Some("after")
+            });
+            match after {
+                Some(g) => h.doc.insert_before(parent, child, g),
+                None => h.doc.append(parent, child),
+            }
+        }
+        h.out.mutated = true;
+        note_inserted_scripts(h, child);
+        Ok(JsValue::undefined())
+    }));
+    native!(ctx, "__c_detach", 1, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        if h.doc.parent(id).is_some() {
+            h.doc.detach(id);
+            h.out.mutated = true;
+        }
+        Ok(JsValue::undefined())
+    }));
+    native!(ctx, "__c_clone", 2, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        let deep = a.get_or_undefined(1).to_boolean();
+        let copy = if deep {
+            let src = h.doc.clone();
+            h.doc.import(&src, id)
+        } else {
+            let data = h.doc.node(id).data.clone();
+            h.doc.create(data)
+        };
+        Ok(JsValue::from(copy.0 as f64))
+    }));
+    native!(ctx, "__c_qs", 2, |_, a, ctx| {
+        let sel = arg_str(a, 1, ctx)?;
+        let sels = parse_sel(&sel)?;
+        host(|h| {
+            let root = arg_id(h, a, 0)?;
+            Ok(JsValue::from(
+                matching(&h.doc, root, &sels, true)
+                    .first()
+                    .map_or(-1.0, |n| n.0 as f64),
+            ))
+        })
+    });
+    native!(ctx, "__c_qsa", 2, |_, a, ctx| {
+        let sel = arg_str(a, 1, ctx)?;
+        let sels = parse_sel(&sel)?;
+        let ids = host(|h| {
+            let root = arg_id(h, a, 0)?;
+            Ok(matching(&h.doc, root, &sels, false))
+        })?;
+        Ok(ids_array(&ids, ctx))
+    });
+    native!(ctx, "__c_matches", 2, |_, a, ctx| {
+        let sel = arg_str(a, 1, ctx)?;
+        let sels = parse_sel(&sel)?;
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            Ok(JsValue::from(
+                h.doc.element(id).is_some() && sels.iter().any(|s| s.matches(&h.doc, id)),
+            ))
+        })
+    });
+    native!(ctx, "__c_byId", 1, |_, a, ctx| {
+        let want = arg_str(a, 0, ctx)?;
+        host(|h| {
+            let found = h
+                .doc
+                .descendants(h.doc.root())
+                .into_iter()
+                .find(|&n| h.doc.element(n).and_then(|e| e.id()) == Some(want.as_str()));
+            Ok(JsValue::from(found.map_or(-1.0, |n| n.0 as f64)))
+        })
+    });
+    native!(ctx, "__c_innerHTML", 2, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        let outer = a.get_or_undefined(1).to_boolean();
+        Ok(s(&if outer {
+            h.doc.outer_html(id)
+        } else {
+            h.doc.inner_html(id)
+        }))
+    }));
+    native!(ctx, "__c_setInnerHTML", 2, |_, a, ctx| {
+        let html = arg_str(a, 1, ctx)?;
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            for c in visible_children(&h.doc, id) {
+                h.doc.detach(c);
+            }
+            let (frag, kids) = cognet_engine::html::parse_fragment(&html);
+            for k in kids {
+                let copy = h.doc.import(&frag, k);
+                h.doc.append(id, copy);
+                // Scripts inserted with innerHTML never run (as in other
+                // browsers); mark them so appendChild doesn't run them later.
+                for n in h.doc.descendants(copy) {
+                    if h.doc.tag(n) == Some("script") {
+                        h.doc.set_attr(n, "data-cognet-ran", "");
+                    }
+                }
+            }
+            h.out.mutated = true;
+            Ok(JsValue::undefined())
+        })
+    });
+    native!(ctx, "__c_insertHTML", 3, |_, a, ctx| {
+        // insertAdjacentHTML: where = 0 beforebegin, 1 afterbegin, 2 beforeend, 3 afterend
+        let html = arg_str(a, 2, ctx)?;
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            let wh = a.get_or_undefined(1).as_number().unwrap_or(2.0) as i32;
+            let (frag, kids) = cognet_engine::html::parse_fragment(&html);
+            let parent = match wh {
+                0 | 3 => match h.doc.parent(id) {
+                    Some(p) => p,
+                    None => return Ok(JsValue::undefined()),
+                },
+                _ => id,
+            };
+            let reference: Option<NodeId> = match wh {
+                0 => Some(id),
+                1 => visible_children(&h.doc, id).first().copied(),
+                3 => {
+                    let sibs = h.doc.node(parent).children.clone();
+                    sibs.iter()
+                        .position(|&c| c == id)
+                        .and_then(|i| sibs.get(i + 1).copied())
+                }
+                _ => None,
+            };
+            for k in kids {
+                let copy = h.doc.import(&frag, k);
+                match reference {
+                    Some(r) => h.doc.insert_before(parent, copy, r),
+                    None => h.doc.append(parent, copy),
+                }
+            }
+            h.out.mutated = true;
+            Ok(JsValue::undefined())
+        })
+    });
+    native!(ctx, "__c_docIds", 0, |_, _, ctx| {
+        let ids = host(|h| {
+            let d = &h.doc;
+            let html = d.document_element();
+            let head = html.and_then(|x| {
+                d.node(x)
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&c| d.tag(c) == Some("head"))
+            });
+            Ok([Some(d.root()), html, head, d.body()]
+                .iter()
+                .map(|o| o.map_or(-1.0, |n| n.0 as f64))
+                .collect::<Vec<_>>())
+        })?;
+        Ok(array(ids.into_iter().map(JsValue::from), ctx))
+    });
+    native!(ctx, "__c_rect", 1, |_, a, ctx| {
+        let r = host(|h| {
+            let id = arg_id(h, a, 0)?;
+            Ok(h.env.rects.get(&id).copied().map(|r| (r, h.env.scroll_y)))
+        })?;
+        Ok(match r {
+            Some((r, sy)) => array(
+                [r[0], r[1] - sy, r[2], r[3], r[1]]
+                    .into_iter()
+                    .map(|v| JsValue::from(v as f64)),
+                ctx,
+            ),
+            None => JsValue::null(),
+        })
+    });
+    native!(ctx, "__c_env", 1, |_, a, ctx| {
+        let key = arg_str(a, 0, ctx)?;
+        host(|h| {
+            Ok(match key.as_str() {
+                "url" => s(&h.env.url),
+                "width" => JsValue::from(h.env.viewport.0 as f64),
+                "height" => JsValue::from(h.env.viewport.1 as f64),
+                "scrollY" => JsValue::from(h.env.scroll_y as f64),
+                "cookie" => s(&h.env.cookie),
+                "now" => JsValue::from(h.env.now_ms),
+                "focus" => JsValue::from(h.env.focus.map_or(-1.0, |n| n.0 as f64)),
+                _ => JsValue::undefined(),
+            })
+        })
+    });
+    native!(ctx, "__c_out", 3, |_, a, ctx| {
+        // Requests from the page to the shell.
+        let kind = arg_str(a, 0, ctx)?;
+        let v = arg_str(a, 1, ctx)?;
+        let flag = a.get_or_undefined(2).to_boolean();
+        let num = a.get_or_undefined(1).as_number();
+        host(|h| {
+            match kind.as_str() {
+                "log" => {
+                    if h.out.console.len() < 500 {
+                        h.out.console.push(v.chars().take(2000).collect());
+                    }
+                }
+                "error" => {
+                    if h.out.errors.len() < 200 {
+                        h.out.errors.push(v.chars().take(2000).collect());
+                    }
+                }
+                "alert" => h.out.alerts.push(v.chars().take(500).collect()),
+                "navigate" => h.out.navigate = Some((v, flag)),
+                "reload" => h.out.reload = true,
+                "history" => h.out.history = num.map(|n| n as i32),
+                "url" => {
+                    h.out.url_change = Some(v.clone());
+                    h.env.url = v;
+                }
+                "cookie" => {
+                    h.out.set_cookies.push(v.clone());
+                    // Visible to the page right away (name=value only).
+                    let pair = v.split(';').next().unwrap_or("").trim().to_string();
+                    if let Some((name, _)) = pair.split_once('=') {
+                        let mut parts: Vec<String> = h
+                            .env
+                            .cookie
+                            .split("; ")
+                            .filter(|c| !c.is_empty() && !c.starts_with(&format!("{name}=")))
+                            .map(str::to_string)
+                            .collect();
+                        parts.push(pair);
+                        h.env.cookie = parts.join("; ");
+                    }
+                }
+                "scroll" => h.out.scroll_to = num.map(|n| n as f32),
+                "focus" => {
+                    if let Some(n) = num.filter(|n| *n >= 0.0) {
+                        h.out.focus = Some(NodeId(n as usize));
+                        h.env.focus = Some(NodeId(n as usize));
+                    }
+                }
+                "activate" => {
+                    if let Some(n) = num.filter(|n| *n >= 0.0) {
+                        h.out.activate = Some(NodeId(n as usize));
+                    }
+                }
+                _ => {}
+            }
+            Ok(JsValue::undefined())
+        })
+    });
+}
+
+/// One tab's scripting context.
+pub struct PageScript {
+    ctx: Context,
+    /// Everything the page logged, newest last (kept short).
+    pub console: Vec<String>,
+    /// Uncaught errors, newest last.
+    pub errors: Vec<String>,
+}
+
+impl Default for PageScript {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PageScript {
+    pub fn new() -> PageScript {
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_LIMIT);
+        ctx.runtime_limits_mut().set_recursion_limit(RECURSION_LIMIT);
+        register_natives(&mut ctx);
+        if let Err(e) = ctx.eval(Source::from_bytes(PRELUDE)) {
+            panic!("Cognet's script prelude failed: {e}");
+        }
+        PageScript {
+            ctx,
+            console: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Lend `doc` to the context, run `f`, then any inline scripts it
+    /// inserted and the promise jobs, and take `doc` back.
+    fn enter(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        f: impl FnOnce(&mut Context) -> JsResult<JsValue>,
+    ) -> (Option<JsValue>, Outcome) {
+        let lent = std::mem::take(doc);
+        HOST.with(|h| {
+            *h.borrow_mut() = Some(Host {
+                doc: lent,
+                env,
+                out: Outcome::default(),
+                pending_inline: Vec::new(),
+            })
+        });
+        let mut errors = Vec::new();
+        let value = match f(&mut self.ctx) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errors.push(describe(&e, &mut self.ctx));
+                None
+            }
+        };
+        if let Err(e) = self.ctx.run_jobs() {
+            errors.push(describe(&e, &mut self.ctx));
+        }
+        // Inline scripts the page inserted run now, in order (bounded).
+        for _ in 0..50 {
+            let next = HOST.with(|h| {
+                h.borrow_mut()
+                    .as_mut()
+                    .map(|h| std::mem::take(&mut h.pending_inline))
+                    .unwrap_or_default()
+            });
+            if next.is_empty() {
+                break;
+            }
+            for text in next {
+                if let Err(e) = self.ctx.eval(Source::from_bytes(&text)) {
+                    errors.push(describe(&e, &mut self.ctx));
+                }
+                let _ = self.ctx.run_jobs();
+            }
+        }
+        let mut host = HOST.with(|h| h.borrow_mut().take()).expect("host");
+        *doc = std::mem::take(&mut host.doc);
+        host.out.errors.extend(errors);
+        self.console.extend(host.out.console.iter().cloned());
+        self.errors.extend(host.out.errors.iter().cloned());
+        let keep = |v: &mut Vec<String>| {
+            if v.len() > 500 {
+                v.drain(..v.len() - 500);
+            }
+        };
+        keep(&mut self.console);
+        keep(&mut self.errors);
+        (value, host.out)
+    }
+
+    /// Run the page's scripts in document order, then fire
+    /// `DOMContentLoaded` and `load`.
+    pub fn run(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
+        let mut total = Outcome::default();
+        let mut env = env;
+        for sc in scripts {
+            let (_, out) = self.enter(doc, env.clone(), |ctx| {
+                let src = Source::from_bytes(sc.text.as_bytes());
+                ctx.eval(src)
+            });
+            if let Some(u) = &out.url_change {
+                env.url = u.clone();
+            }
+            let mut out = out;
+            if let Some(u) = &sc.url {
+                for e in out.errors.iter_mut() {
+                    *e = format!("{u}: {e}");
+                }
+            }
+            total.merge(out);
+            if total.navigate.is_some() {
+                return total;
+            }
+        }
+        let (_, out) = self.enter(doc, env, |ctx| call_global(ctx, "__cognet_loaded", &[]));
+        total.merge(out);
+        total
+    }
+
+    /// Run more scripts later (ones the page inserted with `src`).
+    pub fn run_more(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
+        let mut total = Outcome::default();
+        for sc in scripts {
+            let (_, out) = self.enter(doc, env.clone(), |ctx| {
+                ctx.eval(Source::from_bytes(sc.text.as_bytes()))
+            });
+            total.merge(out);
+        }
+        total
+    }
+
+    /// Dispatch a DOM event at `target` (bubbling through its ancestors
+    /// to `document` and `window`). `default_prevented` in the result says
+    /// whether the shell should skip the default action.
+    pub fn dispatch(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        target: NodeId,
+        kind: &str,
+        init: &EventInit,
+    ) -> Outcome {
+        let args = [
+            JsValue::from(target.0 as f64),
+            s(kind),
+            s(&init.key),
+            JsValue::from(init.client_x as f64),
+            JsValue::from(init.client_y as f64),
+            JsValue::from(
+                (init.shift as i32) | (init.ctrl as i32) << 1 | (init.alt as i32) << 2
+                    | (init.meta as i32) << 3,
+            ),
+        ];
+        let (v, mut out) = self.enter(doc, env, |ctx| call_global(ctx, "__cognet_dispatch", &args));
+        if v.is_some_and(|v| v.to_boolean()) {
+            out.default_prevented = true;
+        }
+        out
+    }
+
+    /// Run timers that are due at `env.now_ms`.
+    pub fn run_timers(&mut self, doc: &mut Document, env: Env) -> Outcome {
+        let now = JsValue::from(env.now_ms);
+        self.enter(doc, env, |ctx| call_global(ctx, "__cognet_runTimers", &[now]))
+            .1
+    }
+
+    /// When the next timer is due (page milliseconds), if any.
+    pub fn next_timer(&mut self) -> Option<f64> {
+        let v = call_global(&mut self.ctx, "__cognet_nextTimer", &[]).ok()?;
+        let n = v.as_number()?;
+        (n >= 0.0).then_some(n)
+    }
+
+    /// Whether the page registered any listener or inline handler for
+    /// `kind` (so the shell can skip dispatching when nobody listens).
+    pub fn has_listeners(&mut self) -> bool {
+        call_global(&mut self.ctx, "__cognet_hasListeners", &[])
+            .map(|v| v.to_boolean())
+            .unwrap_or(true)
+    }
+
+    /// Evaluate an expression against the page (for tests and the
+    /// headless `--eval` option). Returns its value as text.
+    pub fn eval(&mut self, doc: &mut Document, env: Env, code: &str) -> (String, Outcome) {
+        let (v, out) = self.enter(doc, env, |ctx| ctx.eval(Source::from_bytes(code)));
+        let text = match v {
+            Some(v) => v
+                .to_string(&mut self.ctx)
+                .map(|s| s.to_std_string_escaped())
+                .unwrap_or_default(),
+            None => out.errors.last().cloned().unwrap_or_default(),
+        };
+        (text, out)
+    }
+}
+
+fn call_global(ctx: &mut Context, name: &str, args: &[JsValue]) -> JsResult<JsValue> {
+    let f = ctx
+        .global_object()
+        .get(JsString::from(name), ctx)?;
+    match f.as_callable() {
+        Some(f) => f.call(&JsValue::undefined(), args, ctx),
+        None => Err(type_err("prelude function missing")),
+    }
+}
+
+fn describe(e: &JsError, ctx: &mut Context) -> String {
+    let _ = ctx;
+    let s = e.to_string();
+    s.lines().next().unwrap_or("").chars().take(500).collect()
+}
+
+/// Every classic `<script>` of a document in order: inline text, or the
+/// `src` to fetch. Marks them as run.
+pub fn collect_scripts(doc: &mut Document) -> Vec<(NodeId, Option<String>, String)> {
+    let mut out = Vec::new();
+    for n in doc.descendants(doc.root()) {
+        let Some(el) = doc.element(n) else { continue };
+        if el.tag != "script" || el.attr("data-cognet-ran").is_some() {
+            continue;
+        }
+        if !runnable_type(el.attr("type")) {
+            continue;
+        }
+        let src = el
+            .attr("src")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let text = if src.is_some() {
+            String::new()
+        } else {
+            doc.text_content(n)
+        };
+        out.push((n, src, text));
+    }
+    for (n, _, _) in &out {
+        doc.set_attr(*n, "data-cognet-ran", "");
+    }
+    out
+}

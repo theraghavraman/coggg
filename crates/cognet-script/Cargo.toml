@@ -1,0 +1,11 @@
+[package]
+name = "cognet-script"
+description = "Cognet JavaScript support: runs page scripts with the Boa interpreter against Cognet's own document tree, events and timers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cognet-engine = { path = "../cognet-engine" }
+boa_engine = { version = "0.22", default-features = false }
