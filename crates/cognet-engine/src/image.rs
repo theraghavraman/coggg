@@ -167,6 +167,11 @@ impl ImageSet {
     }
 
     /// Every entry, `<img>` elements and background images alike.
+    pub fn all(&self) -> impl Iterator<Item = &ImageEntry> {
+        self.entries.values().chain(self.backgrounds.values())
+    }
+
+    /// Every entry, mutably.
     pub fn all_mut(&mut self) -> impl Iterator<Item = &mut ImageEntry> {
         self.entries
             .values_mut()

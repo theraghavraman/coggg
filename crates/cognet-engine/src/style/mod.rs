@@ -17,6 +17,7 @@ use crate::css::{
 };
 use crate::dom::{Document, NodeData, NodeId};
 
+pub mod effects;
 pub mod hints;
 pub mod vars;
 
@@ -127,6 +128,48 @@ properties! {
     BoxSizing => "box-sizing", inherited: false, initial: "content-box";
     GridTemplateColumns => "grid-template-columns", inherited: false, initial: "none";
     GridColumn => "grid-column", inherited: false, initial: "auto";
+    Content => "content", inherited: false, initial: "normal";
+    BoxShadow => "box-shadow", inherited: false, initial: "none";
+    Visibility => "visibility", inherited: true, initial: "visible";
+    TextTransform => "text-transform", inherited: true, initial: "none";
+    Opacity => "opacity", inherited: false, initial: "1";
+}
+
+/// `text-transform`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+impl TextTransform {
+    /// Apply to a run of text. `word_start`: whether the run starts a word
+    /// (for `capitalize`).
+    pub fn apply(self, text: &str, word_start: bool) -> String {
+        match self {
+            TextTransform::None => text.to_string(),
+            TextTransform::Uppercase => text.to_uppercase(),
+            TextTransform::Lowercase => text.to_lowercase(),
+            TextTransform::Capitalize => {
+                let mut out = String::with_capacity(text.len());
+                let mut start = word_start;
+                for c in text.chars() {
+                    if start && c.is_alphanumeric() {
+                        out.extend(c.to_uppercase());
+                        start = false;
+                    } else {
+                        if c.is_whitespace() {
+                            start = true;
+                        }
+                        out.push(c);
+                    }
+                }
+                out
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,8 +248,11 @@ pub enum Clear {
 pub enum Overflow {
     Visible,
     Hidden,
-    /// `scroll`, `auto` and `clip`: clipped like `hidden`.
+    /// `clip`: clipped like `hidden`.
     Clip,
+    /// `scroll` and `auto`: clipped, and the reader can scroll the content
+    /// (Cognet 2.0).
+    Scroll,
 }
 
 /// `background-repeat`
@@ -577,6 +623,18 @@ pub struct ComputedStyle {
     /// Set by Cognet (not a CSS property) when the element is visually
     /// hidden; layout then treats it like `display: none`.
     pub hidden: bool,
+    /// `content` (2.0): `None` is `none`/`normal`.
+    pub content: Option<Vec<effects::ContentPart>>,
+    /// The text of a generated `::before`/`::after` element, with `attr()`
+    /// and quotes resolved.
+    pub generated_text: String,
+    pub box_shadow: Vec<effects::Shadow>,
+    /// `visibility: hidden` (or `collapse`): laid out but not painted.
+    pub invisible: bool,
+    pub text_transform: TextTransform,
+    pub opacity: f32,
+    /// A `background-image` gradient (2.0), painted under any url() image.
+    pub background_gradient: Option<effects::Gradient>,
 }
 
 impl ComputedStyle {
@@ -641,6 +699,13 @@ impl ComputedStyle {
             background_position: (BgPos::Percent(0.0), BgPos::Percent(0.0)),
             background_size: BgSize::Auto,
             hidden: false,
+            content: None,
+            generated_text: String::new(),
+            box_shadow: Vec::new(),
+            invisible: false,
+            text_transform: TextTransform::None,
+            opacity: 1.0,
+            background_gradient: None,
         }
     }
 
@@ -1023,7 +1088,15 @@ pub fn compute_styles(
         // but recorded separately so the inspector can explain them.
         let mut matched = Vec::new();
         let mut inactive = Vec::new();
-        for (si, ri) in index.candidates(el) {
+        // A generated ::before/::after element is matched through its host.
+        let host_el = if doc.is_generated(id) {
+            doc.parent_element(id)
+                .and_then(|h| doc.element(h))
+                .unwrap_or(el)
+        } else {
+            el
+        };
+        for (si, ri) in index.candidates(host_el) {
             let sheet = &sheets[si];
             {
                 let rule = &sheet.rules[ri];
@@ -1290,6 +1363,31 @@ pub fn compute_styles(
         if cs.border_box && cs.display != Display::Table {
             apply_border_box(&mut cs, &mut notes);
         }
+        // ::before / ::after: no box without content; otherwise its text.
+        if let Some(pe) = doc.generated_pseudo(id) {
+            match &cs.content {
+                None => cs.display = Display::None,
+                Some(parts) => {
+                    let host = doc.parent_element(id).and_then(|h| doc.element(h));
+                    let mut text = String::new();
+                    for part in parts {
+                        match part {
+                            effects::ContentPart::Text(t) => text.push_str(t),
+                            effects::ContentPart::Attr(a) => {
+                                text.push_str(host.and_then(|h| h.attr(a)).unwrap_or(""))
+                            }
+                            effects::ContentPart::OpenQuote => text.push('\u{201C}'),
+                            effects::ContentPart::CloseQuote => text.push('\u{201D}'),
+                            effects::ContentPart::Unsupported(f) => {
+                                notes.push(format!("content: {f} is not generated by Cognet yet"))
+                            }
+                        }
+                    }
+                    cs.generated_text = text;
+                    let _ = pe;
+                }
+            }
+        }
         if cs.display != Display::None {
             if let Some(why) = cs.visually_hidden() {
                 notes.push(format!(
@@ -1318,6 +1416,98 @@ pub fn compute_styles(
         viewport_width,
         nodes,
     }
+}
+
+/// Create the elements for `::before` and `::after` (Cognet 2.0).
+///
+/// An element gets a generated child when a rule that targets its
+/// `::before`/`::after` declares `content` (other than `none`/`normal`).
+/// Interaction state is ignored here (a `:hover::after` box exists all the
+/// time and has no content until hovered), so nodes never need removing;
+/// one whose content computes to `none` is not rendered. Rules without
+/// `content` (like `*::before { box-sizing: border-box }`) create nothing,
+/// which keeps the document small.
+pub fn generate_pseudo_elements(doc: &mut Document, author_sheets: &[Stylesheet]) {
+    use crate::css::selector::{PseudoClass, Selector};
+    fn relax(sel: &Selector) -> Selector {
+        let mut s = sel.clone();
+        for c in &mut s.compounds {
+            c.pseudos.retain(|p| {
+                !matches!(
+                    p,
+                    PseudoClass::Hover
+                        | PseudoClass::Active
+                        | PseudoClass::Focus
+                        | PseudoClass::FocusVisible
+                        | PseudoClass::FocusWithin
+                        | PseudoClass::Target
+                )
+            });
+        }
+        s
+    }
+    let mut wanted: Vec<(Selector, &'static str)> = Vec::new();
+    for sheet in author_sheets {
+        for rule in &sheet.rules {
+            let has_content = rule.declarations.iter().any(|d| {
+                d.property == "content" && {
+                    let v = d.value.trim().to_ascii_lowercase();
+                    v != "none" && v != "normal"
+                }
+            });
+            if !has_content {
+                continue;
+            }
+            for sel in &rule.selectors {
+                let which = match sel.pseudo_element() {
+                    Some("before") => "before",
+                    Some("after") => "after",
+                    _ => continue,
+                };
+                wanted.push((relax(sel), which));
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    const SKIP: &[&str] = &[
+        "img", "input", "textarea", "select", "option", "optgroup", "br", "iframe", "video",
+        "audio", "canvas", "svg", "object", "embed", "head", "title", "style", "script", "meta",
+        "link", "base", "template", "noscript", "html",
+    ];
+    let elements: Vec<NodeId> = doc
+        .descendants(doc.root())
+        .into_iter()
+        .filter(|&n| {
+            doc.element(n)
+                .is_some_and(|e| !SKIP.contains(&e.tag.as_str()) && !e.tag.starts_with("::"))
+        })
+        .collect();
+    let mut todo: Vec<(NodeId, &'static str)> = Vec::new();
+    for n in elements {
+        for which in ["before", "after"] {
+            // Test as the host would be tested: a temporary generated child.
+            if wanted
+                .iter()
+                .any(|(sel, w)| *w == which && host_matches(sel, doc, n))
+            {
+                todo.push((n, which));
+            }
+        }
+    }
+    for (n, which) in todo {
+        doc.ensure_pseudo(n, which);
+    }
+}
+
+/// Whether `sel` (ending in a pseudo-element) applies to `host`.
+fn host_matches(sel: &crate::css::selector::Selector, doc: &Document, host: NodeId) -> bool {
+    let mut plain = sel.clone();
+    if let Some(last) = plain.compounds.last_mut() {
+        last.pseudo_element = None;
+    }
+    plain.matches(doc, host)
 }
 
 /// Rules bucketed by the rightmost compound of each of their selectors (its
@@ -1568,6 +1758,11 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::BackgroundRepeat,
     Property::BackgroundPosition,
     Property::BackgroundSize,
+    Property::Content,
+    Property::BoxShadow,
+    Property::Visibility,
+    Property::TextTransform,
+    Property::Opacity,
 ];
 
 struct Ctx<'a> {
@@ -1655,7 +1850,15 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         BorderTopRightRadius => cs.border_radius[1] = from.border_radius[1],
         BorderBottomRightRadius => cs.border_radius[2] = from.border_radius[2],
         BorderBottomLeftRadius => cs.border_radius[3] = from.border_radius[3],
-        BackgroundImage => cs.background_image = from.background_image.clone(),
+        BackgroundImage => {
+            cs.background_image = from.background_image.clone();
+            cs.background_gradient = from.background_gradient.clone();
+        }
+        Content => cs.content = from.content.clone(),
+        BoxShadow => cs.box_shadow = from.box_shadow.clone(),
+        Visibility => cs.invisible = from.invisible,
+        TextTransform => cs.text_transform = from.text_transform,
+        Opacity => cs.opacity = from.opacity,
         BackgroundRepeat => cs.background_repeat = from.background_repeat,
         BackgroundPosition => cs.background_position = from.background_position,
         BackgroundSize => cs.background_size = from.background_size,
@@ -2037,7 +2240,8 @@ fn apply_value(
             cs.overflow = match v.as_str() {
                 "visible" => self::Overflow::Visible,
                 "hidden" => self::Overflow::Hidden,
-                "scroll" | "auto" | "clip" | "overlay" => self::Overflow::Clip,
+                "scroll" | "auto" | "overlay" => self::Overflow::Scroll,
+                "clip" => self::Overflow::Clip,
                 _ => return false,
             };
         }
@@ -2066,7 +2270,21 @@ fn apply_value(
         BackgroundImage => {
             if v == "none" {
                 cs.background_image = None;
+                cs.background_gradient = None;
+            } else if v.contains("gradient(") {
+                // A gradient (the first layer that is one).
+                let layer = effects::split_commas(value.trim())
+                    .into_iter()
+                    .find(|l| l.to_ascii_lowercase().contains("gradient("));
+                match layer.and_then(|l| effects::parse_gradient(&l, fs, ctx.root_font_size)) {
+                    Some(g) => {
+                        cs.background_gradient = Some(g);
+                        cs.background_image = None;
+                    }
+                    None => return false,
+                }
             } else {
+                cs.background_gradient = None;
                 // The first url() layer; gradients and other images are
                 // not supported.
                 let raw = value.trim();
@@ -2396,6 +2614,41 @@ fn apply_value(
                 _ => return false,
             };
         }
+        Content => match effects::parse_content(value) {
+            Some(c) => cs.content = c,
+            None => return false,
+        },
+        BoxShadow => match effects::parse_shadows(value, cs.color, fs, ctx.root_font_size) {
+            Some(sh) => cs.box_shadow = sh,
+            None => return false,
+        },
+        Visibility => {
+            cs.invisible = match v.as_str() {
+                "visible" => false,
+                "hidden" | "collapse" => true,
+                _ => return false,
+            };
+        }
+        TextTransform => {
+            cs.text_transform = match v.as_str() {
+                "none" => self::TextTransform::None,
+                "uppercase" => self::TextTransform::Uppercase,
+                "lowercase" => self::TextTransform::Lowercase,
+                "capitalize" => self::TextTransform::Capitalize,
+                "full-width" | "full-size-kana" => self::TextTransform::None,
+                _ => return false,
+            };
+        }
+        Opacity => {
+            let n = match v.strip_suffix('%') {
+                Some(p) => p.trim().parse::<f32>().ok().map(|x| x / 100.0),
+                None => v.parse::<f32>().ok(),
+            };
+            match n {
+                Some(x) if x.is_finite() => cs.opacity = x.clamp(0.0, 1.0),
+                _ => return false,
+            }
+        }
     }
     true
 }
@@ -2643,17 +2896,50 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         Overflow => match cs.overflow {
             self::Overflow::Visible => "visible",
             self::Overflow::Hidden => "hidden",
-            self::Overflow::Clip => "hidden (scroll, auto and clip are clipped too)",
+            self::Overflow::Clip => "clip",
+            self::Overflow::Scroll => "auto (the content scrolls inside the box)",
         }
         .into(),
         BorderTopLeftRadius => fmt_size(cs.border_radius[0], "0px"),
         BorderTopRightRadius => fmt_size(cs.border_radius[1], "0px"),
         BorderBottomRightRadius => fmt_size(cs.border_radius[2], "0px"),
         BorderBottomLeftRadius => fmt_size(cs.border_radius[3], "0px"),
-        BackgroundImage => match &cs.background_image {
-            Some(b) => format!("url(\"{}\")", b.url),
-            None => "none".into(),
+        BackgroundImage => match (&cs.background_image, &cs.background_gradient) {
+            (Some(b), _) => format!("url(\"{}\")", b.url),
+            (None, Some(g)) => g.css(),
+            (None, None) => "none".into(),
         },
+        Content => match &cs.content {
+            None => "normal".into(),
+            Some(_) if !cs.generated_text.is_empty() => {
+                format!("\"{}\"", cs.generated_text.replace('"', "\\\""))
+            }
+            Some(parts) => format!("{parts:?}"),
+        },
+        BoxShadow => {
+            if cs.box_shadow.is_empty() {
+                "none".into()
+            } else {
+                cs.box_shadow
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{}{} {} {} {} {}",
+                            if s.inset { "inset " } else { "" },
+                            format_px(s.dx),
+                            format_px(s.dy),
+                            format_px(s.blur),
+                            format_px(s.spread),
+                            fmt_color(s.color)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        Visibility => if cs.invisible { "hidden" } else { "visible" }.into(),
+        TextTransform => format!("{:?}", cs.text_transform).to_ascii_lowercase(),
+        Opacity => format!("{}", cs.opacity),
         BackgroundRepeat => match cs.background_repeat {
             BgRepeat::Repeat => "repeat",
             BgRepeat::RepeatX => "repeat-x",

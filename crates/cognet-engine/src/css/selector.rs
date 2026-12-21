@@ -5,11 +5,11 @@
 //! `:not()`, `:is()` and `:where()`, and the form pseudo-classes
 //! (`:checked`, `:disabled`, `:required`, `:placeholder-shown`, …).
 //!
-//! Pseudo-classes that depend on the pointer or focus (`:hover`,
-//! `:active`, `:focus`, `:visited`, `:target`) are parsed but never match:
-//! styles are computed once per page. A selector with a pseudo-element
-//! (`::before`, `::placeholder`, …) is valid but matches no element, since
-//! Cognet doesn't generate those boxes yet.
+//! From 2.0, `:hover`, `:active`, `:focus`, `:focus-visible`,
+//! `:focus-within` and `:target` follow [`crate::dom::DynamicState`], and
+//! selectors ending in `::before` or `::after` match the elements Cognet
+//! generates for them. `:visited` never matches (so pages can't learn your
+//! history), and other pseudo-elements (`::placeholder`, …) match nothing.
 
 use crate::dom::{Document, NodeData, NodeId};
 use std::fmt;
@@ -69,6 +69,15 @@ pub enum PseudoClass {
     PlaceholderShown,
     ReadOnly,
     ReadWrite,
+    /// `:hover`: the element under the pointer or one of its ancestors.
+    Hover,
+    /// `:active`: the element the button is held on, or an ancestor.
+    Active,
+    Focus,
+    FocusVisible,
+    FocusWithin,
+    /// `:target`: the element whose id is the URL fragment.
+    Target,
     /// A state Cognet doesn't track (`:hover`, `:focus`, `:visited`, …):
     /// never matches.
     Dynamic(String),
@@ -179,11 +188,55 @@ impl Selector {
         if self.compounds.is_empty() {
             return false;
         }
-        self.match_from(doc, node, self.compounds.len() - 1)
+        let last = self.compounds.len() - 1;
+        // A generated ::before/::after element is matched by selectors that
+        // end in that pseudo-element and otherwise match its host.
+        if let Some(pe) = doc.generated_pseudo(node) {
+            if !self.compounds[last]
+                .pseudo_element
+                .as_deref()
+                .is_some_and(|p| p == pe)
+            {
+                return false;
+            }
+            let Some(host) = doc.parent_element(node) else {
+                return false;
+            };
+            return self.match_at(doc, host, last, true);
+        }
+        self.match_from(doc, node, last)
+    }
+
+    /// `"before"`/`"after"` when the selector targets that pseudo-element.
+    pub fn pseudo_element(&self) -> Option<&str> {
+        self.compounds.last()?.pseudo_element.as_deref()
+    }
+
+    /// Whether matching depends on pointer, focus or fragment state.
+    pub fn is_dynamic(&self) -> bool {
+        fn dyn_list(l: &[Selector]) -> bool {
+            l.iter().any(|s| s.is_dynamic())
+        }
+        self.compounds.iter().any(|c| {
+            c.pseudos.iter().any(|p| match p {
+                PseudoClass::Hover
+                | PseudoClass::Active
+                | PseudoClass::Focus
+                | PseudoClass::FocusVisible
+                | PseudoClass::FocusWithin
+                | PseudoClass::Target => true,
+                PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l) => dyn_list(l),
+                _ => false,
+            })
+        })
     }
 
     fn match_from(&self, doc: &Document, node: NodeId, idx: usize) -> bool {
-        if !compound_matches(&self.compounds[idx], doc, node) {
+        self.match_at(doc, node, idx, false)
+    }
+
+    fn match_at(&self, doc: &Document, node: NodeId, idx: usize, host: bool) -> bool {
+        if !compound_matches_ex(&self.compounds[idx], doc, node, host) {
             return false;
         }
         if idx == 0 {
@@ -232,7 +285,7 @@ fn element_siblings(doc: &Document, node: NodeId) -> (Vec<NodeId>, usize) {
         .children
         .iter()
         .copied()
-        .filter(|&c| doc.element(c).is_some())
+        .filter(|&c| doc.element(c).is_some() && !doc.is_generated(c))
         .collect();
     let i = sibs.iter().position(|&c| c == node).unwrap_or(0);
     (sibs, i)
@@ -352,7 +405,7 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
             .all(|&c| match &doc.node(c).data {
                 NodeData::Comment(_) => true,
                 NodeData::Text(t) => t.is_empty(),
-                _ => false,
+                _ => doc.is_generated(c),
             }),
         PseudoClass::Not(list) => !list.iter().any(|s| s.matches(doc, node)),
         PseudoClass::Is(list) | PseudoClass::Where(list) => {
@@ -384,7 +437,7 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
             matches!(tag, "input" | "textarea")
                 && el.attr("placeholder").is_some()
                 && match tag {
-                    "input" => el.attr("value").map_or(true, str::is_empty),
+                    "input" => el.attr("value").is_none_or(str::is_empty),
                     _ => doc.text_content(node).is_empty(),
                 }
         }
@@ -397,15 +450,42 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
                     .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"));
             (*p == PseudoClass::ReadWrite) == editable
         }
+        PseudoClass::Hover => is_self_or_ancestor(doc, node, doc.state.hover),
+        PseudoClass::Active => is_self_or_ancestor(doc, node, doc.state.active),
+        PseudoClass::Focus => doc.state.focus == Some(node),
+        PseudoClass::FocusVisible => doc.state.focus == Some(node) && doc.state.focus_visible,
+        PseudoClass::FocusWithin => is_self_or_ancestor(doc, node, doc.state.focus),
+        PseudoClass::Target => doc
+            .state
+            .target
+            .as_deref()
+            .is_some_and(|t| !t.is_empty() && el.id() == Some(t)),
         PseudoClass::Dynamic(_) => false,
     }
 }
 
-fn compound_matches(c: &Compound, doc: &Document, node: NodeId) -> bool {
+/// Whether `node` is `target` or one of its ancestors.
+fn is_self_or_ancestor(doc: &Document, node: NodeId, target: Option<NodeId>) -> bool {
+    let mut cur = target;
+    while let Some(n) = cur {
+        if n == node {
+            return true;
+        }
+        cur = doc.parent_element(n);
+    }
+    false
+}
+
+/// `host`: the compound is being tested against a generated element's host,
+/// so its pseudo-element part is already accounted for.
+fn compound_matches_ex(c: &Compound, doc: &Document, node: NodeId, host: bool) -> bool {
     let Some(el) = doc.element(node) else {
         return false;
     };
-    if c.pseudo_element.is_some() {
+    if c.pseudo_element.is_some() && !host {
+        return false;
+    }
+    if doc.is_generated(node) {
         return false;
     }
     if let Some(t) = &c.tag {
@@ -636,8 +716,13 @@ impl Parser<'_> {
                 comp.pseudo_element = Some(name);
                 return Some(());
             }
-            "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited"
-            | "target" | "target-within" | "scope" | "default" | "indeterminate" | "valid"
+            "hover" => PseudoClass::Hover,
+            "active" => PseudoClass::Active,
+            "focus" => PseudoClass::Focus,
+            "focus-visible" => PseudoClass::FocusVisible,
+            "focus-within" => PseudoClass::FocusWithin,
+            "target" => PseudoClass::Target,
+            "visited" | "target-within" | "scope" | "default" | "indeterminate" | "valid"
             | "invalid" | "in-range" | "out-of-range" | "user-invalid" | "user-valid"
             | "autofill" | "-webkit-autofill" | "playing" | "paused" | "fullscreen" | "modal"
             | "popover-open" | "defined" | "open" | "closed" | "local-link" => {

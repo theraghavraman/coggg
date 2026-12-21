@@ -135,6 +135,7 @@ impl BrowserApp {
         forms::set_value(doc, node, &text);
         // Only `:placeholder-shown` can change, and only at empty/non-empty.
         self.page_changed(was_empty != text.is_empty());
+        self.script_event(node, "input", cognet_script::EventInit::default());
     }
 
     /// A press on the page landed on `node`. Returns true if a control or a
@@ -182,7 +183,28 @@ impl BrowserApp {
         }
         self.clear_page_selection();
         self.focus_control(target);
-        self.activate(target, kind, (!via_label).then_some((doc_x, doc_y)));
+        let at = (!via_label).then_some((doc_x, doc_y));
+        let init = cognet_script::EventInit::default();
+        if matches!(kind, ControlType::Checkbox | ControlType::Radio) {
+            // A box changes first and changes back if a script cancels the
+            // click, as in other browsers.
+            let before = forms::is_checked(&self.page.as_ref().unwrap().styled.doc, target);
+            self.activate(target, kind, at);
+            if self.script_event(target, "click", init.clone()) {
+                if let Some(p) = self.page.as_mut() {
+                    forms::set_checked(&mut p.styled.doc, target, before);
+                }
+                self.page_changed(true);
+            } else if self.page.is_some() {
+                self.script_event(target, "input", init.clone());
+                self.script_event(target, "change", init);
+            }
+        } else {
+            if self.script_event(target, "click", init) {
+                return true;
+            }
+            self.activate(target, kind, at);
+        }
         true
     }
 
@@ -305,6 +327,8 @@ impl BrowserApp {
         let doc = &mut self.page.as_mut().unwrap().styled.doc;
         forms::choose_option(doc, select, index);
         self.page_changed(true);
+        self.script_event(select, "input", cognet_script::EventInit::default());
+        self.script_event(select, "change", cognet_script::EventInit::default());
     }
 
     fn set_range(&mut self, node: NodeId, frac: Option<f32>, steps: i32) {
@@ -597,17 +621,45 @@ impl BrowserApp {
     }
 
     /// Submit the form that `from` belongs to.
+    /// `form.submit()` from a script: no `submit` event, no validation.
+    pub(crate) fn submit_from_script(&mut self, form: NodeId) {
+        self.submit_checked(form, None, true);
+    }
+
+    /// What clicking `node` does, as `element.click()` from a script.
+    pub(crate) fn activate_control(&mut self, node: NodeId, kind: ControlType) {
+        self.activate(node, kind, None);
+    }
+
     fn submit_from(&mut self, from: NodeId, submitter: Option<NodeId>) {
+        let form = {
+            let Some(page) = &self.page else { return };
+            let doc = &page.styled.doc;
+            if doc.tag(from) == Some("form") {
+                from
+            } else {
+                let Some(form) = forms::form_owner(doc, from) else {
+                    return;
+                };
+                form
+            }
+        };
+        // The page's scripts may handle the submission themselves.
+        if self.script_event(form, "submit", cognet_script::EventInit::default()) {
+            return;
+        }
+        self.submit_checked(form, submitter, false);
+    }
+
+    fn submit_checked(&mut self, form: NodeId, submitter: Option<NodeId>, from_script: bool) {
         let Some(page) = &self.page else { return };
         let doc = &page.styled.doc;
-        let Some(form) = forms::form_owner(doc, from) else {
-            return;
-        };
         // Required fields must be filled in first, unless the form or the
         // button says not to check.
-        let novalidate = doc
-            .element(form)
-            .is_some_and(|e| e.attr("novalidate").is_some())
+        let novalidate = from_script
+            || doc
+                .element(form)
+                .is_some_and(|e| e.attr("novalidate").is_some())
             || submitter
                 .and_then(|s| doc.element(s))
                 .is_some_and(|e| e.attr("formnovalidate").is_some());

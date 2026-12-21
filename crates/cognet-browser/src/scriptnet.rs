@@ -1,0 +1,320 @@
+//! Network requests made by page scripts (`fetch`, `XMLHttpRequest`),
+//! Cognet 2.0.
+//!
+//! They follow the rules browsers use so a page can't read what it
+//! shouldn't:
+//! - **Same origin or CORS.** A response from another origin is only given
+//!   to the page when the server allows it with
+//!   `Access-Control-Allow-Origin` (`*` or the page's origin). Requests with
+//!   a method other than GET, HEAD or POST, or with a JSON body, to another
+//!   origin are refused (Cognet doesn't send CORS preflights yet).
+//! - **Cookies** go only with same-site requests (third-party cookies stay
+//!   blocked), and `HttpOnly` cookies are never readable by script.
+//! - **Private network.** A page on the public internet can't reach
+//!   `localhost` or private addresses (routers, printers, local servers).
+//! - Only `http:` and `https:` (and `data:`); at most 8 MB per response.
+
+use crate::cookies::same_site;
+use crate::net::{Fetcher, NavError, USER_AGENT};
+use std::io::Read;
+use std::net::IpAddr;
+use url::Url;
+
+pub const MAX_SCRIPT_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// A request from a page script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// What the page gets back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub content_type: String,
+    pub body: String,
+    /// Headers the page may read (CORS-safelisted ones for other origins).
+    pub headers: Vec<(String, String)>,
+}
+
+/// `localhost`, loopback, private (RFC 1918 / ULA) and link-local hosts.
+pub fn is_private_host(u: &Url) -> bool {
+    match u.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local")
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+                || ip.to_ipv4_mapped().is_some_and(|v4| {
+                    let a = IpAddr::V4(v4);
+                    a.is_loopback() || v4.is_private()
+                })
+        }
+        None => false,
+    }
+}
+
+impl Fetcher {
+    /// Run a page script's request on behalf of the page at `page`.
+    pub fn script_request(
+        &self,
+        page: &Url,
+        req: &ScriptRequest,
+    ) -> Result<ScriptResponse, String> {
+        let url = page
+            .join(req.url.trim())
+            .map_err(|_| format!("Invalid URL \"{}\"", req.url))?;
+        let method = req.method.trim().to_ascii_uppercase();
+        if !matches!(
+            method.as_str(),
+            "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS"
+        ) {
+            return Err(format!("Cognet doesn't send {method} requests"));
+        }
+        // The bundled demo can read its own files.
+        if url.scheme() == "data" || (url.scheme() == "cognet" && page.scheme() == "cognet") {
+            let f = self
+                .fetch_bytes(&url, MAX_SCRIPT_RESPONSE_BYTES)
+                .map_err(|e| e.to_string())?;
+            return Ok(ScriptResponse {
+                status: 200,
+                status_text: "OK".into(),
+                url: url.to_string(),
+                content_type: f.content_type,
+                body: String::from_utf8_lossy(&f.bytes).into_owned(),
+                headers: Vec::new(),
+            });
+        }
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(format!(
+                "Page scripts can't request \"{}:\" addresses",
+                url.scheme()
+            ));
+        }
+        if page.scheme() == "https" && url.scheme() == "http" && !is_private_host(&url) {
+            return Err(
+                "Blocked: an https page can't request an http address (mixed content)".into(),
+            );
+        }
+        if is_private_host(&url) && !is_private_host(page) {
+            return Err(
+                "Blocked: a page on the internet can't reach addresses on your own network".into(),
+            );
+        }
+        let same_origin = url.origin() == page.origin();
+        let json_body = req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-type")
+                && !matches!(
+                    v.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+                )
+        });
+        if !same_origin && (!matches!(method.as_str(), "GET" | "HEAD" | "POST") || json_body) {
+            return Err(
+                "Blocked: this cross-origin request needs a CORS preflight, which Cognet doesn't send yet"
+                    .into(),
+            );
+        }
+        let page_private = is_private_host(page);
+        let mut current = url.clone();
+        let mut method = method;
+        let mut body = req.body.clone();
+        let mut hops = 0;
+        let resp = loop {
+            let agent = ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(30))
+                .user_agent(USER_AGENT)
+                .try_proxy_from_env(!is_private_host(&current))
+                .build();
+            let mut r = agent.request(&method, current.as_str());
+            for (k, v) in &req.headers {
+                let lk = k.to_ascii_lowercase();
+                // Headers a page may not set.
+                if matches!(
+                    lk.as_str(),
+                    "cookie"
+                        | "host"
+                        | "origin"
+                        | "referer"
+                        | "connection"
+                        | "content-length"
+                        | "user-agent"
+                        | "accept-encoding"
+                        | "proxy-authorization"
+                ) || lk.starts_with("sec-")
+                    || lk.starts_with("proxy-")
+                {
+                    continue;
+                }
+                r = r.set(k, v);
+            }
+            if current.origin() != page.origin() {
+                r = r.set("Origin", &page.origin().ascii_serialization());
+            }
+            let now = crate::profile::now();
+            if same_site(page, &current) {
+                if let Some(h) = self.cookies().header_for(&current, now) {
+                    r = r.set("Cookie", &h);
+                }
+            }
+            let sent = match &body {
+                Some(b) if method != "GET" && method != "HEAD" => r.send_string(b),
+                _ => r.call(),
+            };
+            let resp = match sent {
+                Ok(resp) => resp,
+                Err(ureq::Error::Status(_, resp)) => resp,
+                Err(ureq::Error::Transport(t)) => return Err(format!("Network error: {t}")),
+            };
+            if same_site(page, &current) {
+                let set: Vec<String> = resp
+                    .all("set-cookie")
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                if !set.is_empty() {
+                    let mut jar = self.cookies();
+                    for sc in &set {
+                        let _ = jar.store(&current, sc, now);
+                    }
+                }
+            }
+            let st = resp.status();
+            if (300..400).contains(&st) && st != 304 {
+                if let Some(loc) = resp.header("location") {
+                    hops += 1;
+                    if hops > 10 {
+                        return Err("Too many redirects".into());
+                    }
+                    let next = current
+                        .join(loc.trim())
+                        .map_err(|_| "The server sent a broken redirect".to_string())?;
+                    if !matches!(next.scheme(), "http" | "https") {
+                        return Err("Blocked: a redirect to a non-web address".into());
+                    }
+                    // Each hop is checked: no redirect into your own network.
+                    if is_private_host(&next) && !page_private {
+                        return Err("Blocked: a redirect into your own network".into());
+                    }
+                    if matches!(st, 301..=303) {
+                        method = "GET".into();
+                        body = None;
+                    }
+                    current = next;
+                    continue;
+                }
+            }
+            break resp;
+        };
+        let final_url = current;
+        let status = resp.status();
+        let status_text = resp.status_text().to_string();
+        let same_origin = final_url.origin() == page.origin();
+        if !same_origin {
+            let allow = resp
+                .header("access-control-allow-origin")
+                .map(str::trim)
+                .unwrap_or("");
+            let page_origin = page.origin().ascii_serialization();
+            if allow != "*" && allow != page_origin {
+                return Err(format!(
+                    "Blocked by CORS: {} didn't allow {} to read the response",
+                    final_url.host_str().unwrap_or(""),
+                    page_origin
+                ));
+            }
+        }
+        let content_type = resp.header("content-type").unwrap_or("").to_string();
+        let names = resp.headers_names();
+        let safelisted = |n: &str| {
+            matches!(
+                n,
+                "cache-control"
+                    | "content-language"
+                    | "content-length"
+                    | "content-type"
+                    | "expires"
+                    | "last-modified"
+                    | "pragma"
+            )
+        };
+        let headers: Vec<(String, String)> = names
+            .iter()
+            .filter(|n| same_origin || safelisted(n))
+            .filter(|n| n.as_str() != "set-cookie")
+            .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
+            .collect();
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .take(MAX_SCRIPT_RESPONSE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Network error: {e}"))?;
+        if bytes.len() as u64 > MAX_SCRIPT_RESPONSE_BYTES {
+            return Err(NavError::TooLarge.to_string());
+        }
+        Ok(ScriptResponse {
+            status,
+            status_text,
+            url: final_url.to_string(),
+            content_type,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+            headers,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_hosts() {
+        for u in [
+            "http://localhost:3000/",
+            "http://127.0.0.1/",
+            "http://192.168.1.1/",
+            "http://10.0.0.5/",
+            "http://[::1]/",
+            "http://printer.local/",
+        ] {
+            assert!(is_private_host(&Url::parse(u).unwrap()), "{u}");
+        }
+        for u in ["https://example.com/", "http://8.8.8.8/"] {
+            assert!(!is_private_host(&Url::parse(u).unwrap()), "{u}");
+        }
+    }
+
+    #[test]
+    fn public_pages_cant_reach_the_local_network() {
+        let f = Fetcher::new();
+        let page = Url::parse("https://example.com/").unwrap();
+        let req = ScriptRequest {
+            url: "http://127.0.0.1:9/".into(),
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+        };
+        let e = f.script_request(&page, &req).unwrap_err();
+        assert!(e.contains("your own network") || e.contains("mixed"), "{e}");
+    }
+}

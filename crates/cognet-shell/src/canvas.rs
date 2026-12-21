@@ -224,6 +224,215 @@ impl Canvas {
         );
     }
 
+    fn rounded_path(r: Rect, radii: [f32; 4], s: f32, dx: f32, dy: f32) -> Option<tiny_skia::Path> {
+        let mut pb = PathBuilder::new();
+        if radii.iter().any(|v| *v > 0.0) {
+            Self::add_rounded(
+                &mut pb,
+                r.x * s - dx,
+                r.y * s - dy,
+                r.width * s,
+                r.height * s,
+                radii.map(|v| v * s),
+            );
+        } else {
+            let rect = tiny_skia::Rect::from_xywh(
+                r.x * s - dx,
+                r.y * s - dy,
+                (r.width * s).max(0.01),
+                (r.height * s).max(0.01),
+            )?;
+            pb.push_rect(rect);
+        }
+        pb.finish()
+    }
+
+    /// Fill a (rounded) rectangle with a CSS gradient (Cognet 2.0).
+    pub fn fill_gradient(
+        &mut self,
+        r: Rect,
+        radii: [f32; 4],
+        geometry: cognet_engine::display::GradientGeometry,
+        stops: &[(f32, Color)],
+        repeating: bool,
+        clip: Rect,
+    ) {
+        use cognet_engine::display::GradientGeometry as G;
+        if stops.is_empty() || intersect(r, clip).is_none() {
+            return;
+        }
+        let s = self.scale;
+        // A repeating gradient repeats the span from its first to its last
+        // stop; tiny-skia repeats 0..1, so rescale.
+        let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
+        let span = (last - first).max(1e-4);
+        let norm = |p: f32| {
+            if repeating {
+                ((p - first) / span).clamp(0.0, 1.0)
+            } else {
+                p.clamp(0.0, 1.0)
+            }
+        };
+        let sk_stops: Vec<tiny_skia::GradientStop> = stops
+            .iter()
+            .map(|(p, c)| tiny_skia::GradientStop::new(norm(*p), sk_color(*c)))
+            .collect();
+        let mode = if repeating {
+            tiny_skia::SpreadMode::Repeat
+        } else {
+            tiny_skia::SpreadMode::Pad
+        };
+        let shader = match geometry {
+            G::Linear { x0, y0, x1, y1 } => {
+                let (a, b) = if repeating {
+                    (
+                        (x0 + (x1 - x0) * first, y0 + (y1 - y0) * first),
+                        (x0 + (x1 - x0) * last, y0 + (y1 - y0) * last),
+                    )
+                } else {
+                    ((x0, y0), (x1, y1))
+                };
+                if (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3 {
+                    return;
+                }
+                tiny_skia::LinearGradient::new(
+                    tiny_skia::Point::from_xy(a.0 * s, a.1 * s),
+                    tiny_skia::Point::from_xy(b.0 * s, b.1 * s),
+                    sk_stops,
+                    mode,
+                    Transform::identity(),
+                )
+            }
+            G::Radial { cx, cy, rx, ry } => {
+                let k = if repeating { last.max(1e-3) } else { 1.0 };
+                tiny_skia::RadialGradient::new(
+                    tiny_skia::Point::from_xy(0.0, 0.0),
+                    tiny_skia::Point::from_xy(0.0, 0.0),
+                    1.0,
+                    sk_stops,
+                    mode,
+                    Transform::from_row(rx * s * k, 0.0, 0.0, ry * s * k, cx * s, cy * s),
+                )
+            }
+        };
+        let Some(shader) = shader else { return };
+        let Some(path) = Self::rounded_path(r, radii, s, 0.0, 0.0) else {
+            return;
+        };
+        let Some(mask) = self.clip_mask(clip) else {
+            return;
+        };
+        let p = Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.pixmap.fill_path(
+            &path,
+            &p,
+            FillRule::Winding,
+            Transform::identity(),
+            Some(&mask),
+        );
+    }
+
+    /// Draw a `box-shadow` (Cognet 2.0): the shape blurred (three box-blur
+    /// passes, close to a Gaussian with sigma = blur / 2), kept outside
+    /// `cutout` for an outer shadow or inside it for an inset one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shadow(
+        &mut self,
+        r: Rect,
+        radii: [f32; 4],
+        blur: f32,
+        c: Color,
+        inset: bool,
+        cutout: Rect,
+        cutout_radii: [f32; 4],
+        clip: Rect,
+    ) {
+        if c.a == 0 {
+            return;
+        }
+        let s = self.scale;
+        let sigma = blur * s / 2.0;
+        let margin = (sigma * 3.0).ceil().max(1.0);
+        // The area to work in, in device pixels.
+        let area = if inset { cutout } else { r };
+        let x0 = (area.x * s - margin).floor();
+        let y0 = (area.y * s - margin).floor();
+        let w = (area.width * s + 2.0 * margin).ceil() as u32 + 1;
+        let h = (area.height * s + 2.0 * margin).ceil() as u32 + 1;
+        if w > 8192 || h > 8192 || w * h > 16_000_000 {
+            return;
+        }
+        let Some(mut tmp) = Pixmap::new(w.max(1), h.max(1)) else {
+            return;
+        };
+        let solid = Self::paint(Color { a: 255, ..c });
+        if inset {
+            // Everything around the inner shape casts the shadow.
+            tmp.fill(sk_color(Color { a: 255, ..c }));
+            if let Some(inner) = Self::rounded_path(r, radii, s, x0, y0) {
+                let clear = Paint {
+                    blend_mode: tiny_skia::BlendMode::Clear,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                tmp.fill_path(
+                    &inner,
+                    &clear,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        } else if let Some(shape) = Self::rounded_path(r, radii, s, x0, y0) {
+            let mut p = solid.clone();
+            p.anti_alias = true;
+            tmp.fill_path(&shape, &p, FillRule::Winding, Transform::identity(), None);
+        }
+        if sigma > 0.3 {
+            let radius = ((sigma * 3.0f32.sqrt()) / 1.5).round().max(1.0) as usize;
+            let (tw, th) = (tmp.width() as usize, tmp.height() as usize);
+            box_blur(tmp.data_mut(), tw, th, radius);
+        }
+        // The colour's own alpha.
+        if c.a < 255 {
+            let f = c.a as f32 / 255.0;
+            for v in tmp.data_mut().iter_mut() {
+                *v = (*v as f32 * f).round() as u8;
+            }
+        }
+        let Some(cut) = Self::rounded_path(cutout, cutout_radii, s, x0, y0) else {
+            return;
+        };
+        if !inset {
+            let clear = Paint {
+                blend_mode: tiny_skia::BlendMode::Clear,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            tmp.fill_path(&cut, &clear, FillRule::Winding, Transform::identity(), None);
+        }
+        let Some(mut mask) = self.clip_mask(clip) else {
+            return;
+        };
+        if inset {
+            if let Some(p) = Self::rounded_path(cutout, cutout_radii, s, 0.0, 0.0) {
+                mask.intersect_path(&p, FillRule::Winding, true, Transform::identity());
+            }
+        }
+        self.pixmap.draw_pixmap(
+            x0 as i32,
+            y0 as i32,
+            tmp.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            Transform::identity(),
+            Some(&mask),
+        );
+    }
+
     /// Stroke connected line segments (round joins and caps).
     pub fn stroke_polyline(&mut self, points: &[(f32, f32)], width: f32, c: Color, clip: Rect) {
         if c.a == 0 || points.len() < 2 {
@@ -537,6 +746,50 @@ impl Canvas {
     pub fn copy_to_xrgb(&self, out: &mut [u32]) {
         for (dst, px) in out.iter_mut().zip(self.pixmap.data().chunks_exact(4)) {
             *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32;
+        }
+    }
+}
+
+/// Three passes of a box blur over premultiplied RGBA, horizontal then
+/// vertical: a close, fast stand-in for a Gaussian blur.
+fn box_blur(data: &mut [u8], w: usize, h: usize, r: usize) {
+    if w == 0 || h == 0 || r == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; data.len()];
+    for _ in 0..3 {
+        blur_pass(data, &mut tmp, w, h, r, true);
+        blur_pass(&tmp.clone(), data, w, h, r, false);
+    }
+}
+
+fn blur_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
+    let (outer, inner) = if horizontal { (h, w) } else { (w, h) };
+    let idx = |o: usize, i: usize| -> usize {
+        if horizontal {
+            (o * w + i) * 4
+        } else {
+            (i * w + o) * 4
+        }
+    };
+    let div = (2 * r + 1) as u32;
+    for o in 0..outer {
+        for ch in 0..4 {
+            let mut sum: u32 = 0;
+            // Window centred on i = 0, edges padded with transparency.
+            for k in 0..=r.min(inner - 1) {
+                sum += src[idx(o, k) + ch] as u32;
+            }
+            for i in 0..inner {
+                dst[idx(o, i) + ch] = (sum / div) as u8;
+                let add = i + r + 1;
+                if add < inner {
+                    sum += src[idx(o, add) + ch] as u32;
+                }
+                if i >= r {
+                    sum -= src[idx(o, i - r) + ch] as u32;
+                }
+            }
         }
     }
 }

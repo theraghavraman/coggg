@@ -301,8 +301,11 @@ fn failures_become_readable_error_pages() {
     let p = load_page(&Fetcher::new(), &srv.url("/loop"));
     assert_eq!(p.error, Some(NavError::TooManyRedirects));
 
+    // 2.0: an image opened on its own is shown on a page of its own.
     let p = load_page(&Fetcher::new(), &srv.url("/image.png"));
-    assert!(matches!(p.error, Some(NavError::UnsupportedContent(ref t)) if t == "image/png"));
+    assert!(!p.is_error());
+    assert_eq!(p.title, "image.png");
+    assert!(p.styled.doc.find_first("img").is_some());
 
     let p = load_page(&Fetcher::new(), &srv.url("/empty404"));
     assert_eq!(p.error, Some(NavError::Http(404)));

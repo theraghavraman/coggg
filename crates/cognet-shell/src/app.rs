@@ -2,6 +2,8 @@
 //! windowing library so it can be driven headlessly in tests.
 
 mod forms;
+mod scripting;
+pub use scripting::{ScriptFetchJob, ScriptJob};
 
 use crate::canvas::{rgb, rgba, Canvas};
 use crate::clipboard::{Clipboard, MemoryClipboard};
@@ -120,6 +122,8 @@ struct PagePress {
     dragged: bool,
     /// Cmd/Ctrl was held: a link opens in a new background tab.
     new_tab: bool,
+    /// The element pressed (the target of the `click` event).
+    node: Option<NodeId>,
 }
 
 /// Mouse movement, in window pixels, before a press counts as a drag.
@@ -210,6 +214,12 @@ struct TabState {
     page_caret: Option<TextPos>,
     status_message: Option<String>,
     pending_fragment: Option<String>,
+    script: Option<cognet_script::PageScript>,
+    script_jobs: Vec<ScriptJob>,
+    script_fetches: Vec<ScriptFetchJob>,
+    script_clock: Instant,
+    script_clock_offset: f64,
+    script_navigations: u32,
 }
 
 impl TabState {
@@ -232,6 +242,12 @@ impl TabState {
             text_map: None,
             page_selection: None,
             page_caret: None,
+            script: None,
+            script_jobs: Vec::new(),
+            script_fetches: Vec::new(),
+            script_clock: Instant::now(),
+            script_clock_offset: 0.0,
+            script_navigations: 0,
             status_message: None,
             pending_fragment: None,
         }
@@ -318,6 +334,13 @@ pub struct BrowserApp {
     next_frame_ms: Option<u64>,
     /// The form control with keyboard focus.
     control_focus: Option<forms::ControlFocus>,
+    script: Option<cognet_script::PageScript>,
+    script_jobs: Vec<ScriptJob>,
+    script_fetches: Vec<ScriptFetchJob>,
+    script_clock: Instant,
+    script_clock_offset: f64,
+    script_navigations: u32,
+    javascript: bool,
     /// An open drop-down list.
     dropdown: Option<forms::Dropdown>,
 }
@@ -489,6 +512,13 @@ impl BrowserApp {
             anim_clock: None,
             next_frame_ms: None,
             control_focus: None,
+            script: None,
+            script_jobs: Vec::new(),
+            script_fetches: Vec::new(),
+            script_clock: Instant::now(),
+            script_clock_offset: 0.0,
+            script_navigations: 0,
+            javascript: std::env::var_os("COGNET_NO_JS").is_none(),
             dropdown: None,
         }
     }
@@ -612,10 +642,32 @@ impl BrowserApp {
         };
         if stale {
             let page = self.page.as_ref()?;
-            let r = page.render(w, &self.fonts);
+            let url = page.url.clone();
+            let fonts = &self.fonts;
+            // A bug in the engine on this page shows Cognet's crash page in
+            // its place instead of closing the browser.
+            let built = cognet_browser::crash::guard("laying out the page", Some(&url), || {
+                let r = page.render(w, fonts);
+                let map = TextMap::build(&r.layout);
+                (r, map)
+            });
+            let (r, map) = match built {
+                Ok(v) => v,
+                Err(c) => {
+                    if self.page.as_ref().is_some_and(|p| {
+                        matches!(p.error, Some(cognet_browser::NavError::EngineCrash(_)))
+                    }) {
+                        // The crash page itself failed: show nothing.
+                        self.page = None;
+                        return None;
+                    }
+                    self.page_crashed(&c);
+                    return self.rendering();
+                }
+            };
             // Selection positions are in text, not pixels, so they stay on
             // the same words in the new layout.
-            self.text_map = Some(TextMap::build(&r.layout));
+            self.text_map = Some(map);
             self.rendering = Some((w, r));
             if let Some(sel) = self.selected {
                 self.select(Some(sel));
@@ -657,8 +709,9 @@ impl BrowserApp {
 
     pub fn hit(&mut self, window_point: (f32, f32)) -> Option<NodeId> {
         let (dx, dy) = self.to_doc(window_point)?;
+        let scroll = self.scroll_y;
         let r = self.rendering()?;
-        cognet_engine::hit::hit_test(&r.layout, dx, dy)
+        cognet_engine::hit::hit_test_scrolled(&r.layout, dx, dy, scroll)
     }
 
     // ---------------------------------------------------------------- navigation
@@ -823,6 +876,33 @@ impl BrowserApp {
             }
             return;
         }
+        // A link that turned out to be a file: it was saved to the
+        // downloads folder. Stay on the page and say so in the status bar.
+        let showing_page = self
+            .page
+            .as_ref()
+            .is_some_and(|p| p.url.as_str() != "cognet://newtab" && !p.is_error());
+        if let (Some(d), true) = (&page.download, showing_page) {
+            let folder = d
+                .path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            self.status_message = Some(format!(
+                "Downloaded {} ({}) to {}",
+                d.file_name,
+                cognet_browser::downloads::format_size(d.bytes),
+                folder
+            ));
+            self.loading = None;
+            if let Some(p) = &self.page {
+                if !self.address.focused {
+                    let u = p.url.to_string();
+                    self.address.set_text(&u);
+                }
+            }
+            return;
+        }
         self.page_generation = generation;
         let reload = self
             .loading
@@ -868,6 +948,38 @@ impl BrowserApp {
         }
         self.apply_fragment();
         self.clamp_scroll();
+        self.start_page_scripts();
+    }
+
+    /// The engine hit a bug while showing or using the current page. The
+    /// page is replaced by Cognet's crash page (same address, so Reload
+    /// tries again); other tabs, history and the window are untouched.
+    pub fn page_crashed(&mut self, crash: &cognet_browser::crash::Crash) {
+        let url = self
+            .page
+            .as_ref()
+            .map(|p| p.url.clone())
+            .or_else(|| self.nav.history.current().cloned())
+            .unwrap_or_else(|| Url::parse("cognet://newtab/").expect("static url"));
+        self.page = Some(cognet_browser::crash::crash_page(&url, crash));
+        self.script = None;
+        self.script_jobs.clear();
+        self.script_fetches.clear();
+        self.pending_images = None;
+        self.page_serial += 1;
+        self.rendering = None;
+        self.text_map = None;
+        self.clear_page_selection();
+        self.selected = None;
+        self.explanation = None;
+        self.hover_node = None;
+        self.hover_link = None;
+        self.page_press = None;
+        self.control_focus = None;
+        self.dropdown = None;
+        self.scroll_y = 0.0;
+        self.status_message = Some("Cognet stopped this page after an engine error".into());
+        self.relayout_panel();
     }
 
     /// A link to a `#fragment` of the page already shown (or Back/Forward
@@ -1060,6 +1172,12 @@ impl BrowserApp {
             page_caret: self.page_caret.take(),
             status_message: self.status_message.take(),
             pending_fragment: self.pending_fragment.take(),
+            script: self.script.take(),
+            script_jobs: std::mem::take(&mut self.script_jobs),
+            script_fetches: std::mem::take(&mut self.script_fetches),
+            script_clock: self.script_clock,
+            script_clock_offset: self.script_clock_offset,
+            script_navigations: self.script_navigations,
         }
     }
 
@@ -1084,6 +1202,12 @@ impl BrowserApp {
         self.page_caret = t.page_caret;
         self.status_message = t.status_message;
         self.pending_fragment = t.pending_fragment;
+        self.script = t.script;
+        self.script_jobs = t.script_jobs;
+        self.script_fetches = t.script_fetches;
+        self.script_clock = t.script_clock;
+        self.script_clock_offset = t.script_clock_offset;
+        self.script_navigations = t.script_navigations;
         self.page_press = None;
         self.hover_node = None;
         self.hover_link = None;
@@ -1663,6 +1787,7 @@ impl BrowserApp {
                     link: None,
                     dragged: true,
                     new_tab: false,
+                    node: None,
                 });
                 return;
             }
@@ -1677,6 +1802,7 @@ impl BrowserApp {
             link,
             dragged: false,
             new_tab,
+            node,
         });
     }
 
@@ -1689,6 +1815,18 @@ impl BrowserApp {
         };
         if press.dragged {
             return;
+        }
+        // The page's scripts see the click first and may cancel the link.
+        if let Some(n) = press.node {
+            let init = cognet_script::EventInit {
+                client_x: press.start.0,
+                client_y: press.start.1,
+                ctrl: self.primary_held,
+                ..Default::default()
+            };
+            if self.script_event(n, "click", init) {
+                return;
+            }
         }
         match press.link {
             Some(Ok(url)) if press.new_tab => self.open_in_background(url),
@@ -1735,11 +1873,41 @@ impl BrowserApp {
         if self.inspect && self.panel_rect().contains(self.mouse.0, self.mouse.1) {
             let max = (self.panel_height - self.panel_content_rect().height).max(0.0);
             self.panel_scroll = (self.panel_scroll + dy).clamp(0.0, max);
-        } else {
+        } else if !self.scroll_box(dy) {
             self.scroll_by(dy);
         }
         let (x, y) = self.mouse;
         self.mouse_move(x, y);
+    }
+
+    /// Scroll the scrolling box (`overflow: auto` or `scroll`) under the
+    /// mouse, if there is one that can still move that way.
+    fn scroll_box(&mut self, dy: f32) -> bool {
+        let Some((x, y)) = self.to_doc(self.mouse) else {
+            return false;
+        };
+        let Some(r) = self.rendering() else {
+            return false;
+        };
+        let Some(node) = cognet_engine::hit::scroller_at(&r.layout, x, y, dy) else {
+            return false;
+        };
+        let (offset, max) = r
+            .layout
+            .scrollers
+            .iter()
+            .find(|s| s.node == node)
+            .map(|s| (s.offset, s.max))
+            .unwrap_or((0.0, 0.0));
+        let Some(page) = self.page.as_mut() else {
+            return false;
+        };
+        page.styled
+            .doc
+            .scroll
+            .insert(node, (offset + dy).clamp(0.0, max));
+        self.rendering = None;
+        true
     }
 
     /// The field that has keyboard focus, if any.
@@ -1870,6 +2038,49 @@ impl BrowserApp {
                 return self.press(Button::Forward)
             }
             _ => {}
+        }
+        // Keys on the page (not the address or find field) go to its
+        // scripts first; a script can cancel the key's default action.
+        if editing.is_none() && self.script.is_some() {
+            let target = self
+                .control_focus
+                .as_ref()
+                .map(|f| f.node)
+                .or_else(|| self.page.as_ref().and_then(|p| p.styled.doc.body()));
+            if let Some(t) = target {
+                let name = match &key {
+                    Key::Char(c) => c.clone(),
+                    Key::Enter => "Enter".into(),
+                    Key::Escape => "Escape".into(),
+                    Key::Backspace => "Backspace".into(),
+                    Key::Delete => "Delete".into(),
+                    Key::Left => "ArrowLeft".into(),
+                    Key::Right => "ArrowRight".into(),
+                    Key::Up => "ArrowUp".into(),
+                    Key::Down => "ArrowDown".into(),
+                    Key::Home => "Home".into(),
+                    Key::End => "End".into(),
+                    Key::PageUp => "PageUp".into(),
+                    Key::PageDown => "PageDown".into(),
+                    Key::Space => " ".into(),
+                    Key::Tab => "Tab".into(),
+                    _ => String::new(),
+                };
+                if !name.is_empty() {
+                    let init = cognet_script::EventInit {
+                        key: name,
+                        shift: mods.shift,
+                        ctrl: mods.ctrl,
+                        alt: mods.alt,
+                        meta: mods.meta,
+                        ..Default::default()
+                    };
+                    if self.script_event(t, "keydown", init.clone()) {
+                        return;
+                    }
+                    self.script_event(t, "keyup", init);
+                }
+            }
         }
         if editing.is_none() && self.control_key(&key, mods) {
             return;
@@ -2061,6 +2272,34 @@ impl BrowserApp {
 
     /// Generation of the page now shown; image work for any other
     /// generation is stale and can be abandoned.
+    /// Bring the page's interaction state (`:hover`, `:active`, `:focus`,
+    /// `:target`) up to date; restyles only when a selector can see it.
+    pub fn sync_dynamic_state(&mut self) {
+        let hover_el = if self.inspect { None } else { self.hover_node };
+        let held = self.page_press.is_some();
+        let focus = self.control_focus.as_ref().map(|f| f.node);
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let doc = &page.styled.doc;
+        let hover = hover_el.and_then(|n| doc.element_or_parent(n));
+        let state = cognet_engine::dom::DynamicState {
+            hover,
+            active: if held { hover } else { None },
+            focus,
+            focus_visible: focus.is_some(),
+            target: page.url.fragment().map(str::to_string),
+        };
+        if page.styled.set_dynamic_state(state) {
+            self.rendering = None;
+        }
+    }
+
+    /// The address of the page shown in the active tab.
+    pub fn current_url(&self) -> Option<Url> {
+        self.page.as_ref().map(|p| p.url.clone())
+    }
+
     pub fn page_generation(&self) -> u64 {
         self.page_generation
     }
@@ -2104,6 +2343,8 @@ impl BrowserApp {
     // ---------------------------------------------------------------- drawing
 
     pub fn draw(&mut self, canvas: &mut Canvas) {
+        self.run_script_timers();
+        self.sync_dynamic_state();
         let (w, h) = canvas.logical_size();
         if (w - self.width).abs() > 0.5 || (h - self.height).abs() > 0.5 {
             self.set_size(w, h);
@@ -2156,7 +2397,17 @@ impl BrowserApp {
             .anim_clock
             .map_or(0, |c| c.elapsed().as_millis() as u64);
         let mut next_frame: Option<u64> = None;
-        for item in &dl.items {
+        // Fixed boxes (2.0) are painted last and don't scroll.
+        let fixed_visible = Rect::new(0.0, 0.0, pr.width, pr.height);
+        let page_oy = oy;
+        for (item, is_fixed) in dl
+            .items
+            .iter()
+            .map(|i| (i, false))
+            .chain(dl.fixed.iter().map(|i| (i, true)))
+        {
+            let oy = if is_fixed { pr.y } else { page_oy };
+            let visible = if is_fixed { fixed_visible } else { visible };
             if !item.bounds().intersects(&visible) {
                 continue;
             }
@@ -2223,6 +2474,55 @@ impl BrowserApp {
                     }
                     canvas.draw_image_pixels(image, pixels, dst, pr)
                 }
+                Paint::Gradient {
+                    rect,
+                    radii,
+                    geometry,
+                    stops,
+                    repeating,
+                } => {
+                    use cognet_engine::display::GradientGeometry as G;
+                    let g = match *geometry {
+                        G::Linear { x0, y0, x1, y1 } => G::Linear {
+                            x0: x0 + ox,
+                            y0: y0 + oy,
+                            x1: x1 + ox,
+                            y1: y1 + oy,
+                        },
+                        G::Radial { cx, cy, rx, ry } => G::Radial {
+                            cx: cx + ox,
+                            cy: cy + oy,
+                            rx,
+                            ry,
+                        },
+                    };
+                    canvas.fill_gradient(
+                        Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                        *radii,
+                        g,
+                        stops,
+                        *repeating,
+                        pr,
+                    )
+                }
+                Paint::Shadow {
+                    rect,
+                    radii,
+                    blur,
+                    color,
+                    inset,
+                    cutout,
+                    cutout_radii,
+                } => canvas.draw_shadow(
+                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                    *radii,
+                    *blur,
+                    *color,
+                    *inset,
+                    Rect::new(cutout.x + ox, cutout.y + oy, cutout.width, cutout.height),
+                    *cutout_radii,
+                    pr,
+                ),
                 Paint::ClippedText {
                     clip,
                     x,

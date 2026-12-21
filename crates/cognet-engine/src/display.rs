@@ -52,6 +52,28 @@ pub enum Paint {
         width: f32,
         color: Color,
     },
+    /// A gradient filling `rect` (rounded by `radii`), 2.0. `geometry`
+    /// gives the gradient's shape in document coordinates; `stops` are
+    /// fractions along it.
+    Gradient {
+        rect: Rect,
+        radii: [f32; 4],
+        geometry: GradientGeometry,
+        stops: Vec<(f32, Color)>,
+        repeating: bool,
+    },
+    /// A `box-shadow` (2.0): the shape `rect` (rounded by `radii`) blurred
+    /// by `blur` px. An outer shadow is not painted inside `cutout` (the
+    /// element's border box); an inset one only inside it.
+    Shadow {
+        rect: Rect,
+        radii: [f32; 4],
+        blur: f32,
+        color: Color,
+        inset: bool,
+        cutout: Rect,
+        cutout_radii: [f32; 4],
+    },
     /// Text clipped to `clip` (an image's alt-text fallback).
     ClippedText {
         clip: Rect,
@@ -61,6 +83,14 @@ pub enum Paint {
         font: FontSpec,
         color: Color,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientGeometry {
+    /// From (x0, y0) to (x1, y1).
+    Linear { x0: f32, y0: f32, x1: f32, y1: f32 },
+    /// Centre and radii.
+    Radial { cx: f32, cy: f32, rx: f32, ry: f32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +118,26 @@ impl DisplayItem {
             | Paint::RoundedRect { rect, .. }
             | Paint::RoundedBorder { rect, .. } => *rect,
             Paint::Image { rect, .. } => *rect,
+            Paint::Gradient { rect, .. } => *rect,
+            Paint::Shadow {
+                rect,
+                blur,
+                inset,
+                cutout,
+                ..
+            } => {
+                if *inset {
+                    *cutout
+                } else {
+                    let e = blur * 1.5;
+                    Rect::new(
+                        rect.x - e,
+                        rect.y - e,
+                        rect.width + 2.0 * e,
+                        rect.height + 2.0 * e,
+                    )
+                }
+            }
             Paint::ClippedText { clip, .. } => *clip,
             Paint::Polyline { points, width, .. } => {
                 let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -123,6 +173,9 @@ impl DisplayItem {
 #[derive(Clone, Debug)]
 pub struct DisplayList {
     pub items: Vec<DisplayItem>,
+    /// `position: fixed` content (2.0), in window coordinates as laid out
+    /// at scroll 0: painted over the page without scrolling.
+    pub fixed: Vec<DisplayItem>,
     /// Canvas background (from the root element, or body if the root has
     /// none).
     pub canvas: Color,
@@ -148,17 +201,26 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         _ => (Color::WHITE, None),
     };
     let mut items = Vec::new();
+    let mut fixed = Vec::new();
     if let Some(root) = &layout.root {
         let p = Painter {
             styles,
             skip_bg,
             images: &layout.images,
             backgrounds: &layout.backgrounds,
+            scrollers: &layout.scrollers,
+            fixed: std::cell::RefCell::new(Vec::new()),
         };
         p.paint_stack(root, None, &mut items);
+        let mut layers = p.fixed.into_inner();
+        layers.sort_by_key(|(z, _)| *z);
+        fixed = layers.into_iter().flat_map(|(_, v)| v).collect();
     }
+    apply_visibility_and_opacity(doc, styles, &mut items);
+    apply_visibility_and_opacity(doc, styles, &mut fixed);
     DisplayList {
         items,
+        fixed,
         canvas,
         width: layout.viewport_width,
         height: layout.height,
@@ -307,6 +369,9 @@ struct Painter<'a> {
     skip_bg: Option<NodeId>,
     images: &'a HashMap<NodeId, ImageLayoutInfo>,
     backgrounds: &'a HashMap<NodeId, Arc<RgbaImage>>,
+    scrollers: &'a [crate::layout::Scroller],
+    /// Fixed layers found while painting: (z-index, their paint).
+    fixed: std::cell::RefCell<Vec<(i32, Vec<DisplayItem>)>>,
 }
 
 fn clip_with(a: Option<Rect>, b: Rect) -> Option<Rect> {
@@ -359,6 +424,12 @@ impl Painter<'_> {
                     positioned.push((z, b));
                     return;
                 }
+                Layer::Fixed { z } => {
+                    let mut own = Vec::new();
+                    self.paint_stack(b, None, &mut own);
+                    self.fixed.borrow_mut().push((z, own));
+                    return;
+                }
             }
         }
         let mut child_clip = clip;
@@ -396,6 +467,40 @@ impl Painter<'_> {
             self.paint_flow(c, child_clip, false, out, floats, positioned);
         }
         self.paint_lines(b, child_clip, out);
+        self.paint_scroll_thumb(b, clip, out);
+    }
+
+    /// A thin bar at the right of a scrolling box that shows how far its
+    /// content is scrolled.
+    fn paint_scroll_thumb(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
+        let Some(node) = b.node else {
+            return;
+        };
+        let Some(s) = self.scrollers.iter().find(|s| s.node == node) else {
+            return;
+        };
+        if s.max <= 0.5 || s.rect.height < 12.0 {
+            return;
+        }
+        let track = s.rect.height - 4.0;
+        let len = (track * s.rect.height / (s.rect.height + s.max))
+            .max(16.0)
+            .min(track);
+        let y = s.rect.y + 2.0 + (track - len) * (s.offset / s.max);
+        out.push(DisplayItem {
+            node: Some(node),
+            paint: Paint::RoundedRect {
+                rect: Rect::new(s.rect.right() - 6.0, y, 4.0, len),
+                radii: [2.0; 4],
+                color: Color {
+                    r: 120,
+                    g: 120,
+                    b: 120,
+                    a: 150,
+                },
+            },
+            clip,
+        });
     }
 
     fn paint_background_and_borders(
@@ -416,6 +521,34 @@ impl Painter<'_> {
                 .max(0.0)
         });
         let rounded = radii.iter().any(|r| *r > 0.0);
+        // Outer shadows go under the background, last layer first.
+        for sh in st.box_shadow.iter().rev().filter(|s| !s.inset) {
+            let r = Rect::new(
+                bb.x + sh.dx - sh.spread,
+                bb.y + sh.dy - sh.spread,
+                (bb.width + 2.0 * sh.spread).max(0.0),
+                (bb.height + 2.0 * sh.spread).max(0.0),
+            );
+            out.push(DisplayItem {
+                node: Some(node),
+                paint: Paint::Shadow {
+                    rect: r,
+                    radii: radii.map(|x| {
+                        if x > 0.0 {
+                            (x + sh.spread).max(0.0)
+                        } else {
+                            0.0
+                        }
+                    }),
+                    blur: sh.blur,
+                    color: sh.color,
+                    inset: false,
+                    cutout: bb,
+                    cutout_radii: radii,
+                },
+                clip,
+            });
+        }
         if !st.background_color.is_transparent() && Some(node) != self.skip_bg {
             out.push(DisplayItem {
                 node: Some(node),
@@ -434,8 +567,36 @@ impl Painter<'_> {
                 clip,
             });
         }
+        if let Some(g) = &st.background_gradient {
+            if Some(node) != self.skip_bg || st.background_color.is_transparent() {
+                out.push(gradient_item(node, g, bb, radii, clip));
+            }
+        }
         if let Some(img) = self.backgrounds.get(&node) {
             paint_background_image(node, st, b, img, clip, out);
+        }
+        // Inset shadows: inside the padding box, over the background.
+        for sh in st.box_shadow.iter().rev().filter(|s| s.inset) {
+            let pb = b.dims.padding_box();
+            let r = Rect::new(
+                pb.x + sh.dx + sh.spread,
+                pb.y + sh.dy + sh.spread,
+                (pb.width - 2.0 * sh.spread).max(0.0),
+                (pb.height - 2.0 * sh.spread).max(0.0),
+            );
+            out.push(DisplayItem {
+                node: Some(node),
+                paint: Paint::Shadow {
+                    rect: r,
+                    radii,
+                    blur: sh.blur,
+                    color: sh.color,
+                    inset: true,
+                    cutout: pb,
+                    cutout_radii: radii,
+                },
+                clip,
+            });
         }
         let bw = b.dims.border;
         let bc = b.border_colors.unwrap_or(st.border_color);
@@ -479,8 +640,36 @@ impl Painter<'_> {
     fn paint_lines(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
         for line in &b.lines {
             for ib in &line.inline_boxes {
+                // An image or form control paints its own box below.
+                let replaced = line
+                    .fragments
+                    .iter()
+                    .any(|f| f.owner == ib.node && f.image_content.is_some());
+                if replaced {
+                    continue;
+                }
                 if let Some(st) = self.styles.get(ib.node) {
-                    if !st.background_color.is_transparent() {
+                    let bw = st.used_border();
+                    let pt = st.padding[0].resolve(0.0).unwrap_or(0.0) + bw[0];
+                    let pb = st.padding[2].resolve(0.0).unwrap_or(0.0) + bw[2];
+                    let decorated = bw.iter().any(|w| *w > 0.0)
+                        || pt > 0.0
+                        || pb > 0.0
+                        || st
+                            .border_radius
+                            .iter()
+                            .any(|r| r.resolve(1.0).is_some_and(|v| v > 0.0));
+                    if decorated {
+                        // Vertical padding and borders spread past the
+                        // line's text without moving it (CSS 2 10.6.1).
+                        let rect = Rect::new(
+                            ib.rect.x,
+                            ib.rect.y - pt,
+                            ib.rect.width,
+                            ib.rect.height + pt + pb,
+                        );
+                        paint_inline_box(ib.node, st, rect, clip, out);
+                    } else if !st.background_color.is_transparent() {
                         out.push(DisplayItem {
                             node: Some(ib.node),
                             paint: Paint::Rect {
@@ -637,6 +826,131 @@ fn paint_background_image(
         y += h;
         if !ry || y >= paint_area.bottom() || count >= MAX_TILES {
             break;
+        }
+    }
+}
+
+/// The display item for a gradient background over `bb`.
+fn gradient_item(
+    node: NodeId,
+    g: &crate::style::effects::Gradient,
+    bb: Rect,
+    radii: [f32; 4],
+    clip: Option<Rect>,
+) -> DisplayItem {
+    use crate::style::effects::GradientKind;
+    let (geometry, len) = match g.kind {
+        GradientKind::Linear { angle } => {
+            let a = angle.to_radians();
+            let (dx, dy) = (a.sin(), -a.cos());
+            let len = (bb.width * dx).abs() + (bb.height * dy).abs();
+            let (cx, cy) = (bb.x + bb.width / 2.0, bb.y + bb.height / 2.0);
+            (
+                GradientGeometry::Linear {
+                    x0: cx - dx * len / 2.0,
+                    y0: cy - dy * len / 2.0,
+                    x1: cx + dx * len / 2.0,
+                    y1: cy + dy * len / 2.0,
+                },
+                len,
+            )
+        }
+        GradientKind::Radial { circle, cx, cy } => {
+            let (px, py) = (bb.x + bb.width * cx, bb.y + bb.height * cy);
+            // farthest-corner, the default size.
+            let fx = (px - bb.x).abs().max((bb.right() - px).abs());
+            let fy = (py - bb.y).abs().max((bb.bottom() - py).abs());
+            let (rx, ry) = if circle {
+                let r = (fx * fx + fy * fy).sqrt();
+                (r, r)
+            } else {
+                (fx * std::f32::consts::SQRT_2, fy * std::f32::consts::SQRT_2)
+            };
+            (
+                GradientGeometry::Radial {
+                    cx: px,
+                    cy: py,
+                    rx: rx.max(0.5),
+                    ry: ry.max(0.5),
+                },
+                rx.max(ry),
+            )
+        }
+    };
+    DisplayItem {
+        node: Some(node),
+        paint: Paint::Gradient {
+            rect: bb,
+            radii,
+            geometry,
+            stops: g.resolved_stops(len),
+            repeating: g.repeating,
+        },
+        clip,
+    }
+}
+
+fn scale_alpha(c: &mut Color, f: f32) {
+    c.a = (c.a as f32 * f).round().clamp(0.0, 255.0) as u8;
+}
+
+/// `visibility: hidden` drops an element's own paint; `opacity` fades an
+/// element and everything inside it (applied to each paint command, which
+/// matches group opacity wherever the element's parts don't overlap).
+fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec<DisplayItem>) {
+    let mut cache: HashMap<NodeId, f32> = HashMap::new();
+    let mut opacity = |n: NodeId| -> f32 {
+        if let Some(v) = cache.get(&n) {
+            return *v;
+        }
+        let mut f = 1.0;
+        let mut cur = Some(n);
+        while let Some(e) = cur {
+            if let Some(st) = styles.get(e) {
+                f *= st.opacity;
+            }
+            cur = doc.parent_element(e);
+        }
+        cache.insert(n, f);
+        f
+    };
+    items.retain(|it| {
+        it.node
+            .and_then(|n| styles.get(n))
+            .is_none_or(|st| !st.invisible)
+    });
+    for it in items.iter_mut() {
+        let Some(n) = it.node else { continue };
+        let f = opacity(n);
+        if f >= 0.999 {
+            continue;
+        }
+        match &mut it.paint {
+            Paint::Rect { color, .. }
+            | Paint::Text { color, .. }
+            | Paint::RoundedRect { color, .. }
+            | Paint::RoundedBorder { color, .. }
+            | Paint::Polyline { color, .. }
+            | Paint::ClippedText { color, .. }
+            | Paint::Shadow { color, .. } => scale_alpha(color, f),
+            Paint::Gradient { stops, .. } => {
+                for (_, c) in stops.iter_mut() {
+                    scale_alpha(c, f);
+                }
+            }
+            Paint::Image { image, .. } => {
+                let mut img = (**image).clone();
+                for px in img.pixels.chunks_exact_mut(4) {
+                    px[3] = (px[3] as f32 * f).round() as u8;
+                }
+                for fr in img.frames.iter_mut() {
+                    for px in fr.pixels.chunks_exact_mut(4) {
+                        px[3] = (px[3] as f32 * f).round() as u8;
+                    }
+                }
+                img.has_alpha = true;
+                *image = Arc::new(img);
+            }
         }
     }
 }

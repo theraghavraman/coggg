@@ -23,6 +23,38 @@ pub mod headless {
                 app.finish_load(job.generation, page);
                 continue;
             }
+            if let Some(job) = app.take_script_fetch() {
+                let reply = fetcher.script_request(&job.page_url, &job.request);
+                app.finish_script_fetch(&job, reply);
+                continue;
+            }
+            if let Some(job) = app.take_script_job() {
+                let opts = cognet_browser::FetchOptions {
+                    first_party: Some(job.page_url.clone()),
+                    reload: false,
+                    post: None,
+                };
+                let text = fetcher
+                    .fetch_script_with(&job.url, &opts)
+                    .map_err(|e| e.to_string());
+                app.finish_script(&job, text);
+                continue;
+            }
+            // Timers already due (setTimeout 0, a just-finished interval).
+            if app
+                .next_script_timer_in()
+                .is_some_and(|d| d.as_millis() == 0)
+            {
+                app.run_script_timers();
+                if app
+                    .next_script_timer_in()
+                    .is_some_and(|d| d.as_millis() == 0)
+                {
+                    // Something keeps scheduling 0 ms timers: stop here.
+                    break;
+                }
+                continue;
+            }
             if let Some(batch) = app.take_image_batch() {
                 let mut loader = ImageLoader::new(fetcher.clone(), ImageLimits::default())
                     .for_page(&batch.page_url, batch.reload);

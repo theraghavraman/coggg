@@ -28,6 +28,24 @@ pub fn parse(html: &str) -> Document {
     b.finish()
 }
 
+/// Parse an HTML fragment (for `innerHTML`): the nodes that would be the
+/// children of `<body>`, in a document of their own.
+pub fn parse_fragment(html: &str) -> (Document, Vec<NodeId>) {
+    let doc = parse(&format!(
+        "<!DOCTYPE html><html><head></head><body>{html}</body></html>"
+    ));
+    let kids = doc
+        .body()
+        .map(|b| doc.node(b).children.clone())
+        .unwrap_or_default();
+    (doc, kids)
+}
+
+/// Elements without an end tag.
+pub fn is_void(tag: &str) -> bool {
+    VOID.contains(&tag)
+}
+
 const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr", "keygen",

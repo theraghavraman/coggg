@@ -9,9 +9,13 @@
 pub mod bundled;
 pub mod cache;
 pub mod cookies;
+pub mod crash;
+pub mod downloads;
 pub mod images;
 pub mod net;
 pub mod profile;
+pub mod scriptnet;
+pub mod updates;
 
 use cognet_engine::css::Stylesheet;
 use cognet_engine::style::{sheet_sources, style_element_sheet, SheetSource};
@@ -41,6 +45,104 @@ pub struct Page {
     pub image_requests: Vec<ImageRequest>,
     /// The forms as the page first had them, for reset buttons.
     pub form_defaults: cognet_engine::forms::FormDefaults,
+    /// Set when this load saved a file to the downloads folder; the page is
+    /// then Cognet's "Downloaded" page.
+    pub download: Option<downloads::DownloadInfo>,
+    /// The page's classic scripts in document order (2.0), external ones
+    /// already fetched. The shell runs them once the page is shown.
+    pub scripts: Vec<PageScriptSource>,
+}
+
+/// One `<script>` of a page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageScriptSource {
+    pub url: Option<String>,
+    pub text: String,
+}
+
+/// Most scripts, and most script text, Cognet loads for one page.
+pub const MAX_PAGE_SCRIPTS: usize = 64;
+pub const MAX_PAGE_SCRIPT_BYTES: usize = 12 * 1024 * 1024;
+
+/// Classic scripts only: no modules, JSON or templates.
+pub fn runnable_script_type(t: Option<&str>) -> bool {
+    match t.map(|t| t.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(t) => matches!(
+            t.as_str(),
+            "" | "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+                | "text/jscript"
+        ),
+    }
+}
+
+/// Collect a document's scripts (marking each as taken) and fetch the
+/// external ones. Failures are logged and skipped, as browsers do.
+fn gather_scripts(
+    doc: &mut cognet_engine::Document,
+    base: &Url,
+    page_url: &Url,
+    fetcher: Option<&Fetcher>,
+    reload: bool,
+    log: &mut Vec<String>,
+) -> Vec<PageScriptSource> {
+    let mut found = Vec::new();
+    for n in doc.descendants(doc.root()) {
+        let Some(el) = doc.element(n) else { continue };
+        if el.tag != "script" || !runnable_script_type(el.attr("type")) {
+            continue;
+        }
+        let src = el
+            .attr("src")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        found.push((n, src));
+    }
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for (n, src) in found {
+        doc.set_attr(n, "data-cognet-ran", "");
+        if out.len() >= MAX_PAGE_SCRIPTS || bytes >= MAX_PAGE_SCRIPT_BYTES {
+            log.push("Skipped the rest of the page's scripts (too many)".into());
+            break;
+        }
+        match src {
+            None => {
+                let text = doc.text_content(n);
+                bytes += text.len();
+                out.push(PageScriptSource { url: None, text });
+            }
+            Some(src) => {
+                let Ok(u) = base.join(&src) else {
+                    log.push(format!("Skipped script with invalid address \"{src}\""));
+                    continue;
+                };
+                let opts = FetchOptions {
+                    first_party: Some(page_url.clone()),
+                    reload,
+                    post: None,
+                };
+                match fetcher.map(|f| f.fetch_script_with(&u, &opts)) {
+                    Some(Ok(text)) => {
+                        log.push(format!("Loaded script {u}"));
+                        bytes += text.len();
+                        out.push(PageScriptSource {
+                            url: Some(u.to_string()),
+                            text,
+                        });
+                    }
+                    Some(Err(e)) => log.push(format!("Could not load script {u}: {e}")),
+                    None => log.push(format!("Script {u} not loaded (offline)")),
+                }
+            }
+        }
+    }
+    out
 }
 
 fn escape(s: &str) -> String {
@@ -136,11 +238,13 @@ pub fn page_from_html_with(
         images: Default::default(),
         image_requests: Vec::new(),
         form_defaults: Default::default(),
+        download: None,
+        scripts: Vec::new(),
     };
     // Temporarily hold the doc to resolve <base>.
     base_page.styled.doc = doc;
     let base = base_page.base_url();
-    let doc = std::mem::take(&mut base_page.styled.doc);
+    let mut doc = std::mem::take(&mut base_page.styled.doc);
 
     let mut sheets: Vec<Stylesheet> = Vec::new();
     let mut log = Vec::new();
@@ -184,6 +288,11 @@ pub fn page_from_html_with(
             }
         }
     }
+    let scripts = if fetcher.is_some() || url.scheme() == "cognet" {
+        gather_scripts(&mut doc, &base, url, fetcher, reload, &mut log)
+    } else {
+        Vec::new()
+    };
     let title = doc.title().unwrap_or_else(|| url.to_string());
     let form_defaults = cognet_engine::forms::FormDefaults::snapshot(&doc);
     let mut page = Page {
@@ -191,6 +300,7 @@ pub fn page_from_html_with(
         form_defaults,
         styled: StyledDocument::new(doc, sheets),
         sheet_log: log,
+        scripts,
         ..base_page
     };
     let (images, requests) = images::plan_images(&page);
@@ -238,7 +348,19 @@ pub fn load_page_with(fetcher: &Fetcher, url: &Url, reload: bool) -> Page {
 }
 
 /// Like [`load_page_with`]; `post` sends a form's body as a POST.
+///
+/// A bug in the engine while building the page is caught and shown as
+/// [`crash::crash_page`] instead of taking the browser down.
 pub fn load_page_opts(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<PostData>) -> Page {
+    match crash::guard("loading the page", Some(url), || {
+        load_page_unguarded(fetcher, url, reload, post)
+    }) {
+        Ok(p) => p,
+        Err(c) => crash::crash_page(url, &c),
+    }
+}
+
+fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<PostData>) -> Page {
     let opts = FetchOptions {
         first_party: None,
         reload,
@@ -248,6 +370,13 @@ pub fn load_page_opts(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<P
         Ok(f) => f,
         Err(e) => return error_page(url, &e),
     };
+    if let Some(d) = fetched.download {
+        let mut p = page_from_html(&fetched.final_url, &downloads::finished_page_html(&d), None);
+        p.requested = fetched.requested;
+        p.redirects = fetched.redirects;
+        p.download = Some(d);
+        return p;
+    }
     let ct = fetched
         .content_type
         .split(';')
@@ -257,7 +386,26 @@ pub fn load_page_opts(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<P
         .to_string();
     let html_text = if ct.is_empty() || ct == "text/html" || ct == "application/xhtml+xml" {
         fetched.body.clone()
-    } else if ct.starts_with("text/") {
+    } else if ct.starts_with("image/") {
+        // An image opened on its own: show it centred on a dark page, as
+        // other browsers do. The image itself comes from the cache.
+        let name = fetched
+            .final_url
+            .path_segments()
+            .and_then(|mut s| s.next_back().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fetched.final_url.to_string());
+        format!(
+            "<!DOCTYPE html><html><head><title>{t}</title><style>body {{ margin: 0; background-color: #0e0e10; }} div {{ text-align: center; padding: 16px; }} img {{ max-width: 100%; }}</style></head><body><div><img src=\"{u}\" alt=\"{t}\"></div></body></html>",
+            t = escape(&name),
+            u = escape(fetched.final_url.as_str())
+        )
+    } else if ct.starts_with("text/")
+        || ct == "application/json"
+        || ct.ends_with("+json")
+        || ct == "application/xml"
+        || ct.ends_with("+xml")
+    {
         format!(
             "<!DOCTYPE html><title>{}</title><pre style=\"white-space: pre-wrap; margin: 8px\">{}</pre>",
             escape(fetched.final_url.as_str()),

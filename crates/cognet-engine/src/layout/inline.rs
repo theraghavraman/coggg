@@ -27,6 +27,29 @@ enum Tok {
     Replaced {
         item: usize,
     },
+    /// The start or end edge of an inline element: room for its margin,
+    /// or its padding and border, glued to the content beside it.
+    Edge {
+        item: usize,
+        start: bool,
+    },
+}
+
+/// Placeholder text for an inline element's edge.
+const EDGE: &str = "\u{E000}";
+
+/// Width of an inline element's start or end edge on the line.
+fn edge_width(ctx: &Ctx, it: &InlineItem, base: f32) -> f32 {
+    let ItemKind::Edge { start, pad } = it.kind else {
+        return 0.0;
+    };
+    let st = ctx.style(it.owner);
+    let side = if start { 3 } else { 1 };
+    if pad {
+        st.padding[side].resolve(base).unwrap_or(0.0) + st.used_border()[side]
+    } else {
+        st.margin[side].resolve(base).unwrap_or(0.0)
+    }
 }
 
 /// Placeholder text for an image piece.
@@ -61,6 +84,10 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
         match &it.kind {
             ItemKind::Break => toks.push(Tok::Break),
             ItemKind::Replaced | ItemKind::InlineBlock(_) => toks.push(Tok::Replaced { item: idx }),
+            ItemKind::Edge { start, .. } => toks.push(Tok::Edge {
+                item: idx,
+                start: *start,
+            }),
             ItemKind::Text(t) => {
                 let ws = ctx.style(it.owner).white_space;
                 for c in t.chars() {
@@ -129,6 +156,7 @@ pub(crate) fn min_content_width(ctx: &Ctx, items: &[InlineItem]) -> f32 {
                 best = best.max(run);
                 run = 0.0;
             }
+            Tok::Edge { item, .. } => run += edge_width(ctx, &items[*item], 0.0),
             Tok::Replaced { item } => {
                 let it = &items[*item];
                 let st = ctx.style(it.owner);
@@ -173,6 +201,8 @@ struct Breaker<'a, 'b> {
     items: &'a [InlineItem],
     fonts: Vec<FontSpec>,
     replaced: Vec<Option<ReplacedBox>>,
+    /// Width of each edge item (0 for other items).
+    edges: Vec<f32>,
     width: f32,
     /// Space left by floats for each line: (offset, width); `band` gives
     /// the space for the line with a given index.
@@ -186,6 +216,9 @@ struct Breaker<'a, 'b> {
 
 impl Breaker<'_, '_> {
     fn measure(&self, item: usize, text: &str) -> f32 {
+        if text == EDGE {
+            return self.edges[item];
+        }
         match &self.replaced[item] {
             Some(r) if text == OBJ => r.outer_w,
             _ => self.ctx.measurer.width(text, &self.fonts[item]),
@@ -365,6 +398,10 @@ pub(crate) fn layout_lines(
         items,
         fonts,
         replaced,
+        edges: items
+            .iter()
+            .map(|it| edge_width(ctx, it, width.min(1.0e6)))
+            .collect(),
         width: first.1,
         bands: vec![first],
         band: &band_fn,
@@ -374,11 +411,48 @@ pub(crate) fn layout_lines(
         cur_w: 0.0,
     };
 
+    // Whether the next token that isn't an edge is a word: a start edge
+    // before a word belongs to the word's cluster.
+    let word_follows = |from: usize| {
+        toks[from..]
+            .iter()
+            .find(|t| !matches!(t, Tok::Edge { .. }))
+            .is_some_and(|t| matches!(t, Tok::Word { .. }))
+    };
     let mut pending_space: Option<usize> = None;
+    // Start edges waiting for the content they open.
+    let mut prefix: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         match &toks[i] {
+            Tok::Edge { item, start } => {
+                let item = *item;
+                if *start {
+                    if word_follows(i) {
+                        // Taken with the word's cluster below.
+                        let mut j = i;
+                        let mut cluster = Vec::new();
+                        while let Some(Tok::Edge { item, .. }) = toks.get(j) {
+                            cluster.push(*item);
+                            j += 1;
+                        }
+                        prefix.extend(cluster);
+                        i = j;
+                        continue;
+                    }
+                    prefix.push(item);
+                } else {
+                    for p in std::mem::take(&mut prefix) {
+                        br.push_piece(p, EDGE);
+                    }
+                    br.push_piece(item, EDGE);
+                }
+                i += 1;
+            }
             Tok::Break => {
+                for p in std::mem::take(&mut prefix) {
+                    br.push_piece(p, EDGE);
+                }
                 br.finish_line(LineEnd::Hard);
                 pending_space = None;
                 i += 1;
@@ -394,12 +468,16 @@ pub(crate) fn layout_lines(
                     br.push_piece(s, " ");
                 }
                 let (item, text) = (*item, text.clone());
+                for p in std::mem::take(&mut prefix) {
+                    br.push_piece(p, EDGE);
+                }
                 br.push_piece(item, &text);
                 i += 1;
             }
             Tok::Replaced { item } => {
                 let item = *item;
-                let w = br.measure(item, OBJ);
+                let pre = std::mem::take(&mut prefix);
+                let w = br.measure(item, OBJ) + pre.iter().map(|p| br.edges[*p]).sum::<f32>();
                 let space_w = pending_space.map(|s| br.measure(s, " ")).unwrap_or(0.0);
                 let wraps = ctx.style(br.items[item].owner).white_space.wraps();
                 if !br.cur.is_empty() {
@@ -411,17 +489,41 @@ pub(crate) fn layout_lines(
                         br.finish_line(LineEnd::Wrap);
                     }
                 }
+                for p in pre {
+                    br.push_piece(p, EDGE);
+                }
                 br.push_piece(item, OBJ);
                 pending_space = None;
                 i += 1;
             }
             Tok::Word { .. } => {
-                let mut cluster = Vec::new();
-                while let Some(Tok::Word { item, text }) = toks.get(i) {
-                    cluster.push((*item, text.clone()));
+                let mut cluster: Vec<(usize, String)> = std::mem::take(&mut prefix)
+                    .into_iter()
+                    .map(|p| (p, EDGE.to_string()))
+                    .collect();
+                let first_word = i;
+                loop {
+                    match toks.get(i) {
+                        Some(Tok::Word { item, text }) => cluster.push((*item, text.clone())),
+                        // An end edge sticks to the word before it; a start
+                        // edge joins only a word right after it.
+                        Some(Tok::Edge { item, start: false }) => {
+                            cluster.push((*item, EDGE.into()))
+                        }
+                        Some(Tok::Edge { item, start: true }) if word_follows(i) => {
+                            cluster.push((*item, EDGE.into()))
+                        }
+                        _ => break,
+                    }
                     i += 1;
                 }
-                let wraps = ctx.style(br.items[cluster[0].0].owner).white_space.wraps();
+                let Tok::Word {
+                    item: word_item, ..
+                } = &toks[first_word]
+                else {
+                    unreachable!()
+                };
+                let wraps = ctx.style(br.items[*word_item].owner).white_space.wraps();
                 let cluster_w: f32 = cluster.iter().map(|(it, t)| br.measure(*it, t)).sum();
                 let space_w = pending_space.map(|s| br.measure(s, " ")).unwrap_or(0.0);
                 if br.cur.is_empty() {
@@ -439,6 +541,9 @@ pub(crate) fn layout_lines(
             }
         }
     }
+    for p in std::mem::take(&mut prefix) {
+        br.push_piece(p, EDGE);
+    }
     if !br.cur.is_empty() {
         br.finish_line(LineEnd::Last);
     }
@@ -447,6 +552,7 @@ pub(crate) fn layout_lines(
     let bands = std::mem::take(&mut br.bands);
     let fonts = br.fonts;
     let replaced = br.replaced;
+    let br_edges = br.edges;
 
     let mut deco_cache: HashMap<NodeId, TextDecoration> = HashMap::new();
     let mut out = Vec::new();
@@ -454,8 +560,8 @@ pub(crate) fn layout_lines(
     for (li, (mut pieces, end)) in lines.into_iter().zip(ends).enumerate() {
         let (band_off, band_w) = bands.get(li).copied().unwrap_or((0.0, width));
         let (x, width) = (x + band_off, band_w);
-        // Trim trailing collapsible space.
-        if let Some(last) = pieces.last_mut() {
+        // Trim trailing collapsible space (before any closing edges).
+        if let Some(last) = pieces.iter_mut().rev().find(|p| p.text != EDGE) {
             let ws = ctx.style(items[last.item].owner).white_space;
             if ws.collapses_spaces() {
                 let trimmed = last.text.trim_end_matches(' ').to_string();
@@ -470,6 +576,16 @@ pub(crate) fn layout_lines(
         for p in &pieces {
             let font = fonts[p.item];
             let st = ctx.style(items[p.item].owner);
+            if p.text == EDGE {
+                measured.push((
+                    br_edges[p.item],
+                    crate::text::VMetrics {
+                        ascent: 0.0,
+                        descent: 0.0,
+                    },
+                ));
+                continue;
+            }
             if let (Some(r), true) = (&replaced[p.item], p.text == OBJ) {
                 // The image's bottom margin edge sits on the baseline (a
                 // control's text baseline does).
@@ -504,6 +620,25 @@ pub(crate) fn layout_lines(
         for (p, (w, vm)) in pieces.iter().zip(measured) {
             let it = &items[p.item];
             let owner = it.owner;
+            if p.text == EDGE {
+                // Room for the element's margin or padding: an empty
+                // fragment as tall as its text, so the inline box covers it.
+                let evm = ctx.measurer.metrics(&fonts[p.item]);
+                fragments.push(Fragment {
+                    source: it.source,
+                    owner,
+                    inline_path: it.path.clone(),
+                    rect: Rect::new(pen, baseline - evm.ascent, w, evm.ascent + evm.descent),
+                    baseline,
+                    text: String::new(),
+                    font: fonts[p.item],
+                    color: ctx.style(owner).color,
+                    decoration: TextDecoration::default(),
+                    image_content: None,
+                });
+                pen += w;
+                continue;
+            }
             if let (Some(r), true) = (&replaced[p.item], p.text == OBJ) {
                 let border_box = Rect::new(
                     pen + r.margin[3],

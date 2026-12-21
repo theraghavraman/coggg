@@ -197,7 +197,7 @@ impl Item<'_> {
         self.margin[side].is_none()
     }
     fn overflow_visible(&self) -> bool {
-        self.st.map_or(true, |s| s.overflow == Overflow::Visible)
+        self.st.is_none_or(|s| s.overflow == Overflow::Visible)
     }
 }
 
@@ -895,7 +895,7 @@ pub(crate) fn layout_flex(
             if it.align != ItemAlign::Stretch || it.auto(cs) || it.auto(ce) {
                 continue;
             }
-            let cross_size_auto = it.st.map_or(true, |s| {
+            let cross_size_auto = it.st.is_none_or(|s| {
                 if row {
                     s.height == Size::Auto
                 } else {

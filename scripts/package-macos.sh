@@ -2,7 +2,10 @@
 # Package the Cognet release build as a locally launchable Cognet.app.
 # Usage: scripts/package-macos.sh [SOURCE_DIR] [OUT_DIR]   (defaults: repo root, dist/)
 # Builds nothing: run `cargo build --release` in SOURCE_DIR first.
-# The bundle is ad-hoc signed, not notarized: Gatekeeper asks before the first launch.
+# Signing: with COGNET_SIGN_IDENTITY set (a "Developer ID Application: ..."
+# certificate in the keychain) the bundle is signed for distribution, with the
+# hardened runtime and a secure timestamp, ready for notarization. Without it
+# the bundle is ad-hoc signed and Gatekeeper asks before the first launch.
 set -eu
 
 SRC=${1:-"$(cd "$(dirname "$0")/.." && pwd)"}
@@ -11,6 +14,10 @@ OUT=${2:-"$SRC/dist"}
 BIN=${COGNET_BIN:-"$SRC/target/release/cognet"}
 APP="$OUT/Cognet.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$SRC/Cargo.toml" | head -1)
+# COGNET_BUNDLE_ID: the app's identifier. Use a reverse-DNS name you own
+# (for example com.yourname.cognet) for a public release; macOS keys
+# permissions and notarization to it.
+BUNDLE_ID=${COGNET_BUNDLE_ID:-local.private.cognet}
 
 [ -x "$BIN" ] || { echo "missing $BIN: run cargo build --release first" >&2; exit 1; }
 case "$(lipo -archs "$BIN")" in
@@ -41,7 +48,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>Cognet</string>
   <key>CFBundleDisplayName</key><string>Cognet</string>
-  <key>CFBundleIdentifier</key><string>local.private.cognet</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleExecutable</key><string>cognet</string>
   <key>CFBundleIconFile</key><string>Cognet</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -58,6 +65,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-codesign --force --sign - --timestamp=none "$APP"
+if [ -n "${COGNET_SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$COGNET_SIGN_IDENTITY" "$APP"
+else
+  codesign --force --sign - --timestamp=none "$APP"
+fi
 codesign --verify --strict "$APP"
 echo "packaged $APP ($VERSION, $(lipo -archs "$APP/Contents/MacOS/cognet"))"

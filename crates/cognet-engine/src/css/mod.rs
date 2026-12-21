@@ -696,8 +696,8 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
             out
         }
         "background" => {
-            // Color, the first url() image, repeat, position and size.
-            // Gradients and further layers are ignored.
+            // Color, the first layer's url() image or gradient, repeat,
+            // position and size. Further layers are ignored.
             if keyword {
                 return [
                     "background-color",
@@ -712,7 +712,8 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
             }
             // Only the last layer carries a colour; take the first layer's
             // image.
-            let layers: Vec<&str> = d.value.split(',').collect();
+            let layer_list = crate::style::effects::split_commas(&d.value);
+            let layers: Vec<&str> = layer_list.iter().map(String::as_str).collect();
             let last: Vec<String> = values::split_components(layers.last().copied().unwrap_or(""));
             let color = last
                 .iter()
@@ -727,7 +728,7 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
             let mut after_slash = false;
             for p in &first {
                 let lp = p.to_ascii_lowercase();
-                if lp.starts_with("url(") {
+                if lp.starts_with("url(") || lp.contains("gradient(") {
                     image = p.clone();
                 } else if matches!(
                     lp.as_str(),

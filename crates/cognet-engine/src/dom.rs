@@ -56,10 +56,37 @@ pub struct Node {
     pub data: NodeData,
 }
 
+/// Interaction state that selectors can see (Cognet 2.0): `:hover`,
+/// `:active`, `:focus`, `:focus-within` and `:target`. The shell sets it;
+/// a restyle makes it take effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DynamicState {
+    /// The element under the pointer (it and its ancestors are `:hover`).
+    pub hover: Option<NodeId>,
+    /// The element the mouse button is held down on (`:active`).
+    pub active: Option<NodeId>,
+    /// The focused element (`:focus`; its ancestors are `:focus-within`).
+    pub focus: Option<NodeId>,
+    /// Whether focus came from the keyboard (`:focus-visible`).
+    pub focus_visible: bool,
+    /// The URL fragment, for `:target`.
+    pub target: Option<String>,
+}
+
+/// Tag names of the elements Cognet generates for `::before` and `::after`
+/// (Cognet 2.0). They can't occur in parsed HTML.
+pub const BEFORE_TAG: &str = "::before";
+pub const AFTER_TAG: &str = "::after";
+
 /// The document tree produced by the HTML tree builder.
 #[derive(Clone, Debug)]
 pub struct Document {
     pub nodes: Vec<Node>,
+    /// Pointer, focus and fragment state for dynamic pseudo-classes.
+    pub state: DynamicState,
+    /// How far each scrolling box (`overflow: auto` or `scroll`) has been
+    /// scrolled down, in px. Layout clamps it to the content.
+    pub scroll: std::collections::HashMap<NodeId, f32>,
 }
 
 impl Default for Document {
@@ -76,7 +103,55 @@ impl Document {
                 children: Vec::new(),
                 data: NodeData::Document,
             }],
+            state: DynamicState::default(),
+            scroll: Default::default(),
         }
+    }
+
+    /// Whether `id` is an element Cognet generated for `::before` or
+    /// `::after`.
+    pub fn is_generated(&self, id: NodeId) -> bool {
+        self.generated_pseudo(id).is_some()
+    }
+
+    /// `"before"` or `"after"` for a generated element.
+    pub fn generated_pseudo(&self, id: NodeId) -> Option<&'static str> {
+        match self.tag(id)? {
+            BEFORE_TAG => Some("before"),
+            AFTER_TAG => Some("after"),
+            _ => None,
+        }
+    }
+
+    /// The generated `::before` (`which = "before"`) or `::after` element of
+    /// `host`, creating it (first or last child, holding one text node) if
+    /// it doesn't exist.
+    pub fn ensure_pseudo(&mut self, host: NodeId, which: &str) -> NodeId {
+        let tag = if which == "before" {
+            BEFORE_TAG
+        } else {
+            AFTER_TAG
+        };
+        if let Some(&c) = self.nodes[host.0]
+            .children
+            .iter()
+            .find(|&&c| self.tag(c) == Some(tag))
+        {
+            return c;
+        }
+        let el = self.create(NodeData::Element(ElementData {
+            tag: tag.to_string(),
+            attrs: Vec::new(),
+        }));
+        let text = self.create(NodeData::Text(String::new()));
+        self.append(el, text);
+        self.nodes[el.0].parent = Some(host);
+        if which == "before" {
+            self.nodes[host.0].children.insert(0, el);
+        } else {
+            self.nodes[host.0].children.push(el);
+        }
+        el
     }
 
     pub fn root(&self) -> NodeId {
@@ -343,6 +418,109 @@ impl Document {
                 s
             }
             None => self.label(id),
+        }
+    }
+
+    /// Take `id` out of its parent (it stays in the arena, detached).
+    pub fn detach(&mut self, id: NodeId) {
+        if let Some(p) = self.nodes[id.0].parent.take() {
+            self.nodes[p.0].children.retain(|&c| c != id);
+        }
+    }
+
+    /// Whether `a` is `b` or one of its ancestors.
+    pub fn contains(&self, a: NodeId, b: NodeId) -> bool {
+        let mut cur = Some(b);
+        while let Some(n) = cur {
+            if n == a {
+                return true;
+            }
+            cur = self.parent(n);
+        }
+        false
+    }
+
+    /// Copy `node` and its subtree from `src` into this document (detached);
+    /// returns the copy's id.
+    pub fn import(&mut self, src: &Document, node: NodeId) -> NodeId {
+        let copy = self.create(src.node(node).data.clone());
+        for &c in &src.node(node).children {
+            if src.is_generated(c) {
+                continue;
+            }
+            let cc = self.import(src, c);
+            self.append(copy, cc);
+        }
+        copy
+    }
+
+    /// Serialize the children of `id` as HTML (`innerHTML`).
+    pub fn inner_html(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        for &c in &self.nodes[id.0].children {
+            self.serialize_into(c, &mut out);
+        }
+        out
+    }
+
+    /// Serialize `id` itself as HTML (`outerHTML`).
+    pub fn outer_html(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize_into(id, &mut out);
+        out
+    }
+
+    fn serialize_into(&self, id: NodeId, out: &mut String) {
+        if self.is_generated(id) {
+            return;
+        }
+        match &self.nodes[id.0].data {
+            NodeData::Document => {
+                for &c in &self.nodes[id.0].children {
+                    self.serialize_into(c, out);
+                }
+            }
+            NodeData::Doctype(d) => {
+                let _ = write!(out, "<!DOCTYPE {d}>");
+            }
+            NodeData::Comment(c) => {
+                let _ = write!(out, "<!--{c}-->");
+            }
+            NodeData::Text(t) => {
+                let raw = self
+                    .parent(id)
+                    .and_then(|p| self.tag(p))
+                    .is_some_and(|t| matches!(t, "script" | "style"));
+                if raw {
+                    out.push_str(t);
+                } else {
+                    out.push_str(
+                        &t.replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;")
+                            .replace('\u{a0}', "&nbsp;"),
+                    );
+                }
+            }
+            NodeData::Element(e) => {
+                out.push('<');
+                out.push_str(&e.tag);
+                for (n, v) in &e.attrs {
+                    let _ = write!(
+                        out,
+                        " {n}=\"{}\"",
+                        v.replace('&', "&amp;").replace('"', "&quot;")
+                    );
+                }
+                out.push('>');
+                if crate::html::is_void(&e.tag) {
+                    return;
+                }
+                for &c in &self.nodes[id.0].children {
+                    self.serialize_into(c, out);
+                }
+                let _ = write!(out, "</{}>", e.tag);
+            }
         }
     }
 

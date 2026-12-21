@@ -160,7 +160,7 @@ pub fn focusable_controls(doc: &Document) -> Vec<NodeId> {
                     .element(c)
                     .and_then(|e| e.attr("tabindex"))
                     .and_then(|t| t.trim().parse::<i32>().ok())
-                    .map_or(true, |t| t >= 0)
+                    .is_none_or(|t| t >= 0)
         })
         .collect()
 }
