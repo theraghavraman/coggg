@@ -55,9 +55,33 @@ pub struct Env {
     pub focus: Option<NodeId>,
 }
 
+/// A network request a page script made (`fetch`, `XMLHttpRequest`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchCall {
+    pub id: u64,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// The answer to a [`FetchCall`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchReply {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub content_type: String,
+    pub body: String,
+    pub headers: Vec<(String, String)>,
+}
+
 /// What an entry point did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
+    /// Network requests the page made, to run and answer with
+    /// [`PageScript::fetch_done`].
+    pub fetches: Vec<FetchCall>,
     /// The document tree or attributes changed: restyle and lay out again.
     pub mutated: bool,
     /// `location` was set: (address as written, replace).
@@ -87,6 +111,7 @@ pub struct Outcome {
 impl Outcome {
     fn merge(&mut self, o: Outcome) {
         self.mutated |= o.mutated;
+        self.fetches.extend(o.fetches);
         if o.navigate.is_some() {
             self.navigate = o.navigate;
         }
@@ -627,6 +652,42 @@ fn register_natives(ctx: &mut Context) {
             })
         })
     });
+    native!(ctx, "__c_fetch", 5, |_, a, ctx| {
+        // fetch(id, url, method, [k, v, k, v…], body | null)
+        let id = a.get_or_undefined(0).as_number().unwrap_or(0.0) as u64;
+        let url = arg_str(a, 1, ctx)?;
+        let method = arg_str(a, 2, ctx)?;
+        let mut headers = Vec::new();
+        if let Some(obj) = a.get_or_undefined(3).as_object() {
+            let len = obj
+                .get(js_string!("length"), ctx)?
+                .as_number()
+                .unwrap_or(0.0) as u32;
+            let mut i = 0;
+            while i + 1 < len.min(200) {
+                let k = obj.get(i, ctx)?.to_string(ctx)?.to_std_string_escaped();
+                let v = obj.get(i + 1, ctx)?.to_string(ctx)?.to_std_string_escaped();
+                headers.push((k, v));
+                i += 2;
+            }
+        }
+        let body = match a.get_or_undefined(4) {
+            v if v.is_null_or_undefined() => None,
+            v => Some(v.to_string(ctx)?.to_std_string_escaped()),
+        };
+        host(|h| {
+            if h.out.fetches.len() < 100 {
+                h.out.fetches.push(FetchCall {
+                    id,
+                    url,
+                    method,
+                    headers,
+                    body,
+                });
+            }
+            Ok(JsValue::undefined())
+        })
+    });
     native!(ctx, "__c_out", 3, |_, a, ctx| {
         // Requests from the page to the shell.
         let kind = arg_str(a, 0, ctx)?;
@@ -859,6 +920,51 @@ impl PageScript {
         let now = JsValue::from(env.now_ms);
         self.enter(doc, env, |ctx| {
             call_global(ctx, "__cognet_runTimers", &[now])
+        })
+        .1
+    }
+
+    /// Answer a page's network request (`Err` is a network error the page
+    /// sees as a rejected promise).
+    pub fn fetch_done(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        id: u64,
+        reply: Result<FetchReply, String>,
+    ) -> Outcome {
+        let args: Vec<JsValue> = match &reply {
+            Ok(r) => {
+                let mut flat = Vec::new();
+                for (k, v) in &r.headers {
+                    flat.push(s(k));
+                    flat.push(s(v));
+                }
+                let arr = boa_engine::object::builtins::JsArray::from_iter(flat, &mut self.ctx);
+                vec![
+                    JsValue::from(id as f64),
+                    JsValue::from(r.status as f64),
+                    s(&r.status_text),
+                    s(&r.url),
+                    s(&r.content_type),
+                    s(&r.body),
+                    arr.into(),
+                    JsValue::null(),
+                ]
+            }
+            Err(e) => vec![
+                JsValue::from(id as f64),
+                JsValue::from(0),
+                s(""),
+                s(""),
+                s(""),
+                s(""),
+                JsValue::null(),
+                s(e),
+            ],
+        };
+        self.enter(doc, env, |ctx| {
+            call_global(ctx, "__cognet_fetchDone", &args)
         })
         .1
     }

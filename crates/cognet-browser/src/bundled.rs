@@ -31,6 +31,11 @@ const FILES: &[(&str, &str, &str)] = &[
         include_str!("../../../demo/modern.html"),
     ),
     (
+        "/data.json",
+        "application/json",
+        include_str!("../../../demo/data.json"),
+    ),
+    (
         "/script.html",
         "text/html",
         include_str!("../../../demo/script.html"),

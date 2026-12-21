@@ -14,6 +14,7 @@ pub mod downloads;
 pub mod images;
 pub mod net;
 pub mod profile;
+pub mod scriptnet;
 
 use cognet_engine::css::Stylesheet;
 use cognet_engine::style::{sheet_sources, style_element_sheet, SheetSource};
@@ -398,7 +399,12 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<
             t = escape(&name),
             u = escape(fetched.final_url.as_str())
         )
-    } else if ct.starts_with("text/") {
+    } else if ct.starts_with("text/")
+        || ct == "application/json"
+        || ct.ends_with("+json")
+        || ct == "application/xml"
+        || ct.ends_with("+xml")
+    {
         format!(
             "<!DOCTYPE html><title>{}</title><pre style=\"white-space: pre-wrap; margin: 8px\">{}</pre>",
             escape(fetched.final_url.as_str()),

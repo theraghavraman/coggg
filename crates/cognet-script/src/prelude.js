@@ -8,11 +8,12 @@
   for (const k of ["nodeType", "tag", "parent", "children", "text", "setText", "getAttr",
     "setAttr", "removeAttr", "attrNames", "create", "createText", "insert", "detach", "clone",
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
-    "env", "out"]) {
+    "env", "out", "fetch"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
   const ID = Symbol("cognet.node");
+  let hiddenFetchDone = () => {};
   const wrappers = new Map();
   const out = (kind, v, flag) => nat.out(kind, v === undefined ? "" : v, !!flag);
   const idOf = (n) => {
@@ -756,22 +757,164 @@
   console.groupEnd = () => {};
 
   const notSupported = (what) => () => Promise.reject(new TypeError("Cognet doesn't run " + what + " from page scripts yet"));
-  class XMLHttpRequest {
-    constructor() { this.readyState = 0; this.status = 0; this.responseText = ""; this.onload = null; this.onerror = null; this.onreadystatechange = null; }
-    open() { this.readyState = 1; }
-    setRequestHeader() {}
-    getAllResponseHeaders() { return ""; }
-    getResponseHeader() { return null; }
-    send() {
-      addTimer(() => {
-        this.readyState = 4;
-        if (this.onreadystatechange) this.onreadystatechange();
-        if (this.onerror) this.onerror(new Event("error"));
-      }, 0);
+
+  // ------------------------------------------------------------- network
+  class Headers {
+    constructor(init) {
+      Object.defineProperty(this, "_m", { value: new Map() });
+      if (init instanceof Headers) init.forEach((v, k) => this.append(k, v));
+      else if (Array.isArray(init)) for (const [k, v] of init) this.append(k, v);
+      else if (init && typeof init === "object") for (const k of Object.keys(init)) this.append(k, init[k]);
     }
-    abort() {}
-    addEventListener(t, f) { this["on" + t] = f; }
+    append(k, v) { k = String(k).toLowerCase(); const o = this._m.get(k); this._m.set(k, o === undefined ? String(v) : o + ", " + v); }
+    set(k, v) { this._m.set(String(k).toLowerCase(), String(v)); }
+    get(k) { const v = this._m.get(String(k).toLowerCase()); return v === undefined ? null : v; }
+    has(k) { return this._m.has(String(k).toLowerCase()); }
+    delete(k) { this._m.delete(String(k).toLowerCase()); }
+    forEach(f, t) { for (const [k, v] of this._m) f.call(t, v, k, this); }
+    entries() { return this._m.entries(); }
+    keys() { return this._m.keys(); }
+    values() { return this._m.values(); }
+    [Symbol.iterator]() { return this._m.entries(); }
   }
+  class FormData {
+    constructor(form) {
+      this._l = [];
+      if (form && form.querySelectorAll) {
+        for (const e of form.querySelectorAll("input, select, textarea")) {
+          if (!e.name || e.disabled) continue;
+          if (/^(checkbox|radio)$/i.test(e.type) && !e.checked) continue;
+          if (/^(submit|button|reset|file|image)$/i.test(e.type)) continue;
+          this._l.push([e.name, e.value]);
+        }
+      }
+    }
+    append(k, v) { this._l.push([String(k), String(v)]); }
+    set(k, v) { this.delete(k); this.append(k, v); }
+    get(k) { const e = this._l.find((x) => x[0] === k); return e ? e[1] : null; }
+    getAll(k) { return this._l.filter((x) => x[0] === k).map((x) => x[1]); }
+    has(k) { return this._l.some((x) => x[0] === k); }
+    delete(k) { this._l = this._l.filter((x) => x[0] !== k); }
+    forEach(f) { for (const [k, v] of this._l) f(v, k, this); }
+    entries() { return this._l[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  class Response {
+    constructor(body, init) {
+      init = init || {};
+      this._body = body === undefined || body === null ? "" : String(body);
+      this.status = init.status === undefined ? 200 : init.status;
+      this.statusText = init.statusText || "";
+      this.ok = this.status >= 200 && this.status < 300;
+      this.headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers);
+      this.url = init.url || "";
+      this.redirected = false;
+      this.type = "basic";
+      this.bodyUsed = false;
+    }
+    text() { this.bodyUsed = true; return Promise.resolve(this._body); }
+    json() { this.bodyUsed = true; return Promise.resolve().then(() => JSON.parse(this._body)); }
+    arrayBuffer() { const a = new Uint8Array(this._body.length); for (let i = 0; i < a.length; i++) a[i] = this._body.charCodeAt(i) & 255; return Promise.resolve(a.buffer); }
+    blob() { return Promise.reject(new TypeError("Cognet doesn't support Blob yet")); }
+    clone() { return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
+    static json(d, init) { const h = new Headers((init && init.headers) || {}); h.set("content-type", "application/json"); return new Response(JSON.stringify(d), Object.assign({}, init, { headers: h })); }
+  }
+  class Request { constructor(u, init) { init = init || {}; this.url = resolve(u && u.url ? u.url : u); this.method = (init.method || "GET").toUpperCase(); this.headers = new Headers(init.headers); this.body = init.body; this.signal = init.signal || null; } }
+  class AbortSignal extends EventTarget {
+    constructor() { super(); this.aborted = false; this.reason = undefined; this.onabort = null; }
+    throwIfAborted() { if (this.aborted) throw this.reason; }
+    static timeout(ms) { const c = new AbortController(); setTimeout(() => c.abort(new Error("TimeoutError")), ms); return c.signal; }
+  }
+  // Listeners on an AbortSignal are kept on the object (it isn't a node).
+  AbortSignal.prototype.addEventListener = function (t, f) { (this._l || (this._l = [])).push(f); };
+  AbortSignal.prototype.removeEventListener = function (t, f) { this._l = (this._l || []).filter((x) => x !== f); };
+  class AbortController {
+    constructor() { this.signal = new AbortSignal(); }
+    abort(reason) {
+      const s = this.signal;
+      if (s.aborted) return;
+      s.aborted = true;
+      s.reason = reason === undefined ? new Error("AbortError: the request was aborted") : reason;
+      for (const f of s._l || []) { try { f.call(s, new Event("abort")); } catch (e) { reportError(e); } }
+      if (typeof s.onabort === "function") s.onabort(new Event("abort"));
+    }
+  }
+  let fetchSeq = 1;
+  const pendingFetches = new Map();
+  function encodeBody(b, headers) {
+    if (b === undefined || b === null) return null;
+    if (typeof b === "string") return b;
+    if (b instanceof URLSearchParams) { if (!headers.has("content-type")) headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8"); return b.toString(); }
+    if (b instanceof FormData) { if (!headers.has("content-type")) headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8"); return new URLSearchParams(b._l).toString(); }
+    return String(b);
+  }
+  function startFetch(input, init) {
+    init = init || {};
+    const req = input instanceof Request ? input : new Request(input, init);
+    const headers = new Headers(init.headers || req.headers);
+    const method = String(init.method || req.method || "GET").toUpperCase();
+    const body = encodeBody(init.body !== undefined ? init.body : req.body, headers);
+    if (body !== null && typeof (init.body) === "string" && !headers.has("content-type")) headers.set("content-type", "text/plain;charset=UTF-8");
+    const signal = init.signal || req.signal;
+    return new Promise((res, rej) => {
+      if (signal && signal.aborted) { rej(signal.reason); return; }
+      const id = fetchSeq++;
+      pendingFetches.set(id, { res, rej });
+      if (signal) signal.addEventListener("abort", () => { if (pendingFetches.delete(id)) rej(signal.reason); });
+      const flat = [];
+      headers.forEach((v, k) => { flat.push(k, v); });
+      nat.fetch(id, req.url, method, flat, body);
+    });
+  }
+  class XMLHttpRequest extends EventTarget {
+    constructor() {
+      super();
+      this.readyState = 0; this.status = 0; this.statusText = ""; this.responseText = ""; this.response = "";
+      this.responseType = ""; this.responseURL = ""; this.timeout = 0; this.withCredentials = false;
+      this._h = new Headers(); this._rh = new Headers(); this._l = {};
+      for (const t of ["load", "error", "abort", "loadend", "readystatechange", "timeout", "progress", "loadstart"]) this["on" + t] = null;
+      this.upload = { addEventListener() {}, onprogress: null };
+    }
+    addEventListener(t, f) { (this._l[t] || (this._l[t] = [])).push(f); }
+    removeEventListener(t, f) { this._l[t] = (this._l[t] || []).filter((x) => x !== f); }
+    _fire(t) {
+      const ev = new Event(t); ev.target = this; ev.currentTarget = this;
+      for (const f of this._l[t] || []) { try { f.call(this, ev); } catch (e) { reportError(e); } }
+      const h = this["on" + t];
+      if (typeof h === "function") { try { h.call(this, ev); } catch (e) { reportError(e); } }
+    }
+    open(m, u) { this._m = String(m).toUpperCase(); this._u = String(u); this.readyState = 1; this._fire("readystatechange"); }
+    setRequestHeader(k, v) { this._h.append(k, v); }
+    getAllResponseHeaders() { let s = ""; this._rh.forEach((v, k) => { s += k + ": " + v + "\r\n"; }); return s; }
+    getResponseHeader(k) { return this._rh.get(k); }
+    overrideMimeType() {}
+    send(body) {
+      this._fire("loadstart");
+      startFetch(this._u, { method: this._m, headers: this._h, body }).then((r) => {
+        this.status = r.status; this.statusText = r.statusText; this.responseURL = r.url; this._rh = r.headers;
+        this.responseText = r._body;
+        if (this.responseType === "json") { try { this.response = JSON.parse(r._body); } catch (e) { this.response = null; } }
+        else this.response = r._body;
+        this.readyState = 4; this._fire("readystatechange"); this._fire("load"); this._fire("loadend");
+      }, (e) => {
+        this.readyState = 4; this.status = 0;
+        out("log", "error: XMLHttpRequest failed: " + (e && e.message));
+        this._fire("readystatechange"); this._fire("error"); this._fire("loadend");
+      });
+    }
+    abort() { this._fire("abort"); }
+  }
+  XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.DONE = 4;
+  hiddenFetchDone = (id, status, statusText, url, ctype, body, hdrs, err) => {
+    const p = pendingFetches.get(id);
+    if (!p) return;
+    pendingFetches.delete(id);
+    if (err !== null && err !== undefined) { p.rej(new TypeError("Failed to fetch: " + err)); return; }
+    const h = new Headers();
+    for (let i = 0; i + 1 < (hdrs ? hdrs.length : 0); i += 2) h.append(hdrs[i], hdrs[i + 1]);
+    if (ctype && !h.has("content-type")) h.set("content-type", ctype);
+    p.res(new Response(body, { status, statusText, headers: h, url }));
+  };
   class Observer { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
   class IntersectionObserver extends Observer {
     // Cognet has no viewport tracking yet: every observed element is
@@ -839,8 +982,9 @@
     HTMLCanvasElement: HTMLElement, HTMLIFrameElement: HTMLElement, HTMLVideoElement: HTMLElement,
     SVGElement: HTMLElement, Text, Comment, CharacterData, Document, DocumentFragment, EventTarget,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent,
-    DOMTokenList, Storage, URL, URLSearchParams, XMLHttpRequest,
-    fetch: notSupported("network requests"), WebSocket: function () { throw new TypeError("Cognet doesn't run WebSocket from page scripts yet"); },
+    DOMTokenList, Storage, URL, URLSearchParams, XMLHttpRequest, Headers, Response, Request, FormData,
+    AbortController, AbortSignal,
+    fetch: (input, init) => startFetch(input, init), WebSocket: function () { throw new TypeError("Cognet doesn't run WebSocket from page scripts yet"); },
     MutationObserver: Observer, ResizeObserver: Observer, PerformanceObserver: Observer, IntersectionObserver,
     setTimeout: (f, ms, ...a) => addTimer(f, ms, a, false),
     setInterval: (f, ms, ...a) => addTimer(f, ms, a, true),
@@ -928,4 +1072,5 @@
     return m;
   });
   hidden("__cognet_hasListeners", () => listenerCount > 0);
+  hidden("__cognet_fetchDone", (...a) => hiddenFetchDone(...a));
 })();

@@ -116,3 +116,104 @@ fn eval_and_title_changes() {
     let (_, errors) = app.script_console();
     assert!(errors.iter().any(|e| e.contains("oops")), "{errors:?}");
 }
+
+#[test]
+fn fetch_reads_bundled_data() {
+    let (mut app, f) = open("cognet://demo/script.html");
+    let (x, y) = center(&mut app, "load");
+    headless::click(&mut app, &f, x, y);
+    assert_eq!(
+        text(&app, "features"),
+        "inspectorJavaScriptdownloadscrash safety"
+    );
+}
+
+mod network {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn respond(mut s: TcpStream, other: u16) {
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut first = String::new();
+        if r.read_line(&mut first).is_err() {
+            return;
+        }
+        let mut origin = String::new();
+        loop {
+            let mut l = String::new();
+            if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                break;
+            }
+            if l.to_ascii_lowercase().starts_with("origin:") {
+                origin = l[7..].trim().to_string();
+            }
+        }
+        let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let (ct, extra, body): (&str, String, String) = match path.as_str() {
+            "/page.html" => (
+                "text/html",
+                String::new(),
+                format!(
+                    r#"<p id=a>-</p><p id=b>-</p><p id=c>-</p><script>
+                fetch('/api').then(r => r.json()).then(d => document.getElementById('a').textContent = d.msg);
+                fetch('http://127.0.0.1:{other}/open').then(r => r.text()).then(t => document.getElementById('b').textContent = t);
+                fetch('http://127.0.0.1:{other}/closed').then(r => r.text(), e => 'blocked').then(t => document.getElementById('c').textContent = t);
+                </script>"#
+                ),
+            ),
+            "/api" => (
+                "application/json",
+                String::new(),
+                r#"{"msg":"same origin"}"#.into(),
+            ),
+            "/open" => (
+                "text/plain",
+                format!("Access-Control-Allow-Origin: {origin}\r\n"),
+                "cors ok".into(),
+            ),
+            "/closed" => ("text/plain", String::new(), "secret".into()),
+            _ => ("text/plain", String::new(), "no route".into()),
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = s.write_all(head.as_bytes());
+        let _ = s.write_all(body.as_bytes());
+    }
+
+    fn server(other: std::sync::Arc<std::sync::atomic::AtomicU16>) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let o = other.load(std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || respond(s, o));
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn fetch_follows_the_same_origin_rules() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use std::sync::Arc;
+        let other = Arc::new(AtomicU16::new(0));
+        let a = server(other.clone());
+        let b = server(Arc::new(AtomicU16::new(0)));
+        other.store(b, Ordering::SeqCst);
+        let (app, _f) = open(&format!("http://127.0.0.1:{a}/page.html"));
+        assert_eq!(text(&app, "a"), "same origin");
+        assert_eq!(
+            text(&app, "b"),
+            "cors ok",
+            "allowed by Access-Control-Allow-Origin"
+        );
+        assert_eq!(
+            text(&app, "c"),
+            "blocked",
+            "no CORS header: the page can't read it"
+        );
+    }
+}

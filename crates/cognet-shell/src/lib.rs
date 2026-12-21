@@ -23,6 +23,11 @@ pub mod headless {
                 app.finish_load(job.generation, page);
                 continue;
             }
+            if let Some(job) = app.take_script_fetch() {
+                let reply = fetcher.script_request(&job.page_url, &job.request);
+                app.finish_script_fetch(&job, reply);
+                continue;
+            }
             if let Some(job) = app.take_script_job() {
                 let opts = cognet_browser::FetchOptions {
                     first_party: Some(job.page_url.clone()),

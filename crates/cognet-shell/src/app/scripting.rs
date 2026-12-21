@@ -9,6 +9,15 @@ use cognet_script::{Env, EventInit, Outcome, PageScript, ScriptSource};
 /// loops written in script).
 const MAX_SCRIPT_NAVIGATIONS: u32 = 5;
 
+/// A network request from a page script, waiting to run.
+#[derive(Clone, Debug)]
+pub struct ScriptFetchJob {
+    pub generation: u64,
+    pub id: u64,
+    pub page_url: Url,
+    pub request: cognet_browser::scriptnet::ScriptRequest,
+}
+
 /// A script the page inserted with `src`, waiting to be fetched.
 #[derive(Clone, Debug)]
 pub struct ScriptJob {
@@ -195,6 +204,40 @@ impl BrowserApp {
         self.apply_script_outcome(out);
     }
 
+    /// The next network request a page script made.
+    pub fn take_script_fetch(&mut self) -> Option<ScriptFetchJob> {
+        if self.script_fetches.is_empty() {
+            None
+        } else {
+            Some(self.script_fetches.remove(0))
+        }
+    }
+
+    /// A page script's network request finished.
+    pub fn finish_script_fetch(
+        &mut self,
+        job: &ScriptFetchJob,
+        reply: Result<cognet_browser::scriptnet::ScriptResponse, String>,
+    ) {
+        if job.generation != self.page_generation || self.script.is_none() || self.page.is_none() {
+            return;
+        }
+        let reply = reply.map(|r| cognet_script::FetchReply {
+            status: r.status,
+            status_text: r.status_text,
+            url: r.url,
+            content_type: r.content_type,
+            body: r.body,
+            headers: r.headers,
+        });
+        let env = self.script_env();
+        let mut ps = self.script.take().unwrap();
+        let page = self.page.as_mut().unwrap();
+        let out = ps.fetch_done(&mut page.styled.doc, env, job.id, reply);
+        self.script = Some(ps);
+        self.apply_script_outcome(out);
+    }
+
     /// Evaluate JavaScript on the current page (headless `--eval`).
     pub fn eval_script(&mut self, code: &str) -> String {
         if self.page.is_none() {
@@ -278,6 +321,19 @@ impl BrowserApp {
         }
         if let Some(m) = out.alerts.last() {
             self.status_message = Some(format!("The page says: {m}"));
+        }
+        for f in &out.fetches {
+            self.script_fetches.push(ScriptFetchJob {
+                generation: self.page_generation,
+                id: f.id,
+                page_url: page_url.clone(),
+                request: cognet_browser::scriptnet::ScriptRequest {
+                    url: f.url.clone(),
+                    method: f.method.clone(),
+                    headers: f.headers.clone(),
+                    body: f.body.clone(),
+                },
+            });
         }
         for src in &out.load_scripts {
             if let Ok(u) = self

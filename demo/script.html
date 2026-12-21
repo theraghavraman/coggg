@@ -54,6 +54,11 @@
   </form>
 </section>
 <section class="card">
+  <h2>Loading data with fetch()</h2>
+  <button id="load">Load data.json</button>
+  <ul id="features"></ul>
+</section>
+<section class="card">
   <h2>Timers</h2>
   <p>Seconds on this page: <span id="clock">0</span></p>
 </section>
@@ -100,6 +105,12 @@
       msg.className = "error";
       msg.textContent = "That doesn't look like an email address.";
     }
+  });
+
+  document.getElementById("load").addEventListener("click", async () => {
+    const r = await fetch("data.json");
+    const data = await r.json();
+    document.getElementById("features").innerHTML = data.features.map((f) => "<li>" + f + "</li>").join("");
   });
 
   let secs = 0;

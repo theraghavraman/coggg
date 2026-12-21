@@ -389,6 +389,10 @@ fn run() -> Result<(), String> {
 enum UserEvent {
     Loaded(u64, Box<Page>),
     Script(cognet_shell::app::ScriptJob, Result<String, String>),
+    ScriptFetch(
+        cognet_shell::app::ScriptFetchJob,
+        Result<cognet_browser::scriptnet::ScriptResponse, String>,
+    ),
     Image(u64, Url, cognet_engine::image::ImageStatus),
 }
 
@@ -421,6 +425,15 @@ impl Shell {
             std::thread::spawn(move || {
                 let page = load_page_opts(&fetcher, &job.url, job.reload, job.post);
                 let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
+            });
+        }
+        // Network requests from page scripts, each on its own thread.
+        while let Some(job) = self.app.take_script_fetch() {
+            let fetcher = self.fetcher.clone();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let reply = fetcher.script_request(&job.page_url, &job.request);
+                let _ = proxy.send_event(UserEvent::ScriptFetch(job, reply));
             });
         }
         // Scripts the page inserted are fetched on their own threads.
@@ -640,6 +653,10 @@ impl Shell {
             }
             UserEvent::Script(job, text) => {
                 self.app.finish_script(&job, text);
+                self.after_input();
+            }
+            UserEvent::ScriptFetch(job, reply) => {
+                self.app.finish_script_fetch(&job, reply);
                 self.after_input();
             }
         }

@@ -3,7 +3,7 @@
 
 mod forms;
 mod scripting;
-pub use scripting::ScriptJob;
+pub use scripting::{ScriptFetchJob, ScriptJob};
 
 use crate::canvas::{rgb, rgba, Canvas};
 use crate::clipboard::{Clipboard, MemoryClipboard};
@@ -216,6 +216,7 @@ struct TabState {
     pending_fragment: Option<String>,
     script: Option<cognet_script::PageScript>,
     script_jobs: Vec<ScriptJob>,
+    script_fetches: Vec<ScriptFetchJob>,
     script_clock: Instant,
     script_clock_offset: f64,
     script_navigations: u32,
@@ -243,6 +244,7 @@ impl TabState {
             page_caret: None,
             script: None,
             script_jobs: Vec::new(),
+            script_fetches: Vec::new(),
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
             script_navigations: 0,
@@ -334,6 +336,7 @@ pub struct BrowserApp {
     control_focus: Option<forms::ControlFocus>,
     script: Option<cognet_script::PageScript>,
     script_jobs: Vec<ScriptJob>,
+    script_fetches: Vec<ScriptFetchJob>,
     script_clock: Instant,
     script_clock_offset: f64,
     script_navigations: u32,
@@ -511,6 +514,7 @@ impl BrowserApp {
             control_focus: None,
             script: None,
             script_jobs: Vec::new(),
+            script_fetches: Vec::new(),
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
             script_navigations: 0,
@@ -960,6 +964,7 @@ impl BrowserApp {
         self.page = Some(cognet_browser::crash::crash_page(&url, crash));
         self.script = None;
         self.script_jobs.clear();
+        self.script_fetches.clear();
         self.pending_images = None;
         self.page_serial += 1;
         self.rendering = None;
@@ -1169,6 +1174,7 @@ impl BrowserApp {
             pending_fragment: self.pending_fragment.take(),
             script: self.script.take(),
             script_jobs: std::mem::take(&mut self.script_jobs),
+            script_fetches: std::mem::take(&mut self.script_fetches),
             script_clock: self.script_clock,
             script_clock_offset: self.script_clock_offset,
             script_navigations: self.script_navigations,
@@ -1198,6 +1204,7 @@ impl BrowserApp {
         self.pending_fragment = t.pending_fragment;
         self.script = t.script;
         self.script_jobs = t.script_jobs;
+        self.script_fetches = t.script_fetches;
         self.script_clock = t.script_clock;
         self.script_clock_offset = t.script_clock_offset;
         self.script_navigations = t.script_navigations;
