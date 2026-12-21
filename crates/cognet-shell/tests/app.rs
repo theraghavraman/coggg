@@ -101,9 +101,15 @@ fn link_click_back_forward_and_redirect() {
         app.page.as_ref().unwrap().url.as_str(),
         "cognet://demo/guide/about.html"
     );
-    assert!(app
-        .status_text()
-        .contains("Redirected from cognet://demo/old-guide"));
+    // Move the pointer off any link on the new page, so the status bar
+    // shows the page's own message rather than a hovered link.
+    app.mouse_move(5.0, 790.0);
+    assert!(
+        app.status_text()
+            .contains("Redirected from cognet://demo/old-guide"),
+        "{}",
+        app.status_text()
+    );
     app.press(Button::Back);
     headless::settle(&mut app, &f);
     assert_eq!(
