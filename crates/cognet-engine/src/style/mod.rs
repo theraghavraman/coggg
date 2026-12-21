@@ -113,6 +113,16 @@ properties! {
     BackgroundRepeat => "background-repeat", inherited: false, initial: "repeat";
     BackgroundPosition => "background-position", inherited: false, initial: "0% 0%";
     BackgroundSize => "background-size", inherited: false, initial: "auto";
+    FlexShrink => "flex-shrink", inherited: false, initial: "1";
+    FlexWrap => "flex-wrap", inherited: false, initial: "nowrap";
+    JustifyContent => "justify-content", inherited: false, initial: "normal";
+    AlignItems => "align-items", inherited: false, initial: "normal";
+    AlignSelf => "align-self", inherited: false, initial: "auto";
+    AlignContent => "align-content", inherited: false, initial: "normal";
+    Order => "order", inherited: false, initial: "0";
+    MinWidth => "min-width", inherited: false, initial: "auto";
+    MinHeight => "min-height", inherited: false, initial: "auto";
+    MaxHeight => "max-height", inherited: false, initial: "none";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +275,86 @@ pub enum Position {
 pub enum FlexDirection {
     Row,
     Column,
+    RowReverse,
+    ColumnReverse,
+}
+
+impl FlexDirection {
+    /// True for `row` and `row-reverse` (the main axis is horizontal).
+    pub fn is_row(self) -> bool {
+        matches!(self, FlexDirection::Row | FlexDirection::RowReverse)
+    }
+    pub fn is_reverse(self) -> bool {
+        matches!(
+            self,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        )
+    }
+    pub fn css(self) -> &'static str {
+        match self {
+            FlexDirection::Row => "row",
+            FlexDirection::Column => "column",
+            FlexDirection::RowReverse => "row-reverse",
+            FlexDirection::ColumnReverse => "column-reverse",
+        }
+    }
+}
+
+/// `flex-wrap`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexWrap {
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+/// `justify-content` (main axis) and `align-content` (cross axis, lines).
+/// `Stretch` is only used by `align-content`, where it is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentAlign {
+    Start,
+    End,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+    Stretch,
+}
+
+/// `align-items` and `align-self` (cross axis, items).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemAlign {
+    Stretch,
+    Start,
+    End,
+    Center,
+    Baseline,
+}
+
+impl ContentAlign {
+    pub fn css(self) -> &'static str {
+        match self {
+            ContentAlign::Start => "flex-start",
+            ContentAlign::End => "flex-end",
+            ContentAlign::Center => "center",
+            ContentAlign::SpaceBetween => "space-between",
+            ContentAlign::SpaceAround => "space-around",
+            ContentAlign::SpaceEvenly => "space-evenly",
+            ContentAlign::Stretch => "stretch",
+        }
+    }
+}
+
+impl ItemAlign {
+    pub fn css(self) -> &'static str {
+        match self {
+            ItemAlign::Stretch => "stretch",
+            ItemAlign::Start => "flex-start",
+            ItemAlign::End => "flex-end",
+            ItemAlign::Center => "center",
+            ItemAlign::Baseline => "baseline",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,6 +508,20 @@ pub struct ComputedStyle {
     /// Fixed gaps in px (`normal` computes to 0 in flex containers).
     pub row_gap: f32,
     pub column_gap: f32,
+    pub flex_shrink: f32,
+    pub flex_wrap: FlexWrap,
+    pub justify_content: ContentAlign,
+    pub align_items: ItemAlign,
+    /// `None` is `auto` (use the container's `align-items`).
+    pub align_self: Option<ItemAlign>,
+    pub align_content: ContentAlign,
+    pub order: i32,
+    /// `Size::Auto` is `auto`: 0 for blocks, the content's minimum for
+    /// flex items.
+    pub min_width: Size,
+    pub min_height: Size,
+    /// `Size::Auto` means `none`.
+    pub max_height: Size,
     pub position: Position,
     pub left: Size,
     pub top: Size,
@@ -476,6 +580,16 @@ impl ComputedStyle {
             flex_basis: Size::Auto,
             row_gap: 0.0,
             column_gap: 0.0,
+            flex_shrink: 1.0,
+            flex_wrap: FlexWrap::NoWrap,
+            justify_content: ContentAlign::Start,
+            align_items: ItemAlign::Stretch,
+            align_self: None,
+            align_content: ContentAlign::Stretch,
+            order: 0,
+            min_width: Size::Auto,
+            min_height: Size::Auto,
+            max_height: Size::Auto,
             position: Position::Static,
             left: Size::Auto,
             top: Size::Auto,
@@ -1110,6 +1224,16 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::FlexDirection,
     Property::FlexGrow,
     Property::FlexBasis,
+    Property::FlexShrink,
+    Property::FlexWrap,
+    Property::JustifyContent,
+    Property::AlignItems,
+    Property::AlignSelf,
+    Property::AlignContent,
+    Property::Order,
+    Property::MinWidth,
+    Property::MinHeight,
+    Property::MaxHeight,
     Property::RowGap,
     Property::ColumnGap,
     Property::Position,
@@ -1185,6 +1309,16 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         FlexDirection => cs.flex_direction = from.flex_direction,
         FlexGrow => cs.flex_grow = from.flex_grow,
         FlexBasis => cs.flex_basis = from.flex_basis,
+        FlexShrink => cs.flex_shrink = from.flex_shrink,
+        FlexWrap => cs.flex_wrap = from.flex_wrap,
+        JustifyContent => cs.justify_content = from.justify_content,
+        AlignItems => cs.align_items = from.align_items,
+        AlignSelf => cs.align_self = from.align_self,
+        AlignContent => cs.align_content = from.align_content,
+        Order => cs.order = from.order,
+        MinWidth => cs.min_width = from.min_width,
+        MinHeight => cs.min_height = from.min_height,
+        MaxHeight => cs.max_height = from.max_height,
         RowGap => cs.row_gap = from.row_gap,
         ColumnGap => cs.column_gap = from.column_gap,
         Position => cs.position = from.position,
@@ -1762,7 +1896,8 @@ fn apply_value(
             cs.flex_direction = match v.as_str() {
                 "row" => self::FlexDirection::Row,
                 "column" => self::FlexDirection::Column,
-                // row-reverse / column-reverse are not supported.
+                "row-reverse" => self::FlexDirection::RowReverse,
+                "column-reverse" => self::FlexDirection::ColumnReverse,
                 _ => return false,
             };
         }
@@ -1770,6 +1905,86 @@ fn apply_value(
             Ok(n) if n >= 0.0 && n.is_finite() => cs.flex_grow = n,
             _ => return false,
         },
+        FlexShrink => match v.parse::<f32>() {
+            Ok(n) if n >= 0.0 && n.is_finite() => cs.flex_shrink = n,
+            _ => return false,
+        },
+        FlexWrap => {
+            cs.flex_wrap = match v.as_str() {
+                "nowrap" => self::FlexWrap::NoWrap,
+                "wrap" => self::FlexWrap::Wrap,
+                "wrap-reverse" => self::FlexWrap::WrapReverse,
+                _ => return false,
+            };
+        }
+        JustifyContent | AlignContent => {
+            let a = match v.trim_start_matches("safe ").trim_start_matches("unsafe ") {
+                "normal" => {
+                    if prop == JustifyContent {
+                        ContentAlign::Start
+                    } else {
+                        ContentAlign::Stretch
+                    }
+                }
+                "flex-start" | "start" | "left" => ContentAlign::Start,
+                "flex-end" | "end" | "right" => ContentAlign::End,
+                "center" => ContentAlign::Center,
+                "space-between" => ContentAlign::SpaceBetween,
+                "space-around" => ContentAlign::SpaceAround,
+                "space-evenly" => ContentAlign::SpaceEvenly,
+                "stretch" => {
+                    if prop == JustifyContent {
+                        ContentAlign::Start
+                    } else {
+                        ContentAlign::Stretch
+                    }
+                }
+                _ => return false,
+            };
+            if prop == JustifyContent {
+                cs.justify_content = a;
+            } else {
+                cs.align_content = a;
+            }
+        }
+        AlignItems | AlignSelf => {
+            let a = match v.trim_start_matches("safe ").trim_start_matches("unsafe ") {
+                "auto" if prop == AlignSelf => None,
+                "normal" | "stretch" => Some(ItemAlign::Stretch),
+                "flex-start" | "start" | "self-start" => Some(ItemAlign::Start),
+                "flex-end" | "end" | "self-end" => Some(ItemAlign::End),
+                "center" => Some(ItemAlign::Center),
+                "baseline" | "first baseline" | "last baseline" => Some(ItemAlign::Baseline),
+                _ => return false,
+            };
+            if prop == AlignItems {
+                cs.align_items = a.unwrap_or(ItemAlign::Stretch);
+            } else {
+                cs.align_self = a;
+            }
+        }
+        Order => match v.parse::<i32>() {
+            Ok(n) => cs.order = n,
+            Err(_) => return false,
+        },
+        MinWidth | MinHeight | MaxHeight => {
+            let s = match v.as_str() {
+                "auto" if prop != MaxHeight => Size::Auto,
+                "none" if prop == MaxHeight => Size::Auto,
+                _ => match parse_length(&v) {
+                    Some(l) => resolve_len(l, fs, ctx.root_font_size),
+                    None => return false,
+                },
+            };
+            if matches!(s, Size::Px(p) | Size::Percent(p) if p < 0.0) {
+                return false;
+            }
+            match prop {
+                MinWidth => cs.min_width = s,
+                MinHeight => cs.min_height = s,
+                _ => cs.max_height = s,
+            }
+        }
         FlexBasis => {
             let s = match v.as_str() {
                 "auto" | "content" => Size::Auto,
@@ -2020,10 +2235,22 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => {
             fmt_color(cs.border_color[i])
         }
-        FlexDirection => match cs.flex_direction {
-            self::FlexDirection::Row => "row".into(),
-            self::FlexDirection::Column => "column".into(),
-        },
+        FlexDirection => cs.flex_direction.css().into(),
+        FlexShrink => format!("{}", cs.flex_shrink),
+        FlexWrap => match cs.flex_wrap {
+            self::FlexWrap::NoWrap => "nowrap",
+            self::FlexWrap::Wrap => "wrap",
+            self::FlexWrap::WrapReverse => "wrap-reverse",
+        }
+        .into(),
+        JustifyContent => cs.justify_content.css().into(),
+        AlignContent => cs.align_content.css().into(),
+        AlignItems => cs.align_items.css().into(),
+        AlignSelf => cs.align_self.map_or("auto", |a| a.css()).into(),
+        Order => cs.order.to_string(),
+        MinWidth => fmt_size(cs.min_width, "auto"),
+        MinHeight => fmt_size(cs.min_height, "auto"),
+        MaxHeight => fmt_size(cs.max_height, "none"),
         FlexGrow => format!("{}", cs.flex_grow),
         FlexBasis => fmt_size(cs.flex_basis, "auto"),
         RowGap => format_px(cs.row_gap),

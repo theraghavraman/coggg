@@ -838,11 +838,11 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
             ]
         }
         "flex" => {
-            // flex: none | auto | <grow> [<shrink>] [<basis>]
-            // flex-shrink is not supported and is ignored.
+            // flex: none | auto | initial | <grow> [<shrink>] [<basis>]
             let lower: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
-            let (grow, basis) = if keyword {
-                (d.value.clone(), d.value.clone())
+            let num = |t: &str| t.parse::<f32>().is_ok();
+            let (grow, shrink, basis) = if keyword {
+                (d.value.clone(), d.value.clone(), d.value.clone())
             } else {
                 match lower
                     .iter()
@@ -850,22 +850,64 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
                     .collect::<Vec<_>>()
                     .as_slice()
                 {
-                    ["none"] => ("0".into(), "auto".into()),
-                    ["auto"] => ("1".into(), "auto".into()),
-                    [g] if g.parse::<f32>().is_ok() => (g.to_string(), "0%".into()),
-                    [b] => ("1".into(), b.to_string()),
-                    [g, s] if g.parse::<f32>().is_ok() && s.parse::<f32>().is_ok() => {
-                        (g.to_string(), "0%".into())
-                    }
-                    [g, b] if g.parse::<f32>().is_ok() => (g.to_string(), b.to_string()),
-                    [g, _, b] => (g.to_string(), b.to_string()),
+                    ["none"] => ("0".into(), "0".into(), "auto".into()),
+                    ["auto"] => ("1".into(), "1".into(), "auto".into()),
+                    ["initial"] => ("0".into(), "1".into(), "auto".into()),
+                    [g] if num(g) => (g.to_string(), "1".into(), "0%".into()),
+                    [b] => ("1".into(), "1".into(), b.to_string()),
+                    [g, s] if num(g) && num(s) => (g.to_string(), s.to_string(), "0%".into()),
+                    [g, b] if num(g) => (g.to_string(), "1".into(), b.to_string()),
+                    [b, g] if num(g) => (g.to_string(), "1".into(), b.to_string()),
+                    [g, s, b] if num(g) && num(s) => (g.to_string(), s.to_string(), b.to_string()),
+                    [b, g, s] if num(g) && num(s) => (g.to_string(), s.to_string(), b.to_string()),
                     _ => return vec![d],
                 }
             };
             vec![
                 longhand(&d, "flex-grow", &grow),
+                longhand(&d, "flex-shrink", &shrink),
                 longhand(&d, "flex-basis", &basis),
             ]
+        }
+        "flex-flow" => {
+            if keyword {
+                return vec![
+                    longhand(&d, "flex-direction", &d.value),
+                    longhand(&d, "flex-wrap", &d.value),
+                ];
+            }
+            let mut dir = "row".to_string();
+            let mut wrap = "nowrap".to_string();
+            for p in &parts {
+                let l = p.to_ascii_lowercase();
+                match l.as_str() {
+                    "row" | "row-reverse" | "column" | "column-reverse" => dir = l,
+                    "nowrap" | "wrap" | "wrap-reverse" => wrap = l,
+                    _ => return vec![d],
+                }
+            }
+            vec![
+                longhand(&d, "flex-direction", &dir),
+                longhand(&d, "flex-wrap", &wrap),
+            ]
+        }
+        "place-content" | "place-items" | "place-self" => {
+            let (first, second) = match parts.len() {
+                _ if keyword => (d.value.clone(), d.value.clone()),
+                1 => (parts[0].clone(), parts[0].clone()),
+                2 => (parts[0].clone(), parts[1].clone()),
+                _ => return vec![d],
+            };
+            let name = match d.property.as_str() {
+                "place-content" => "align-content",
+                "place-items" => "align-items",
+                _ => "align-self",
+            };
+            let mut out = vec![longhand(&d, name, &first)];
+            if d.property == "place-content" {
+                out.push(longhand(&d, "justify-content", &second));
+            }
+            out
         }
         _ => vec![d],
     }

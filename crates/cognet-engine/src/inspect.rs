@@ -93,7 +93,7 @@ pub struct Explanation {
     /// Viewport width (CSS px) media queries were evaluated against.
     pub viewport_width: f32,
     /// Flex sizing from the layout pass, when the element is a flex item.
-    pub flex_item: Option<FlexItemInfo>,
+    pub flex_item: Option<Box<FlexItemInfo>>,
     /// Image source, status and sizing, when the element is an `<img>`.
     pub image: Option<ImageLayoutInfo>,
 }
@@ -162,23 +162,31 @@ pub fn media_summary(d: &DeclReport, viewport_width: f32) -> Option<String> {
 /// Flex sizing in plain words, one line per step.
 pub fn flex_summary(f: &FlexItemInfo) -> Vec<String> {
     let axis = f.axis_size_name();
-    let dir = match f.direction {
-        crate::style::FlexDirection::Row => "row",
-        crate::style::FlexDirection::Column => "column",
-    };
-    let mut out = vec![format!(
-        "Flex item {} of {} in a {dir} container",
+    let mut first = format!(
+        "Flex item {} of {} in a {} container",
         f.index + 1,
-        f.item_count
-    )];
+        f.item_count,
+        f.direction.css()
+    );
+    if f.line_count > 1 {
+        first.push_str(&format!(", on line {} of {}", f.line + 1, f.line_count));
+    }
+    let mut out = vec![first];
     out.push(format!(
         "Flex base size {}: {}",
         px(f.flex_base),
         f.basis_source
     ));
+    if (f.hypothetical - f.flex_base).abs() > 0.01 {
+        out.push(format!(
+            "Hypothetical size {}: the base size clamped by its min ({}) and max sizes",
+            px(f.hypothetical),
+            f.min_source
+        ));
+    }
     match f.available_main {
         Some(a) => out.push(format!(
-            "Free space {} = available {axis} {} − outer bases {} − gaps {}",
+            "Free space {} = available {axis} {} − outer sizes on the line {} − gaps {}",
             px(f.free_space),
             px(a),
             px(f.sum_outer_bases),
@@ -186,28 +194,43 @@ pub fn flex_summary(f: &FlexItemInfo) -> Vec<String> {
         )),
         None => out.push("No free space: the container's height is auto".into()),
     }
-    if f.share > 0.0 {
+    if f.share > 0.01 {
         out.push(format!(
-            "Share {} = free space × flex-grow {} / {} ({:.0}%)",
+            "Grew by {}: free space × flex-grow {} / {} ({:.0}%)",
             px(f.share),
             f.grow,
             f.total_grow.max(1.0),
             f.share_fraction() * 100.0
         ));
+    } else if f.share < -0.01 {
+        out.push(format!(
+            "Shrank by {}: flex-shrink {} × base {} is {:.0}% of the line's total",
+            px(-f.share),
+            f.shrink,
+            px(f.flex_base),
+            f.share_fraction() * 100.0
+        ));
     } else if f.free_space > 0.0 {
-        out.push(format!("Share 0px: flex-grow is {}", f.grow));
+        out.push(format!("Did not grow: flex-grow is {}", f.grow));
     } else if f.free_space < 0.0 {
-        out.push("Share 0px: the items overflow and flex-shrink is not supported".into());
+        out.push(format!(
+            "Did not shrink: flex-shrink is {}, or its minimum size stopped it",
+            f.shrink
+        ));
     } else {
-        out.push("Share 0px".into());
+        out.push("No change from the base size".into());
+    }
+    if let Some(c) = &f.clamp_note {
+        out.push(c.clone());
     }
     out.push(format!(
-        "Resulting {axis} {} (content box) = base {} + share {}; {} with padding, border and margins",
+        "Resulting {axis} {} (content box); {} with padding, border and margins",
         px(f.main_size),
-        px(f.flex_base),
-        px(f.share),
         px(f.outer_main)
     ));
+    if let Some(m) = &f.main_note {
+        out.push(m.clone());
+    }
     if let Some(c) = &f.cross_note {
         out.push(c.clone());
     }

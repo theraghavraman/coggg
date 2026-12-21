@@ -204,7 +204,7 @@ pub struct LayoutBox {
     pub notes: Vec<String>,
     /// Set on boxes that are flex items: the numbers the flex algorithm
     /// used for this item.
-    pub flex_item: Option<FlexItemInfo>,
+    pub flex_item: Option<Box<FlexItemInfo>>,
     /// Border colours to paint instead of the style's (top, right, bottom,
     /// left). Set on table cells in the collapsed border model, where the
     /// winning border of each edge may come from a neighbour.
@@ -802,6 +802,21 @@ pub(crate) fn layout_block(
                 clamped = true;
             }
         }
+        if let Some(mn) = st
+            .min_width
+            .resolve(cb_w)
+            .filter(|_| forced_width.is_none() && replaced.is_none())
+        {
+            if content_w < mn {
+                notes.push(format!(
+                    "min-width raises the width from {} to {}",
+                    px(content_w),
+                    px(mn)
+                ));
+                content_w = mn;
+                clamped = true;
+            }
+        }
         if (explicit_w.is_some() && forced_width.is_none()) || clamped {
             let used = content_w + horiz_extra;
             match (margin[3], margin[1]) {
@@ -867,7 +882,16 @@ pub(crate) fn layout_block(
         #[allow(clippy::redundant_closure_call)]
         (|| {
             let definite_h = match st.height {
-                Size::Px(h) => Some(h),
+                Size::Px(h) => Some(
+                    h.min(match st.max_height {
+                        Size::Px(m) => m,
+                        _ => f32::INFINITY,
+                    })
+                    .max(match st.min_height {
+                        Size::Px(m) => m,
+                        _ => 0.0,
+                    }),
+                ),
                 _ => None,
             };
             let out = flex::layout_flex(ctx, b, x, content_y, content_w, definite_h, depth);
@@ -1070,6 +1094,26 @@ pub(crate) fn layout_block(
                     "Height {}: height is auto, so it is the height of the content",
                     px(content_h)
                 )),
+            }
+            if let Size::Px(mx) = st.max_height {
+                if content_h > mx {
+                    notes.push(format!(
+                        "max-height clamps the height from {} to {}",
+                        px(content_h),
+                        px(mx)
+                    ));
+                    content_h = mx;
+                }
+            }
+            if let Size::Px(mn) = st.min_height {
+                if content_h < mn {
+                    notes.push(format!(
+                        "min-height raises the height from {} to {}",
+                        px(content_h),
+                        px(mn)
+                    ));
+                    content_h = mn;
+                }
             }
         }
         content_h
@@ -1293,6 +1337,13 @@ pub(crate) fn min_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 
         .0;
     }
     if ctx.is_image(b.node) {
+        // An image sized by a percentage (`max-width: 100%` and the like)
+        // can be squeezed to nothing: its minimum contribution is 0
+        // (CSS Sizing 3, compressible replaced elements).
+        let st = ctx.style(b.node);
+        if matches!(st.width, Size::Percent(_)) || matches!(st.max_width, Size::Percent(_)) {
+            return 0.0;
+        }
         return ctx.size_image(b.node, None, None).width;
     }
     let st = ctx.style(b.node);
@@ -1321,7 +1372,8 @@ pub(crate) fn min_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 
         }
     }
     let gaps = if st.display == Display::Flex
-        && st.flex_direction == crate::style::FlexDirection::Row
+        && st.flex_direction.is_row()
+        && st.flex_wrap == crate::style::FlexWrap::NoWrap
     {
         // A single-line flex row can't wrap: its minimum is its items side by side.
         return widths.iter().sum::<f32>() + st.column_gap * widths.len().saturating_sub(1) as f32;
