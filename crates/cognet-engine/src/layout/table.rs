@@ -470,12 +470,7 @@ fn cell_intrinsic(
         }
         CellSrc::Inline(items, _) => {
             let min = inline::min_content_width(ctx, items);
-            let (lines, _) =
-                inline::layout_lines(ctx, items, cell_style_node(cell), 0.0, 0.0, 1.0e7);
-            let max = lines
-                .iter()
-                .map(|l| l.fragments.iter().map(|f| f.rect.width).sum::<f32>())
-                .fold(0.0, f32::max);
+            let max = super::flex::inline_max_width(ctx, items, cell_style_node(cell));
             (min, max.max(min), None)
         }
     }

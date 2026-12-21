@@ -1,0 +1,881 @@
+//! Form controls in the shell: focus, typing, ticking, choosing options,
+//! the drop-down list, Tab order and submitting.
+//!
+//! The control's live state is written into the page's document (see
+//! `cognet_engine::forms`), then the page is laid out again, so what is
+//! drawn always comes from the engine.
+
+use super::{edit_field, BrowserApp, Edit, Key, Mods};
+use crate::canvas::{rgb, rgba, Canvas};
+use crate::textfield::TextField;
+use cognet_browser::{NavRequest, PostData};
+use cognet_engine::dom::NodeId;
+use cognet_engine::forms::{self, ControlType, Method, SelectOption};
+use cognet_engine::{Rect, Rendering, TextMeasurer};
+
+/// The control with keyboard focus.
+pub(crate) struct ControlFocus {
+    pub node: NodeId,
+    pub kind: ControlType,
+    /// The value being edited, for text fields and text areas.
+    pub field: TextField,
+}
+
+/// An open drop-down list of a `<select>`.
+pub(crate) struct Dropdown {
+    pub select: NodeId,
+    pub options: Vec<SelectOption>,
+    /// The select's border box, in document coordinates.
+    pub anchor: Rect,
+    pub hover: Option<usize>,
+}
+
+const ROW_H: f32 = 22.0;
+const MAX_ROWS: usize = 12;
+
+impl BrowserApp {
+    fn doc_ok(&self) -> bool {
+        self.page.as_ref().is_some_and(|p| !p.is_error())
+    }
+
+    /// A control's border box and content box, in document coordinates.
+    pub(crate) fn control_boxes(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
+        let r = self.rendering()?;
+        let bb = match r.layout.find(node) {
+            Some(b) => b.dims.border_box(),
+            None => *r.layout.inline_rects(node).first()?,
+        };
+        let st = r.styles.get(node)?;
+        let bw = st.used_border();
+        let pad: [f32; 4] = std::array::from_fn(|i| st.padding[i].resolve(bb.width).unwrap_or(0.0));
+        let content = Rect::new(
+            bb.x + bw[3] + pad[3],
+            bb.y + bw[0] + pad[0],
+            (bb.width - bw[1] - bw[3] - pad[1] - pad[3]).max(0.0),
+            (bb.height - bw[0] - bw[2] - pad[0] - pad[2]).max(0.0),
+        );
+        Some((bb, content))
+    }
+
+    /// The document changed: lay the page out again; `restyle` runs the
+    /// cascade too (for selectors such as `:checked`).
+    fn page_changed(&mut self, restyle: bool) {
+        if restyle {
+            if let Some(p) = self.page.as_mut() {
+                p.styled.restyle();
+            }
+        }
+        self.rendering = None;
+        self.text_map = None;
+    }
+
+    pub fn focused_control(&self) -> Option<NodeId> {
+        self.control_focus.as_ref().map(|f| f.node)
+    }
+
+    /// A text field or text area has the keyboard.
+    pub(crate) fn control_has_text_focus(&self) -> bool {
+        self.control_focus
+            .as_ref()
+            .is_some_and(|f| f.kind.is_text_entry())
+    }
+
+    /// Give `node` the keyboard (a click, Tab or a label).
+    pub fn focus_control(&mut self, node: NodeId) {
+        let Some(page) = &self.page else { return };
+        let doc = &page.styled.doc;
+        let Some(kind) = forms::control_type(doc, node) else {
+            return;
+        };
+        if forms::is_disabled(doc, node) || kind == ControlType::Hidden {
+            return;
+        }
+        let mut field = TextField::default();
+        if kind.is_text_entry() {
+            field.set_text(&forms::value(doc, node));
+            field.focused = true;
+            field.end(false);
+        }
+        self.address.blur();
+        if let Some(b) = self.find.as_mut() {
+            b.field.blur();
+        }
+        self.dropdown = None;
+        self.control_focus = Some(ControlFocus { node, kind, field });
+        self.scroll_control_into_view(node);
+    }
+
+    pub fn blur_control(&mut self) {
+        self.control_focus = None;
+        self.dropdown = None;
+    }
+
+    fn scroll_control_into_view(&mut self, node: NodeId) {
+        let Some((bb, _)) = self.control_boxes(node) else {
+            return;
+        };
+        let h = self.page_rect().height;
+        if bb.y < self.scroll_y {
+            self.scroll_y = (bb.y - 20.0).max(0.0);
+        } else if bb.bottom() > self.scroll_y + h {
+            self.scroll_y = bb.bottom() + 20.0 - h;
+        }
+        self.clamp_scroll();
+    }
+
+    /// Write the edited text back into the document.
+    fn commit_text(&mut self) {
+        let Some(f) = &self.control_focus else { return };
+        let (node, text) = (f.node, f.field.text.clone());
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let doc = &mut page.styled.doc;
+        let was_empty = forms::value(doc, node).is_empty();
+        forms::set_value(doc, node, &text);
+        // Only `:placeholder-shown` can change, and only at empty/non-empty.
+        self.page_changed(was_empty != text.is_empty());
+    }
+
+    /// A press on the page landed on `node`. Returns true if a control or a
+    /// label took it.
+    pub(crate) fn click_on_control(&mut self, node: NodeId, doc_x: f32, doc_y: f32) -> bool {
+        if !self.doc_ok() {
+            return false;
+        }
+        let (target, via_label) = {
+            let doc = &self.page.as_ref().unwrap().styled.doc;
+            // The control itself, or a label around the press.
+            let mut cur = Some(node);
+            let mut found = None;
+            while let Some(n) = cur {
+                if forms::control_type(doc, n).is_some() {
+                    found = Some((n, false));
+                    break;
+                }
+                if doc.tag(n) == Some("label") {
+                    found = forms::label_target(doc, n).map(|t| (t, true));
+                    break;
+                }
+                if doc.tag(n) == Some("a") {
+                    break;
+                }
+                cur = doc.parent(n);
+            }
+            match found {
+                Some(f) => f,
+                None => {
+                    self.blur_control();
+                    return false;
+                }
+            }
+        };
+        let (kind, disabled) = {
+            let doc = &self.page.as_ref().unwrap().styled.doc;
+            (
+                forms::control_type(doc, target).unwrap(),
+                forms::is_disabled(doc, target),
+            )
+        };
+        if disabled {
+            return true;
+        }
+        self.clear_page_selection();
+        self.focus_control(target);
+        self.activate(target, kind, (!via_label).then_some((doc_x, doc_y)));
+        true
+    }
+
+    /// What a click (or Space) does to a control. `at` is the click point
+    /// in document coordinates, when the click landed on the control.
+    fn activate(&mut self, node: NodeId, kind: ControlType, at: Option<(f32, f32)>) {
+        match kind {
+            ControlType::Checkbox => {
+                let doc = &mut self.page.as_mut().unwrap().styled.doc;
+                let on = !forms::is_checked(doc, node);
+                forms::set_checked(doc, node, on);
+                self.page_changed(true);
+            }
+            ControlType::Radio => {
+                let doc = &mut self.page.as_mut().unwrap().styled.doc;
+                forms::set_checked(doc, node, true);
+                self.page_changed(true);
+            }
+            ControlType::Submit | ControlType::ImageButton => self.submit_from(node, Some(node)),
+            ControlType::Reset => {
+                let page = self.page.as_mut().unwrap();
+                if let Some(form) = forms::form_owner(&page.styled.doc, node) {
+                    page.form_defaults.reset(&mut page.styled.doc, form);
+                    self.page_changed(true);
+                }
+            }
+            ControlType::Select => {
+                let rows = forms::select_rows(&self.page.as_ref().unwrap().styled.doc, node);
+                if rows > 1 {
+                    if let (Some((x, y)), Some((_, content))) = (at, self.control_boxes(node)) {
+                        let lh = self
+                            .rendering()
+                            .and_then(|r| r.layout.images.get(&node))
+                            .and_then(|i| i.control.as_ref().map(|c| c.line_height))
+                            .unwrap_or(ROW_H);
+                        if content.contains(x, y) {
+                            let i = ((y - content.y) / lh) as usize;
+                            self.choose(node, i);
+                        }
+                    }
+                } else {
+                    self.open_dropdown(node);
+                }
+            }
+            ControlType::Range => {
+                if let (Some((x, _)), Some((_, content))) = (at, self.control_boxes(node)) {
+                    let frac =
+                        ((x - content.x - 8.0) / (content.width - 16.0).max(1.0)).clamp(0.0, 1.0);
+                    self.set_range(node, Some(frac), 0);
+                }
+            }
+            ControlType::Text | ControlType::Password | ControlType::TextArea => {
+                if let (Some((x, y)), Some((_, content))) = (at, self.control_boxes(node)) {
+                    let idx = self.text_index_at(node, content, x, y);
+                    if let Some(f) = self.control_focus.as_mut() {
+                        f.field.set_cursor(idx, self.shift_held);
+                    }
+                }
+            }
+            ControlType::File => {
+                self.status_message = Some("Cognet can't choose files to upload yet".into());
+            }
+            ControlType::Color => {
+                self.status_message = Some("Cognet has no colour picker yet".into());
+            }
+            ControlType::Button | ControlType::Hidden => {}
+        }
+    }
+
+    /// Byte index in the edited text nearest to a click.
+    fn text_index_at(&mut self, node: NodeId, content: Rect, x: f32, y: f32) -> usize {
+        let Some(f) = &self.control_focus else {
+            return 0;
+        };
+        let text = f.field.text.clone();
+        let kind = f.kind;
+        let paint = self
+            .rendering()
+            .and_then(|r| r.layout.images.get(&node))
+            .and_then(|i| i.control.clone());
+        let Some(c) = paint else { return text.len() };
+        let font = c.font;
+        let (line_start, line): (usize, &str) = if kind == ControlType::TextArea {
+            let row = ((y - content.y) / c.line_height).max(0.0) as usize;
+            let mut start = 0;
+            let mut chosen = (0, text.as_str());
+            for (i, l) in text.split('\n').enumerate() {
+                chosen = (start, l);
+                if i == row {
+                    break;
+                }
+                start += l.len() + 1;
+            }
+            chosen
+        } else {
+            (0, text.as_str())
+        };
+        let shown = |s: &str| {
+            if kind == ControlType::Password {
+                "•".repeat(s.chars().count())
+            } else {
+                s.to_string()
+            }
+        };
+        let rel = x - content.x + c.scroll_x;
+        let mut best = line.len();
+        let mut prev_w = 0.0;
+        for (i, ch) in line.char_indices() {
+            let w = self.fonts.width(&shown(&line[..i + ch.len_utf8()]), &font);
+            if rel < (prev_w + w) / 2.0 {
+                best = i;
+                break;
+            }
+            prev_w = w;
+        }
+        line_start + best
+    }
+
+    fn choose(&mut self, select: NodeId, index: usize) {
+        let doc = &mut self.page.as_mut().unwrap().styled.doc;
+        forms::choose_option(doc, select, index);
+        self.page_changed(true);
+    }
+
+    fn set_range(&mut self, node: NodeId, frac: Option<f32>, steps: i32) {
+        let doc = &mut self.page.as_mut().unwrap().styled.doc;
+        let el = doc.element(node).unwrap();
+        let num = |n: &str, d: f64| {
+            el.attr(n)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(d)
+        };
+        let (min, max) = (num("min", 0.0), num("max", 100.0));
+        let step = el
+            .attr("step")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| *s > 0.0)
+            .unwrap_or(1.0);
+        let cur: f64 = forms::value(doc, node).parse().unwrap_or(min);
+        let raw = match frac {
+            Some(f) => min + f as f64 * (max - min),
+            None => cur + steps as f64 * step,
+        };
+        let snapped = (min + ((raw - min) / step).round() * step).clamp(min, max.max(min));
+        let text = if snapped.fract() == 0.0 {
+            format!("{}", snapped as i64)
+        } else {
+            format!("{snapped}")
+        };
+        doc.set_attr(node, "value", &text);
+        self.page_changed(false);
+    }
+
+    fn open_dropdown(&mut self, select: NodeId) {
+        let Some((bb, _)) = self.control_boxes(select) else {
+            return;
+        };
+        let options = forms::select_options(&self.page.as_ref().unwrap().styled.doc, select);
+        if options.is_empty() {
+            return;
+        }
+        let hover = options.iter().position(|o| o.selected);
+        self.dropdown = Some(Dropdown {
+            select,
+            options,
+            anchor: bb,
+            hover,
+        });
+    }
+
+    /// The open drop-down's list rectangle in window coordinates, and the
+    /// first option it shows.
+    pub(crate) fn dropdown_rect(&self) -> Option<(Rect, usize)> {
+        let d = self.dropdown.as_ref()?;
+        let pr = self.page_rect();
+        let rows = d.options.len().min(MAX_ROWS);
+        let h = rows as f32 * ROW_H + 2.0;
+        let x = pr.x + d.anchor.x;
+        let below = pr.y + d.anchor.bottom() - self.scroll_y;
+        let y = if below + h > pr.bottom() && below - d.anchor.height - h > pr.y {
+            below - d.anchor.height - h
+        } else {
+            below
+        };
+        let w = d.anchor.width.max(120.0);
+        let first = d
+            .hover
+            .unwrap_or(0)
+            .saturating_sub(MAX_ROWS - 1)
+            .min(d.options.len().saturating_sub(rows));
+        Some((Rect::new(x, y, w, h), first))
+    }
+
+    /// A press while a drop-down is open. Returns true if it was used.
+    pub(crate) fn dropdown_press(&mut self, x: f32, y: f32) -> bool {
+        let Some((r, first)) = self.dropdown_rect() else {
+            return false;
+        };
+        let d = self.dropdown.take().unwrap();
+        if r.contains(x, y) {
+            let i = first + ((y - r.y - 1.0) / ROW_H) as usize;
+            if d.options.get(i).is_some_and(|o| !o.disabled) {
+                self.choose(d.select, i);
+            } else {
+                self.dropdown = Some(d);
+            }
+            return true;
+        }
+        // A press elsewhere on the page only closes the list.
+        self.page_rect().contains(x, y)
+    }
+
+    pub(crate) fn dropdown_hover(&mut self, x: f32, y: f32) {
+        let Some((r, first)) = self.dropdown_rect() else {
+            return;
+        };
+        if r.contains(x, y) {
+            let i = first + ((y - r.y - 1.0) / ROW_H) as usize;
+            if let Some(d) = self.dropdown.as_mut() {
+                if i < d.options.len() {
+                    d.hover = Some(i);
+                }
+            }
+        }
+    }
+
+    /// Move focus to the next (or previous) control, as Tab does.
+    pub(crate) fn tab_focus(&mut self, backward: bool) {
+        let Some(page) = &self.page else { return };
+        let list = forms::focusable_controls(&page.styled.doc);
+        if list.is_empty() {
+            return;
+        }
+        let pos = self
+            .focused_control()
+            .and_then(|f| list.iter().position(|&n| n == f));
+        let next = match (pos, backward) {
+            (None, false) => 0,
+            (None, true) => list.len() - 1,
+            (Some(i), false) => (i + 1) % list.len(),
+            (Some(i), true) => (i + list.len() - 1) % list.len(),
+        };
+        self.focus_control(list[next]);
+        if let Some(f) = self.control_focus.as_mut() {
+            if f.kind.is_text_entry() {
+                f.field.select_all();
+            }
+        }
+    }
+
+    /// A key while a control has focus (or Tab with nothing focused).
+    /// Returns true if the key was used.
+    pub(crate) fn control_key(&mut self, key: &Key, mods: Mods) -> bool {
+        if *key == Key::Tab && !mods.ctrl && !mods.meta {
+            self.tab_focus(mods.shift);
+            return true;
+        }
+        // An open drop-down takes the arrows, Enter and Escape.
+        if self.dropdown.is_some() {
+            let d = self.dropdown.as_mut().unwrap();
+            let n = d.options.len();
+            match key {
+                Key::Up => {
+                    d.hover = Some(d.hover.map_or(0, |h| h.saturating_sub(1)));
+                    return true;
+                }
+                Key::Down => {
+                    d.hover = Some(d.hover.map_or(0, |h| (h + 1).min(n - 1)));
+                    return true;
+                }
+                Key::Enter | Key::Space => {
+                    let (s, h) = (d.select, d.hover);
+                    self.dropdown = None;
+                    if let Some(h) = h {
+                        self.choose(s, h);
+                    }
+                    return true;
+                }
+                Key::Escape => {
+                    self.dropdown = None;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let Some(f) = &self.control_focus else {
+            return false;
+        };
+        let (node, kind) = (f.node, f.kind);
+        if kind.is_text_entry() {
+            let clip = &mut *self.clipboard;
+            let f = self.control_focus.as_mut().unwrap();
+            if kind == ControlType::TextArea {
+                let paste =
+                    matches!(key, Key::Char(c) if mods.primary() && c.eq_ignore_ascii_case("v"));
+                if *key == Key::Enter || paste {
+                    let text = if paste {
+                        clip.get_text().unwrap_or_default()
+                    } else {
+                        "\n".into()
+                    };
+                    f.field.insert_multiline(&text);
+                    self.commit_text();
+                    return true;
+                }
+            }
+            if kind == ControlType::Password
+                && matches!(key, Key::Char(c) if mods.primary() && matches!(c.to_ascii_lowercase().as_str(), "c" | "x"))
+            {
+                // Never copy a password out of its field.
+                return true;
+            }
+            if *key == Key::Tab {
+                return false;
+            }
+            match edit_field(&mut f.field, clip, key, mods) {
+                Edit::Changed => self.commit_text(),
+                Edit::Enter => self.implicit_submit(node),
+                Edit::Escape => self.blur_control(),
+                Edit::Moved => {}
+                Edit::Ignored => return false,
+            }
+            return true;
+        }
+        if mods.primary() {
+            return false;
+        }
+        match (kind, key) {
+            (ControlType::Checkbox | ControlType::Radio, Key::Space) => {
+                self.activate(node, kind, None)
+            }
+            (ControlType::Radio, Key::Up | Key::Left | Key::Down | Key::Right) => {
+                let group = forms::radio_group(&self.page.as_ref().unwrap().styled.doc, node);
+                if let Some(i) = group.iter().position(|&n| n == node) {
+                    let next = if matches!(key, Key::Up | Key::Left) {
+                        (i + group.len() - 1) % group.len()
+                    } else {
+                        (i + 1) % group.len()
+                    };
+                    self.focus_control(group[next]);
+                    self.activate(group[next], kind, None);
+                }
+            }
+            (
+                ControlType::Submit
+                | ControlType::Reset
+                | ControlType::ImageButton
+                | ControlType::Button,
+                Key::Space | Key::Enter,
+            ) => self.activate(node, kind, None),
+            (ControlType::Select, Key::Space | Key::Enter) => self.open_dropdown(node),
+            (ControlType::Select, Key::Up | Key::Down) => {
+                let opts = forms::select_options(&self.page.as_ref().unwrap().styled.doc, node);
+                let cur = opts.iter().position(|o| o.selected).unwrap_or(0);
+                let mut i = cur;
+                loop {
+                    let next = if *key == Key::Up {
+                        i.checked_sub(1)
+                    } else {
+                        (i + 1 < opts.len()).then_some(i + 1)
+                    };
+                    match next {
+                        Some(n) if opts[n].disabled => i = n,
+                        Some(n) => {
+                            self.choose(node, n);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+            (ControlType::Range, Key::Left | Key::Down) => self.set_range(node, None, -1),
+            (ControlType::Range, Key::Right | Key::Up) => self.set_range(node, None, 1),
+            (_, Key::Enter) => self.implicit_submit(node),
+            (_, Key::Escape) => self.blur_control(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Enter in a field submits its form (HTML "implicit submission"): with
+    /// the form's first submit button, or without one when the form has a
+    /// single text field.
+    fn implicit_submit(&mut self, node: NodeId) {
+        let doc = &self.page.as_ref().unwrap().styled.doc;
+        let Some(form) = forms::form_owner(doc, node) else {
+            return;
+        };
+        let controls = forms::form_controls(doc, form);
+        let default_button = controls.iter().copied().find(|&c| {
+            matches!(
+                forms::control_type(doc, c),
+                Some(ControlType::Submit | ControlType::ImageButton)
+            )
+        });
+        match default_button {
+            Some(b) if forms::is_disabled(doc, b) => {}
+            Some(b) => self.submit_from(node, Some(b)),
+            None => {
+                let fields = controls
+                    .iter()
+                    .filter(|&&c| {
+                        forms::control_type(doc, c) == Some(ControlType::Text)
+                            || forms::control_type(doc, c) == Some(ControlType::Password)
+                    })
+                    .count();
+                if fields <= 1 {
+                    self.submit_from(node, None);
+                }
+            }
+        }
+    }
+
+    /// Submit the form that `from` belongs to.
+    fn submit_from(&mut self, from: NodeId, submitter: Option<NodeId>) {
+        let Some(page) = &self.page else { return };
+        let doc = &page.styled.doc;
+        let Some(form) = forms::form_owner(doc, from) else {
+            return;
+        };
+        // Required fields must be filled in first, unless the form or the
+        // button says not to check.
+        let novalidate = doc
+            .element(form)
+            .is_some_and(|e| e.attr("novalidate").is_some())
+            || submitter
+                .and_then(|s| doc.element(s))
+                .is_some_and(|e| e.attr("formnovalidate").is_some());
+        if !novalidate {
+            if let Some((missing, msg)) = first_invalid(doc, form) {
+                self.focus_control(missing);
+                self.status_message = Some(msg);
+                return;
+            }
+        }
+        let sub = forms::submission(doc, form, submitter);
+        let base = page.base_url();
+        let action = if sub.action.trim().is_empty() {
+            Ok(page.url.clone())
+        } else {
+            base.join(sub.action.trim())
+        };
+        let mut url = match action {
+            Ok(u) => u,
+            Err(_) => {
+                self.status_message = Some(format!(
+                    "The form's address \"{}\" is not valid",
+                    sub.action
+                ));
+                return;
+            }
+        };
+        url.set_fragment(None);
+        if url.scheme() == "javascript" {
+            self.status_message =
+                Some("This form needs JavaScript, which Cognet doesn't run".into());
+            return;
+        }
+        let (body, content_type) = if sub.enctype == "text/plain" {
+            (forms::plain_encode(&sub.pairs), "text/plain".to_string())
+        } else {
+            (
+                forms::urlencode(&sub.pairs),
+                "application/x-www-form-urlencoded".to_string(),
+            )
+        };
+        if sub.enctype == "multipart/form-data" {
+            self.status_message = Some(
+                "This form asks for multipart encoding; Cognet sent it url-encoded, without files"
+                    .into(),
+            );
+        }
+        match sub.method {
+            Method::Get => {
+                url.set_query(if body.is_empty() { None } else { Some(&body) });
+                if sub.new_tab {
+                    self.open_in_background(url);
+                } else {
+                    self.request_with(NavRequest::Go(url), None);
+                }
+            }
+            Method::Post => {
+                let post = PostData {
+                    content_type,
+                    body: body.into_bytes(),
+                };
+                self.request_with(NavRequest::Go(url), Some(post));
+            }
+        }
+    }
+
+    /// Focus ring, caret and selection of the focused control, and the open
+    /// drop-down. Drawn over the page (`ox`, `oy`: document → window).
+    pub(crate) fn draw_form_overlay(
+        &self,
+        canvas: &mut Canvas,
+        r: &Rendering,
+        ox: f32,
+        oy: f32,
+        pr: Rect,
+    ) {
+        if let Some(f) = &self.control_focus {
+            let bb = match r.layout.find(f.node) {
+                Some(b) => Some(b.dims.border_box()),
+                None => r.layout.inline_rects(f.node).first().copied(),
+            };
+            if let Some(bb) = bb {
+                let ring = Rect::new(
+                    bb.x + ox - 2.0,
+                    bb.y + oy - 2.0,
+                    bb.width + 4.0,
+                    bb.height + 4.0,
+                );
+                canvas.fill_rounded_ring(ring, [4.0; 4], [2.0; 4], rgba(0x2563eb, 200), pr);
+                if f.kind.is_text_entry() {
+                    self.draw_caret(canvas, r, f, bb, ox, oy, pr);
+                }
+            }
+        }
+        if let (Some(d), Some((rect, first))) = (&self.dropdown, self.dropdown_rect()) {
+            canvas.fill_rect(
+                Rect::new(rect.x + 2.0, rect.y + 3.0, rect.width, rect.height),
+                rgba(0x0f172a, 40),
+                canvas_all(),
+            );
+            canvas.fill_rect(rect, rgb(0xffffff), canvas_all());
+            canvas.stroke_rect(rect, rgb(0x94a3b8), 1.0, canvas_all());
+            let font = r
+                .layout
+                .images
+                .get(&d.select)
+                .and_then(|i| i.control.as_ref().map(|c| c.font))
+                .unwrap_or(cognet_engine::FontSpec {
+                    size: 13.333,
+                    bold: false,
+                    mono: false,
+                    italic: false,
+                });
+            let rows = d.options.len().min(MAX_ROWS);
+            for (k, o) in d.options.iter().enumerate().skip(first).take(rows) {
+                let row = Rect::new(
+                    rect.x + 1.0,
+                    rect.y + 1.0 + (k - first) as f32 * ROW_H,
+                    rect.width - 2.0,
+                    ROW_H,
+                );
+                let hovered = d.hover == Some(k);
+                if hovered {
+                    canvas.fill_rect(row, rgb(0x2563eb), rect);
+                }
+                let color = if o.disabled {
+                    rgb(0xa0a0a0)
+                } else if hovered {
+                    rgb(0xffffff)
+                } else {
+                    rgb(0x111827)
+                };
+                let indent = if o.group.is_some() { 18.0 } else { 8.0 };
+                let label = if o.selected {
+                    format!("✓ {}", o.label)
+                } else {
+                    o.label.clone()
+                };
+                let x = if o.selected {
+                    row.x + indent - 2.0
+                } else {
+                    row.x + indent + 12.0
+                };
+                canvas.draw_text(&self.fonts, &label, x, row.y + 15.0, font, color, row);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_caret(
+        &self,
+        canvas: &mut Canvas,
+        r: &Rendering,
+        f: &ControlFocus,
+        bb: Rect,
+        ox: f32,
+        oy: f32,
+        pr: Rect,
+    ) {
+        let Some(c) = r
+            .layout
+            .images
+            .get(&f.node)
+            .and_then(|i| i.control.as_ref())
+        else {
+            return;
+        };
+        let Some(st) = r.styles.get(f.node) else {
+            return;
+        };
+        let bw = st.used_border();
+        let pad: [f32; 4] = std::array::from_fn(|i| st.padding[i].resolve(bb.width).unwrap_or(0.0));
+        let content = Rect::new(
+            bb.x + bw[3] + pad[3] + ox,
+            bb.y + bw[0] + pad[0] + oy,
+            (bb.width - bw[1] - bw[3] - pad[1] - pad[3]).max(0.0),
+            (bb.height - bw[0] - bw[2] - pad[0] - pad[2]).max(0.0),
+        );
+        let clip = match content.intersection(&pr) {
+            Some(c) => Rect::new(c.x - 1.0, c.y, c.width + 2.0, c.height),
+            None => return,
+        };
+        let text = &f.field.text;
+        let shown = |s: &str| {
+            if f.kind == ControlType::Password {
+                "•".repeat(s.chars().count())
+            } else {
+                s.to_string()
+            }
+        };
+        // Position of a byte offset: (x, line top) in window coordinates.
+        let pos = |byte: usize| -> (f32, f32) {
+            if f.kind == ControlType::TextArea {
+                let before = &text[..byte];
+                let row = before.matches('\n').count();
+                let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+                let w = self.fonts.width(&before[line_start..], &c.font);
+                (content.x + w, content.y + row as f32 * c.line_height)
+            } else {
+                let w = self.fonts.width(&shown(&text[..byte]), &c.font);
+                let top = content.y + ((content.height - c.line_height) / 2.0).max(0.0);
+                (content.x + w - c.scroll_x, top)
+            }
+        };
+        if let Some((a, b)) = f.field.selection() {
+            let (ax, ay) = pos(a);
+            let (bx, by) = pos(b);
+            if (ay - by).abs() < 0.5 {
+                canvas.fill_rect(
+                    Rect::new(ax, ay, bx - ax, c.line_height),
+                    rgba(0x2563eb, 70),
+                    clip,
+                );
+            } else {
+                canvas.fill_rect(
+                    Rect::new(ax, ay, content.right() - ax, c.line_height),
+                    rgba(0x2563eb, 70),
+                    clip,
+                );
+                canvas.fill_rect(
+                    Rect::new(content.x, by, bx - content.x, c.line_height),
+                    rgba(0x2563eb, 70),
+                    clip,
+                );
+            }
+        }
+        let (x, top) = pos(f.field.cursor.min(text.len()));
+        canvas.fill_rect(
+            Rect::new(x, top + 1.0, 1.5, c.line_height - 2.0),
+            rgb(0x111827),
+            clip,
+        );
+    }
+}
+
+fn canvas_all() -> Rect {
+    Rect::new(0.0, 0.0, 1.0e6, 1.0e6)
+}
+
+/// The first required control of `form` that is empty or unticked, and the
+/// message to show for it.
+fn first_invalid(doc: &cognet_engine::Document, form: NodeId) -> Option<(NodeId, String)> {
+    for c in forms::form_controls(doc, form) {
+        let el = doc.element(c)?;
+        if el.attr("required").is_none() || forms::is_disabled(doc, c) {
+            continue;
+        }
+        let kind = forms::control_type(doc, c)?;
+        let missing = match kind {
+            ControlType::Checkbox => !forms::is_checked(doc, c),
+            ControlType::Radio => !forms::radio_group(doc, c)
+                .iter()
+                .any(|&r| forms::is_checked(doc, r)),
+            ControlType::Text
+            | ControlType::Password
+            | ControlType::TextArea
+            | ControlType::Select => forms::value(doc, c).trim().is_empty(),
+            _ => false,
+        };
+        if missing {
+            let msg = match kind {
+                ControlType::Checkbox => "Please tick this box to continue",
+                ControlType::Radio => "Please choose one of these options",
+                ControlType::Select => "Please choose an item in the list",
+                _ => "Please fill in this field",
+            };
+            return Some((c, msg.to_string()));
+        }
+    }
+    None
+}

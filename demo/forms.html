@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: forms</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  form { display: flex; flex-direction: column; gap: 12px; max-width: 520px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label, .legend { font-size: 14px; color: #334155; font-weight: bold; }
+  .inline { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .inline label { font-size: 15px; }
+  input[type=text], input[type=email], input[type=password], textarea, select.wide { font-size: 15px; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
+  input:required { background-color: #fffbeb; border-color: #f59e0b; }
+  .actions { display: flex; gap: 10px; }
+  .primary { background-color: #2563eb; color: white; border: 1px solid #1d4ed8; border-radius: 6px; padding: 6px 16px; font-size: 15px; }
+  .hint { font-size: 13px; color: #64748b; }
+  #search { display: flex; gap: 8px; flex-direction: row; max-width: none; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Forms <span class="version">v0.9</span></h1>
+  <p class="tagline">Text fields, tick boxes, radio buttons, drop-downs, sliders and buttons, drawn by Cognet. Click a field and type; Tab moves between fields; Enter or a submit button sends the form. The answer page shows what was sent.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page">
+
+<section class="card">
+  <h2>Search (GET)</h2>
+  <form id="search" action="echo" method="get">
+    <input type="search" name="q" placeholder="Search the demo" size="30">
+    <button type="submit">Search</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Sign up (POST)</h2>
+  <form id="signup" action="echo" method="post">
+    <div class="field"><label for="name">Name</label><input type="text" id="name" name="name" placeholder="Ada Lovelace" required></div>
+    <div class="field"><label for="email">Email</label><input type="email" id="email" name="email" value="ada@example.com"></div>
+    <div class="field"><label for="pw">Password</label><input type="password" id="pw" name="password" value="secret"></div>
+    <div class="field"><label for="plan">Plan</label>
+      <select id="plan" name="plan" class="wide">
+        <option value="free">Free</option>
+        <option value="pro" selected>Pro, $8 a month</option>
+        <optgroup label="Teams"><option value="team">Team</option><option value="org" disabled>Organisation (soon)</option></optgroup>
+      </select>
+    </div>
+    <div><span class="legend">Contact me by</span>
+      <div class="inline">
+        <label><input type="radio" name="contact" value="email" checked> Email</label>
+        <label><input type="radio" name="contact" value="phone"> Phone</label>
+        <label><input type="radio" name="contact" value="none"> Not at all</label>
+      </div>
+    </div>
+    <div class="inline">
+      <label><input type="checkbox" name="news" value="yes" checked> Send me the newsletter</label>
+      <label><input type="checkbox" name="terms" id="terms"> I have read the house rules</label>
+    </div>
+    <div class="field"><label for="bio">About you</label><textarea id="bio" name="bio" rows="3" placeholder="A line or two"></textarea></div>
+    <div class="inline"><label>Volume <input type="range" name="volume" min="0" max="10" value="7"></label>
+      <label>Colour <input type="color" name="colour" value="#2563eb"></label>
+      <input type="file" name="avatar"></div>
+    <input type="hidden" name="source" value="demo">
+    <div class="actions">
+      <input class="primary" type="submit" value="Create account">
+      <input type="reset">
+      <button type="button" disabled>Disabled</button>
+    </div>
+    <p class="hint">Required fields have an orange border (<code>:required</code>), styled with the new attribute and form selectors.</p>
+  </form>
+</section>
+
+<section class="card">
+  <h2>A list box</h2>
+  <form action="echo">
+    <select name="fruit" multiple size="4">
+      <option>Apple</option><option selected>Banana</option><option>Cherry</option><option selected>Damson</option><option>Elderberry</option>
+    </select>
+    <p><input type="submit" value="Send choices"></p>
+  </form>
+</section>
+
+</main>
+</body>
+</html>

@@ -1,12 +1,15 @@
 //! Browser window state, input handling and drawing, independent of the
 //! windowing library so it can be driven headlessly in tests.
 
+mod forms;
+
 use crate::canvas::{rgb, rgba, Canvas};
 use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::panel::{self, PLine, Row};
 use crate::textfield::TextField;
 use cognet_browser::{
     bundled::DEMO_URL, parse_address, profile, Fetcher, ImageRequest, NavRequest, Navigation, Page,
+    PostData,
 };
 use cognet_engine::find::{find_text, TextMatch};
 use cognet_engine::image::ImageStatus;
@@ -169,6 +172,8 @@ pub struct FetchJob {
     pub generation: u64,
     pub url: Url,
     pub reload: bool,
+    /// A form's body to POST.
+    pub post: Option<PostData>,
 }
 
 /// A page's images for the host to load: the page's generation, its
@@ -194,7 +199,7 @@ struct TabState {
     selected: Option<NodeId>,
     explanation: Option<Explanation>,
     loading: Option<Loading>,
-    pending_fetch: Option<(u64, Url, bool)>,
+    pending_fetch: Option<(u64, Url, bool, Option<PostData>)>,
     pending_images: Option<(u64, Vec<ImageRequest>, bool)>,
     page_generation: u64,
     page_serial: u64,
@@ -264,7 +269,7 @@ pub struct BrowserApp {
     pressed_button: Option<Button>,
     mouse: (f32, f32),
     loading: Option<Loading>,
-    pending_fetch: Option<(u64, Url, bool)>,
+    pending_fetch: Option<(u64, Url, bool, Option<PostData>)>,
     generation: u64,
     /// Generation of the page now shown, so late image results for an
     /// earlier page are ignored.
@@ -311,6 +316,10 @@ pub struct BrowserApp {
     /// Milliseconds until a visible animated image shows its next frame,
     /// as of the last draw.
     next_frame_ms: Option<u64>,
+    /// The form control with keyboard focus.
+    control_focus: Option<forms::ControlFocus>,
+    /// An open drop-down list.
+    dropdown: Option<forms::Dropdown>,
 }
 
 impl Default for BrowserApp {
@@ -479,6 +488,8 @@ impl BrowserApp {
             hover_tab: None,
             anim_clock: None,
             next_frame_ms: None,
+            control_focus: None,
+            dropdown: None,
         }
     }
 
@@ -659,11 +670,17 @@ impl BrowserApp {
     }
 
     pub fn request(&mut self, req: NavRequest) {
+        self.request_with(req, None);
+    }
+
+    /// Start a navigation; `post` sends a form's body as a POST.
+    fn request_with(&mut self, req: NavRequest, post: Option<PostData>) {
         let Some(url) = self.nav.target(&req) else {
             return;
         };
         self.remember_scroll();
-        if self.same_document(&req, &url) {
+        self.blur_control();
+        if post.is_none() && self.same_document(&req, &url) {
             return self.navigate_within_page(req, url);
         }
         self.generation += 1;
@@ -674,7 +691,7 @@ impl BrowserApp {
             request: req,
             url: url.clone(),
         });
-        self.pending_fetch = Some((self.generation, url.clone(), reload));
+        self.pending_fetch = Some((self.generation, url.clone(), reload, post));
         if !self.address.focused {
             self.address.set_text(url.as_str());
         }
@@ -754,10 +771,11 @@ impl BrowserApp {
 
     /// The next page load to run, from any tab.
     pub fn take_fetch_job(&mut self) -> Option<FetchJob> {
-        let job = |(generation, url, reload)| FetchJob {
+        let job = |(generation, url, reload, post)| FetchJob {
             generation,
             url,
             reload,
+            post,
         };
         if let Some(f) = self.pending_fetch.take() {
             return Some(job(f));
@@ -1014,6 +1032,7 @@ impl BrowserApp {
 
     /// Move the active tab's state out of the app's fields.
     fn stash(&mut self) -> TabState {
+        self.blur_control();
         TabState {
             nav: std::mem::take(&mut self.nav),
             page: self.page.take(),
@@ -1409,6 +1428,9 @@ impl BrowserApp {
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.dropdown.is_some() {
+            self.dropdown_hover(x, y);
+        }
         match self.drag {
             Some(Field::Address) => {
                 let ar = self.address_rect();
@@ -1517,6 +1539,9 @@ impl BrowserApp {
     pub fn mouse_down(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
         self.pressed_button = None;
+        if self.dropdown.is_some() && self.dropdown_press(x, y) {
+            return;
+        }
         if let Some(hit) = self.tab_hit((x, y)) {
             match hit {
                 TabHit::Tab(i) => self.select_tab(i),
@@ -1607,6 +1632,13 @@ impl BrowserApp {
         self.rendering();
         let new_tab = self.primary_held;
         let node = self.hit((x, y));
+        if let Some(n) = node {
+            if self.click_on_control(n, dx, dy) {
+                return;
+            }
+        } else {
+            self.blur_control();
+        }
         let link = node.and_then(|n| self.page.as_ref().and_then(|p| p.link_target(n)));
         let pos = self
             .text_map
@@ -1728,6 +1760,7 @@ impl BrowserApp {
 
     /// Give keyboard focus to the address bar (Cmd+L / Ctrl+L or a click).
     pub fn focus_address(&mut self) {
+        self.blur_control();
         if let Some(b) = self.find.as_mut() {
             b.field.blur();
         }
@@ -1760,6 +1793,7 @@ impl BrowserApp {
     /// Handle a key press.
     pub fn key(&mut self, key: Key, mods: Mods) {
         let editing = self.focused_field();
+        let in_control = self.control_has_text_focus();
         // Global shortcuts.
         if let Key::Char(c) = &key {
             if mods.primary() {
@@ -1798,13 +1832,13 @@ impl BrowserApp {
                     }
                     // With the page focused, Copy and Select All act on the
                     // page text; in a field they edit the field (below).
-                    "c" if editing.is_none() => {
+                    "c" if editing.is_none() && !in_control => {
                         if let Some(t) = self.page_selection_text() {
                             self.clipboard.set_text(&t);
                         }
                         return;
                     }
-                    "a" if editing.is_none() => return self.select_all_page(),
+                    "a" if editing.is_none() && !in_control => return self.select_all_page(),
                     "l" => return self.focus_address(),
                     "f" => return self.open_find(),
                     "g" if self.find.is_some() => {
@@ -1829,13 +1863,16 @@ impl BrowserApp {
             Key::F12 => return self.press(Button::Inspect),
             // Option/Alt+arrows and Cmd+arrows go Back/Forward only when no
             // field is being edited; in a field they move the caret.
-            Key::Left if editing.is_none() && (mods.alt || mods.meta) => {
+            Key::Left if editing.is_none() && !in_control && (mods.alt || mods.meta) => {
                 return self.press(Button::Back)
             }
-            Key::Right if editing.is_none() && (mods.alt || mods.meta) => {
+            Key::Right if editing.is_none() && !in_control && (mods.alt || mods.meta) => {
                 return self.press(Button::Forward)
             }
             _ => {}
+        }
+        if editing.is_none() && self.control_key(&key, mods) {
+            return;
         }
         match editing {
             Some(Field::Address) => {
@@ -1891,6 +1928,7 @@ impl BrowserApp {
     /// if it is already open.
     pub fn open_find(&mut self) {
         self.blur_address();
+        self.blur_control();
         let serial = self.page_serial;
         let bar = self.find.get_or_insert_with(|| FindBar {
             field: TextField::default(),
@@ -2147,6 +2185,15 @@ impl BrowserApp {
                     *color,
                     pr,
                 ),
+                Paint::Polyline {
+                    points,
+                    width,
+                    color,
+                } => {
+                    let pts: Vec<(f32, f32)> =
+                        points.iter().map(|(x, y)| (x + ox, y + oy)).collect();
+                    canvas.stroke_polyline(&pts, *width, *color, pr)
+                }
                 Paint::RoundedBorder {
                     rect,
                     radii,
@@ -2246,6 +2293,7 @@ impl BrowserApp {
                 draw_highlight(canvas, &self.fonts, e, ox, oy, pr);
             }
         }
+        self.draw_form_overlay(canvas, &r, ox, oy, pr);
         self.rendering = Some((rw, r));
         self.next_frame_ms = next_frame;
 

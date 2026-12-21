@@ -16,7 +16,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use cognet_browser::{
-    bundled::DEMO_URL, load_images_sync, load_page, load_page_with, parse_address, profile,
+    bundled::DEMO_URL, load_images_sync, load_page, load_page_opts, parse_address, profile,
     Fetcher, ImageLimits, ImageLoader, Page,
 };
 use cognet_shell::app::{BrowserApp, CursorKind, Key, Mods};
@@ -33,7 +33,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-const HELP: &str = "Cognet 0.7 - a browser with an independently written rendering engine
+const HELP: &str = "Cognet 0.9 - a browser with an independently written rendering engine
 
 USAGE:
     cognet [--profile DIR | --private] [ADDRESS]
@@ -41,6 +41,7 @@ USAGE:
          [--scroll PX] [--back] [--forward] [--address TEXT] [--select ID]
          [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
          [--drag X1,Y1,X2,Y2] [--select-all] [--new-tab ADDRESS] [--bookmark]
+         [--type TEXT] [--key Enter|Tab|Shift+Tab|Space|Up|Down|...]
          [--profile DIR] [ADDRESS]
     cognet --explain ELEMENT_ID [--width PX] [ADDRESS]
     cognet --dump-tree [ADDRESS]
@@ -70,6 +71,8 @@ enum Action {
     SelectAll,
     NewTab(String),
     Bookmark,
+    Type(String),
+    Key(String),
 }
 
 fn parse_xy(s: &str) -> Result<(f32, f32), String> {
@@ -192,6 +195,8 @@ fn run() -> Result<(), String> {
             "--select-all" => actions.push(Action::SelectAll),
             "--new-tab" => actions.push(Action::NewTab(next(&mut i)?)),
             "--bookmark" => actions.push(Action::Bookmark),
+            "--type" => actions.push(Action::Type(next(&mut i)?)),
+            "--key" => actions.push(Action::Key(next(&mut i)?)),
             "--find-next" => actions.push(Action::FindStep(true)),
             "--find-prev" => actions.push(Action::FindStep(false)),
             a if a.starts_with("--") => return Err(format!("unknown option {a}\n\n{HELP}")),
@@ -269,6 +274,8 @@ fn run() -> Result<(), String> {
                     app.open_tab(u);
                 }
                 Action::Bookmark => app.toggle_bookmark(),
+                Action::Type(t) => headless::type_text(&mut app, &fetcher, &t),
+                Action::Key(k) => headless::press_key(&mut app, &fetcher, &k)?,
             }
             headless::settle(&mut app, &fetcher);
         }
@@ -365,7 +372,7 @@ impl Shell {
             let fetcher = self.fetcher.clone();
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
-                let page = load_page_with(&fetcher, &job.url, job.reload);
+                let page = load_page_opts(&fetcher, &job.url, job.reload, job.post);
                 let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
             });
         }

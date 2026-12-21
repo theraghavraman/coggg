@@ -17,7 +17,7 @@ use cognet_engine::css::Stylesheet;
 use cognet_engine::style::{sheet_sources, style_element_sheet, SheetSource};
 use cognet_engine::{css, html, NodeId, StyledDocument};
 pub use images::{load_images_sync, ImageLimits, ImageLoader, ImageRequest};
-pub use net::{parse_address, FetchOptions, Fetcher, NavError};
+pub use net::{parse_address, FetchOptions, Fetcher, NavError, PostData};
 use url::Url;
 
 /// A loaded page: the final URL after redirects, and the styled document.
@@ -39,6 +39,8 @@ pub struct Page {
     pub images: cognet_engine::image::ImageSet,
     /// Images still to fetch and decode (taken by whoever loads them).
     pub image_requests: Vec<ImageRequest>,
+    /// The forms as the page first had them, for reset buttons.
+    pub form_defaults: cognet_engine::forms::FormDefaults,
 }
 
 fn escape(s: &str) -> String {
@@ -133,6 +135,7 @@ pub fn page_from_html_with(
         sheet_log: Vec::new(),
         images: Default::default(),
         image_requests: Vec::new(),
+        form_defaults: Default::default(),
     };
     // Temporarily hold the doc to resolve <base>.
     base_page.styled.doc = doc;
@@ -161,6 +164,7 @@ pub fn page_from_html_with(
                 let opts = FetchOptions {
                     first_party: Some(url.clone()),
                     reload,
+                    post: None,
                 };
                 match fetcher.map(|f| f.fetch_stylesheet_with(&sheet_url, &opts)) {
                     Some(Ok(text)) => {
@@ -181,8 +185,10 @@ pub fn page_from_html_with(
         }
     }
     let title = doc.title().unwrap_or_else(|| url.to_string());
+    let form_defaults = cognet_engine::forms::FormDefaults::snapshot(&doc);
     let mut page = Page {
         title,
+        form_defaults,
         styled: StyledDocument::new(doc, sheets),
         sheet_log: log,
         ..base_page
@@ -228,9 +234,15 @@ pub fn load_page(fetcher: &Fetcher, url: &Url) -> Page {
 /// Like [`load_page`]; `reload` revalidates the page and its style sheets
 /// even when the cache holds fresh copies.
 pub fn load_page_with(fetcher: &Fetcher, url: &Url, reload: bool) -> Page {
+    load_page_opts(fetcher, url, reload, None)
+}
+
+/// Like [`load_page_with`]; `post` sends a form's body as a POST.
+pub fn load_page_opts(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<PostData>) -> Page {
     let opts = FetchOptions {
         first_party: None,
         reload,
+        post,
     };
     let fetched = match fetcher.fetch_with(url, &opts) {
         Ok(f) => f,
