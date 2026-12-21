@@ -73,6 +73,8 @@ pub struct ImageEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageSet {
     pub entries: HashMap<NodeId, ImageEntry>,
+    /// `background-image` of elements, by element.
+    pub backgrounds: HashMap<NodeId, ImageEntry>,
 }
 
 impl ImageSet {
@@ -84,11 +86,19 @@ impl ImageSet {
         self.entries.insert(node, entry);
     }
 
-    /// Number of entries still loading.
+    /// Number of entries still loading (images and backgrounds).
     pub fn pending(&self) -> usize {
         self.entries
             .values()
+            .chain(self.backgrounds.values())
             .filter(|e| e.status == ImageStatus::Pending)
             .count()
+    }
+
+    /// Every entry, `<img>` elements and background images alike.
+    pub fn all_mut(&mut self) -> impl Iterator<Item = &mut ImageEntry> {
+        self.entries
+            .values_mut()
+            .chain(self.backgrounds.values_mut())
     }
 }

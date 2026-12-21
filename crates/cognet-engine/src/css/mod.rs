@@ -683,23 +683,118 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
             out
         }
         "background" => {
-            // Only the color component is supported; images, positions and
-            // repeats are ignored.
-            let color = if keyword {
-                Some(d.value.clone())
-            } else {
-                parts
-                    .iter()
-                    .rev()
-                    .find(|p| values::parse_color(p).is_some())
-                    .cloned()
-            };
-            vec![longhand(
+            // Color, the first url() image, repeat, position and size.
+            // Gradients and further layers are ignored.
+            if keyword {
+                return [
+                    "background-color",
+                    "background-image",
+                    "background-repeat",
+                    "background-position",
+                    "background-size",
+                ]
+                .iter()
+                .map(|p| longhand(&d, p, &d.value))
+                .collect();
+            }
+            // Only the last layer carries a colour; take the first layer's
+            // image.
+            let layers: Vec<&str> = d.value.split(',').collect();
+            let last: Vec<String> = values::split_components(layers.last().copied().unwrap_or(""));
+            let color = last
+                .iter()
+                .rev()
+                .find(|p| values::parse_color(&p.to_ascii_lowercase()).is_some())
+                .cloned();
+            let first = values::split_components(layers.first().copied().unwrap_or(""));
+            let mut image = "none".to_string();
+            let mut repeat = "repeat".to_string();
+            let mut pos: Vec<String> = Vec::new();
+            let mut size: Vec<String> = Vec::new();
+            let mut after_slash = false;
+            for p in &first {
+                let lp = p.to_ascii_lowercase();
+                if lp.starts_with("url(") {
+                    image = p.clone();
+                } else if matches!(
+                    lp.as_str(),
+                    "repeat" | "repeat-x" | "repeat-y" | "no-repeat" | "space" | "round"
+                ) {
+                    repeat = lp;
+                } else if lp == "/" {
+                    after_slash = true;
+                } else if let Some((a, b)) = lp.split_once('/') {
+                    if !a.is_empty() {
+                        pos.push(a.to_string());
+                    }
+                    if !b.is_empty() {
+                        size.push(b.to_string());
+                    }
+                    after_slash = true;
+                } else if matches!(lp.as_str(), "left" | "right" | "top" | "bottom" | "center")
+                    || values::parse_length(&lp).is_some()
+                {
+                    if after_slash {
+                        size.push(lp);
+                    } else {
+                        pos.push(lp);
+                    }
+                } else if after_slash && matches!(lp.as_str(), "cover" | "contain" | "auto") {
+                    size.push(lp);
+                }
+            }
+            let mut out = vec![
+                longhand(
+                    &d,
+                    "background-color",
+                    color.as_deref().unwrap_or("transparent"),
+                ),
+                longhand(&d, "background-image", &image),
+                longhand(&d, "background-repeat", &repeat),
+                longhand(
+                    &d,
+                    "background-position",
+                    &if pos.is_empty() {
+                        "0% 0%".to_string()
+                    } else {
+                        pos.join(" ")
+                    },
+                ),
+            ];
+            out.push(longhand(
                 &d,
-                "background-color",
-                color.as_deref().unwrap_or("transparent"),
-            )]
+                "background-size",
+                &if size.is_empty() {
+                    "auto".to_string()
+                } else {
+                    size.join(" ")
+                },
+            ));
+            out
         }
+        "border-radius" => {
+            let before_slash = d.value.split('/').next().unwrap_or("").to_string();
+            let parts = values::split_components(&before_slash);
+            let vals = if keyword {
+                Some([0; 4].map(|_| d.value.clone()))
+            } else {
+                four(&parts)
+            };
+            match vals {
+                Some(v) => [
+                    "border-top-left-radius",
+                    "border-top-right-radius",
+                    "border-bottom-right-radius",
+                    "border-bottom-left-radius",
+                ]
+                .iter()
+                .zip(v.iter())
+                .map(|(p, v)| longhand(&d, p, v))
+                .collect(),
+                None => vec![d],
+            }
+        }
+        "overflow-x" | "overflow-y" => vec![longhand(&d, "overflow", &d.value)],
         "list-style" => {
             let types = [
                 "disc",

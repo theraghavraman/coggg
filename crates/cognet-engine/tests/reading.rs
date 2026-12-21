@@ -185,6 +185,9 @@ fn bundled_reading_demo_shows_each_fix() {
             BoxInfo::NotRendered(_)
         ));
     }
+    // The absolutely positioned badge is blockified and painted where its
+    // containing block puts it, not hidden.
     let pos = s.doc.get_element_by_id("positioned").unwrap();
-    assert!(!r.layout.inline_rects(pos).is_empty());
+    let badge = r.layout.find(pos).expect("badge laid out");
+    assert!(badge.dims.content.width > 0.0 && !badge.lines.is_empty());
 }

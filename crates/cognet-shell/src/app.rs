@@ -1390,7 +1390,7 @@ impl BrowserApp {
         self.generation += 1;
         self.page_generation = self.generation;
         if let Some(p) = self.page.as_mut() {
-            for e in p.images.entries.values_mut() {
+            for e in p.images.all_mut() {
                 if e.status == ImageStatus::Pending {
                     e.status = ImageStatus::Failed("loading was stopped".into());
                 }
@@ -1496,6 +1496,17 @@ impl BrowserApp {
             if !item.bounds().intersects(&visible) {
                 continue;
             }
+            // Clip from `overflow` (document coordinates) within the page.
+            let pr = match item.clip {
+                Some(c) => {
+                    let c = Rect::new(c.x + ox, c.y + oy, c.width, c.height);
+                    match c.intersection(&pr) {
+                        Some(c) => c,
+                        None => continue,
+                    }
+                }
+                None => pr,
+            };
             match &item.paint {
                 Paint::Rect { rect, color } => {
                     canvas.fill_rect(
@@ -1504,6 +1515,24 @@ impl BrowserApp {
                         pr,
                     );
                 }
+                Paint::RoundedRect { rect, radii, color } => canvas.fill_rounded(
+                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                    *radii,
+                    *color,
+                    pr,
+                ),
+                Paint::RoundedBorder {
+                    rect,
+                    radii,
+                    widths,
+                    color,
+                } => canvas.fill_rounded_ring(
+                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                    *radii,
+                    *widths,
+                    *color,
+                    pr,
+                ),
                 Paint::Text {
                     x,
                     baseline,

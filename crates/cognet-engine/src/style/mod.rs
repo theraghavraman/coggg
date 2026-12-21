@@ -99,6 +99,20 @@ properties! {
     CaptionSide => "caption-side", inherited: true, initial: "top";
     VerticalAlign => "vertical-align", inherited: false, initial: "baseline";
     TableLayout => "table-layout", inherited: false, initial: "auto";
+    Right => "right", inherited: false, initial: "auto";
+    Bottom => "bottom", inherited: false, initial: "auto";
+    ZIndex => "z-index", inherited: false, initial: "auto";
+    Float => "float", inherited: false, initial: "none";
+    Clear => "clear", inherited: false, initial: "none";
+    Overflow => "overflow", inherited: false, initial: "visible";
+    BorderTopLeftRadius => "border-top-left-radius", inherited: false, initial: "0";
+    BorderTopRightRadius => "border-top-right-radius", inherited: false, initial: "0";
+    BorderBottomRightRadius => "border-bottom-right-radius", inherited: false, initial: "0";
+    BorderBottomLeftRadius => "border-bottom-left-radius", inherited: false, initial: "0";
+    BackgroundImage => "background-image", inherited: false, initial: "none";
+    BackgroundRepeat => "background-repeat", inherited: false, initial: "repeat";
+    BackgroundPosition => "background-position", inherited: false, initial: "0% 0%";
+    BackgroundSize => "background-size", inherited: false, initial: "auto";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +162,70 @@ impl Display {
             Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
         )
     }
+}
+
+/// `float`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+/// `clear`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+/// `overflow` (both axes). Anything but `visible` clips the content to the
+/// padding box and makes the box a block formatting context; Cognet does
+/// not scroll inside boxes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overflow {
+    Visible,
+    Hidden,
+    /// `scroll`, `auto` and `clip`: clipped like `hidden`.
+    Clip,
+}
+
+/// `background-repeat`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgRepeat {
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
+/// One axis of `background-position`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BgPos {
+    Px(f32),
+    /// Percent: aligns that point of the image with that point of the box.
+    Percent(f32),
+}
+
+/// `background-size`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BgSize {
+    Auto,
+    Cover,
+    Contain,
+    /// Width and height; `None` is auto.
+    Explicit(Option<Size>, Option<Size>),
+}
+
+/// A `background-image: url(...)`: the URL as written and the address of
+/// the style sheet it came from (relative URLs resolve against the sheet;
+/// `None` means the page itself).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BgImage {
+    pub url: String,
+    pub base: Option<String>,
 }
 
 /// `font-style`. Cognet has no italic faces, so italic and oblique text is
@@ -353,6 +431,19 @@ pub struct ComputedStyle {
     pub vertical_align: VerticalAlign,
     /// `table-layout: fixed`
     pub table_layout_fixed: bool,
+    pub right: Size,
+    pub bottom: Size,
+    /// `None` is `auto`.
+    pub z_index: Option<i32>,
+    pub float: Float,
+    pub clear: Clear,
+    pub overflow: Overflow,
+    /// top-left, top-right, bottom-right, bottom-left (px or %).
+    pub border_radius: [Size; 4],
+    pub background_image: Option<BgImage>,
+    pub background_repeat: BgRepeat,
+    pub background_position: (BgPos, BgPos),
+    pub background_size: BgSize,
     /// Set by Cognet (not a CSS property) when the element is visually
     /// hidden; layout then treats it like `display: none`.
     pub hidden: bool,
@@ -394,6 +485,17 @@ impl ComputedStyle {
             caption_bottom: false,
             vertical_align: VerticalAlign::Baseline,
             table_layout_fixed: false,
+            right: Size::Auto,
+            bottom: Size::Auto,
+            z_index: None,
+            float: Float::None,
+            clear: Clear::None,
+            overflow: Overflow::Visible,
+            border_radius: [Size::Px(0.0); 4],
+            background_image: None,
+            background_repeat: BgRepeat::Repeat,
+            background_position: (BgPos::Percent(0.0), BgPos::Percent(0.0)),
+            background_size: BgSize::Auto,
             hidden: false,
         }
     }
@@ -428,6 +530,21 @@ impl ComputedStyle {
             }
         }
         None
+    }
+
+    /// Taken out of normal flow: `position: absolute` or `fixed`.
+    pub fn is_out_of_flow(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+    }
+
+    /// Positioned: anything but `static` (sticky is laid out as relative
+    /// without offsets).
+    pub fn is_positioned(&self) -> bool {
+        self.position != Position::Static
+    }
+
+    pub fn is_floated(&self) -> bool {
+        self.float != Float::None && !self.is_out_of_flow()
     }
 
     pub fn is_italic(&self) -> bool {
@@ -879,6 +996,16 @@ pub fn compute_styles(
             };
             sources.push((prop, source));
         }
+        // A background image's URL resolves against the sheet it came from.
+        if let Some(bg) = cs.background_image.as_mut() {
+            let src = sources
+                .iter()
+                .find(|(p, _)| *p == Property::BackgroundImage)
+                .map(|(_, s)| *s);
+            if let Some(Source::Declared(ci)) = src {
+                bg.base = sheets[matched[ci].sheet].url.clone();
+            }
+        }
         // Border widths with no visible style compute to 0.
         for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
             if !cs.border_style[i].is_visible() {
@@ -994,6 +1121,20 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::CaptionSide,
     Property::VerticalAlign,
     Property::TableLayout,
+    Property::Right,
+    Property::Bottom,
+    Property::ZIndex,
+    Property::Float,
+    Property::Clear,
+    Property::Overflow,
+    Property::BorderTopLeftRadius,
+    Property::BorderTopRightRadius,
+    Property::BorderBottomRightRadius,
+    Property::BorderBottomLeftRadius,
+    Property::BackgroundImage,
+    Property::BackgroundRepeat,
+    Property::BackgroundPosition,
+    Property::BackgroundSize,
 ];
 
 struct Ctx<'a> {
@@ -1055,6 +1196,20 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         CaptionSide => cs.caption_bottom = from.caption_bottom,
         VerticalAlign => cs.vertical_align = from.vertical_align,
         TableLayout => cs.table_layout_fixed = from.table_layout_fixed,
+        Right => cs.right = from.right,
+        Bottom => cs.bottom = from.bottom,
+        ZIndex => cs.z_index = from.z_index,
+        Float => cs.float = from.float,
+        Clear => cs.clear = from.clear,
+        Overflow => cs.overflow = from.overflow,
+        BorderTopLeftRadius => cs.border_radius[0] = from.border_radius[0],
+        BorderTopRightRadius => cs.border_radius[1] = from.border_radius[1],
+        BorderBottomRightRadius => cs.border_radius[2] = from.border_radius[2],
+        BorderBottomLeftRadius => cs.border_radius[3] = from.border_radius[3],
+        BackgroundImage => cs.background_image = from.background_image.clone(),
+        BackgroundRepeat => cs.background_repeat = from.background_repeat,
+        BackgroundPosition => cs.background_position = from.background_position,
+        BackgroundSize => cs.background_size = from.background_size,
     }
 }
 
@@ -1390,7 +1545,7 @@ fn apply_value(
                 _ => return false,
             };
         }
-        Left | Top => {
+        Left | Top | Right | Bottom => {
             let s = if v == "auto" {
                 Size::Auto
             } else {
@@ -1399,11 +1554,134 @@ fn apply_value(
                     None => return false,
                 }
             };
-            if prop == Left {
-                cs.left = s;
-            } else {
-                cs.top = s;
+            match prop {
+                Left => cs.left = s,
+                Top => cs.top = s,
+                Right => cs.right = s,
+                _ => cs.bottom = s,
             }
+        }
+        ZIndex => {
+            cs.z_index = if v == "auto" {
+                None
+            } else {
+                match v.parse::<i32>() {
+                    Ok(z) => Some(z),
+                    Err(_) => return false,
+                }
+            };
+        }
+        Float => {
+            cs.float = match v.as_str() {
+                "none" => self::Float::None,
+                "left" | "inline-start" => self::Float::Left,
+                "right" | "inline-end" => self::Float::Right,
+                _ => return false,
+            };
+        }
+        Clear => {
+            cs.clear = match v.as_str() {
+                "none" => self::Clear::None,
+                "left" | "inline-start" => self::Clear::Left,
+                "right" | "inline-end" => self::Clear::Right,
+                "both" => self::Clear::Both,
+                _ => return false,
+            };
+        }
+        Overflow => {
+            cs.overflow = match v.as_str() {
+                "visible" => self::Overflow::Visible,
+                "hidden" => self::Overflow::Hidden,
+                "scroll" | "auto" | "clip" | "overlay" => self::Overflow::Clip,
+                _ => return false,
+            };
+        }
+        BorderTopLeftRadius
+        | BorderTopRightRadius
+        | BorderBottomRightRadius
+        | BorderBottomLeftRadius => {
+            // Elliptical radii ("10px 20px") use the first value.
+            let first = split_components(&v).into_iter().next().unwrap_or_default();
+            let s = match parse_length(&first) {
+                Some(l) => resolve_len(l, fs, ctx.root_font_size),
+                None if first == "0" => Size::Px(0.0),
+                None => return false,
+            };
+            if matches!(s, Size::Px(p) | Size::Percent(p) if p < 0.0) {
+                return false;
+            }
+            let i = match prop {
+                BorderTopLeftRadius => 0,
+                BorderTopRightRadius => 1,
+                BorderBottomRightRadius => 2,
+                _ => 3,
+            };
+            cs.border_radius[i] = s;
+        }
+        BackgroundImage => {
+            if v == "none" {
+                cs.background_image = None;
+            } else {
+                // The first url() layer; gradients and other images are
+                // not supported.
+                let raw = value.trim();
+                let lower = raw.to_ascii_lowercase();
+                let Some(start) = lower.find("url(") else {
+                    return false;
+                };
+                let rest = &raw[start + 4..];
+                let Some(end) = rest.find(')') else {
+                    return false;
+                };
+                let url = rest[..end]
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_string();
+                if url.is_empty() {
+                    return false;
+                }
+                cs.background_image = Some(BgImage { url, base: None });
+            }
+        }
+        BackgroundRepeat => {
+            cs.background_repeat = match v.as_str() {
+                "repeat" | "repeat repeat" | "space" | "round" => BgRepeat::Repeat,
+                "repeat-x" | "repeat no-repeat" => BgRepeat::RepeatX,
+                "repeat-y" | "no-repeat repeat" => BgRepeat::RepeatY,
+                "no-repeat" | "no-repeat no-repeat" => BgRepeat::NoRepeat,
+                _ => return false,
+            };
+        }
+        BackgroundPosition => match parse_bg_position(&v, fs, ctx.root_font_size) {
+            Some(p) => cs.background_position = p,
+            None => return false,
+        },
+        BackgroundSize => {
+            cs.background_size = match v.as_str() {
+                "auto" | "auto auto" => BgSize::Auto,
+                "cover" => BgSize::Cover,
+                "contain" => BgSize::Contain,
+                _ => {
+                    let parts = split_components(&v);
+                    let one = |p: &str| -> Option<Option<Size>> {
+                        if p == "auto" {
+                            return Some(None);
+                        }
+                        parse_length(p).map(|l| Some(resolve_len(l, fs, ctx.root_font_size)))
+                    };
+                    match parts.as_slice() {
+                        [w] => match one(w) {
+                            Some(w) => BgSize::Explicit(w, None),
+                            None => return false,
+                        },
+                        [w, h] => match (one(w), one(h)) {
+                            (Some(w), Some(h)) => BgSize::Explicit(w, h),
+                            _ => return false,
+                        },
+                        _ => return false,
+                    }
+                }
+            };
         }
         MaxWidth => {
             let s = if v == "none" {
@@ -1589,6 +1867,49 @@ fn apply_value(
     true
 }
 
+/// `background-position`: keywords, lengths and percentages for x then y
+/// (one value centres the other axis).
+fn parse_bg_position(v: &str, fs: f32, root: f32) -> Option<(BgPos, BgPos)> {
+    let parts = split_components(v);
+    let one = |p: &str| -> Option<(BgPos, Option<bool>)> {
+        // Some(true): a horizontal keyword, Some(false): vertical.
+        match p {
+            "left" => Some((BgPos::Percent(0.0), Some(true))),
+            "right" => Some((BgPos::Percent(100.0), Some(true))),
+            "top" => Some((BgPos::Percent(0.0), Some(false))),
+            "bottom" => Some((BgPos::Percent(100.0), Some(false))),
+            "center" => Some((BgPos::Percent(50.0), None)),
+            _ => match parse_length(p)? {
+                Length::Percent(q) => Some((BgPos::Percent(q), None)),
+                l => match resolve_len(l, fs, root) {
+                    Size::Px(x) => Some((BgPos::Px(x), None)),
+                    _ => None,
+                },
+            },
+        }
+    };
+    match parts.as_slice() {
+        [a] => {
+            let (pa, ka) = one(a)?;
+            Some(if ka == Some(false) {
+                (BgPos::Percent(50.0), pa)
+            } else {
+                (pa, BgPos::Percent(50.0))
+            })
+        }
+        [a, b] => {
+            let (pa, ka) = one(a)?;
+            let (pb, kb) = one(b)?;
+            Some(if ka == Some(false) || kb == Some(true) {
+                (pb, pa)
+            } else {
+                (pa, pb)
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Format a px value with at most two decimals, e.g. `12.5px`.
 pub fn format_px(v: f32) -> String {
     let r = (v * 100.0).round() / 100.0;
@@ -1752,5 +2073,52 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             "auto"
         }
         .into(),
+        Right => fmt_size(cs.right, "auto"),
+        Bottom => fmt_size(cs.bottom, "auto"),
+        ZIndex => cs.z_index.map_or("auto".into(), |z| z.to_string()),
+        Float => format!("{:?}", cs.float).to_ascii_lowercase(),
+        Clear => format!("{:?}", cs.clear).to_ascii_lowercase(),
+        Overflow => match cs.overflow {
+            self::Overflow::Visible => "visible",
+            self::Overflow::Hidden => "hidden",
+            self::Overflow::Clip => "hidden (scroll, auto and clip are clipped too)",
+        }
+        .into(),
+        BorderTopLeftRadius => fmt_size(cs.border_radius[0], "0px"),
+        BorderTopRightRadius => fmt_size(cs.border_radius[1], "0px"),
+        BorderBottomRightRadius => fmt_size(cs.border_radius[2], "0px"),
+        BorderBottomLeftRadius => fmt_size(cs.border_radius[3], "0px"),
+        BackgroundImage => match &cs.background_image {
+            Some(b) => format!("url(\"{}\")", b.url),
+            None => "none".into(),
+        },
+        BackgroundRepeat => match cs.background_repeat {
+            BgRepeat::Repeat => "repeat",
+            BgRepeat::RepeatX => "repeat-x",
+            BgRepeat::RepeatY => "repeat-y",
+            BgRepeat::NoRepeat => "no-repeat",
+        }
+        .into(),
+        BackgroundPosition => {
+            let f = |p: BgPos| match p {
+                BgPos::Px(v) => format_px(v),
+                BgPos::Percent(q) => format!("{q}%"),
+            };
+            format!(
+                "{} {}",
+                f(cs.background_position.0),
+                f(cs.background_position.1)
+            )
+        }
+        BackgroundSize => match cs.background_size {
+            BgSize::Auto => "auto".into(),
+            BgSize::Cover => "cover".into(),
+            BgSize::Contain => "contain".into(),
+            BgSize::Explicit(w, h) => format!(
+                "{} {}",
+                w.map_or("auto".into(), |s| fmt_size(s, "auto")),
+                h.map_or("auto".into(), |s| fmt_size(s, "auto"))
+            ),
+        },
     }
 }

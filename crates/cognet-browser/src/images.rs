@@ -95,6 +95,56 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
             },
         );
     }
+    // Background images: resolved against the style sheet they came from
+    // (or the page), one request per address.
+    let styles = page
+        .styled
+        .styles_at(cognet_engine::style::DEFAULT_VIEWPORT_WIDTH);
+    for node in doc.descendants(doc.root()) {
+        let Some(bg) = styles.get(node).and_then(|s| s.background_image.clone()) else {
+            continue;
+        };
+        let resolved = if bg
+            .url
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("data:")
+        {
+            Err("data: URLs are not supported".to_string())
+        } else {
+            let base = bg
+                .base
+                .as_deref()
+                .and_then(|b| Url::parse(b).ok())
+                .unwrap_or_else(|| page.base_url());
+            base.join(bg.url.trim())
+                .map_err(|e| format!("\"{}\" is not a valid URL ({e})", bg.url))
+                .and_then(|u| match u.scheme() {
+                    "http" | "https" | "file" | "cognet" => Ok(u),
+                    s => Err(format!("images from \"{s}:\" addresses are not supported")),
+                })
+        };
+        let (url, status) = match resolved {
+            Ok(u) => (Some(u), ImageStatus::Pending),
+            Err(why) => (None, ImageStatus::Failed(why)),
+        };
+        if let Some(u) = &url {
+            if !requests.iter().any(|r| r.url == *u) {
+                requests.push(ImageRequest {
+                    node,
+                    url: u.clone(),
+                });
+            }
+        }
+        set.backgrounds.insert(
+            node,
+            ImageEntry {
+                src: bg.url.clone(),
+                url: url.map(|u| u.to_string()),
+                status,
+            },
+        );
+    }
     (set, requests)
 }
 
@@ -378,8 +428,6 @@ pub fn load_images_sync(fetcher: &Fetcher, page: &mut Page) {
     let requests = std::mem::take(&mut page.image_requests);
     for r in requests {
         let status = loader.load(&r.url);
-        if let Some(e) = page.images.entries.get_mut(&r.node) {
-            e.status = status;
-        }
+        page.set_image_status(&r.url, status);
     }
 }

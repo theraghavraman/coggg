@@ -1,4 +1,4 @@
-# Cognet 0.6
+# Cognet 0.6.1
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -96,6 +96,39 @@ start page as "Images (v0.3)").
 - Cmd+W or Cmd+Q closes the window.
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
+
+**New in 0.6.1: floats, positioning, rounded corners and background
+images.**
+- **Floats.** `float: left` and `right` (and `align="left|right"` on images
+  and tables) take a box out of the flow and put it at the edge; line boxes
+  beside it are shortened to the space between the floats, floats stack
+  beside each other and move down when there's no room, and `clear` puts a
+  box below them. Floats without a width shrink to fit their content.
+- **Block formatting contexts.** The root, floats, absolutely positioned
+  boxes, table cells, flex items and boxes with `overflow` other than
+  `visible` keep their own floats, grow to contain them, and (for blocks in
+  the flow) sit beside earlier floats instead of under them.
+- **Positioning.** `position: relative` moves a box by `left`/`top`/
+  `right`/`bottom` without changing the space it takes. `absolute` takes it
+  out of the flow and places it against its nearest positioned ancestor's
+  padding box, at its static position when no offsets are given; `left` and
+  `right` together stretch it. Positioned boxes paint above normal content
+  in `z-index` order (negative ones below it). `fixed` is placed like
+  `absolute` against the page and `sticky` like `relative` without offsets.
+- **Overflow.** `overflow: hidden` (and `scroll`, `auto`, `clip`) clips the
+  content to the padding box; Cognet doesn't scroll inside boxes.
+- **Rounded corners.** `border-radius` (and its longhands) rounds
+  backgrounds and borders.
+- **Background images.** `background-image: url(...)` (PNG and JPEG),
+  `background-repeat`, `background-position` and `background-size`
+  (lengths, `cover`, `contain`), also through the `background` shorthand.
+  Relative URLs resolve against the style sheet they were written in, and
+  the images load with the page's other images.
+- **Inspector.** Floats say where they were placed and whether they had to
+  move down, cleared boxes how far `clear` moved them, positioned boxes
+  which containing block they were placed against.
+- Try it at **`cognet://demo/layout.html`** (linked from the start page as
+  "Floats and positioning (v0.6.1)").
 
 **New in 0.6: tables and italic text.**
 - **Tables are laid out as tables.** The HTML parser follows the standard's
@@ -583,7 +616,7 @@ inspector names the source and line of every declaration.
 | `flex` | shorthand: `none`, `auto`, `<grow>`, `<grow> <shrink>`, `<grow> <basis>`, `<grow> <shrink> <basis>` (shrink is ignored) | no |
 | `gap`, `row-gap`, `column-gap` | fixed lengths (px, em, rem) and `normal`; percentages are invalid | no |
 | `color` | named colors, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`, `currentcolor` | yes |
-| `background-color`, `background` (color part only) | colors | no |
+| `background-color`, `background` (color, first image, repeat, position, size) | colors | no |
 | `font-size` | px, em, rem, %, pt, keywords, `smaller`, `larger` | yes |
 | `font-weight` | `normal`, `bold`, `bolder`, `lighter`, 1–1000 (≥ 600 renders bold) | yes |
 | `font-family` | the first family Cognet can classify wins: generic families (`monospace`, `serif`, `sans-serif`, `system-ui`), and names that say what they are (`… Mono`, `… Code`, Courier, Consolas, Menlo → mono; Times, Georgia → serif; Helvetica, Arial, `… Sans` → sans). Other named fonts are skipped, so `"Source Code Pro", monospace` is mono; a list of only unknown names renders in sans | yes |
@@ -594,7 +627,16 @@ inspector names the source and line of every declaration.
 | `white-space` | `normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line` | yes |
 | `list-style-type`, `list-style` | disc, circle, square, decimal, alpha, roman, none | yes |
 | `width`, `height`, `max-width` | length, %, `auto` / `none` | no |
-| `position`, `left`, `top` | `static`, `relative`, `absolute`, `fixed`, `sticky`; lengths, %, `auto`. Layout ignores them (normal flow), except that an `absolute`/`fixed` element with a box of 1px or less, or with `left`/`top` at −999px or less, is treated as visually hidden and not drawn; the inspector says so | no |
+| `position`, `left`, `top`, `right`, `bottom` | `static`, `relative`, `absolute`, `fixed` (placed like absolute, scrolls with the page), `sticky` (laid out as relative without offsets); lengths, %, `auto`. An `absolute`/`fixed` element with a box of 1px or less, or with `left`/`top` at −999px or less, is treated as visually hidden (screen-reader text) and not drawn; the inspector says so | no |
+| `z-index` | integer, `auto` | no |
+| `float` | `none`, `left`, `right` | no |
+| `clear` | `none`, `left`, `right`, `both` | no |
+| `overflow` (and `overflow-x`/`-y`) | `visible`, `hidden`; `scroll`, `auto` and `clip` clip like `hidden` | no |
+| `border-radius` and its longhands | lengths, % (the first value of an elliptical radius) | no |
+| `background-image` | `none`, `url(...)` (PNG, JPEG) | no |
+| `background-repeat` | `repeat`, `repeat-x`, `repeat-y`, `no-repeat` | no |
+| `background-position` | keywords, lengths, % | no |
+| `background-size` | `auto`, `cover`, `contain`, lengths, % | no |
 | `margin` and longhands | length, %, `auto` (horizontal centring) | no |
 | `padding` and longhands | length, % | no |
 | `border`, `border-{side}`, `border-{width,style,color}` and longhands | widths, styles (all visible styles paint solid), colors | no |
@@ -751,12 +793,12 @@ restarts.
 
 JavaScript, cookies, persistent profiles, history across restarts,
 extensions, media playback, forms, image formats other than PNG and JPEG
-(and the image features listed above), floats, positioning
-(`position`, `left` and `top` are parsed only to recognise visually hidden
-elements; everything stays in normal flow),
+(and the image features listed above), scrolling inside `overflow` boxes,
+`position: fixed` and `sticky` staying put while scrolling, gradients and
+multiple background layers, rounded clipping of images and children,
 the flexbox features listed above as unsupported, grid, table column
-backgrounds, `empty-cells`, `align="left|right"` on tables (it means a
-float), parent–child
+backgrounds, `empty-cells`, generated content (`::before`/`::after`),
+`display: inline-block`, parent–child
 margin collapsing, media features other than min-/max-width, complex text shaping
 and right-to-left text (CJK text shows as boxes: the bundled fonts have no
 CJK glyphs), selecting image alt text or list markers, find across separate blocks or

@@ -241,15 +241,61 @@ pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
                 }
             }
             if let Some(v) = attr("align") {
-                if v.trim().eq_ignore_ascii_case("center") {
-                    push(
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "center" => push(
                         &shown("align", v),
                         tag,
                         vec![
                             ("margin-left", "auto".into()),
                             ("margin-right", "auto".into()),
                         ],
+                    ),
+                    "left" => push(&shown("align", v), tag, vec![("float", "left".into())]),
+                    "right" => push(&shown("align", v), tag, vec![("float", "right".into())]),
+                    _ => {}
+                }
+            }
+        }
+        "img" => {
+            if let Some(v) = attr("align") {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "left" => push(&shown("align", v), tag, vec![("float", "left".into())]),
+                    "right" => push(&shown("align", v), tag, vec![("float", "right".into())]),
+                    _ => {}
+                }
+            }
+            if let Some(v) = attr("hspace") {
+                if let Some(n) = non_negative(v) {
+                    push(
+                        &shown("hspace", v),
+                        tag,
+                        vec![
+                            ("margin-left", format!("{n}px")),
+                            ("margin-right", format!("{n}px")),
+                        ],
                     );
+                }
+            }
+            if let Some(v) = attr("vspace") {
+                if let Some(n) = non_negative(v) {
+                    push(
+                        &shown("vspace", v),
+                        tag,
+                        vec![
+                            ("margin-top", format!("{n}px")),
+                            ("margin-bottom", format!("{n}px")),
+                        ],
+                    );
+                }
+            }
+            if let Some(v) = attr("border") {
+                if let Some(n) = non_negative(v) {
+                    let mut d: Vec<(&'static str, String)> = Vec::new();
+                    for side in ["top", "right", "bottom", "left"] {
+                        d.push((side_prop(side, "width"), format!("{n}px")));
+                        d.push((side_prop(side, "style"), "solid".into()));
+                    }
+                    push(&shown("border", v), tag, d);
                 }
             }
         }

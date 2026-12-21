@@ -7,8 +7,8 @@
 use crate::css::values::Color;
 use crate::dom::{Document, NodeId};
 use crate::image::RgbaImage;
-use crate::layout::{ImageLayoutInfo, LayoutBox, LayoutTree, Rect};
-use crate::style::Styles;
+use crate::layout::{ImageLayoutInfo, Layer, LayoutBox, LayoutTree, Rect};
+use crate::style::{BgPos, BgRepeat, BgSize, ComputedStyle, Overflow, Styles};
 use crate::text::FontSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +31,21 @@ pub enum Paint {
         rect: Rect,
         image: Arc<RgbaImage>,
     },
+    /// A filled rectangle with rounded corners (`border-radius`); radii are
+    /// top-left, top-right, bottom-right, bottom-left.
+    RoundedRect {
+        rect: Rect,
+        radii: [f32; 4],
+        color: Color,
+    },
+    /// A rounded border: the ring between `rect` and `rect` shrunk by
+    /// `widths` (top, right, bottom, left).
+    RoundedBorder {
+        rect: Rect,
+        radii: [f32; 4],
+        widths: [f32; 4],
+        color: Color,
+    },
     /// Text clipped to `clip` (an image's alt-text fallback).
     ClippedText {
         clip: Rect,
@@ -46,13 +61,26 @@ pub enum Paint {
 pub struct DisplayItem {
     pub node: Option<NodeId>,
     pub paint: Paint,
+    /// Clip rectangle in document coordinates (from `overflow` other than
+    /// `visible` on an ancestor, or a background's border box).
+    pub clip: Option<Rect>,
 }
 
 impl DisplayItem {
     /// Approximate bounds, for culling.
     pub fn bounds(&self) -> Rect {
+        let b = self.paint_bounds();
+        match &self.clip {
+            Some(c) => b.intersection(c).unwrap_or(Rect::new(b.x, b.y, 0.0, 0.0)),
+            None => b,
+        }
+    }
+
+    fn paint_bounds(&self) -> Rect {
         match &self.paint {
-            Paint::Rect { rect, .. } => *rect,
+            Paint::Rect { rect, .. }
+            | Paint::RoundedRect { rect, .. }
+            | Paint::RoundedBorder { rect, .. } => *rect,
             Paint::Image { rect, .. } => *rect,
             Paint::ClippedText { clip, .. } => *clip,
             Paint::Text {
@@ -100,7 +128,13 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
     };
     let mut items = Vec::new();
     if let Some(root) = &layout.root {
-        paint_box(root, styles, skip_bg, &layout.images, &mut items);
+        let p = Painter {
+            styles,
+            skip_bg,
+            images: &layout.images,
+            backgrounds: &layout.backgrounds,
+        };
+        p.paint_stack(root, None, &mut items);
     }
     DisplayList {
         items,
@@ -116,6 +150,7 @@ fn paint_image(
     content: Rect,
     info: Option<&ImageLayoutInfo>,
     styles: &Styles,
+    clip: Option<Rect>,
     out: &mut Vec<DisplayItem>,
 ) {
     let Some(info) = info else { return };
@@ -129,6 +164,7 @@ fn paint_image(
                 rect: content,
                 image: img.clone(),
             },
+            clip,
         });
         return;
     }
@@ -146,6 +182,7 @@ fn paint_image(
         out.push(DisplayItem {
             node: Some(node),
             paint: Paint::Rect { rect, color: edge },
+            clip,
         });
     }
     let font = FontSpec {
@@ -164,30 +201,161 @@ fn paint_image(
             font,
             color: Color::rgb(0x55, 0x5f, 0x6d),
         },
+        clip,
     });
 }
 
-fn paint_box(
-    b: &LayoutBox,
-    styles: &Styles,
+struct Painter<'a> {
+    styles: &'a Styles,
     skip_bg: Option<NodeId>,
-    images: &HashMap<NodeId, ImageLayoutInfo>,
-    out: &mut Vec<DisplayItem>,
-) {
-    if let Some(node) = b.node {
-        let st = styles.get(node).expect("styled");
+    images: &'a HashMap<NodeId, ImageLayoutInfo>,
+    backgrounds: &'a HashMap<NodeId, Arc<RgbaImage>>,
+}
+
+fn clip_with(a: Option<Rect>, b: Rect) -> Option<Rect> {
+    match a {
+        Some(a) => Some(a.intersection(&b).unwrap_or(Rect::new(b.x, b.y, 0.0, 0.0))),
+        None => Some(b),
+    }
+}
+
+impl Painter<'_> {
+    /// Paint a box as the root of a stacking layer: positioned boxes with a
+    /// negative z-index first, then the box and its normal-flow content,
+    /// then floats, then positioned boxes by z-index (document order for
+    /// equal values).
+    fn paint_stack(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
+        let mut normal = Vec::new();
+        let mut floats: Vec<(&LayoutBox, Option<Rect>)> = Vec::new();
+        let mut positioned: Vec<(i32, &LayoutBox)> = Vec::new();
+        self.paint_flow(b, clip, true, &mut normal, &mut floats, &mut positioned);
+        positioned.sort_by_key(|(z, _)| *z);
+        for (_, pb) in positioned.iter().filter(|(z, _)| *z < 0) {
+            self.paint_stack(pb, None, out);
+        }
+        out.append(&mut normal);
+        for (fb, fclip) in floats {
+            self.paint_stack(fb, fclip, out);
+        }
+        for (_, pb) in positioned.iter().filter(|(z, _)| *z >= 0) {
+            self.paint_stack(pb, None, out);
+        }
+    }
+
+    fn paint_flow<'b>(
+        &self,
+        b: &'b LayoutBox,
+        clip: Option<Rect>,
+        is_root: bool,
+        out: &mut Vec<DisplayItem>,
+        floats: &mut Vec<(&'b LayoutBox, Option<Rect>)>,
+        positioned: &mut Vec<(i32, &'b LayoutBox)>,
+    ) {
+        if !is_root {
+            match b.layer {
+                Layer::Normal => {}
+                Layer::Float => {
+                    floats.push((b, clip));
+                    return;
+                }
+                Layer::Positioned { z } => {
+                    positioned.push((z, b));
+                    return;
+                }
+            }
+        }
+        let mut child_clip = clip;
+        if let Some(node) = b.node {
+            let st = self.styles.get(node).expect("styled");
+            self.paint_background_and_borders(b, node, st, clip, out);
+            if self.images.contains_key(&node) && b.lines.is_empty() && b.children.is_empty() {
+                paint_image(
+                    node,
+                    b.dims.content,
+                    self.images.get(&node),
+                    self.styles,
+                    clip,
+                    out,
+                );
+            }
+            if let Some(m) = &b.marker {
+                out.push(DisplayItem {
+                    node: Some(node),
+                    paint: Paint::Text {
+                        x: m.x,
+                        baseline: m.baseline,
+                        text: m.text.clone(),
+                        font: m.font,
+                        color: m.color,
+                    },
+                    clip,
+                });
+            }
+            if st.overflow != Overflow::Visible {
+                child_clip = clip_with(clip, b.dims.padding_box());
+            }
+        }
+        for c in &b.children {
+            self.paint_flow(c, child_clip, false, out, floats, positioned);
+        }
+        self.paint_lines(b, child_clip, out);
+    }
+
+    fn paint_background_and_borders(
+        &self,
+        b: &LayoutBox,
+        node: NodeId,
+        st: &ComputedStyle,
+        clip: Option<Rect>,
+        out: &mut Vec<DisplayItem>,
+    ) {
         let bb = b.dims.border_box();
-        if !st.background_color.is_transparent() && Some(node) != skip_bg {
+        let radii: [f32; 4] = std::array::from_fn(|i| {
+            st.border_radius[i]
+                .resolve(bb.width)
+                .unwrap_or(0.0)
+                .min(bb.width / 2.0)
+                .min(bb.height / 2.0)
+                .max(0.0)
+        });
+        let rounded = radii.iter().any(|r| *r > 0.0);
+        if !st.background_color.is_transparent() && Some(node) != self.skip_bg {
             out.push(DisplayItem {
                 node: Some(node),
-                paint: Paint::Rect {
-                    rect: bb,
-                    color: st.background_color,
+                paint: if rounded {
+                    Paint::RoundedRect {
+                        rect: bb,
+                        radii,
+                        color: st.background_color,
+                    }
+                } else {
+                    Paint::Rect {
+                        rect: bb,
+                        color: st.background_color,
+                    }
                 },
+                clip,
             });
+        }
+        if let Some(img) = self.backgrounds.get(&node) {
+            paint_background_image(node, st, b, img, clip, out);
         }
         let bw = b.dims.border;
         let bc = b.border_colors.unwrap_or(st.border_color);
+        if rounded && bw.top > 0.0 {
+            // Rounded borders: one ring in the top border's colour.
+            out.push(DisplayItem {
+                node: Some(node),
+                paint: Paint::RoundedBorder {
+                    rect: bb,
+                    radii,
+                    widths: [bw.top, bw.right, bw.bottom, bw.left],
+                    color: bc[0],
+                },
+                clip,
+            });
+            return;
+        }
         let sides = [
             (Rect::new(bb.x, bb.y, bb.width, bw.top), bc[0]),
             (
@@ -205,101 +373,190 @@ fn paint_box(
                 out.push(DisplayItem {
                     node: Some(node),
                     paint: Paint::Rect { rect, color },
+                    clip,
                 });
             }
         }
-        if images.contains_key(&node) && b.lines.is_empty() && b.children.is_empty() {
-            paint_image(node, b.dims.content, images.get(&node), styles, out);
-        }
-        if let Some(m) = &b.marker {
-            out.push(DisplayItem {
-                node: Some(node),
-                paint: Paint::Text {
-                    x: m.x,
-                    baseline: m.baseline,
-                    text: m.text.clone(),
-                    font: m.font,
-                    color: m.color,
-                },
-            });
-        }
     }
-    for c in &b.children {
-        paint_box(c, styles, skip_bg, images, out);
-    }
-    for line in &b.lines {
-        for ib in &line.inline_boxes {
-            if let Some(st) = styles.get(ib.node) {
-                if !st.background_color.is_transparent() {
-                    out.push(DisplayItem {
-                        node: Some(ib.node),
-                        paint: Paint::Rect {
-                            rect: ib.rect,
-                            color: st.background_color,
-                        },
-                    });
-                }
-            }
-        }
-        for f in &line.fragments {
-            if let Some(content) = f.image_content {
-                // Inline image: its borders, then pixels or fallback.
-                if let Some(st) = styles.get(f.owner) {
-                    let bw = st.used_border();
-                    let bb = f.rect;
-                    let sides = [
-                        (Rect::new(bb.x, bb.y, bb.width, bw[0]), st.border_color[0]),
-                        (
-                            Rect::new(bb.right() - bw[1], bb.y, bw[1], bb.height),
-                            st.border_color[1],
-                        ),
-                        (
-                            Rect::new(bb.x, bb.bottom() - bw[2], bb.width, bw[2]),
-                            st.border_color[2],
-                        ),
-                        (Rect::new(bb.x, bb.y, bw[3], bb.height), st.border_color[3]),
-                    ];
-                    for (rect, color) in sides {
-                        if rect.width > 0.0 && rect.height > 0.0 && !color.is_transparent() {
-                            out.push(DisplayItem {
-                                node: Some(f.owner),
-                                paint: Paint::Rect { rect, color },
-                            });
-                        }
+
+    fn paint_lines(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
+        for line in &b.lines {
+            for ib in &line.inline_boxes {
+                if let Some(st) = self.styles.get(ib.node) {
+                    if !st.background_color.is_transparent() {
+                        out.push(DisplayItem {
+                            node: Some(ib.node),
+                            paint: Paint::Rect {
+                                rect: ib.rect,
+                                color: st.background_color,
+                            },
+                            clip,
+                        });
                     }
                 }
-                paint_image(f.owner, content, images.get(&f.owner), styles, out);
-                continue;
             }
-            out.push(DisplayItem {
-                node: Some(f.owner),
-                paint: Paint::Text {
-                    x: f.rect.x,
-                    baseline: f.baseline,
-                    text: f.text.clone(),
-                    font: f.font,
-                    color: f.color,
-                },
-            });
-            let thickness = (f.font.size / 14.0).max(1.0);
-            let mut deco = |y: f32| {
+            for f in &line.fragments {
+                if let Some(content) = f.image_content {
+                    // Inline image: its borders, then pixels or fallback.
+                    if let Some(st) = self.styles.get(f.owner) {
+                        let bw = st.used_border();
+                        let bb = f.rect;
+                        let sides = [
+                            (Rect::new(bb.x, bb.y, bb.width, bw[0]), st.border_color[0]),
+                            (
+                                Rect::new(bb.right() - bw[1], bb.y, bw[1], bb.height),
+                                st.border_color[1],
+                            ),
+                            (
+                                Rect::new(bb.x, bb.bottom() - bw[2], bb.width, bw[2]),
+                                st.border_color[2],
+                            ),
+                            (Rect::new(bb.x, bb.y, bw[3], bb.height), st.border_color[3]),
+                        ];
+                        for (rect, color) in sides {
+                            if rect.width > 0.0 && rect.height > 0.0 && !color.is_transparent() {
+                                out.push(DisplayItem {
+                                    node: Some(f.owner),
+                                    paint: Paint::Rect { rect, color },
+                                    clip,
+                                });
+                            }
+                        }
+                    }
+                    paint_image(
+                        f.owner,
+                        content,
+                        self.images.get(&f.owner),
+                        self.styles,
+                        clip,
+                        out,
+                    );
+                    continue;
+                }
                 out.push(DisplayItem {
                     node: Some(f.owner),
-                    paint: Paint::Rect {
-                        rect: Rect::new(f.rect.x, y, f.rect.width, thickness),
+                    paint: Paint::Text {
+                        x: f.rect.x,
+                        baseline: f.baseline,
+                        text: f.text.clone(),
+                        font: f.font,
                         color: f.color,
                     },
+                    clip,
                 });
-            };
-            if f.decoration.underline {
-                deco(f.baseline + (f.font.size * 0.1).max(1.0));
+                let thickness = (f.font.size / 14.0).max(1.0);
+                let mut deco = |y: f32| {
+                    out.push(DisplayItem {
+                        node: Some(f.owner),
+                        paint: Paint::Rect {
+                            rect: Rect::new(f.rect.x, y, f.rect.width, thickness),
+                            color: f.color,
+                        },
+                        clip,
+                    });
+                };
+                if f.decoration.underline {
+                    deco(f.baseline + (f.font.size * 0.1).max(1.0));
+                }
+                if f.decoration.line_through {
+                    deco(f.baseline - f.font.size * 0.3);
+                }
+                if f.decoration.overline {
+                    deco(f.rect.y);
+                }
             }
-            if f.decoration.line_through {
-                deco(f.baseline - f.font.size * 0.3);
+        }
+    }
+}
+
+/// Most tiles one background image may produce.
+const MAX_TILES: usize = 4000;
+
+/// Tile a background image over a box's border box, sized by
+/// `background-size` against the padding box and positioned by
+/// `background-position`.
+fn paint_background_image(
+    node: NodeId,
+    st: &ComputedStyle,
+    b: &LayoutBox,
+    img: &Arc<RgbaImage>,
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayItem>,
+) {
+    let area = b.dims.padding_box();
+    let paint_area = b.dims.border_box();
+    if img.width == 0 || img.height == 0 || area.width <= 0.0 || area.height <= 0.0 {
+        return;
+    }
+    let (iw, ih) = (img.width as f32, img.height as f32);
+    let (w, h) = match st.background_size {
+        BgSize::Auto => (iw, ih),
+        BgSize::Cover => {
+            let s = (area.width / iw).max(area.height / ih);
+            (iw * s, ih * s)
+        }
+        BgSize::Contain => {
+            let s = (area.width / iw).min(area.height / ih);
+            (iw * s, ih * s)
+        }
+        BgSize::Explicit(sw, sh) => {
+            let w = sw.and_then(|s| s.resolve(area.width));
+            let h = sh.and_then(|s| s.resolve(area.height));
+            match (w, h) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, w * ih / iw),
+                (None, Some(h)) => (h * iw / ih, h),
+                (None, None) => (iw, ih),
             }
-            if f.decoration.overline {
-                deco(f.rect.y);
+        }
+    };
+    if w < 0.5 || h < 0.5 {
+        return;
+    }
+    let pos = |p: BgPos, room: f32| match p {
+        BgPos::Px(v) => v,
+        BgPos::Percent(q) => room * q / 100.0,
+    };
+    let x0 = area.x + pos(st.background_position.0, area.width - w);
+    let y0 = area.y + pos(st.background_position.1, area.height - h);
+    let (rx, ry) = match st.background_repeat {
+        BgRepeat::Repeat => (true, true),
+        BgRepeat::RepeatX => (true, false),
+        BgRepeat::RepeatY => (false, true),
+        BgRepeat::NoRepeat => (false, false),
+    };
+    let start = |o: f32, lo: f32, step: f32, rep: bool| {
+        if rep {
+            o - ((o - lo) / step).ceil().max(0.0) * step
+        } else {
+            o
+        }
+    };
+    let xs = start(x0, paint_area.x, w, rx);
+    let ys = start(y0, paint_area.y, h, ry);
+    let tile_clip = clip_with(clip, paint_area);
+    let mut count = 0;
+    let mut y = ys;
+    loop {
+        let mut x = xs;
+        loop {
+            out.push(DisplayItem {
+                node: Some(node),
+                paint: Paint::Image {
+                    rect: Rect::new(x, y, w, h),
+                    image: img.clone(),
+                },
+                clip: tile_clip,
+            });
+            count += 1;
+            x += w;
+            if !rx || x >= paint_area.right() || count >= MAX_TILES {
+                break;
             }
+        }
+        y += h;
+        if !ry || y >= paint_area.bottom() || count >= MAX_TILES {
+            break;
         }
     }
 }

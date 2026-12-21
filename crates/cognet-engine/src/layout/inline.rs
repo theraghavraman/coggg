@@ -156,6 +156,10 @@ struct Breaker<'a, 'b> {
     fonts: Vec<FontSpec>,
     replaced: Vec<Option<ReplacedBox>>,
     width: f32,
+    /// Space left by floats for each line: (offset, width); `band` gives
+    /// the space for the line with a given index.
+    bands: Vec<(f32, f32)>,
+    band: &'a dyn Fn(usize) -> (f32, f32),
     lines: Vec<Vec<Piece>>,
     ends: Vec<LineEnd>,
     cur: Vec<Piece>,
@@ -187,6 +191,9 @@ impl Breaker<'_, '_> {
         self.lines.push(line);
         self.ends.push(end);
         self.cur_w = 0.0;
+        let next = (self.band)(self.lines.len());
+        self.bands.push(next);
+        self.width = next.1;
     }
 
     /// Place an unbreakable cluster of words, splitting it by characters only
@@ -251,12 +258,34 @@ pub(crate) fn layout_lines(
             })
         })
         .collect();
+    // Strut from the block container.
+    let bst = ctx.style(block);
+    let bfont = ctx.font(block);
+    let bvm = ctx.measurer.metrics(&bfont);
+    let blh = bst.line_height_px();
+    let bhalf = (blh - (bvm.ascent + bvm.descent)) / 2.0;
+    let (strut_a, strut_d) = (bvm.ascent + bhalf, bvm.descent + bhalf);
+
+    // Floats beside the lines: each line's space is looked up at the height
+    // it will have if every line is one strut tall. Intrinsic-size
+    // measurements (huge widths) ignore floats.
+    let line_est = (strut_a + strut_d).max(1.0);
+    let measuring = width >= 1.0e6;
+    let band_fn = |i: usize| -> (f32, f32) {
+        if measuring {
+            return (0.0, width);
+        }
+        ctx.float_band(y + i as f32 * line_est, line_est, x, width)
+    };
+    let first = band_fn(0);
     let mut br = Breaker {
         ctx,
         items,
         fonts,
         replaced,
-        width,
+        width: first.1,
+        bands: vec![first],
+        band: &band_fn,
         lines: Vec::new(),
         ends: Vec::new(),
         cur: Vec::new(),
@@ -292,7 +321,7 @@ pub(crate) fn layout_lines(
                 let space_w = pending_space.map(|s| br.measure(s, " ")).unwrap_or(0.0);
                 let wraps = ctx.style(br.items[item].owner).white_space.wraps();
                 if !br.cur.is_empty() {
-                    if !wraps || br.cur_w + space_w + w <= width + 0.01 {
+                    if !wraps || br.cur_w + space_w + w <= br.width + 0.01 {
                         if let Some(s) = pending_space {
                             br.push_piece(s, " ");
                         }
@@ -315,7 +344,7 @@ pub(crate) fn layout_lines(
                 let space_w = pending_space.map(|s| br.measure(s, " ")).unwrap_or(0.0);
                 if br.cur.is_empty() {
                     br.place_cluster(&cluster, wraps);
-                } else if !wraps || br.cur_w + space_w + cluster_w <= width + 0.01 {
+                } else if !wraps || br.cur_w + space_w + cluster_w <= br.width + 0.01 {
                     if let Some(s) = pending_space {
                         br.push_piece(s, " ");
                     }
@@ -333,21 +362,16 @@ pub(crate) fn layout_lines(
     }
     let lines = std::mem::take(&mut br.lines);
     let ends = std::mem::take(&mut br.ends);
+    let bands = std::mem::take(&mut br.bands);
     let fonts = br.fonts;
     let replaced = br.replaced;
-
-    // Strut from the block container.
-    let bst = ctx.style(block);
-    let bfont = ctx.font(block);
-    let bvm = ctx.measurer.metrics(&bfont);
-    let blh = bst.line_height_px();
-    let bhalf = (blh - (bvm.ascent + bvm.descent)) / 2.0;
-    let (strut_a, strut_d) = (bvm.ascent + bhalf, bvm.descent + bhalf);
 
     let mut deco_cache: HashMap<NodeId, TextDecoration> = HashMap::new();
     let mut out = Vec::new();
     let mut top = y;
-    for (mut pieces, end) in lines.into_iter().zip(ends) {
+    for (li, (mut pieces, end)) in lines.into_iter().zip(ends).enumerate() {
+        let (band_off, band_w) = bands.get(li).copied().unwrap_or((0.0, width));
+        let (x, width) = (x + band_off, band_w);
         // Trim trailing collapsible space.
         if let Some(last) = pieces.last_mut() {
             let ws = ctx.style(items[last.item].owner).white_space;

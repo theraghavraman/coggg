@@ -14,8 +14,8 @@
 
 use super::inline;
 use super::{
-    horizontal_extras, layout_block, BoxKind, BuildBlock, BuildChild, Ctx, Dimensions, LayoutBox,
-    Rect,
+    horizontal_extras, layout_block, BoxKind, BuildBlock, BuildChild, Ctx, Dimensions, Layer,
+    LayoutBox, Rect,
 };
 use crate::dom::NodeId;
 use crate::style::{format_px as px, Display, FlexDirection, Size};
@@ -334,6 +334,7 @@ fn layout_row(ctx: &Ctx, b: &BuildBlock, x: f32, y: f32, width: f32, depth: usiz
                     notes: vec!["Anonymous flex item wrapping text".into()],
                     flex_item: None,
                     border_colors: None,
+                    layer: Layer::Normal,
                 }
             }
         };
@@ -440,6 +441,7 @@ fn layout_column(
                     notes: vec!["Anonymous flex item wrapping text".into()],
                     flex_item: None,
                     border_colors: None,
+                    layer: Layer::Normal,
                 }
             }
         })
