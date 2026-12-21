@@ -720,114 +720,122 @@ pub(crate) fn layout_block(
             forced_width,
         );
     }
-    let mut notes = Vec::new();
+    // The width rules, the height rules and the notes about a child run in
+    // closures of their own, so their temporaries live in short-lived stack
+    // frames rather than in every level of a deeply nested page (debug
+    // builds give each `format!` its own stack slot).
+    #[allow(clippy::redundant_closure_call)]
+    let (mut notes, pad, border, margin, replaced, content_w) = (|| {
+        let mut notes = Vec::new();
 
-    let pad: [f32; 4] = std::array::from_fn(|i| st.padding[i].resolve(cb_w).unwrap_or(0.0));
-    let border = st.used_border();
-    let mut margin: [Option<f32>; 4] = std::array::from_fn(|i| st.margin[i].resolve(cb_w));
-    let horiz_extra = pad[1] + pad[3] + border[1] + border[3];
+        let pad: [f32; 4] = std::array::from_fn(|i| st.padding[i].resolve(cb_w).unwrap_or(0.0));
+        let border = st.used_border();
+        let mut margin: [Option<f32>; 4] = std::array::from_fn(|i| st.margin[i].resolve(cb_w));
+        let horiz_extra = pad[1] + pad[3] + border[1] + border[3];
 
-    // Replaced element: the image sizing rules give the content size.
-    let replaced = if ctx.is_image(b.node) {
-        Some(ctx.size_image(b.node, Some(cb_w), forced_width.as_ref().map(|f| f.0)))
-    } else {
-        None
-    };
-    let explicit_w = if let Some(r) = &replaced {
-        Some(r.width)
-    } else if forced_width.is_some() {
-        None
-    } else {
-        st.width.resolve(cb_w)
-    };
-    let mut content_w;
-    match (explicit_w, &forced_width) {
-        (Some(w), _) if replaced.is_some() => {
-            content_w = w;
-            let r = replaced.as_ref().unwrap();
-            notes.push(format!(
-                "Width {}: {} (image sizing)",
-                px(w),
-                r.width_source
-            ));
-        }
-        (_, Some((w, why))) => {
-            content_w = *w;
-            notes.push(format!("Width {}: {why}", px(*w)));
-        }
-        (Some(w), None) => {
-            content_w = w;
-            notes.push(match st.width {
-                Size::Percent(p) => format!(
-                    "Width {}: width is {p}% of the containing block ({})",
+        // Replaced element: the image sizing rules give the content size.
+        let replaced = if ctx.is_image(b.node) {
+            Some(ctx.size_image(b.node, Some(cb_w), forced_width.as_ref().map(|f| f.0)))
+        } else {
+            None
+        };
+        let explicit_w = if let Some(r) = &replaced {
+            Some(r.width)
+        } else if forced_width.is_some() {
+            None
+        } else {
+            st.width.resolve(cb_w)
+        };
+        let mut content_w;
+        match (explicit_w, &forced_width) {
+            (Some(w), _) if replaced.is_some() => {
+                content_w = w;
+                let r = replaced.as_ref().unwrap();
+                notes.push(format!(
+                    "Width {}: {} (image sizing)",
                     px(w),
-                    px(cb_w)
-                ),
-                _ => format!("Width {}: set by the width property", px(w)),
-            });
-        }
-        (None, None) => {
-            let ml = margin[3].unwrap_or(0.0);
-            let mr = margin[1].unwrap_or(0.0);
-            content_w = (cb_w - ml - mr - horiz_extra).max(0.0);
-            notes.push(format!(
-                "Width {}: width is auto, so the box fills its containing block ({}) minus margins ({}), padding ({}) and borders ({})",
-                px(content_w),
-                px(cb_w),
-                px(ml + mr),
-                px(pad[1] + pad[3]),
-                px(border[1] + border[3])
-            ));
-        }
-    }
-    let mut clamped = false;
-    if let Some(mx) = st
-        .max_width
-        .resolve(cb_w)
-        .filter(|_| forced_width.is_none())
-    {
-        if content_w > mx {
-            notes.push(format!(
-                "max-width clamps the width from {} to {}",
-                px(content_w),
-                px(mx)
-            ));
-            content_w = mx;
-            clamped = true;
-        }
-    }
-    if (explicit_w.is_some() && forced_width.is_none()) || clamped {
-        let used = content_w + horiz_extra;
-        match (margin[3], margin[1]) {
+                    r.width_source
+                ));
+            }
+            (_, Some((w, why))) => {
+                content_w = *w;
+                notes.push(format!("Width {}: {why}", px(*w)));
+            }
+            (Some(w), None) => {
+                content_w = w;
+                notes.push(match st.width {
+                    Size::Percent(p) => format!(
+                        "Width {}: width is {p}% of the containing block ({})",
+                        px(w),
+                        px(cb_w)
+                    ),
+                    _ => format!("Width {}: set by the width property", px(w)),
+                });
+            }
             (None, None) => {
-                let each = ((cb_w - used) / 2.0).max(0.0);
-                margin[3] = Some(each);
-                margin[1] = Some(each);
+                let ml = margin[3].unwrap_or(0.0);
+                let mr = margin[1].unwrap_or(0.0);
+                content_w = (cb_w - ml - mr - horiz_extra).max(0.0);
                 notes.push(format!(
-                    "margin-left and margin-right are auto, so the box is centred with {} on each side",
-                    px(each)
+                    "Width {}: width is auto, so the box fills its containing block ({}) minus margins ({}), padding ({}) and borders ({})",
+                    px(content_w),
+                    px(cb_w),
+                    px(ml + mr),
+                    px(pad[1] + pad[3]),
+                    px(border[1] + border[3])
                 ));
             }
-            (None, Some(r)) => {
-                let l = cb_w - used - r;
-                margin[3] = Some(l);
-                notes.push(format!(
-                    "margin-left is auto and takes the remaining {}",
-                    px(l)
-                ));
-            }
-            (Some(l), None) => {
-                let r = cb_w - used - l;
-                margin[1] = Some(r);
-                notes.push(format!(
-                    "margin-right is auto and takes the remaining {}",
-                    px(r)
-                ));
-            }
-            _ => {}
         }
-    }
-    let margin: [f32; 4] = margin.map(|m| m.unwrap_or(0.0));
+        let mut clamped = false;
+        if let Some(mx) = st
+            .max_width
+            .resolve(cb_w)
+            .filter(|_| forced_width.is_none())
+        {
+            if content_w > mx {
+                notes.push(format!(
+                    "max-width clamps the width from {} to {}",
+                    px(content_w),
+                    px(mx)
+                ));
+                content_w = mx;
+                clamped = true;
+            }
+        }
+        if (explicit_w.is_some() && forced_width.is_none()) || clamped {
+            let used = content_w + horiz_extra;
+            match (margin[3], margin[1]) {
+                (None, None) => {
+                    let each = ((cb_w - used) / 2.0).max(0.0);
+                    margin[3] = Some(each);
+                    margin[1] = Some(each);
+                    notes.push(format!(
+                        "margin-left and margin-right are auto, so the box is centred with {} on each side",
+                        px(each)
+                    ));
+                }
+                (None, Some(r)) => {
+                    let l = cb_w - used - r;
+                    margin[3] = Some(l);
+                    notes.push(format!(
+                        "margin-left is auto and takes the remaining {}",
+                        px(l)
+                    ));
+                }
+                (Some(l), None) => {
+                    let r = cb_w - used - l;
+                    margin[1] = Some(r);
+                    notes.push(format!(
+                        "margin-right is auto and takes the remaining {}",
+                        px(r)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let margin: [f32; 4] = margin.map(|m| m.unwrap_or(0.0));
+        (notes, pad, border, margin, replaced, content_w)
+    })();
 
     let x = cb_x + margin[3] + border[3] + pad[3];
     let content_y = y + margin[0] + border[0] + pad[0];
@@ -856,14 +864,17 @@ pub(crate) fn layout_block(
     let direct_inline = b.children.len() == 1 && matches!(b.children[0], BuildChild::Inline(_));
     let is_flex = st.display == Display::Flex;
     if is_flex {
-        let definite_h = match st.height {
-            Size::Px(h) => Some(h),
-            _ => None,
-        };
-        let out = flex::layout_flex(ctx, b, x, content_y, content_w, definite_h, depth);
-        children = out.children;
-        cursor = content_y + out.content_height;
-        notes.extend(out.notes);
+        #[allow(clippy::redundant_closure_call)]
+        (|| {
+            let definite_h = match st.height {
+                Size::Px(h) => Some(h),
+                _ => None,
+            };
+            let out = flex::layout_flex(ctx, b, x, content_y, content_w, definite_h, depth);
+            children = out.children;
+            cursor = content_y + out.content_height;
+            notes.extend(out.notes);
+        })();
     }
 
     for child in b.children.iter().filter(|_| !is_flex) {
@@ -896,159 +907,173 @@ pub(crate) fn layout_block(
                     children.push(layout_float(ctx, cb, x, content_w, cursor, depth + 1));
                     continue;
                 }
-                let mut clearance_note = None;
-                if !cb.anon_table && cst.clear != Clear::None {
-                    let cy = ctx
-                        .floats
-                        .borrow()
-                        .last()
-                        .and_then(|f| f.clear_y(cst.clear));
-                    if let Some(cy) = cy {
-                        if cy > cursor {
-                            clearance_note = Some(format!(
-                                "clear: {} moves the box down {} to below the floats",
-                                format!("{:?}", cst.clear).to_ascii_lowercase(),
-                                px(cy - cursor)
-                            ));
-                            cursor = cy;
-                            prev_mb = None;
+                #[allow(clippy::redundant_closure_call)]
+                let (y_start, cx, cw, clearance_note, collapsed) = (|| {
+                    let mut clearance_note = None;
+                    if !cb.anon_table && cst.clear != Clear::None {
+                        let cy = ctx
+                            .floats
+                            .borrow()
+                            .last()
+                            .and_then(|f| f.clear_y(cst.clear));
+                        if let Some(cy) = cy {
+                            if cy > cursor {
+                                clearance_note = Some(format!(
+                                    "clear: {} moves the box down {} to below the floats",
+                                    format!("{:?}", cst.clear).to_ascii_lowercase(),
+                                    px(cy - cursor)
+                                ));
+                                cursor = cy;
+                                prev_mb = None;
+                            }
                         }
                     }
-                }
-                let cmt = if cb.anon_table {
-                    0.0
-                } else {
-                    cst.margin[0].resolve(content_w).unwrap_or(0.0)
-                };
-                let (y_start, collapsed) = match prev_mb {
-                    Some(pmb) => {
-                        let c = collapse(pmb, cmt);
-                        (cursor - pmb + c - cmt, Some((pmb, cmt, c)))
-                    }
-                    None => (cursor, None),
-                };
-                // A block that makes its own formatting context (a table,
-                // overflow other than visible, a flex container) is placed
-                // beside floats rather than under them.
-                let child_bfc = cb.anon_table
-                    || cst.overflow != Overflow::Visible
-                    || matches!(cst.display, Display::Flex | Display::Table);
-                let (cx, cw) = if child_bfc {
-                    let (off, w) = ctx.float_band(y_start + cmt, 1.0, x, content_w);
-                    (x + off, w)
-                } else {
-                    (x, content_w)
-                };
-                let mut lb = layout_block(ctx, cb, cx, cw, y_start, depth + 1, None);
-                if cw < content_w - 0.5 {
-                    lb.notes.push(format!(
-                        "Placed beside floats: it makes its own formatting context, so it gets the {} left between them",
-                        px(cw)
-                    ));
-                }
-                if let Some(n) = clearance_note {
-                    lb.notes.push(n);
-                }
-                if let Some((a, b2, c)) = collapsed {
-                    if a != 0.0 && b2 != 0.0 {
-                        lb.notes.push(format!(
-                            "Top margin ({}) collapsed with the previous sibling's bottom margin ({}): the gap is {}",
-                            px(b2),
-                            px(a),
-                            px(c)
-                        ));
-                    }
-                }
-                cursor = lb.dims.margin_box().bottom();
-                prev_mb = Some(lb.dims.margin.bottom);
-                if !cb.anon_table && cst.is_positioned() {
-                    // Relative offsets move the box after layout; the space
-                    // it takes in the flow stays where it was.
-                    let (dx, dy) = relative_offset(cst, content_w);
-                    if cst.position == Position::Relative && (dx != 0.0 || dy != 0.0) {
-                        lb.translate(dx, dy);
-                        lb.notes.push(format!(
-                            "position: relative moves it by ({}, {}) without changing the space it takes",
-                            px(dx),
-                            px(dy)
-                        ));
-                    }
-                    if cst.position == Position::Sticky {
-                        lb.notes.push("position: sticky is laid out like relative without offsets: Cognet doesn't stick boxes while scrolling".into());
-                    }
-                    lb.layer = Layer::Positioned {
-                        z: cst.z_index.unwrap_or(0),
+                    let cmt = if cb.anon_table {
+                        0.0
+                    } else {
+                        cst.margin[0].resolve(content_w).unwrap_or(0.0)
                     };
-                }
+                    let (y_start, collapsed) = match prev_mb {
+                        Some(pmb) => {
+                            let c = collapse(pmb, cmt);
+                            (cursor - pmb + c - cmt, Some((pmb, cmt, c)))
+                        }
+                        None => (cursor, None),
+                    };
+                    // A block that makes its own formatting context (a table,
+                    // overflow other than visible, a flex container) is placed
+                    // beside floats rather than under them.
+                    let child_bfc = cb.anon_table
+                        || cst.overflow != Overflow::Visible
+                        || matches!(cst.display, Display::Flex | Display::Table);
+                    let (cx, cw) = if child_bfc {
+                        let (off, w) = ctx.float_band(y_start + cmt, 1.0, x, content_w);
+                        (x + off, w)
+                    } else {
+                        (x, content_w)
+                    };
+                    (y_start, cx, cw, clearance_note, collapsed)
+                })();
+                let mut lb = layout_block(ctx, cb, cx, cw, y_start, depth + 1, None);
+                #[allow(clippy::redundant_closure_call)]
+                (|| {
+                    if cw < content_w - 0.5 {
+                        lb.notes.push(format!(
+                            "Placed beside floats: it makes its own formatting context, so it gets the {} left between them",
+                            px(cw)
+                        ));
+                    }
+                    if let Some(n) = clearance_note {
+                        lb.notes.push(n);
+                    }
+                    if let Some((a, b2, c)) = collapsed {
+                        if a != 0.0 && b2 != 0.0 {
+                            lb.notes.push(format!(
+                                "Top margin ({}) collapsed with the previous sibling's bottom margin ({}): the gap is {}",
+                                px(b2),
+                                px(a),
+                                px(c)
+                            ));
+                        }
+                    }
+                    cursor = lb.dims.margin_box().bottom();
+                    prev_mb = Some(lb.dims.margin.bottom);
+                    if !cb.anon_table && cst.is_positioned() {
+                        // Relative offsets move the box after layout; the space
+                        // it takes in the flow stays where it was.
+                        let (dx, dy) = relative_offset(cst, content_w);
+                        if cst.position == Position::Relative && (dx != 0.0 || dy != 0.0) {
+                            lb.translate(dx, dy);
+                            lb.notes.push(format!(
+                                "position: relative moves it by ({}, {}) without changing the space it takes",
+                                px(dx),
+                                px(dy)
+                            ));
+                        }
+                        if cst.position == Position::Sticky {
+                            lb.notes.push("position: sticky is laid out like relative without offsets: Cognet doesn't stick boxes while scrolling".into());
+                        }
+                        lb.layer = Layer::Positioned {
+                            z: cst.z_index.unwrap_or(0),
+                        };
+                    }
+                })();
                 children.push(lb);
             }
             BuildChild::Inline(items) => {
-                let (ls, h) = inline::layout_lines(ctx, items, b.node, x, cursor, content_w);
-                if direct_inline {
-                    lines = ls;
-                } else {
-                    children.push(LayoutBox {
-                        node: None,
-                        kind: BoxKind::Anonymous,
-                        dims: Dimensions {
-                            content: Rect::new(x, cursor, content_w, h),
-                            ..Default::default()
-                        },
-                        children: Vec::new(),
-                        lines: ls,
-                        marker: None,
-                        notes: vec!["Anonymous block wrapping inline content".into()],
-                        flex_item: None,
-                        border_colors: None,
-                        layer: Layer::Normal,
-                    });
-                }
-                cursor += h;
-                prev_mb = None;
+                #[allow(clippy::redundant_closure_call)]
+                (|| {
+                    let (ls, h) = inline::layout_lines(ctx, items, b.node, x, cursor, content_w);
+                    if direct_inline {
+                        lines = ls;
+                    } else {
+                        children.push(LayoutBox {
+                            node: None,
+                            kind: BoxKind::Anonymous,
+                            dims: Dimensions {
+                                content: Rect::new(x, cursor, content_w, h),
+                                ..Default::default()
+                            },
+                            children: Vec::new(),
+                            lines: ls,
+                            marker: None,
+                            notes: vec!["Anonymous block wrapping inline content".into()],
+                            flex_item: None,
+                            border_colors: None,
+                            layer: Layer::Normal,
+                        });
+                    }
+                    cursor += h;
+                    prev_mb = None;
+                })();
             }
         }
     }
 
-    if establishes_bfc {
-        let fc = ctx.floats.borrow_mut().pop().unwrap_or_default();
-        if let Some(fb) = fc.bottom() {
-            if fb > cursor && st.height == Size::Auto && replaced.is_none() {
-                notes.push(format!(
-                    "Its floats reach {} further down than its content: as a block formatting context it grows to contain them",
-                    px(fb - cursor)
-                ));
-                cursor = fb;
+    #[allow(clippy::redundant_closure_call)]
+    let content_h = (|| {
+        if establishes_bfc {
+            let fc = ctx.floats.borrow_mut().pop().unwrap_or_default();
+            if let Some(fb) = fc.bottom() {
+                if fb > cursor && st.height == Size::Auto && replaced.is_none() {
+                    notes.push(format!(
+                        "Its floats reach {} further down than its content: as a block formatting context it grows to contain them",
+                        px(fb - cursor)
+                    ));
+                    cursor = fb;
+                }
             }
         }
-    }
-    let mut content_h = cursor - content_y;
-    if let Some(r) = &replaced {
-        content_h = r.height;
-        notes.push(format!(
-            "Height {}: {} (image sizing)",
-            px(r.height),
-            r.height_source
-        ));
-    } else {
-        match st.height {
-            Size::Px(h) => {
-                notes.push(format!(
-                    "Height {}: set by the height property (content needs {})",
-                    px(h),
-                    px(content_h)
-                ));
-                content_h = h;
-            }
-            Size::Percent(_) => notes.push(format!(
-            "Height {}: percentage height ignored because the containing block's height is auto",
-            px(content_h)
-        )),
-            Size::Auto => notes.push(format!(
-                "Height {}: height is auto, so it is the height of the content",
+        let mut content_h = cursor - content_y;
+        if let Some(r) = &replaced {
+            content_h = r.height;
+            notes.push(format!(
+                "Height {}: {} (image sizing)",
+                px(r.height),
+                r.height_source
+            ));
+        } else {
+            match st.height {
+                Size::Px(h) => {
+                    notes.push(format!(
+                        "Height {}: set by the height property (content needs {})",
+                        px(h),
+                        px(content_h)
+                    ));
+                    content_h = h;
+                }
+                Size::Percent(_) => notes.push(format!(
+                "Height {}: percentage height ignored because the containing block's height is auto",
                 px(content_h)
             )),
+                Size::Auto => notes.push(format!(
+                    "Height {}: height is auto, so it is the height of the content",
+                    px(content_h)
+                )),
+            }
         }
-    }
+        content_h
+    })();
 
     let dims = Dimensions {
         content: Rect::new(x, content_y, content_w, content_h),
