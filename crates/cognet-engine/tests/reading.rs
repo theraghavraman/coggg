@@ -136,6 +136,8 @@ fn inline_images_in_flex_items_paint_where_their_line_is() {
                 format: ImageFormat::Png,
                 encoded_bytes: 10,
                 has_alpha: false,
+                density: 1,
+                frames: Vec::new(),
             })),
         ),
         ("bad", ImageStatus::Failed("blocked".into())),

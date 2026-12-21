@@ -161,9 +161,13 @@ fn src_resolves_against_the_page_and_base_href() {
             .as_str(),
         "https://cdn.example.test/a.png"
     );
-    assert!(resolve_src(&p, "data:image/png;base64,AAAA")
-        .unwrap_err()
-        .contains("data: URLs"));
+    // data: URLs are images written into the page (Cognet 0.8).
+    assert_eq!(
+        resolve_src(&p, "data:image/png;base64,AAAA")
+            .unwrap()
+            .scheme(),
+        "data"
+    );
     assert!(resolve_src(&p, "javascript:alert(1)").is_err());
 
     // <base href> changes resolution, exactly as for links.
@@ -173,7 +177,8 @@ fn src_resolves_against_the_page_and_base_href() {
         None,
     );
     let (set, requests) = plan_images(&p);
-    assert_eq!(requests.len(), 1);
+    // The data: URL is loaded too (and fails to decode later).
+    assert_eq!(requests.len(), 2);
     assert_eq!(
         requests[0].url.as_str(),
         "https://static.example.test/assets/pic.png"
@@ -181,7 +186,7 @@ fn src_resolves_against_the_page_and_base_href() {
     let b = p.styled.doc.get_element_by_id("b").unwrap();
     assert!(matches!(&set.get(b).unwrap().status, ImageStatus::Failed(w) if w.contains("no src")));
     let c = p.styled.doc.get_element_by_id("c").unwrap();
-    assert!(matches!(&set.get(c).unwrap().status, ImageStatus::Failed(w) if w.contains("data:")));
+    assert_eq!(set.get(c).unwrap().status, ImageStatus::Pending);
     let a = p.styled.doc.get_element_by_id("a").unwrap();
     assert_eq!(set.get(a).unwrap().status, ImageStatus::Pending);
 }
@@ -227,7 +232,7 @@ fn http_images_load_follow_redirects_and_fail_readably() {
         status_of(&page, "abs")
     );
     assert!(
-        matches!(status_of(&page, "text"), ImageStatus::Failed(w) if w.contains("not a PNG or JPEG")),
+        matches!(status_of(&page, "text"), ImageStatus::Failed(w) if w.contains("not an image Cognet can decode")),
         "{:?}",
         status_of(&page, "text")
     );
@@ -278,9 +283,12 @@ fn malformed_and_oversized_images_fall_back() {
     assert!(e.contains("up to 8192 px on a side"), "{e}");
     let e = decode(&png_header_only(5000, 5000), &limits).unwrap_err();
     assert!(e.contains("pixels per image"), "{e}");
-    // Not an image at all.
+    // A truncated GIF.
     let e = decode(b"GIF89a....", &limits).unwrap_err();
-    assert!(e.contains("not a PNG or JPEG"), "{e}");
+    assert!(e.contains("GIF"), "{e}");
+    // Not an image at all.
+    let e = decode(b"hello, world", &limits).unwrap_err();
+    assert!(e.contains("not an image Cognet can decode"), "{e}");
 
     // The bundled demo's broken images use these same paths.
     let mut tab = Tab::new();

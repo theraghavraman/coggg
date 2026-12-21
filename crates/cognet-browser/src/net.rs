@@ -22,6 +22,8 @@ pub const USER_AGENT: &str = concat!(
 pub const MAX_REDIRECTS: usize = 10;
 pub const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SHEET_BYTES: u64 = 2 * 1024 * 1024;
+/// Longest `data:` URL accepted (as text).
+pub const MAX_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavError {
@@ -366,6 +368,7 @@ impl Fetcher {
                     _ => bundled::get(&current),
                 },
                 "file" => fetch_file(&current, limit),
+                "data" => fetch_data(&current, limit),
                 "http" | "https" => self.fetch_http(&current, limit, accept, opts),
                 s => Err(NavError::UnsupportedScheme(s.to_string())),
             }?;
@@ -603,4 +606,109 @@ fn fetch_file(url: &Url, limit: u64) -> Result<Step, NavError> {
         _ => "application/octet-stream",
     };
     Ok(Step::ok(ct, &bytes))
+}
+
+/// Decode a `data:[type][;base64],payload` URL (RFC 2397).
+fn fetch_data(url: &Url, limit: u64) -> Result<Step, NavError> {
+    let text = url.as_str();
+    let rest = &text["data:".len()..];
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| NavError::InvalidAddress("a data: URL without a comma".into()))?;
+    let base64 = meta.to_ascii_lowercase().ends_with(";base64");
+    let media = meta.split(';').next().unwrap_or("").trim();
+    let content_type = if media.is_empty() {
+        "text/plain".to_string()
+    } else {
+        media.to_ascii_lowercase()
+    };
+    let raw = percent_decode(payload);
+    let body = if base64 {
+        decode_base64(&raw)
+            .ok_or_else(|| NavError::Other("the data: URL's base64 payload is damaged".into()))?
+    } else {
+        raw
+    };
+    if body.len() as u64 > limit {
+        return Err(NavError::TooLarge);
+    }
+    Ok(Step::Done {
+        status: 200,
+        content_type,
+        body,
+    })
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 26,
+            b'0'..=b'9' => (c - b'0') as u32 + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        })
+    };
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in input {
+        if c.is_ascii_whitespace() || c == b'=' {
+            continue;
+        }
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod data_tests {
+    use super::*;
+
+    #[test]
+    fn data_urls() {
+        let get = |s: &str| match fetch_data(&Url::parse(s).unwrap(), 1 << 20).unwrap() {
+            Step::Done {
+                content_type, body, ..
+            } => (content_type, body),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            get("data:,Hello%2C%20World"),
+            ("text/plain".into(), b"Hello, World".to_vec())
+        );
+        assert_eq!(
+            get("data:text/plain;base64,SGVsbG8="),
+            ("text/plain".into(), b"Hello".to_vec())
+        );
+        assert_eq!(
+            get("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'/>").1,
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec()
+        );
+    }
 }

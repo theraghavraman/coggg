@@ -343,7 +343,6 @@ impl Canvas {
             return;
         }
         let s = self.scale;
-        let face = font.face_index();
         let px = font.size * s;
         let key_size = (px * 4.0).round() as u32;
         let raster_px = key_size as f32 / 4.0;
@@ -356,7 +355,7 @@ impl Canvas {
             self.glyphs.clear();
         }
         let pw = self.pixmap.width() as i32;
-        for (c, off) in fonts.positions(text, &font) {
+        for (c, off, face) in fonts.layout_chars(text, &font) {
             if c.is_whitespace() {
                 continue;
             }
@@ -364,7 +363,7 @@ impl Canvas {
             let (m, bitmap) = &*self
                 .glyphs
                 .entry(key)
-                .or_insert_with(|| fonts.faces[face].rasterize(c, raster_px));
+                .or_insert_with(|| fonts.face_by_id(face).rasterize(c, raster_px));
             let gx = ((x + off) * s + m.xmin as f32).round() as i32;
             let gy = (base_y - m.ymin as f32 - m.height as f32).round() as i32;
             if gx >= clip_x1
@@ -428,6 +427,14 @@ impl Canvas {
     /// are blended over what is already drawn, so PNG transparency shows
     /// the page behind the image.
     pub fn draw_image(&mut self, img: &RgbaImage, dst: Rect, clip: Rect) {
+        self.draw_image_pixels(img, &img.pixels, dst, clip)
+    }
+
+    /// Draw `pixels` (one frame of `img`, same size) scaled into `dst`.
+    pub fn draw_image_pixels(&mut self, img: &RgbaImage, pixels: &[u8], dst: Rect, clip: Rect) {
+        if pixels.len() < (img.width as usize * img.height as usize * 4) {
+            return;
+        }
         if img.width == 0 || img.height == 0 || dst.width <= 0.0 || dst.height <= 0.0 {
             return;
         }
@@ -448,7 +455,7 @@ impl Canvas {
         let sx = img.width as f32 / (dst.width * s);
         let sy = img.height as f32 / (dst.height * s);
         let (iw, ih) = (img.width as i32, img.height as i32);
-        let src = &img.pixels;
+        let src = pixels;
         let texel = |x: i32, y: i32| -> [f32; 4] {
             let x = x.clamp(0, iw - 1);
             let y = y.clamp(0, ih - 1);

@@ -488,7 +488,7 @@ fn paint_background_image(
     if img.width == 0 || img.height == 0 || area.width <= 0.0 || area.height <= 0.0 {
         return;
     }
-    let (iw, ih) = (img.width as f32, img.height as f32);
+    let (iw, ih) = (img.css_size().0 as f32, img.css_size().1 as f32);
     let (w, h) = match st.background_size {
         BgSize::Auto => (iw, ih),
         BgSize::Cover => {

@@ -106,20 +106,25 @@ pub(crate) fn size_image(
     let (status, loaded, failure, intrinsic, pixels) = match entry.map(|e| &e.status) {
         Some(ImageStatus::Loaded(img)) => (
             format!(
-                "loaded {}, {}×{} px, {}{}",
+                "loaded {}, {}×{} px, {}{}{}",
                 img.format.name(),
-                img.width,
-                img.height,
+                img.css_size().0,
+                img.css_size().1,
                 kb(img.encoded_bytes),
                 if img.has_alpha {
                     ", has transparency"
                 } else {
                     ""
+                },
+                if img.is_animated() {
+                    format!(", animated ({} frames)", img.frames.len())
+                } else {
+                    String::new()
                 }
             ),
             true,
             None,
-            Some((img.width, img.height)),
+            Some(img.css_size()),
             Some(img.clone()),
         ),
         Some(ImageStatus::Pending) => (

@@ -11,6 +11,9 @@ use std::sync::Arc;
 pub enum ImageFormat {
     Png,
     Jpeg,
+    Gif,
+    WebP,
+    Svg,
 }
 
 impl ImageFormat {
@@ -18,8 +21,19 @@ impl ImageFormat {
         match self {
             ImageFormat::Png => "PNG",
             ImageFormat::Jpeg => "JPEG",
+            ImageFormat::Gif => "GIF",
+            ImageFormat::WebP => "WebP",
+            ImageFormat::Svg => "SVG",
         }
     }
+}
+
+/// One frame of an animated image: the whole canvas after the frame is
+/// drawn, and how long it stays.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnimFrame {
+    pub pixels: Vec<u8>,
+    pub delay_ms: u32,
 }
 
 /// Decoded pixels: RGBA, 8 bits per channel, straight (not premultiplied)
@@ -34,17 +48,74 @@ pub struct RgbaImage {
     pub encoded_bytes: usize,
     /// True when some pixel is not fully opaque.
     pub has_alpha: bool,
+    /// Pixels per CSS pixel: 1 for bitmaps; vector images are rasterized
+    /// at 2× so they stay sharp on high-density screens.
+    pub density: u32,
+    /// The frames of an animated GIF or WebP (empty for a still image;
+    /// `pixels` is always the first frame).
+    pub frames: Vec<AnimFrame>,
+}
+
+impl RgbaImage {
+    /// A still image with the given pixels.
+    pub fn still(width: u32, height: u32, pixels: Vec<u8>, format: ImageFormat) -> RgbaImage {
+        let has_alpha = pixels.chunks_exact(4).any(|p| p[3] != 255);
+        RgbaImage {
+            width,
+            height,
+            pixels,
+            format,
+            encoded_bytes: 0,
+            has_alpha,
+            density: 1,
+            frames: Vec::new(),
+        }
+    }
+
+    /// Size in CSS pixels (the raster size divided by the density).
+    pub fn css_size(&self) -> (u32, u32) {
+        let d = self.density.max(1);
+        ((self.width + d / 2) / d, (self.height + d / 2) / d)
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+
+    /// Total length of one loop of the animation, in ms.
+    pub fn loop_ms(&self) -> u64 {
+        self.frames.iter().map(|f| f.delay_ms.max(20) as u64).sum()
+    }
+
+    /// The pixels to show `elapsed_ms` after the animation started, and
+    /// how many ms until the next frame (`None` for a still image).
+    pub fn frame_at(&self, elapsed_ms: u64) -> (&[u8], Option<u64>) {
+        if !self.is_animated() {
+            return (&self.pixels, None);
+        }
+        let total = self.loop_ms().max(1);
+        let mut t = elapsed_ms % total;
+        for f in &self.frames {
+            let d = f.delay_ms.max(20) as u64;
+            if t < d {
+                return (&f.pixels, Some(d - t));
+            }
+            t -= d;
+        }
+        (&self.frames[0].pixels, Some(1))
+    }
 }
 
 impl std::fmt::Debug for RgbaImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RgbaImage({}×{} {}, {} bytes)",
+            "RgbaImage({}×{} {}, {} bytes, {} frame(s))",
             self.width,
             self.height,
             self.format.name(),
-            self.encoded_bytes
+            self.encoded_bytes,
+            self.frames.len().max(1)
         )
     }
 }

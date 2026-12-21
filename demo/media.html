@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: images and text in more formats</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .row { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; }
+  figure { margin: 0; padding: 10px; border: 1px solid #e2e8f0; border-radius: 10px; background-color: #ffffff; }
+  figcaption { font-size: 13px; color: #475569; margin-top: 6px; }
+  .svg-bg { width: 160px; height: 80px; background: url("img/logo.svg") no-repeat; border-radius: 18px; }
+  .inline-svg { width: 48px; height: 48px; }
+  .scripts .line { display: flex; align-items: baseline; margin: 6px 0; font-size: 18px; }
+  .scripts .label { flex: 0 0 120px; color: #64748b; font-size: 14px; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Images and text <span class="version">v0.8</span></h1>
+  <p class="tagline">GIF (animated), WebP (still and animated), SVG, <code>data:</code> URLs, and text in scripts the bundled fonts don't cover, drawn with the system's fonts. Turn on Inspect and click an image to see its format and frame count.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page">
+
+<section class="card" id="formats">
+  <h2>Image formats</h2>
+  <div class="row">
+    <figure><img id="gif" src="img/spinner.gif" alt="An animated spinner"><figcaption>Animated GIF</figcaption></figure>
+    <figure><img id="webp" src="img/landscape.webp" alt="A WebP picture"><figcaption>WebP (lossy)</figcaption></figure>
+    <figure><img id="webp-anim" src="img/slider.webp" alt="An animated WebP"><figcaption>Animated WebP (lossless, transparent)</figcaption></figure>
+    <figure><img id="svg" src="img/logo.svg" alt="An SVG logo"><figcaption>SVG, drawn at 2×</figcaption></figure>
+    <figure><img id="svg-big" src="img/logo.svg" width="320" alt="The same SVG, larger"><figcaption>The same SVG at 320px wide</figcaption></figure>
+  </div>
+</section>
+
+<section class="card" id="data-urls">
+  <h2>data: URLs</h2>
+  <p>Images written straight into the page, as many sites do for icons:</p>
+  <div class="row">
+    <figure><img id="data-svg" class="inline-svg" src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2l3 7h7l-5.5 4.5 2 7.5-6.5-4.5-6.5 4.5 2-7.5L2 9h7z' fill='%23f59e0b'/%3E%3C/svg%3E" alt="A star icon"><figcaption>SVG icon</figcaption></figure>
+    <figure><img id="data-gif" src="data:image/gif;base64,R0lGODdhEAAQAIEAAP///9wmJgAAAAAAACwAAAAAEAAQAEAIMAADCBxIsGBBAAgTIjQoUKFChhAjSjToMCHEigsnatzI8SDGix8ZYgQAsmLHkwUDAgA7" width="32" height="32" alt="A red square"><figcaption>Base64 GIF</figcaption></figure>
+    <figure><div class="svg-bg" id="svg-bg"></div><figcaption>SVG as a background image</figcaption></figure>
+  </div>
+</section>
+
+<section class="card scripts" id="scripts">
+  <h2>Text in other scripts</h2>
+  <p>The bundled DejaVu fonts cover Latin, Greek and Cyrillic. For other characters Cognet looks for a system font that has them (on this computer: whatever is installed).</p>
+  <div class="line"><span class="label">Greek</span>Καλημέρα κόσμε</div>
+  <div class="line"><span class="label">Russian</span>Привет, мир</div>
+  <div class="line" id="cjk-zh"><span class="label">Chinese</span>你好，世界</div>
+  <div class="line" id="cjk-ja"><span class="label">Japanese</span>こんにちは、世界</div>
+  <div class="line" id="cjk-ko"><span class="label">Korean</span>안녕하세요 세계</div>
+  <div class="line"><span class="label">Symbols</span>✓ ✗ ★ ☂ ♫ → ⇒ ∑ ∞ ≠ ≤</div>
+</section>
+
+</main>
+</body>
+</html>

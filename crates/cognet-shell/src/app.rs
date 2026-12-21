@@ -305,6 +305,12 @@ pub struct BrowserApp {
     /// Cmd (macOS) or Ctrl is held: link clicks open background tabs.
     primary_held: bool,
     hover_tab: Option<TabHit>,
+    /// When animations started; `None` shows every animated image's first
+    /// frame (headless screenshots are reproducible).
+    anim_clock: Option<Instant>,
+    /// Milliseconds until a visible animated image shows its next frame,
+    /// as of the last draw.
+    next_frame_ms: Option<u64>,
 }
 
 impl Default for BrowserApp {
@@ -471,7 +477,19 @@ impl BrowserApp {
             fetcher,
             primary_held: false,
             hover_tab: None,
+            anim_clock: None,
+            next_frame_ms: None,
         }
+    }
+
+    /// Play animated GIFs and WebPs (the window turns this on).
+    pub fn enable_animations(&mut self) {
+        self.anim_clock = Some(Instant::now());
+    }
+
+    /// How long until the screen should be drawn again for an animation.
+    pub fn next_frame_in(&self) -> Option<Duration> {
+        self.next_frame_ms.map(Duration::from_millis)
     }
 
     // ---------------------------------------------------------------- geometry
@@ -2096,6 +2114,10 @@ impl BrowserApp {
         let ox = pr.x;
         let oy = pr.y - scroll;
         let visible = Rect::new(0.0, scroll, pr.width, pr.height);
+        let elapsed_ms = self
+            .anim_clock
+            .map_or(0, |c| c.elapsed().as_millis() as u64);
+        let mut next_frame: Option<u64> = None;
         for item in &dl.items {
             if !item.bounds().intersects(&visible) {
                 continue;
@@ -2144,11 +2166,16 @@ impl BrowserApp {
                     font,
                     color,
                 } => canvas.draw_text(&self.fonts, text, x + ox, baseline + oy, *font, *color, pr),
-                Paint::Image { rect, image } => canvas.draw_image(
-                    image,
-                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
-                    pr,
-                ),
+                Paint::Image { rect, image } => {
+                    let dst = Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height);
+                    let (pixels, next) = image.frame_at(elapsed_ms);
+                    if let Some(n) = next.filter(|_| self.anim_clock.is_some()) {
+                        if dst.intersection(&pr).is_some() {
+                            next_frame = Some(next_frame.map_or(n, |m: u64| m.min(n)));
+                        }
+                    }
+                    canvas.draw_image_pixels(image, pixels, dst, pr)
+                }
                 Paint::ClippedText {
                     clip,
                     x,
@@ -2220,6 +2247,7 @@ impl BrowserApp {
             }
         }
         self.rendering = Some((rw, r));
+        self.next_frame_ms = next_frame;
 
         // Scrollbar.
         if content_h > pr.height {

@@ -1,4 +1,4 @@
-# Cognet 0.7.0
+# Cognet 0.8.0
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -96,6 +96,27 @@ start page as "Images (v0.3)").
 - Cmd+W or Cmd+Q closes the window.
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
+
+**New in 0.8: GIF, WebP, SVG and text in more scripts.**
+- **GIF**, including animation: frames are composited with their
+  disposal rules and play in the window (screenshots show the first
+  frame). Up to 400 frames are kept per image.
+- **WebP**, lossy and lossless, still and animated, with transparency.
+- **SVG**, drawn with `resvg` at 2× so it stays sharp when scaled, as an
+  `<img>` or a background image. SVG files never load scripts, other
+  files or embedded pictures, and SVG text is not drawn yet.
+- **`data:` URLs** for images (base64 or percent-encoded), as sites use for
+  icons.
+- **Font fallback.** Characters the bundled DejaVu fonts don't have
+  (Chinese, Japanese, Korean and many symbols) are drawn with a system
+  font that has them. Cognet looks in the usual font folders the first
+  time such a character appears, tries well-known families first (Noto,
+  PingFang, Hiragino, Microsoft YaHei, …), and remembers each file's
+  coverage. `COGNET_FONT_DIRS` picks other folders and
+  `COGNET_NO_SYSTEM_FONTS=1` turns the search off. Scripts that need
+  shaping (Arabic, Devanagari and others) show their letters unjoined.
+- Try it at **`cognet://demo/media.html`** (linked from the start page as
+  "GIF, WebP, SVG and other scripts (v0.8)").
 
 **New in 0.7: tabs, history, bookmarks, cookies and a cache.**
 - **Tabs.** Cmd+T opens a new tab (with Cognet's new-tab page of
@@ -875,16 +896,16 @@ restarts.
 ## Not in this release
 
 JavaScript, sync between devices, importing from other browsers,
-extensions, media playback, forms, image formats other than PNG and JPEG
-(and the image features listed above), scrolling inside `overflow` boxes,
+extensions, media playback, forms, AVIF and other image formats beyond
+PNG, JPEG, GIF, WebP and SVG (and the image features listed above), scrolling inside `overflow` boxes,
 `position: fixed` and `sticky` staying put while scrolling, gradients and
 multiple background layers, rounded clipping of images and children,
 the few flexbox details listed above as unsupported, grid, table column
 backgrounds, `empty-cells`, generated content (`::before`/`::after`),
 `display: inline-block`, parent–child
 margin collapsing, media features other than min-/max-width, complex text shaping
-and right-to-left text (CJK text shows as boxes: the bundled fonts have no
-CJK glyphs), selecting image alt text or list markers, find across separate blocks or
+and right-to-left text (characters outside the bundled fonts need a system
+font that has them), selecting image alt text or list markers, find across separate blocks or
 in image alt text, and broad website
 compatibility. Cognet stores only its own profile folder (see 0.7 above)
 and never reads, moves or changes

@@ -247,6 +247,8 @@ fn background_image_tiles_over_the_box() {
         format: ImageFormat::Png,
         encoded_bytes: 100,
         has_alpha: false,
+        density: 1,
+        frames: Vec::new(),
     });
     let mut set = ImageSet::default();
     set.backgrounds.insert(
