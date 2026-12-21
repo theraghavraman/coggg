@@ -477,6 +477,22 @@ impl Fetcher {
                         let html = self.profile().internal_page(host).unwrap_or_default();
                         Ok(Step::ok("text/html", html.as_bytes()))
                     }
+                    Some("update") => {
+                        // Checks only when asked (`?check=1`), never by itself.
+                        let asked = current.query_pairs().any(|(k, v)| k == "check" && v == "1");
+                        let result = if asked {
+                            match Url::parse(&crate::updates::api_url()) {
+                                Ok(api) => crate::updates::check(self.agent_for(&api)),
+                                Err(_) => crate::updates::Check::Failed(
+                                    "The update address is not valid.".into(),
+                                ),
+                            }
+                        } else {
+                            crate::updates::Check::NotChecked
+                        };
+                        let html = crate::updates::page_html(&result);
+                        Ok(Step::ok("text/html", html.as_bytes()))
+                    }
                     Some("downloads") => {
                         let html = crate::downloads::list_page_html(&self.downloads());
                         Ok(Step::ok("text/html", html.as_bytes()))

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0
+
+First public release.
+
+- `cognet://update`: checks GitHub Releases for a newer version only when you
+  press Check now; never in the background, never downloads or installs.
+- GitHub Actions: optional signing of the Windows build and signing plus
+  notarization of the Mac app from repository secrets; app identifier from
+  the `COGNET_BUNDLE_ID` repository variable; update check points at the
+  repository that builds it.
+- `scripts/package-macos.sh` signs with `COGNET_SIGN_IDENTITY` (hardened
+  runtime, secure timestamp) when it is set.
+- docs/RELEASING.md: how to publish a release.
+
 ## 2.0.0-rc.1
 
 Release candidate: JavaScript.

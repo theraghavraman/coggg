@@ -2,7 +2,10 @@
 # Package the Cognet release build as a locally launchable Cognet.app.
 # Usage: scripts/package-macos.sh [SOURCE_DIR] [OUT_DIR]   (defaults: repo root, dist/)
 # Builds nothing: run `cargo build --release` in SOURCE_DIR first.
-# The bundle is ad-hoc signed, not notarized: Gatekeeper asks before the first launch.
+# Signing: with COGNET_SIGN_IDENTITY set (a "Developer ID Application: ..."
+# certificate in the keychain) the bundle is signed for distribution, with the
+# hardened runtime and a secure timestamp, ready for notarization. Without it
+# the bundle is ad-hoc signed and Gatekeeper asks before the first launch.
 set -eu
 
 SRC=${1:-"$(cd "$(dirname "$0")/.." && pwd)"}
@@ -62,6 +65,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-codesign --force --sign - --timestamp=none "$APP"
+if [ -n "${COGNET_SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$COGNET_SIGN_IDENTITY" "$APP"
+else
+  codesign --force --sign - --timestamp=none "$APP"
+fi
 codesign --verify --strict "$APP"
 echo "packaged $APP ($VERSION, $(lipo -archs "$APP/Contents/MacOS/cognet"))"

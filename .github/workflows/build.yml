@@ -49,6 +49,10 @@ jobs:
             os: windows-latest
           - name: macos-universal
             os: macos-latest
+    env:
+      # Whether the optional signing secrets are set (see docs/RELEASING.md).
+      HAS_MACOS_CERT: ${{ secrets.MACOS_CERTIFICATE != '' }}
+      HAS_WINDOWS_CERT: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
     defaults:
       run:
         shell: bash
@@ -78,6 +82,9 @@ jobs:
         run: cargo test --workspace
 
       - name: Build
+        env:
+          # The update check (cognet://update) asks this repository's releases.
+          COGNET_UPDATE_REPO: ${{ github.repository }}
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
             cargo build --release --target aarch64-apple-darwin
@@ -136,7 +143,49 @@ jobs:
           kill -0 "$pid"
           kill "$pid"
 
+      # Signing (optional). Each step runs only when its secrets are set in
+      # the repository (Settings > Secrets and variables > Actions); without
+      # them the builds are unsigned, as before. See docs/RELEASING.md.
+      - name: Import the macOS signing certificate
+        if: runner.os == 'macOS' && env.HAS_MACOS_CERT == 'true'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpass=$(openssl rand -hex 16)
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Sign the Windows build
+        if: runner.os == 'Windows' && env.HAS_WINDOWS_CERT == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target/release/cognet.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $signtool.FullName verify /pa target/release/cognet.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item $pfx
+
       - name: Package
+        env:
+          COGNET_BUNDLE_ID: ${{ vars.COGNET_BUNDLE_ID }}
+          COGNET_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           mkdir -p dist
           case "$RUNNER_OS" in
@@ -158,6 +207,17 @@ jobs:
               scripts/package-macos.sh
               file="Cognet-$VERSION-macos-universal.zip"
               (cd dist && ditto -c -k --keepParent Cognet.app "$file")
+              # Notarize when the Apple account secrets are set: Apple scans
+              # the app, then the ticket is stapled so it opens without a
+              # warning, even offline.
+              if [ -n "$COGNET_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
+                xcrun notarytool submit "dist/$file" --apple-id "$APPLE_ID" \
+                  --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+                xcrun stapler staple dist/Cognet.app
+                rm "dist/$file"
+                (cd dist && ditto -c -k --keepParent Cognet.app "$file")
+                spctl --assess --type execute --verbose dist/Cognet.app
+              fi
               ;;
           esac
           # sha256sum on Linux and Git Bash (Windows), shasum on macOS.

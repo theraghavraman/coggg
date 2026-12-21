@@ -33,8 +33,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-const HELP: &str =
-    "Cognet 2.0 release candidate - a browser with an independently written rendering engine
+const HELP: &str = "Cognet 2.0 - a browser with an independently written rendering engine
 
 USAGE:
     cognet [--profile DIR | --private] [--download-dir DIR] [--no-js] [ADDRESS]
@@ -64,6 +63,9 @@ opens or runs a downloaded file. cognet://downloads lists them.
 Page JavaScript runs in Cognet's script engine against Cognet's own document
 tree; --no-js (or COGNET_NO_JS=1) turns it off. Headless: --eval JS prints
 the value of JS on the page, --wait MS moves the page's timers forward.
+
+Cognet never checks for updates by itself. Open cognet://update and press
+Check now to ask GitHub Releases once whether a newer version is out.
 ";
 
 enum Action {

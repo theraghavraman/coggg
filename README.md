@@ -1,4 +1,4 @@
-# Cognet 2.0.0-rc.1
+# Cognet 2.0.0
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -164,6 +164,18 @@ start page as "Images (v0.3)").
 - Try it at **`cognet://demo/script.html`** (a counter, tabs, a to-do list,
   form checks, a `fetch` and timers) and the new last section of
   **`cognet://demo/effects.html`**.
+
+**New in 2.0: ready to hand out.**
+- **Update check, only when you ask.** `cognet://update` (linked from the
+  start page as "Check for updates") shows your version; **Check now** asks
+  the project's GitHub Releases once whether a newer version is out and
+  links to it. Cognet never checks in the background and never downloads or
+  installs anything by itself.
+- **Signed builds when you add the keys.** The GitHub Actions build signs
+  the Windows `.exe`, and signs and notarizes the Mac app, when the signing
+  secrets are set in the repository; without them it builds unsigned as
+  before. Your own app identifier goes in the `COGNET_BUNDLE_ID` repository
+  variable. Steps: [docs/RELEASING.md](docs/RELEASING.md).
 - Try it at **`cognet://demo/effects.html`** (linked from the start page as
   "Effects and interaction (v2.0)").
 

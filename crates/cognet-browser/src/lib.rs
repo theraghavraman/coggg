@@ -15,6 +15,7 @@ pub mod images;
 pub mod net;
 pub mod profile;
 pub mod scriptnet;
+pub mod updates;
 
 use cognet_engine::css::Stylesheet;
 use cognet_engine::style::{sheet_sources, style_element_sheet, SheetSource};
