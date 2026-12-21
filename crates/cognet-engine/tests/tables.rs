@@ -172,7 +172,45 @@ fn collapsed_borders_take_the_wider_border() {
         a.border_colors.unwrap()[1],
         cognet_engine::css::values::Color::rgb(255, 0, 0)
     );
-    assert_eq!(a.dims.border.left, 0.5);
+    // On the table's edge a cell draws the whole outer border itself.
+    assert_eq!(a.dims.border.left, 1.0);
+}
+
+#[test]
+fn collapsed_outer_border_colour_stays_beside_its_cell() {
+    // A red cell on the right edge of the first row: the table's right edge
+    // beside the second row must stay grey (1.0.0 painted the whole edge in
+    // the widest border's colour). The edge d shares with the red cell above
+    // it is red, as the wider border wins there.
+    let (s, r) = render(
+        &format!("{RESET}<style>table{{border-collapse:collapse}} td{{border:1px solid gray; height:20px}} #red{{border:3px solid red}}</style><table id=t><tr><td>a</td><td id=red>b</td></tr><tr><td>c</td><td id=d>d</td></tr></table>"),
+        800.0,
+    );
+    let red = cognet_engine::css::values::Color::rgb(255, 0, 0);
+    let t = id(&s, "t");
+    let d = boxed(&r, &s, "d");
+    let bb = d.dims.border_box();
+    // d's right border, below its (red) top border.
+    let below_top = bb.y + d.dims.border.top + 0.01;
+    let right_edge = bb.right() - d.dims.border.right - 0.01;
+    for item in &r.display.items {
+        if let cognet_engine::display::Paint::Rect { rect, color } = &item.paint {
+            if *color != red {
+                continue;
+            }
+            assert_ne!(
+                item.node,
+                Some(t),
+                "the table box paints no border of its own"
+            );
+            let beside_d = rect.right() > right_edge && rect.bottom() > below_top;
+            assert!(
+                !beside_d,
+                "red painted on the right edge beside d: {rect:?}"
+            );
+        }
+    }
+    assert_eq!(d.dims.border.right, 1.0);
 }
 
 #[test]

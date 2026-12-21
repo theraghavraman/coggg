@@ -216,3 +216,15 @@ fn bundled_select_demo_copies_as_documented() {
     assert!(!t.contains("screen reader label"));
     assert!(!t.contains("never shown"));
 }
+
+#[test]
+fn copied_tables_keep_rows_and_cells() {
+    let (_, r) = render(
+        "<p>Before</p><table><tr><th>Fruit</th><th>Price</th></tr><tr><td>Apple</td><td>140</td></tr><tr><td>Mango</td><td>320</td></tr></table><p>After</p>",
+        800.0,
+    );
+    assert_eq!(
+        all_text(&r),
+        "Before\n\nFruit\tPrice\nApple\t140\nMango\t320\nAfter"
+    );
+}

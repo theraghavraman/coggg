@@ -130,6 +130,10 @@ pub enum BoxKind {
     Block,
     /// Wraps a run of inline content that sits between block siblings.
     Anonymous,
+    /// A table row (element or generated).
+    TableRow,
+    /// A table cell (element or generated).
+    TableCell,
 }
 
 #[derive(Clone, Debug)]

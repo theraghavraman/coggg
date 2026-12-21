@@ -14,7 +14,7 @@
 //! and by find in page.
 
 use crate::dom::NodeId;
-use crate::layout::{LayoutBox, LayoutTree, LineEnd, Rect};
+use crate::layout::{BoxKind, LayoutBox, LayoutTree, LineEnd, Rect};
 use crate::text::{FontSpec, TextMeasurer};
 
 /// A position between two characters of the page text: the run (named by
@@ -56,6 +56,10 @@ pub struct Run {
     pub top: f32,
     pub bottom: f32,
     pub line_height: f32,
+    /// The table row and cell the run is in (numbered in document order),
+    /// so copied tables keep their rows: a tab between cells, a newline
+    /// between rows.
+    cell: Option<(usize, usize)>,
 }
 
 impl Run {
@@ -69,7 +73,36 @@ pub struct TextMap {
     pub runs: Vec<Run>,
 }
 
-fn collect(b: &LayoutBox, out: &mut Vec<Run>) {
+/// Where `collect` is in the tree: the innermost table row and cell, and
+/// counters that number them.
+#[derive(Default)]
+struct Walk {
+    rows: usize,
+    cells: usize,
+    cell: Option<(usize, usize)>,
+}
+
+fn collect(b: &LayoutBox, out: &mut Vec<Run>, w: &mut Walk) {
+    let saved = w.cell;
+    match b.kind {
+        BoxKind::TableRow => {
+            w.rows += 1;
+            w.cell = Some((w.rows, 0));
+        }
+        BoxKind::TableCell => {
+            w.cells += 1;
+            // A cell outside a generated row still gets a row of its own.
+            let row = match w.cell {
+                Some((r, _)) => r,
+                None => {
+                    w.rows += 1;
+                    w.rows
+                }
+            };
+            w.cell = Some((row, w.cells));
+        }
+        _ => {}
+    }
     if !b.lines.is_empty() {
         let mut run = Run {
             key: NodeId(usize::MAX),
@@ -80,6 +113,7 @@ fn collect(b: &LayoutBox, out: &mut Vec<Run>) {
             top: f32::INFINITY,
             bottom: f32::NEG_INFINITY,
             line_height: 0.0,
+            cell: w.cell.filter(|&(_, c)| c != 0),
         };
         let mut key = None;
         let n = b.lines.len();
@@ -132,15 +166,16 @@ fn collect(b: &LayoutBox, out: &mut Vec<Run>) {
         }
     }
     for c in &b.children {
-        collect(c, out);
+        collect(c, out, w);
     }
+    w.cell = saved;
 }
 
 impl TextMap {
     pub fn build(layout: &LayoutTree) -> TextMap {
         let mut runs = Vec::new();
         if let Some(root) = &layout.root {
-            collect(root, &mut runs);
+            collect(root, &mut runs, &mut Walk::default());
         }
         TextMap { runs }
     }
@@ -323,7 +358,9 @@ impl TextMap {
 
     /// The text between two positions, as it would be copied: runs joined
     /// by a newline, or a blank line where blocks are visibly apart (between
-    /// paragraphs); line breaks and indentation inside `pre` kept.
+    /// paragraphs); line breaks and indentation inside `pre` kept. Table
+    /// cells of one row are joined by a tab and rows by a newline, so a
+    /// copied table pastes into a spreadsheet as a table.
     pub fn text(&self, a: TextPos, b: TextPos) -> String {
         let Some(((r0, o0), (r1, o1))) = self.ordered(a, b) else {
             return String::new();
@@ -335,9 +372,17 @@ impl TextMap {
             let s = if ri == r0 { o0 } else { 0 };
             let e = if ri == r1 { o1 } else { run.chars.len() };
             if let Some(p) = prev {
-                let gap = run.top - p.bottom;
-                let lh = p.line_height.max(run.line_height);
-                out.push_str(if gap > lh * 0.5 { "\n\n" } else { "\n" });
+                match (p.cell, run.cell) {
+                    // Next cell of the same table row.
+                    (Some((pr, pc)), Some((r, c))) if pr == r && pc != c => out.push('\t'),
+                    // Next row, or more text in the same cell.
+                    (Some(_), Some(_)) => out.push('\n'),
+                    _ => {
+                        let gap = run.top - p.bottom;
+                        let lh = p.line_height.max(run.line_height);
+                        out.push_str(if gap > lh * 0.5 { "\n\n" } else { "\n" });
+                    }
+                }
             }
             out.extend(&run.chars[s..e]);
             prev = Some(run);

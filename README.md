@@ -1,4 +1,4 @@
-# Cognet 1.0.0
+# Cognet 1.0.1
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -96,6 +96,16 @@ start page as "Images (v0.3)").
 - Cmd+W or Cmd+Q closes the window.
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
+
+**Fixed in 1.0.1.**
+- In a table with `border-collapse: collapse`, a wide or coloured border on
+  an edge cell no longer runs down the table's whole edge; each edge cell
+  draws its own outer border.
+- Copying part of a table keeps its rows: a tab between cells, a new line
+  between rows, so it pastes into a spreadsheet as a table.
+- The start page shows the right version (it said v0.8.0), and a test now
+  keeps it in step with `Cargo.toml`.
+- Code words in the dark page headers of the demos are readable.
 
 **New in 1.0: the CSS real sites use, and a site check.**
 - **Custom properties and `var()`**, with fallbacks, inherited like any

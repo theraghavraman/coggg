@@ -688,9 +688,11 @@ pub(crate) fn layout_table(
     let mut cell_borders: Vec<[f32; 4]> = separated_cell_borders(ctx, &grid);
     let mut cell_colors: Vec<Option<[Color; 4]>> = vec![None; grid.cells.len()];
     let mut cell_border_notes: Vec<Vec<String>> = vec![Vec::new(); grid.cells.len()];
-    // Collapsed model: outer borders of the table box (half widths).
+    // Collapsed model: outer borders of the table box (half widths). The
+    // table box takes the widest half for its size but paints nothing: each
+    // cell on the edge paints its own outer border at full width, so a
+    // border only shows beside the cell it belongs to.
     let mut table_outer = [0.0f32; 4];
-    let mut table_outer_colors = [Color::TRANSPARENT; 4];
     if collapse {
         let cell_style =
             |ci: usize| -> Option<&ComputedStyle> { grid.cells[ci].node().map(|nd| ctx.style(nd)) };
@@ -782,16 +784,24 @@ pub(crate) fn layout_table(
                 colors[side] = win.color;
                 if win.width > 0.0 && cands.len() > 1 {
                     cell_border_notes[ci].push(format!(
-                        "Collapsed border-{}: {} wide ({} of {} candidates; {why}); this cell draws half of it",
+                        "Collapsed border-{}: {} wide ({} of {} candidates; {why}); {}",
                         side_names[side],
                         px(win.width),
-                        if win.style == BorderStyle::Hidden { "hidden" } else { "winner" },
-                        cands.len()
+                        if win.style == BorderStyle::Hidden {
+                            "hidden"
+                        } else {
+                            "winner"
+                        },
+                        cands.len(),
+                        if outer {
+                            "on the table's edge, so this cell draws all of it"
+                        } else {
+                            "this cell draws half of it"
+                        }
                     ));
                 }
                 if outer && table_outer[side] < win.width / 2.0 {
                     table_outer[side] = win.width / 2.0;
-                    table_outer_colors[side] = win.color;
                 }
             }
             cell_borders[ci] = used;
@@ -1245,6 +1255,7 @@ pub(crate) fn layout_table(
     for (ci, (c, l)) in grid.cells.iter().zip(laid).enumerate() {
         let _ = ci;
         let mut lb = l.lb;
+        lb.kind = BoxKind::TableCell;
         let end = (c.row + c.rowspan).min(nrows);
         let top = content_y + row_y[c.row];
         let span_h: f32 = row_h[c.row..end].iter().sum::<f32>() + vs * (c.rowspan - 1) as f32;
@@ -1324,6 +1335,23 @@ pub(crate) fn layout_table(
             },
             px(dy_align)
         ));
+        if collapse {
+            // Edge cells paint the table's outer border beside them: the
+            // half outside the cell goes into the table's border area.
+            let d = &mut lb.dims;
+            if c.row == 0 {
+                d.border.top *= 2.0;
+            }
+            if end >= nrows {
+                d.border.bottom *= 2.0;
+            }
+            if c.col == 0 {
+                d.border.left *= 2.0;
+            }
+            if c.col + c.colspan >= n {
+                d.border.right *= 2.0;
+            }
+        }
         cell_boxes[c.row].push(lb);
     }
 
@@ -1340,11 +1368,7 @@ pub(crate) fn layout_table(
         );
         row_boxes.push(Some(LayoutBox {
             node: row.node,
-            kind: if row.node.is_some() {
-                BoxKind::Block
-            } else {
-                BoxKind::Anonymous
-            },
+            kind: BoxKind::TableRow,
             dims: Dimensions {
                 content: rect,
                 ..Default::default()
@@ -1442,7 +1466,8 @@ pub(crate) fn layout_table(
         },
         flex_item: None,
         border_colors: if collapse && is_element {
-            Some(table_outer_colors)
+            // Its outer border is painted by the edge cells (see above).
+            Some([Color::TRANSPARENT; 4])
         } else {
             None
         },
