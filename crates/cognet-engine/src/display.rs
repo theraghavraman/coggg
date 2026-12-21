@@ -509,6 +509,10 @@ impl Painter<'_> {
                     );
                     continue;
                 }
+                if f.text.is_empty() {
+                    // An inline-block's place on the line: it paints itself.
+                    continue;
+                }
                 out.push(DisplayItem {
                     node: Some(f.owner),
                     paint: Paint::Text {

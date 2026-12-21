@@ -224,6 +224,8 @@ pub enum Length {
     Em(f32),
     Rem(f32),
     Percent(f32),
+    /// `calc(P% + Npx)`: a percentage of the containing block plus pixels.
+    Calc(f32, f32),
 }
 
 /// Parse a length. Unitless numbers other than zero are rejected, as in CSS.
@@ -231,6 +233,11 @@ pub fn parse_length(input: &str) -> Option<Length> {
     let s = input.trim().to_ascii_lowercase();
     if s.is_empty() {
         return None;
+    }
+    // The form style::vars leaves for a calc() it can't finish.
+    if let Some(inner) = s.strip_prefix("calc(").and_then(|r| r.strip_suffix("px)")) {
+        let (p, n) = inner.split_once("% + ")?;
+        return Some(Length::Calc(p.trim().parse().ok()?, n.trim().parse().ok()?));
     }
     let split = s
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))

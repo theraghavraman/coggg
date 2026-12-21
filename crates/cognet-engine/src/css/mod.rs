@@ -557,7 +557,13 @@ pub fn parse_declaration_block(block: &str, first_line: usize) -> Vec<Declaratio
         let Some((name, value)) = raw.split_once(':') else {
             continue;
         };
-        let name = name.trim().to_ascii_lowercase();
+        // Custom property names (`--x`) are case-sensitive.
+        let name = name.trim();
+        let name = if name.starts_with("--") {
+            name.to_string()
+        } else {
+            name.to_ascii_lowercase()
+        };
         if name.is_empty() || name.contains(char::is_whitespace) {
             continue;
         }
@@ -570,16 +576,23 @@ pub fn parse_declaration_block(block: &str, first_line: usize) -> Vec<Declaratio
                 value = value[..bang].trim().to_string();
             }
         }
-        if value.is_empty() {
+        if value.is_empty() && !name.starts_with("--") {
             continue;
         }
-        out.extend(expand_shorthand(Declaration {
+        let decl = Declaration {
             property: name,
             value,
             important,
             line,
             shorthand: None,
-        }));
+        };
+        // A custom property, or a value using var(), is kept whole: it is
+        // substituted (and a shorthand expanded) per element in the cascade.
+        if decl.property.starts_with("--") || decl.value.to_ascii_lowercase().contains("var(") {
+            out.push(decl);
+            continue;
+        }
+        out.extend(expand_shorthand(decl));
     }
     out
 }
