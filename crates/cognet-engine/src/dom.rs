@@ -56,10 +56,34 @@ pub struct Node {
     pub data: NodeData,
 }
 
+/// Interaction state that selectors can see (Cognet 2.0): `:hover`,
+/// `:active`, `:focus`, `:focus-within` and `:target`. The shell sets it;
+/// a restyle makes it take effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DynamicState {
+    /// The element under the pointer (it and its ancestors are `:hover`).
+    pub hover: Option<NodeId>,
+    /// The element the mouse button is held down on (`:active`).
+    pub active: Option<NodeId>,
+    /// The focused element (`:focus`; its ancestors are `:focus-within`).
+    pub focus: Option<NodeId>,
+    /// Whether focus came from the keyboard (`:focus-visible`).
+    pub focus_visible: bool,
+    /// The URL fragment, for `:target`.
+    pub target: Option<String>,
+}
+
+/// Tag names of the elements Cognet generates for `::before` and `::after`
+/// (Cognet 2.0). They can't occur in parsed HTML.
+pub const BEFORE_TAG: &str = "::before";
+pub const AFTER_TAG: &str = "::after";
+
 /// The document tree produced by the HTML tree builder.
 #[derive(Clone, Debug)]
 pub struct Document {
     pub nodes: Vec<Node>,
+    /// Pointer, focus and fragment state for dynamic pseudo-classes.
+    pub state: DynamicState,
 }
 
 impl Default for Document {
@@ -76,7 +100,54 @@ impl Document {
                 children: Vec::new(),
                 data: NodeData::Document,
             }],
+            state: DynamicState::default(),
         }
+    }
+
+    /// Whether `id` is an element Cognet generated for `::before` or
+    /// `::after`.
+    pub fn is_generated(&self, id: NodeId) -> bool {
+        self.generated_pseudo(id).is_some()
+    }
+
+    /// `"before"` or `"after"` for a generated element.
+    pub fn generated_pseudo(&self, id: NodeId) -> Option<&'static str> {
+        match self.tag(id)? {
+            BEFORE_TAG => Some("before"),
+            AFTER_TAG => Some("after"),
+            _ => None,
+        }
+    }
+
+    /// The generated `::before` (`which = "before"`) or `::after` element of
+    /// `host`, creating it (first or last child, holding one text node) if
+    /// it doesn't exist.
+    pub fn ensure_pseudo(&mut self, host: NodeId, which: &str) -> NodeId {
+        let tag = if which == "before" {
+            BEFORE_TAG
+        } else {
+            AFTER_TAG
+        };
+        if let Some(&c) = self.nodes[host.0]
+            .children
+            .iter()
+            .find(|&&c| self.tag(c) == Some(tag))
+        {
+            return c;
+        }
+        let el = self.create(NodeData::Element(ElementData {
+            tag: tag.to_string(),
+            attrs: Vec::new(),
+        }));
+        let text = self.create(NodeData::Text(String::new()));
+        self.append(el, text);
+        self.nodes[el.0].parent = Some(host);
+        if which == "before" {
+            self.nodes[host.0].children.insert(0, el);
+        } else {
+            self.nodes[host.0].children.push(el);
+        }
+        el
     }
 
     pub fn root(&self) -> NodeId {

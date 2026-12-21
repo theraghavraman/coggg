@@ -51,6 +51,8 @@ pub struct StyledDocument {
     /// carries the styles for its own width in [`Rendering::styles`].
     pub styles: Arc<Styles>,
     cache: Mutex<Option<(Vec<bool>, Arc<Styles>)>>,
+    /// Whether any sheet has a `:hover`/`:focus`/`:active`/`:target` rule.
+    dynamic: bool,
 }
 
 impl Clone for StyledDocument {
@@ -60,6 +62,7 @@ impl Clone for StyledDocument {
             sheets: self.sheets.clone(),
             styles: self.styles.clone(),
             cache: Mutex::new(self.cache.lock().map(|c| c.clone()).unwrap_or(None)),
+            dynamic: self.dynamic,
         }
     }
 }
@@ -78,18 +81,25 @@ pub struct Rendering {
 impl StyledDocument {
     /// Stage 1 output plus the page's style sheets in document order (see
     /// [`style::sheet_sources`]).
-    pub fn new(doc: Document, author_sheets: Vec<css::Stylesheet>) -> StyledDocument {
+    pub fn new(mut doc: Document, author_sheets: Vec<css::Stylesheet>) -> StyledDocument {
+        style::generate_pseudo_elements(&mut doc, &author_sheets);
         let styles = Arc::new(style::compute_styles(
             &doc,
             author_sheets.clone(),
             style::DEFAULT_VIEWPORT_WIDTH,
         ));
         let sig = style::media_signature(&author_sheets, style::DEFAULT_VIEWPORT_WIDTH);
+        let dynamic = author_sheets
+            .iter()
+            .flat_map(|s| &s.rules)
+            .flat_map(|r| &r.selectors)
+            .any(|s| s.is_dynamic());
         StyledDocument {
             doc,
             sheets: author_sheets,
             cache: Mutex::new(Some((sig, styles.clone()))),
             styles,
+            dynamic,
         }
     }
 
@@ -107,6 +117,27 @@ impl StyledDocument {
             })
             .collect();
         StyledDocument::new(doc, sheets)
+    }
+
+    /// Whether any page style sheet uses `:hover`, `:focus`, `:active` or
+    /// `:target`, so a change of [`dom::DynamicState`] needs a restyle.
+    pub fn uses_dynamic_state(&self) -> bool {
+        self.dynamic
+    }
+
+    /// Change the interaction state and restyle if any selector can see it.
+    /// Returns whether the styles were recomputed.
+    pub fn set_dynamic_state(&mut self, state: dom::DynamicState) -> bool {
+        if self.doc.state == state {
+            return false;
+        }
+        self.doc.state = state;
+        if self.uses_dynamic_state() {
+            self.restyle();
+            true
+        } else {
+            false
+        }
     }
 
     /// Stage 2 at a viewport width. The cascade is re-run only when the set
@@ -141,6 +172,7 @@ impl StyledDocument {
     /// selectors can see (a ticked box, a chosen option, a field that
     /// became empty). The next rendering runs the cascade again.
     pub fn restyle(&mut self) {
+        style::generate_pseudo_elements(&mut self.doc, &self.sheets);
         let fresh = Arc::new(style::compute_styles(
             &self.doc,
             self.sheets.clone(),

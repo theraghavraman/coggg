@@ -2138,6 +2138,29 @@ impl BrowserApp {
 
     /// Generation of the page now shown; image work for any other
     /// generation is stale and can be abandoned.
+    /// Bring the page's interaction state (`:hover`, `:active`, `:focus`,
+    /// `:target`) up to date; restyles only when a selector can see it.
+    pub fn sync_dynamic_state(&mut self) {
+        let hover_el = if self.inspect { None } else { self.hover_node };
+        let held = self.page_press.is_some();
+        let focus = self.control_focus.as_ref().map(|f| f.node);
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let doc = &page.styled.doc;
+        let hover = hover_el.and_then(|n| doc.element_or_parent(n));
+        let state = cognet_engine::dom::DynamicState {
+            hover,
+            active: if held { hover } else { None },
+            focus,
+            focus_visible: focus.is_some(),
+            target: page.url.fragment().map(str::to_string),
+        };
+        if page.styled.set_dynamic_state(state) {
+            self.rendering = None;
+        }
+    }
+
     /// The address of the page shown in the active tab.
     pub fn current_url(&self) -> Option<Url> {
         self.page.as_ref().map(|p| p.url.clone())
@@ -2186,6 +2209,7 @@ impl BrowserApp {
     // ---------------------------------------------------------------- drawing
 
     pub fn draw(&mut self, canvas: &mut Canvas) {
+        self.sync_dynamic_state();
         let (w, h) = canvas.logical_size();
         if (w - self.width).abs() > 0.5 || (h - self.height).abs() > 0.5 {
             self.set_size(w, h);
@@ -2305,6 +2329,55 @@ impl BrowserApp {
                     }
                     canvas.draw_image_pixels(image, pixels, dst, pr)
                 }
+                Paint::Gradient {
+                    rect,
+                    radii,
+                    geometry,
+                    stops,
+                    repeating,
+                } => {
+                    use cognet_engine::display::GradientGeometry as G;
+                    let g = match *geometry {
+                        G::Linear { x0, y0, x1, y1 } => G::Linear {
+                            x0: x0 + ox,
+                            y0: y0 + oy,
+                            x1: x1 + ox,
+                            y1: y1 + oy,
+                        },
+                        G::Radial { cx, cy, rx, ry } => G::Radial {
+                            cx: cx + ox,
+                            cy: cy + oy,
+                            rx,
+                            ry,
+                        },
+                    };
+                    canvas.fill_gradient(
+                        Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                        *radii,
+                        g,
+                        stops,
+                        *repeating,
+                        pr,
+                    )
+                }
+                Paint::Shadow {
+                    rect,
+                    radii,
+                    blur,
+                    color,
+                    inset,
+                    cutout,
+                    cutout_radii,
+                } => canvas.draw_shadow(
+                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                    *radii,
+                    *blur,
+                    *color,
+                    *inset,
+                    Rect::new(cutout.x + ox, cutout.y + oy, cutout.width, cutout.height),
+                    *cutout_radii,
+                    pr,
+                ),
                 Paint::ClippedText {
                     clip,
                     x,

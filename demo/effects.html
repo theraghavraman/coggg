@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: effects and interaction</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .effects * { box-sizing: border-box; }
+  .btn { display: inline-block; padding: 10px 18px; margin: 0 10px 10px 0; border-radius: 8px; background: #2563eb; color: white; text-decoration: none; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.25); }
+  .btn:hover { background: #1d4ed8; box-shadow: 0 6px 16px rgba(37, 99, 235, 0.45); }
+  .btn:active { background: #1e3a8a; }
+  .row:hover .reveal { visibility: visible; }
+  .reveal { visibility: hidden; color: #15803d; }
+  .badge::after { content: "NEW"; margin-left: 8px; padding: 1px 6px; font-size: 11px; background: #dc2626; color: white; border-radius: 4px; }
+  .quote::before { content: open-quote; color: #94a3b8; font-size: 22px; }
+  .quote::after { content: close-quote; color: #94a3b8; font-size: 22px; }
+  .link-out a::after { content: " (" attr(href) ")"; color: #64748b; font-size: 13px; }
+  .tick li { list-style: none; }
+  .tick li::before { content: "\2713  "; color: #16a34a; font-weight: bold; }
+  .clearfix::after { content: ""; display: table; clear: both; }
+  .float { float: left; width: 120px; height: 60px; margin-right: 10px; background: #fde68a; border-radius: 6px; }
+  .grad { height: 70px; border-radius: 10px; margin-bottom: 10px; color: white; padding: 10px; font-weight: bold; }
+  #g1 { background: linear-gradient(to right, #6366f1, #ec4899); }
+  #g2 { background: linear-gradient(135deg, #0ea5e9 0%, #22c55e 50%, #facc15 100%); }
+  #g3 { background: radial-gradient(circle at top left, #fde047, #f97316 60%, #7c2d12); }
+  #g4 { background: repeating-linear-gradient(45deg, #e2e8f0 0 10px, #cbd5e1 10px 20px); color: #334155; }
+  .cards { display: flex; gap: 18px; flex-wrap: wrap; margin: 10px 0; }
+  .shadow { width: 150px; height: 90px; background: white; border-radius: 10px; padding: 10px; font-size: 13px; }
+  #s1 { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); }
+  #s2 { box-shadow: 0 10px 25px rgba(0, 0, 0, 0.25); }
+  #s3 { box-shadow: inset 0 0 12px rgba(37, 99, 235, 0.6); }
+  #s4 { box-shadow: 0 0 0 4px #fbbf24; }
+  .fade { opacity: 0.4; }
+  .upper { text-transform: uppercase; letter-spacing: 1px; }
+  .caps { text-transform: capitalize; }
+  input.field { padding: 8px; border: 2px solid #cbd5e1; border-radius: 6px; width: 260px; }
+  input.field:focus { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.3); }
+  .panel:target { background: #fef9c3; border-color: #facc15; }
+  .panel { border: 2px solid #e2e8f0; padding: 10px; border-radius: 8px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Effects and interaction <span class="version">v2.0 beta</span></h1>
+  <p class="tagline">Hover and focus styles, <code>::before</code> and <code>::after</code>, gradients, shadows, opacity, visibility and text-transform, drawn by Cognet's own engine. Turn on Inspect and click anything to see where it came from.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page effects">
+<section class="card">
+  <h2>Hover and press</h2>
+  <a class="btn" id="btn" href="#hover">Hover me</a><a class="btn" href="#press">Press me</a>
+  <p class="row" id="row">Hover this line to reveal a word: <span class="reveal" id="reveal">surprise!</span></p>
+</section>
+<section class="card">
+  <h2>::before and ::after</h2>
+  <p class="badge" id="badge">A heading with a badge</p>
+  <p class="quote" id="quote">Quotation marks added by CSS</p>
+  <p class="link-out">A link that prints its address: <a href="guide/about.html">the guide</a></p>
+  <ul class="tick"><li>Ticks drawn with content</li><li>No images needed</li></ul>
+  <div class="clearfix" id="clearfix"><div class="float"></div>A clearfix: this box grows to hold its float.</div>
+</section>
+<section class="card">
+  <h2>Gradients</h2>
+  <div class="grad" id="g1">linear-gradient(to right, …)</div>
+  <div class="grad" id="g2">linear-gradient(135deg, three stops)</div>
+  <div class="grad" id="g3">radial-gradient(circle at top left, …)</div>
+  <div class="grad" id="g4">repeating-linear-gradient(45deg, stripes)</div>
+</section>
+<section class="card">
+  <h2>Shadows</h2>
+  <div class="cards">
+    <div class="shadow" id="s1">0 1px 3px</div>
+    <div class="shadow" id="s2">0 10px 25px</div>
+    <div class="shadow" id="s3">inset glow</div>
+    <div class="shadow" id="s4">a spread ring</div>
+  </div>
+</section>
+<section class="card">
+  <h2>Opacity, visibility and text-transform</h2>
+  <p class="fade" id="fade">This paragraph has opacity: 0.4.</p>
+  <p class="upper" id="upper">text-transform: uppercase</p>
+  <p class="caps" id="caps">every word capitalized here</p>
+</section>
+<section class="card">
+  <h2>Focus and targets</h2>
+  <p><input class="field" id="field" placeholder="Click here: the border turns blue"></p>
+  <p><a href="#panel">Jump to the panel</a> and it lights up through <code>:target</code>.</p>
+  <div class="panel" id="panel">The panel</div>
+</section>
+</main>
+</body>
+</html>

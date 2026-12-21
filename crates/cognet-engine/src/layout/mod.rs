@@ -486,12 +486,33 @@ fn collect(
 ) {
     for &child in &doc.node(parent).children {
         match &doc.node(child).data {
-            NodeData::Text(t) => run.push(InlineItem {
-                source: child,
-                owner: parent,
-                path: path.to_vec(),
-                kind: ItemKind::Text(t.clone()),
-            }),
+            NodeData::Text(t) => {
+                let st = styles.get(parent);
+                // A generated ::before/::after box shows its `content`.
+                let text = if doc.is_generated(parent) {
+                    st.map(|s| s.generated_text.clone()).unwrap_or_default()
+                } else {
+                    t.clone()
+                };
+                let text = match st.map(|s| s.text_transform) {
+                    Some(tt) if tt != crate::style::TextTransform::None => {
+                        let word_start = match run.last().map(|it| &it.kind) {
+                            Some(ItemKind::Text(prev)) => {
+                                prev.chars().last().map_or(true, char::is_whitespace)
+                            }
+                            _ => true,
+                        };
+                        tt.apply(&text, word_start)
+                    }
+                    _ => text,
+                };
+                run.push(InlineItem {
+                    source: child,
+                    owner: parent,
+                    path: path.to_vec(),
+                    kind: ItemKind::Text(text),
+                })
+            }
             NodeData::Element(el) => {
                 let Some(st) = styles.get(child) else {
                     continue;
