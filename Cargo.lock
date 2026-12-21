@@ -448,6 +448,7 @@ dependencies = [
  "arboard",
  "cognet-browser",
  "cognet-engine",
+ "cognet-script",
  "fontdue",
  "softbuffer",
  "tiny-skia",

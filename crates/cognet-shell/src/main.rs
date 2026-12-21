@@ -36,12 +36,13 @@ use winit::window::{CursorIcon, Window, WindowId};
 const HELP: &str = "Cognet 2.0 beta - a browser with an independently written rendering engine
 
 USAGE:
-    cognet [--profile DIR | --private] [--download-dir DIR] [ADDRESS]
+    cognet [--profile DIR | --private] [--download-dir DIR] [--no-js] [ADDRESS]
     cognet --screenshot OUT.png [--size WxH] [--inspect] [--click X,Y] [--hover X,Y]
          [--scroll PX] [--back] [--forward] [--address TEXT] [--select ID]
          [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
          [--drag X1,Y1,X2,Y2] [--select-all] [--new-tab ADDRESS] [--bookmark]
          [--type TEXT] [--key Enter|Tab|Shift+Tab|Space|Up|Down|...]
+         [--eval JS] [--wait MS] [--no-js]
          [--profile DIR] [--download-dir DIR] [ADDRESS]
     cognet --explain ELEMENT_ID [--width PX] [ADDRESS]
     cognet --dump-tree [ADDRESS]
@@ -58,6 +59,10 @@ Links to files Cognet doesn't display (zip, PDF, installers) are saved to
 your Downloads folder (COGNET_DOWNLOAD_DIR or --download-dir picks
 another); headless runs save them only with --download-dir. Cognet never
 opens or runs a downloaded file. cognet://downloads lists them.
+
+Page JavaScript runs in Cognet's script engine against Cognet's own document
+tree; --no-js (or COGNET_NO_JS=1) turns it off. Headless: --eval JS prints
+the value of JS on the page, --wait MS moves the page's timers forward.
 ";
 
 enum Action {
@@ -78,6 +83,8 @@ enum Action {
     Bookmark,
     Type(String),
     Key(String),
+    Eval(String),
+    Wait(f64),
 }
 
 fn parse_xy(s: &str) -> Result<(f32, f32), String> {
@@ -130,6 +137,7 @@ fn run() -> Result<(), String> {
     let mut profile_dir: Option<std::path::PathBuf> = None;
     let mut private = false;
     let mut download_dir: Option<std::path::PathBuf> = None;
+    let mut no_js = std::env::var_os("COGNET_NO_JS").is_some();
     let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -151,6 +159,13 @@ fn run() -> Result<(), String> {
             "--profile" => profile_dir = Some(next(&mut i)?.into()),
             "--private" => private = true,
             "--download-dir" => download_dir = Some(next(&mut i)?.into()),
+            "--no-js" => no_js = true,
+            "--eval" => actions.push(Action::Eval(next(&mut i)?)),
+            "--wait" => actions.push(Action::Wait(
+                next(&mut i)?
+                    .parse()
+                    .map_err(|_| "--wait needs milliseconds".to_string())?,
+            )),
             "--explain" => explain = Some(next(&mut i)?),
             "--dump-tree" => dump = true,
             "--width" => width = next(&mut i)?.parse().map_err(|_| "bad --width")?,
@@ -256,6 +271,7 @@ fn run() -> Result<(), String> {
     if let Some(out) = screenshot {
         let fetcher = headless_fetcher();
         let mut app = BrowserApp::with_fetcher(fetcher.clone());
+        app.set_javascript(!no_js);
         app.set_size(size.0 as f32, size.1 as f32);
         app.navigate_to(start);
         headless::settle(&mut app, &fetcher);
@@ -288,6 +304,8 @@ fn run() -> Result<(), String> {
                 Action::Bookmark => app.toggle_bookmark(),
                 Action::Type(t) => headless::type_text(&mut app, &fetcher, &t),
                 Action::Key(k) => headless::press_key(&mut app, &fetcher, &k)?,
+                Action::Eval(code) => println!("eval: {}", app.eval_script(&code)),
+                Action::Wait(ms) => app.advance_script_clock(ms),
             }
             headless::settle(&mut app, &fetcher);
         }
@@ -314,6 +332,13 @@ fn run() -> Result<(), String> {
         }
         if let Some(f) = &app.find {
             println!("find: \"{}\" {}", f.field.text, f.count_label());
+        }
+        let (console, errors) = app.script_console();
+        for l in console {
+            println!("console: {l}");
+        }
+        for e in errors {
+            println!("script error: {e}");
         }
         if let Some(e) = &app.explanation {
             println!("selected: {}", e.start_tag);
@@ -342,6 +367,7 @@ fn run() -> Result<(), String> {
     }
     fetcher.set_download_dir(download_dir.or_else(cognet_browser::downloads::default_dir));
     let mut app = BrowserApp::with_fetcher(fetcher.clone());
+    app.set_javascript(!no_js);
     // The window uses the system clipboard, opened on the first Copy, Cut
     // or Paste.
     app.set_clipboard(Box::new(SystemClipboard::default()));
@@ -362,6 +388,7 @@ fn run() -> Result<(), String> {
 
 enum UserEvent {
     Loaded(u64, Box<Page>),
+    Script(cognet_shell::app::ScriptJob, Result<String, String>),
     Image(u64, Url, cognet_engine::image::ImageStatus),
 }
 
@@ -394,6 +421,22 @@ impl Shell {
             std::thread::spawn(move || {
                 let page = load_page_opts(&fetcher, &job.url, job.reload, job.post);
                 let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
+            });
+        }
+        // Scripts the page inserted are fetched on their own threads.
+        while let Some(job) = self.app.take_script_job() {
+            let fetcher = self.fetcher.clone();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let opts = cognet_browser::FetchOptions {
+                    first_party: Some(job.page_url.clone()),
+                    reload: false,
+                    post: None,
+                };
+                let text = fetcher
+                    .fetch_script_with(&job.url, &opts)
+                    .map_err(|e| e.to_string());
+                let _ = proxy.send_event(UserEvent::Script(job, text));
             });
         }
         // Images are fetched and decoded on one worker thread per page, in
@@ -528,8 +571,13 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Animated images on screen: draw again when the next frame is due.
-        match self.app.next_frame_in() {
+        // Animated images on screen, or a page timer: wake when the next
+        // one is due.
+        let wake = match (self.app.next_frame_in(), self.app.next_script_timer_in()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match wake {
             Some(d) => {
                 event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
                     std::time::Instant::now() + d,
@@ -588,6 +636,10 @@ impl Shell {
             }
             UserEvent::Image(generation, url, status) => {
                 self.app.finish_image(generation, &url, status);
+                self.after_input();
+            }
+            UserEvent::Script(job, text) => {
+                self.app.finish_script(&job, text);
                 self.after_input();
             }
         }

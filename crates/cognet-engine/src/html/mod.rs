@@ -31,7 +31,9 @@ pub fn parse(html: &str) -> Document {
 /// Parse an HTML fragment (for `innerHTML`): the nodes that would be the
 /// children of `<body>`, in a document of their own.
 pub fn parse_fragment(html: &str) -> (Document, Vec<NodeId>) {
-    let doc = parse(&format!("<!DOCTYPE html><html><head></head><body>{html}</body></html>"));
+    let doc = parse(&format!(
+        "<!DOCTYPE html><html><head></head><body>{html}</body></html>"
+    ));
     let kids = doc
         .body()
         .map(|b| doc.node(b).children.clone())

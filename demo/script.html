@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: JavaScript</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .js * { box-sizing: border-box; }
+  button { padding: 8px 14px; border-radius: 6px; border: 1px solid #1d4ed8; background: #2563eb; color: white; margin-right: 8px; }
+  button.ghost { background: white; color: #1d4ed8; }
+  #count { font-size: 28px; font-weight: bold; margin: 0 12px; }
+  .tabs button { background: #e2e8f0; color: #0f172a; border-color: #cbd5e1; }
+  .tabs button.on { background: #0f172a; color: white; }
+  .pane { display: none; padding: 10px; border: 1px solid #e2e8f0; border-radius: 6px; margin-top: 8px; }
+  .pane.on { display: block; }
+  #todos li.done { text-decoration: line-through; color: #94a3b8; }
+  input.field { padding: 7px; border: 2px solid #cbd5e1; border-radius: 6px; width: 240px; }
+  .error { color: #b91c1c; }
+  .ok { color: #15803d; }
+  #clock { font-family: monospace; font-size: 18px; }
+  .no-js-note { color: #b91c1c; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>JavaScript <span class="version">v2.0</span></h1>
+  <p class="tagline">Page scripts run in Cognet's script engine and change Cognet's own document tree, so the inspector still explains every box they make.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page js">
+<section class="card">
+  <h2>Counter</h2>
+  <p class="no-js-note" id="nojs">If you can read this, scripts are off.</p>
+  <button id="minus" class="ghost">−</button><span id="count">0</span><button id="plus">+</button>
+</section>
+<section class="card">
+  <h2>Tabs</h2>
+  <div class="tabs"><button data-tab="a" class="on">First</button><button data-tab="b">Second</button><button data-tab="c">Third</button></div>
+  <div class="pane on" id="pane-a">The first pane.</div>
+  <div class="pane" id="pane-b">The second pane, shown by a script that toggles classes.</div>
+  <div class="pane" id="pane-c">The third pane.</div>
+</section>
+<section class="card">
+  <h2>To-do list</h2>
+  <form id="todo-form"><input class="field" id="todo-text" placeholder="Something to do"> <button id="add">Add</button></form>
+  <ul id="todos"></ul>
+  <p id="todo-count"></p>
+</section>
+<section class="card">
+  <h2>Form check</h2>
+  <form id="signup" action="cognet://demo/echo">
+    <input class="field" id="email" name="email" placeholder="Email address"> <button id="send">Check</button>
+    <p id="msg"></p>
+  </form>
+</section>
+<section class="card">
+  <h2>Timers</h2>
+  <p>Seconds on this page: <span id="clock">0</span></p>
+</section>
+<script>
+  document.getElementById("nojs").remove();
+  let n = 0;
+  const count = document.getElementById("count");
+  document.getElementById("plus").addEventListener("click", () => { count.textContent = ++n; });
+  document.getElementById("minus").addEventListener("click", () => { count.textContent = --n; });
+
+  document.querySelectorAll(".tabs button").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
+      document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === "pane-" + b.dataset.tab));
+    });
+  });
+
+  const todos = [];
+  function render() {
+    const ul = document.getElementById("todos");
+    ul.innerHTML = "";
+    todos.forEach((t, i) => {
+      const li = document.createElement("li");
+      li.textContent = t.text;
+      if (t.done) li.className = "done";
+      li.addEventListener("click", () => { todos[i].done = !todos[i].done; render(); });
+      ul.appendChild(li);
+    });
+    const left = todos.filter((t) => !t.done).length;
+    document.getElementById("todo-count").textContent = todos.length ? left + " of " + todos.length + " left (click an item to tick it)" : "Nothing yet.";
+  }
+  document.getElementById("todo-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = document.getElementById("todo-text");
+    if (input.value.trim()) { todos.push({ text: input.value.trim(), done: false }); input.value = ""; render(); }
+  });
+  render();
+
+  document.getElementById("signup").addEventListener("submit", (e) => {
+    const v = document.getElementById("email").value;
+    const msg = document.getElementById("msg");
+    if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(v)) {
+      e.preventDefault();
+      msg.className = "error";
+      msg.textContent = "That doesn't look like an email address.";
+    }
+  });
+
+  let secs = 0;
+  setInterval(() => { document.getElementById("clock").textContent = ++secs; }, 1000);
+</script>
+</main>
+</body>
+</html>

@@ -853,7 +853,7 @@ fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec
     items.retain(|it| {
         it.node
             .and_then(|n| styles.get(n))
-            .map_or(true, |st| !st.invisible)
+            .is_none_or(|st| !st.invisible)
     });
     for it in items.iter_mut() {
         let Some(n) = it.node else { continue };

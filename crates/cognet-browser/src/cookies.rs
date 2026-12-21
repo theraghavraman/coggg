@@ -339,6 +339,33 @@ impl CookieJar {
         )
     }
 
+    /// `document.cookie` for a page at `url`: like [`Self::header_for`] but
+    /// without `HttpOnly` cookies, which scripts must never see.
+    pub fn script_view(&self, url: &Url, now: u64) -> String {
+        if !matches!(url.scheme(), "http" | "https") {
+            return String::new();
+        }
+        let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+            return String::new();
+        };
+        let secure = url.scheme() == "https";
+        let mut sel: Vec<&Cookie> = self
+            .cookies
+            .iter()
+            .filter(|c| !c.http_only && c.matches(&host, url.path(), secure, now))
+            .collect();
+        sel.sort_by(|a, b| {
+            b.path
+                .len()
+                .cmp(&a.path.len())
+                .then(a.created.cmp(&b.created))
+        });
+        sel.iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// Persistent cookies (those with an expiry) as text, one per line.
     pub fn to_text(&self, now: u64) -> String {
         let mut out = String::from("# Cognet cookies v1\n");

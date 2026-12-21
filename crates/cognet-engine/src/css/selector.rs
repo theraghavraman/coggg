@@ -437,7 +437,7 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
             matches!(tag, "input" | "textarea")
                 && el.attr("placeholder").is_some()
                 && match tag {
-                    "input" => el.attr("value").map_or(true, str::is_empty),
+                    "input" => el.attr("value").is_none_or(str::is_empty),
                     _ => doc.text_content(node).is_empty(),
                 }
         }

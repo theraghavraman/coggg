@@ -22,6 +22,8 @@ pub const USER_AGENT: &str = concat!(
 pub const MAX_REDIRECTS: usize = 10;
 pub const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SHEET_BYTES: u64 = 2 * 1024 * 1024;
+/// Largest script Cognet loads (2.0).
+pub const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
 /// Longest `data:` URL accepted (as text).
 pub const MAX_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
 
@@ -315,6 +317,35 @@ impl Fetcher {
         }
     }
 
+    /// `document.cookie` for a page (no `HttpOnly` cookies).
+    pub fn script_cookies(&self, url: &Url) -> String {
+        self.cookies().script_view(url, profile::now())
+    }
+
+    /// A page script set `document.cookie`. Scripts can't create `HttpOnly`
+    /// cookies; everything else follows the same rules as `Set-Cookie`.
+    pub fn set_script_cookie(&self, url: &Url, value: &str) {
+        if value.to_ascii_lowercase().contains("httponly") {
+            return;
+        }
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let stored = self.cookies().store(url, value, profile::now()).is_ok();
+        if stored {
+            self.save_cookies();
+        }
+    }
+
+    /// Fetch a script for a page (`opts.first_party`).
+    pub fn fetch_script_with(&self, url: &Url, opts: &FetchOptions) -> Result<String, NavError> {
+        let f = self.fetch_limited(url, MAX_SCRIPT_BYTES, "*/*", opts)?;
+        if f.status >= 400 {
+            return Err(NavError::Http(f.status));
+        }
+        Ok(String::from_utf8_lossy(&f.bytes).into_owned())
+    }
+
     /// Whether this fetcher writes to a profile folder.
     pub fn is_persistent(&self) -> bool {
         self.state.cookie_file.is_some()
@@ -529,7 +560,7 @@ impl Fetcher {
         let cookies_allowed = opts
             .first_party
             .as_ref()
-            .map_or(true, |fp| same_site(fp, url));
+            .is_none_or(|fp| same_site(fp, url));
         let agent = self.agent_for(url);
         let mut req = match &opts.post {
             Some(p) => agent

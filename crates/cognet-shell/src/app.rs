@@ -2,6 +2,8 @@
 //! windowing library so it can be driven headlessly in tests.
 
 mod forms;
+mod scripting;
+pub use scripting::ScriptJob;
 
 use crate::canvas::{rgb, rgba, Canvas};
 use crate::clipboard::{Clipboard, MemoryClipboard};
@@ -120,6 +122,8 @@ struct PagePress {
     dragged: bool,
     /// Cmd/Ctrl was held: a link opens in a new background tab.
     new_tab: bool,
+    /// The element pressed (the target of the `click` event).
+    node: Option<NodeId>,
 }
 
 /// Mouse movement, in window pixels, before a press counts as a drag.
@@ -210,6 +214,11 @@ struct TabState {
     page_caret: Option<TextPos>,
     status_message: Option<String>,
     pending_fragment: Option<String>,
+    script: Option<cognet_script::PageScript>,
+    script_jobs: Vec<ScriptJob>,
+    script_clock: Instant,
+    script_clock_offset: f64,
+    script_navigations: u32,
 }
 
 impl TabState {
@@ -232,6 +241,11 @@ impl TabState {
             text_map: None,
             page_selection: None,
             page_caret: None,
+            script: None,
+            script_jobs: Vec::new(),
+            script_clock: Instant::now(),
+            script_clock_offset: 0.0,
+            script_navigations: 0,
             status_message: None,
             pending_fragment: None,
         }
@@ -318,6 +332,12 @@ pub struct BrowserApp {
     next_frame_ms: Option<u64>,
     /// The form control with keyboard focus.
     control_focus: Option<forms::ControlFocus>,
+    script: Option<cognet_script::PageScript>,
+    script_jobs: Vec<ScriptJob>,
+    script_clock: Instant,
+    script_clock_offset: f64,
+    script_navigations: u32,
+    javascript: bool,
     /// An open drop-down list.
     dropdown: Option<forms::Dropdown>,
 }
@@ -489,6 +509,12 @@ impl BrowserApp {
             anim_clock: None,
             next_frame_ms: None,
             control_focus: None,
+            script: None,
+            script_jobs: Vec::new(),
+            script_clock: Instant::now(),
+            script_clock_offset: 0.0,
+            script_navigations: 0,
+            javascript: std::env::var_os("COGNET_NO_JS").is_none(),
             dropdown: None,
         }
     }
@@ -918,6 +944,7 @@ impl BrowserApp {
         }
         self.apply_fragment();
         self.clamp_scroll();
+        self.start_page_scripts();
     }
 
     /// The engine hit a bug while showing or using the current page. The
@@ -931,6 +958,8 @@ impl BrowserApp {
             .or_else(|| self.nav.history.current().cloned())
             .unwrap_or_else(|| Url::parse("cognet://newtab/").expect("static url"));
         self.page = Some(cognet_browser::crash::crash_page(&url, crash));
+        self.script = None;
+        self.script_jobs.clear();
         self.pending_images = None;
         self.page_serial += 1;
         self.rendering = None;
@@ -1138,6 +1167,11 @@ impl BrowserApp {
             page_caret: self.page_caret.take(),
             status_message: self.status_message.take(),
             pending_fragment: self.pending_fragment.take(),
+            script: self.script.take(),
+            script_jobs: std::mem::take(&mut self.script_jobs),
+            script_clock: self.script_clock,
+            script_clock_offset: self.script_clock_offset,
+            script_navigations: self.script_navigations,
         }
     }
 
@@ -1162,6 +1196,11 @@ impl BrowserApp {
         self.page_caret = t.page_caret;
         self.status_message = t.status_message;
         self.pending_fragment = t.pending_fragment;
+        self.script = t.script;
+        self.script_jobs = t.script_jobs;
+        self.script_clock = t.script_clock;
+        self.script_clock_offset = t.script_clock_offset;
+        self.script_navigations = t.script_navigations;
         self.page_press = None;
         self.hover_node = None;
         self.hover_link = None;
@@ -1741,6 +1780,7 @@ impl BrowserApp {
                     link: None,
                     dragged: true,
                     new_tab: false,
+                    node: None,
                 });
                 return;
             }
@@ -1755,6 +1795,7 @@ impl BrowserApp {
             link,
             dragged: false,
             new_tab,
+            node,
         });
     }
 
@@ -1767,6 +1808,18 @@ impl BrowserApp {
         };
         if press.dragged {
             return;
+        }
+        // The page's scripts see the click first and may cancel the link.
+        if let Some(n) = press.node {
+            let init = cognet_script::EventInit {
+                client_x: press.start.0,
+                client_y: press.start.1,
+                ctrl: self.primary_held,
+                ..Default::default()
+            };
+            if self.script_event(n, "click", init) {
+                return;
+            }
         }
         match press.link {
             Some(Ok(url)) if press.new_tab => self.open_in_background(url),
@@ -1948,6 +2001,49 @@ impl BrowserApp {
                 return self.press(Button::Forward)
             }
             _ => {}
+        }
+        // Keys on the page (not the address or find field) go to its
+        // scripts first; a script can cancel the key's default action.
+        if editing.is_none() && self.script.is_some() {
+            let target = self
+                .control_focus
+                .as_ref()
+                .map(|f| f.node)
+                .or_else(|| self.page.as_ref().and_then(|p| p.styled.doc.body()));
+            if let Some(t) = target {
+                let name = match &key {
+                    Key::Char(c) => c.clone(),
+                    Key::Enter => "Enter".into(),
+                    Key::Escape => "Escape".into(),
+                    Key::Backspace => "Backspace".into(),
+                    Key::Delete => "Delete".into(),
+                    Key::Left => "ArrowLeft".into(),
+                    Key::Right => "ArrowRight".into(),
+                    Key::Up => "ArrowUp".into(),
+                    Key::Down => "ArrowDown".into(),
+                    Key::Home => "Home".into(),
+                    Key::End => "End".into(),
+                    Key::PageUp => "PageUp".into(),
+                    Key::PageDown => "PageDown".into(),
+                    Key::Space => " ".into(),
+                    Key::Tab => "Tab".into(),
+                    _ => String::new(),
+                };
+                if !name.is_empty() {
+                    let init = cognet_script::EventInit {
+                        key: name,
+                        shift: mods.shift,
+                        ctrl: mods.ctrl,
+                        alt: mods.alt,
+                        meta: mods.meta,
+                        ..Default::default()
+                    };
+                    if self.script_event(t, "keydown", init.clone()) {
+                        return;
+                    }
+                    self.script_event(t, "keyup", init);
+                }
+            }
         }
         if editing.is_none() && self.control_key(&key, mods) {
             return;
@@ -2210,6 +2306,7 @@ impl BrowserApp {
     // ---------------------------------------------------------------- drawing
 
     pub fn draw(&mut self, canvas: &mut Canvas) {
+        self.run_script_timers();
         self.sync_dynamic_state();
         let (w, h) = canvas.logical_size();
         if (w - self.width).abs() > 0.5 || (h - self.height).abs() > 0.5 {

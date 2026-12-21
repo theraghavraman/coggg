@@ -503,7 +503,7 @@ fn collect(
                     Some(tt) if tt != crate::style::TextTransform::None => {
                         let word_start = match run.last().map(|it| &it.kind) {
                             Some(ItemKind::Text(prev)) => {
-                                prev.chars().last().map_or(true, char::is_whitespace)
+                                prev.chars().last().is_none_or(char::is_whitespace)
                             }
                             _ => true,
                         };

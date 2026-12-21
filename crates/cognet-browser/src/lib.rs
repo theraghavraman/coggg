@@ -46,6 +46,101 @@ pub struct Page {
     /// Set when this load saved a file to the downloads folder; the page is
     /// then Cognet's "Downloaded" page.
     pub download: Option<downloads::DownloadInfo>,
+    /// The page's classic scripts in document order (2.0), external ones
+    /// already fetched. The shell runs them once the page is shown.
+    pub scripts: Vec<PageScriptSource>,
+}
+
+/// One `<script>` of a page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageScriptSource {
+    pub url: Option<String>,
+    pub text: String,
+}
+
+/// Most scripts, and most script text, Cognet loads for one page.
+pub const MAX_PAGE_SCRIPTS: usize = 64;
+pub const MAX_PAGE_SCRIPT_BYTES: usize = 12 * 1024 * 1024;
+
+/// Classic scripts only: no modules, JSON or templates.
+pub fn runnable_script_type(t: Option<&str>) -> bool {
+    match t.map(|t| t.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(t) => matches!(
+            t.as_str(),
+            "" | "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+                | "text/jscript"
+        ),
+    }
+}
+
+/// Collect a document's scripts (marking each as taken) and fetch the
+/// external ones. Failures are logged and skipped, as browsers do.
+fn gather_scripts(
+    doc: &mut cognet_engine::Document,
+    base: &Url,
+    page_url: &Url,
+    fetcher: Option<&Fetcher>,
+    reload: bool,
+    log: &mut Vec<String>,
+) -> Vec<PageScriptSource> {
+    let mut found = Vec::new();
+    for n in doc.descendants(doc.root()) {
+        let Some(el) = doc.element(n) else { continue };
+        if el.tag != "script" || !runnable_script_type(el.attr("type")) {
+            continue;
+        }
+        let src = el
+            .attr("src")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        found.push((n, src));
+    }
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for (n, src) in found {
+        doc.set_attr(n, "data-cognet-ran", "");
+        if out.len() >= MAX_PAGE_SCRIPTS || bytes >= MAX_PAGE_SCRIPT_BYTES {
+            log.push("Skipped the rest of the page's scripts (too many)".into());
+            break;
+        }
+        match src {
+            None => {
+                let text = doc.text_content(n);
+                bytes += text.len();
+                out.push(PageScriptSource { url: None, text });
+            }
+            Some(src) => {
+                let Ok(u) = base.join(&src) else {
+                    log.push(format!("Skipped script with invalid address \"{src}\""));
+                    continue;
+                };
+                let opts = FetchOptions {
+                    first_party: Some(page_url.clone()),
+                    reload,
+                    post: None,
+                };
+                match fetcher.map(|f| f.fetch_script_with(&u, &opts)) {
+                    Some(Ok(text)) => {
+                        log.push(format!("Loaded script {u}"));
+                        bytes += text.len();
+                        out.push(PageScriptSource {
+                            url: Some(u.to_string()),
+                            text,
+                        });
+                    }
+                    Some(Err(e)) => log.push(format!("Could not load script {u}: {e}")),
+                    None => log.push(format!("Script {u} not loaded (offline)")),
+                }
+            }
+        }
+    }
+    out
 }
 
 fn escape(s: &str) -> String {
@@ -142,11 +237,12 @@ pub fn page_from_html_with(
         image_requests: Vec::new(),
         form_defaults: Default::default(),
         download: None,
+        scripts: Vec::new(),
     };
     // Temporarily hold the doc to resolve <base>.
     base_page.styled.doc = doc;
     let base = base_page.base_url();
-    let doc = std::mem::take(&mut base_page.styled.doc);
+    let mut doc = std::mem::take(&mut base_page.styled.doc);
 
     let mut sheets: Vec<Stylesheet> = Vec::new();
     let mut log = Vec::new();
@@ -190,6 +286,11 @@ pub fn page_from_html_with(
             }
         }
     }
+    let scripts = if fetcher.is_some() || url.scheme() == "cognet" {
+        gather_scripts(&mut doc, &base, url, fetcher, reload, &mut log)
+    } else {
+        Vec::new()
+    };
     let title = doc.title().unwrap_or_else(|| url.to_string());
     let form_defaults = cognet_engine::forms::FormDefaults::snapshot(&doc);
     let mut page = Page {
@@ -197,6 +298,7 @@ pub fn page_from_html_with(
         form_defaults,
         styled: StyledDocument::new(doc, sheets),
         sheet_log: log,
+        scripts,
         ..base_page
     };
     let (images, requests) = images::plan_images(&page);

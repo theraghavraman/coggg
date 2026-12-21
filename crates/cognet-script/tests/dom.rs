@@ -24,10 +24,25 @@ fn eval(ps: &mut PageScript, doc: &mut Document, code: &str) -> String {
 
 #[test]
 fn scripts_read_and_change_the_tree() {
-    let (mut ps, mut doc) = page(r#"<title>T</title><div id=a class="x y"><p>one</p><p>two</p></div>"#);
+    let (mut ps, mut doc) =
+        page(r#"<title>T</title><div id=a class="x y"><p>one</p><p>two</p></div>"#);
     assert_eq!(eval(&mut ps, &mut doc, "document.title"), "T");
-    assert_eq!(eval(&mut ps, &mut doc, "document.querySelectorAll('#a p').length"), "2");
-    assert_eq!(eval(&mut ps, &mut doc, "document.getElementById('a').classList.contains('y')"), "true");
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "document.querySelectorAll('#a p').length"
+        ),
+        "2"
+    );
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "document.getElementById('a').classList.contains('y')"
+        ),
+        "true"
+    );
     let (_, out) = ps.eval(
         &mut doc,
         env(),
@@ -41,7 +56,14 @@ fn scripts_read_and_change_the_tree() {
     assert_eq!(doc.text_content(a), "twothree");
     assert_eq!(doc.title().as_deref(), Some("Changed"));
     // The same node is the same object.
-    assert_eq!(eval(&mut ps, &mut doc, "document.body.firstChild === document.getElementById('a')"), "true");
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "document.body.firstChild === document.getElementById('a')"
+        ),
+        "true"
+    );
 }
 
 #[test]
@@ -57,21 +79,44 @@ fn inner_html_style_dataset_and_attributes() {
     );
     let a = doc.get_element_by_id("a").unwrap();
     let el = doc.element(a).unwrap();
-    assert_eq!(el.attr("style"), Some("background-color: red; margin-top: 4px"));
+    assert_eq!(
+        el.attr("style"),
+        Some("background-color: red; margin-top: 4px")
+    );
     assert_eq!(el.attr("data-state"), Some("open"));
     assert!(el.attr("hidden").is_some());
-    assert_eq!(doc.text_content(a).trim_end_matches("window.ran = 1"), "bold & it");
-    assert_eq!(eval(&mut ps, &mut doc, "typeof window.ran"), "undefined", "innerHTML scripts don't run");
-    assert_eq!(eval(&mut ps, &mut doc, "document.getElementById('a').dataset.userId"), "7");
     assert_eq!(
-        eval(&mut ps, &mut doc, "document.getElementById('a').innerHTML.slice(0, 20)"),
+        doc.text_content(a).trim_end_matches("window.ran = 1"),
+        "bold & it"
+    );
+    assert_eq!(
+        eval(&mut ps, &mut doc, "typeof window.ran"),
+        "undefined",
+        "innerHTML scripts don't run"
+    );
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "document.getElementById('a').dataset.userId"
+        ),
+        "7"
+    );
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "document.getElementById('a').innerHTML.slice(0, 20)"
+        ),
         "<b>bold</b> &amp; <i"
     );
 }
 
 #[test]
 fn events_bubble_and_can_be_prevented() {
-    let (mut ps, mut doc) = page(r#"<div id=outer><a id=link href="/x">go</a></div><button id=b onclick="document.body.dataset.inline='1'">b</button>"#);
+    let (mut ps, mut doc) = page(
+        r#"<div id=outer><a id=link href="/x">go</a></div><button id=b onclick="document.body.dataset.inline='1'">b</button>"#,
+    );
     eval(
         &mut ps,
         &mut doc,
@@ -83,7 +128,10 @@ fn events_bubble_and_can_be_prevented() {
     let link = doc.get_element_by_id("link").unwrap();
     let out = ps.dispatch(&mut doc, env(), link, "click", &EventInit::default());
     assert!(out.default_prevented);
-    assert_eq!(eval(&mut ps, &mut doc, "log.join(',')"), "doc,link,outer:link");
+    assert_eq!(
+        eval(&mut ps, &mut doc, "log.join(',')"),
+        "doc,link,outer:link"
+    );
     let b = doc.get_element_by_id("b").unwrap();
     let out = ps.dispatch(&mut doc, env(), b, "click", &EventInit::default());
     assert!(!out.default_prevented);
@@ -135,11 +183,28 @@ fn timers_run_when_due() {
 #[test]
 fn location_cookies_and_errors() {
     let (mut ps, mut doc) = page("<p>x</p>");
-    assert_eq!(eval(&mut ps, &mut doc, "location.pathname + location.search + location.hash"), "/dir/page.html?q=1#top");
-    assert_eq!(eval(&mut ps, &mut doc, "new URL('../a?b=2', location.href).href"), "https://example.com/a?b=2");
-    let (_, out) = ps.eval(&mut doc, env(), "document.cookie = 'theme=dark; path=/'; location.href = 'next.html'");
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "location.pathname + location.search + location.hash"
+        ),
+        "/dir/page.html?q=1#top"
+    );
+    assert_eq!(
+        eval(&mut ps, &mut doc, "new URL('../a?b=2', location.href).href"),
+        "https://example.com/a?b=2"
+    );
+    let (_, out) = ps.eval(
+        &mut doc,
+        env(),
+        "document.cookie = 'theme=dark; path=/'; location.href = 'next.html'",
+    );
     assert_eq!(out.set_cookies, vec!["theme=dark; path=/".to_string()]);
-    assert_eq!(out.navigate, Some(("https://example.com/dir/next.html".into(), false)));
+    assert_eq!(
+        out.navigate,
+        Some(("https://example.com/dir/next.html".into(), false))
+    );
     let (_, out) = ps.eval(&mut doc, env(), "undefinedFunction()");
     assert!(out.errors[0].contains("ReferenceError"), "{:?}", out.errors);
     let (_, out) = ps.eval(&mut doc, env(), "while (true) {}");

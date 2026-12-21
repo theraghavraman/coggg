@@ -296,9 +296,7 @@ fn register_natives(ctx: &mut Context) {
     }));
     native!(ctx, "__c_parent", 1, |_, a, _| host(|h| {
         let id = arg_id(h, a, 0)?;
-        Ok(JsValue::from(
-            h.doc.parent(id).map_or(-1.0, |p| p.0 as f64),
-        ))
+        Ok(JsValue::from(h.doc.parent(id).map_or(-1.0, |p| p.0 as f64)))
     }));
     native!(ctx, "__c_children", 1, |_, a, ctx| {
         let ids = host(|h| {
@@ -348,7 +346,11 @@ fn register_natives(ctx: &mut Context) {
         }
         host(|h| {
             let id = arg_id(h, a, 0)?;
-            let old = h.doc.element(id).and_then(|e| e.attr(&name)).map(str::to_string);
+            let old = h
+                .doc
+                .element(id)
+                .and_then(|e| e.attr(&name))
+                .map(str::to_string);
             if old.as_deref() != Some(value.as_str()) {
                 h.doc.set_attr(id, &name, &value);
                 h.out.mutated = true;
@@ -413,8 +415,13 @@ fn register_natives(ctx: &mut Context) {
                 .with_message("HierarchyRequestError: the new child contains the parent")
                 .into());
         }
-        if matches!(h.doc.node(parent).data, NodeData::Text(_) | NodeData::Comment(_)) {
-            return Err(type_err("HierarchyRequestError: text nodes have no children"));
+        if matches!(
+            h.doc.node(parent).data,
+            NodeData::Text(_) | NodeData::Comment(_)
+        ) {
+            return Err(type_err(
+                "HierarchyRequestError: text nodes have no children",
+            ));
         }
         h.doc.detach(child);
         let before = a.get_or_undefined(2).as_number().unwrap_or(-1.0);
@@ -426,9 +433,13 @@ fn register_natives(ctx: &mut Context) {
             h.doc.insert_before(parent, child, b);
         } else {
             // Keep a generated ::after last.
-            let after = h.doc.node(parent).children.iter().copied().find(|&c| {
-                h.doc.generated_pseudo(c) == Some("after")
-            });
+            let after = h
+                .doc
+                .node(parent)
+                .children
+                .iter()
+                .copied()
+                .find(|&c| h.doc.generated_pseudo(c) == Some("after"));
             match after {
                 Some(g) => h.doc.insert_before(parent, child, g),
                 None => h.doc.append(parent, child),
@@ -695,8 +706,10 @@ impl Default for PageScript {
 impl PageScript {
     pub fn new() -> PageScript {
         let mut ctx = Context::default();
-        ctx.runtime_limits_mut().set_loop_iteration_limit(LOOP_LIMIT);
-        ctx.runtime_limits_mut().set_recursion_limit(RECURSION_LIMIT);
+        ctx.runtime_limits_mut()
+            .set_loop_iteration_limit(LOOP_LIMIT);
+        ctx.runtime_limits_mut()
+            .set_recursion_limit(RECURSION_LIMIT);
         register_natives(&mut ctx);
         if let Err(e) = ctx.eval(Source::from_bytes(PRELUDE)) {
             panic!("Cognet's script prelude failed: {e}");
@@ -828,7 +841,9 @@ impl PageScript {
             JsValue::from(init.client_x as f64),
             JsValue::from(init.client_y as f64),
             JsValue::from(
-                (init.shift as i32) | (init.ctrl as i32) << 1 | (init.alt as i32) << 2
+                (init.shift as i32)
+                    | (init.ctrl as i32) << 1
+                    | (init.alt as i32) << 2
                     | (init.meta as i32) << 3,
             ),
         ];
@@ -842,8 +857,10 @@ impl PageScript {
     /// Run timers that are due at `env.now_ms`.
     pub fn run_timers(&mut self, doc: &mut Document, env: Env) -> Outcome {
         let now = JsValue::from(env.now_ms);
-        self.enter(doc, env, |ctx| call_global(ctx, "__cognet_runTimers", &[now]))
-            .1
+        self.enter(doc, env, |ctx| {
+            call_global(ctx, "__cognet_runTimers", &[now])
+        })
+        .1
     }
 
     /// When the next timer is due (page milliseconds), if any.
@@ -877,9 +894,7 @@ impl PageScript {
 }
 
 fn call_global(ctx: &mut Context, name: &str, args: &[JsValue]) -> JsResult<JsValue> {
-    let f = ctx
-        .global_object()
-        .get(JsString::from(name), ctx)?;
+    let f = ctx.global_object().get(JsString::from(name), ctx)?;
     match f.as_callable() {
         Some(f) => f.call(&JsValue::undefined(), args, ctx),
         None => Err(type_err("prelude function missing")),

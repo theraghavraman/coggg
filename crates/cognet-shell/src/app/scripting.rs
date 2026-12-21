@@ -1,0 +1,360 @@
+//! Page scripts in the shell (Cognet 2.0): running a page's scripts when it
+//! is shown, passing clicks, typing and timers to them, and applying what
+//! they ask for (a changed tree, a navigation, an alert, a cookie).
+
+use super::*;
+use cognet_script::{Env, EventInit, Outcome, PageScript, ScriptSource};
+
+/// Most navigations scripts may start for one page load (stops redirect
+/// loops written in script).
+const MAX_SCRIPT_NAVIGATIONS: u32 = 5;
+
+/// A script the page inserted with `src`, waiting to be fetched.
+#[derive(Clone, Debug)]
+pub struct ScriptJob {
+    pub generation: u64,
+    pub url: Url,
+    pub page_url: Url,
+}
+
+impl BrowserApp {
+    /// Whether this window runs page scripts (on unless `--no-js` or
+    /// `COGNET_NO_JS=1`).
+    pub fn set_javascript(&mut self, on: bool) {
+        self.javascript = on;
+    }
+
+    pub fn javascript_enabled(&self) -> bool {
+        self.javascript
+    }
+
+    /// Console output and errors of the current page's scripts.
+    pub fn script_console(&self) -> (Vec<String>, Vec<String>) {
+        match &self.script {
+            Some(s) => (s.console.clone(), s.errors.clone()),
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    pub(crate) fn script_now_ms(&self) -> f64 {
+        self.script_clock.elapsed().as_secs_f64() * 1000.0 + self.script_clock_offset
+    }
+
+    /// Move the page's clock forward without waiting (headless runs and
+    /// tests), then run the timers that became due.
+    pub fn advance_script_clock(&mut self, ms: f64) {
+        self.script_clock_offset += ms;
+        self.run_script_timers();
+    }
+
+    fn script_env(&mut self) -> Env {
+        let pr = self.page_rect();
+        let mut rects = HashMap::new();
+        if let Some((_, r)) = &self.rendering {
+            if let Some(root) = &r.layout.root {
+                root.walk(&mut |b| {
+                    if let Some(n) = b.node {
+                        let bb = b.dims.border_box();
+                        rects.insert(n, [bb.x, bb.y, bb.width, bb.height]);
+                    }
+                });
+            }
+        }
+        let (url, cookie) = match &self.page {
+            Some(p) => (p.url.to_string(), self.fetcher.script_cookies(&p.url)),
+            None => (String::new(), String::new()),
+        };
+        Env {
+            url,
+            viewport: (pr.width, pr.height),
+            scroll_y: self.scroll_y,
+            rects,
+            cookie,
+            now_ms: self.script_now_ms(),
+            focus: self.control_focus.as_ref().map(|f| f.node),
+        }
+    }
+
+    /// The page was just shown: run its scripts, then `DOMContentLoaded`
+    /// and `load`.
+    pub(crate) fn start_page_scripts(&mut self) {
+        self.script = None;
+        self.script_navigations = 0;
+        if !self.javascript {
+            return;
+        }
+        let Some(page) = self.page.as_ref() else {
+            return;
+        };
+        if page.is_error() || page.download.is_some() {
+            return;
+        }
+        let has_inline_handlers = page.styled.doc.nodes.iter().any(|n| match &n.data {
+            cognet_engine::dom::NodeData::Element(e) => {
+                e.attrs.iter().any(|(k, _)| k.starts_with("on"))
+            }
+            _ => false,
+        });
+        if page.scripts.is_empty() && !has_inline_handlers {
+            return;
+        }
+        let sources: Vec<ScriptSource> = page
+            .scripts
+            .iter()
+            .map(|s| ScriptSource {
+                url: s.url.clone(),
+                text: s.text.clone(),
+            })
+            .collect();
+        self.script_clock = Instant::now();
+        self.script_clock_offset = 0.0;
+        let env = self.script_env();
+        let mut ps = PageScript::new();
+        let page = self.page.as_mut().unwrap();
+        let out = ps.run(&mut page.styled.doc, env, &sources);
+        self.script = Some(ps);
+        self.apply_script_outcome(out);
+    }
+
+    /// Dispatch a DOM event to the page's scripts. Returns true when the
+    /// page called `preventDefault()`.
+    pub(crate) fn script_event(&mut self, node: NodeId, kind: &str, init: EventInit) -> bool {
+        if self.script.is_none() || self.page.is_none() {
+            return false;
+        }
+        let env = self.script_env();
+        let mut ps = self.script.take().unwrap();
+        let page = self.page.as_mut().unwrap();
+        let out = ps.dispatch(&mut page.styled.doc, env, node, kind, &init);
+        self.script = Some(ps);
+        let prevented = out.default_prevented;
+        self.apply_script_outcome(out);
+        prevented
+    }
+
+    /// Run the page's timers that are due.
+    pub fn run_script_timers(&mut self) {
+        let due = match self.script.as_mut().and_then(|s| s.next_timer()) {
+            Some(t) => t <= self.script_now_ms(),
+            None => false,
+        };
+        if !due || self.page.is_none() {
+            return;
+        }
+        let env = self.script_env();
+        let mut ps = self.script.take().unwrap();
+        let page = self.page.as_mut().unwrap();
+        let out = ps.run_timers(&mut page.styled.doc, env);
+        self.script = Some(ps);
+        self.apply_script_outcome(out);
+    }
+
+    /// When the page's next timer is due.
+    pub fn next_script_timer_in(&mut self) -> Option<Duration> {
+        let now = self.script_now_ms();
+        let t = self.script.as_mut()?.next_timer()?;
+        Some(Duration::from_millis((t - now).max(0.0) as u64))
+    }
+
+    /// The next script the page inserted with `src`, to fetch.
+    pub fn take_script_job(&mut self) -> Option<ScriptJob> {
+        if self.script_jobs.is_empty() {
+            None
+        } else {
+            Some(self.script_jobs.remove(0))
+        }
+    }
+
+    /// A script the page inserted finished loading.
+    pub fn finish_script(&mut self, job: &ScriptJob, text: Result<String, String>) {
+        if job.generation != self.page_generation || self.script.is_none() {
+            return;
+        }
+        let text = match text {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(p) = self.page.as_mut() {
+                    p.sheet_log
+                        .push(format!("Could not load script {}: {e}", job.url));
+                }
+                return;
+            }
+        };
+        let env = self.script_env();
+        let mut ps = self.script.take().unwrap();
+        let page = self.page.as_mut().unwrap();
+        let out = ps.run_more(
+            &mut page.styled.doc,
+            env,
+            &[ScriptSource {
+                url: Some(job.url.to_string()),
+                text,
+            }],
+        );
+        self.script = Some(ps);
+        self.apply_script_outcome(out);
+    }
+
+    /// Evaluate JavaScript on the current page (headless `--eval`).
+    pub fn eval_script(&mut self, code: &str) -> String {
+        if self.page.is_none() {
+            return String::new();
+        }
+        if self.script.is_none() {
+            self.script_clock = Instant::now();
+            self.script = Some(PageScript::new());
+        }
+        let env = self.script_env();
+        let mut ps = self.script.take().unwrap();
+        let page = self.page.as_mut().unwrap();
+        let (text, out) = ps.eval(&mut page.styled.doc, env, code);
+        self.script = Some(ps);
+        self.apply_script_outcome(out);
+        text
+    }
+
+    fn apply_script_outcome(&mut self, out: Outcome) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let page_url = page.url.clone();
+        for c in &out.set_cookies {
+            self.fetcher.set_script_cookie(&page_url, c);
+        }
+        if !out.errors.is_empty() {
+            for e in &out.errors {
+                page.sheet_log.push(format!("Script error: {e}"));
+            }
+        }
+        if out.mutated {
+            // New title, new styles and layout, and any new images.
+            if let Some(t) = page.styled.doc.title() {
+                page.title = t;
+            }
+            page.styled.restyle();
+            let (mut images, requests) = cognet_browser::images::plan_images(page);
+            for e in images.all_mut() {
+                if let Some(old) = page
+                    .images
+                    .all()
+                    .find(|o| o.url.is_some() && o.url == e.url && o.status != ImageStatus::Pending)
+                {
+                    e.status = old.status.clone();
+                }
+            }
+            let loaded: std::collections::HashSet<String> =
+                page.images.all().filter_map(|o| o.url.clone()).collect();
+            page.images = images;
+            let new_jobs: Vec<ImageRequest> = requests
+                .into_iter()
+                .filter(|r| !loaded.contains(r.url.as_str()))
+                .collect();
+            if !new_jobs.is_empty() {
+                let generation = self.page_generation;
+                match &mut self.pending_images {
+                    Some((g, jobs, _)) if *g == generation => jobs.extend(new_jobs),
+                    _ => self.pending_images = Some((generation, new_jobs, false)),
+                }
+            }
+            self.rendering = None;
+            self.text_map = None;
+        }
+        if let Some(u) = &out.url_change {
+            if let Ok(u) = Url::parse(u) {
+                if u.origin() == page_url.origin() {
+                    if let Some(p) = self.page.as_mut() {
+                        p.url = u.clone();
+                    }
+                    self.nav.history.replace_current(u.clone());
+                    if !self.address.focused {
+                        self.address.set_text(u.as_str());
+                    }
+                }
+            }
+        }
+        if let Some(y) = out.scroll_to {
+            self.scroll_y = y;
+            self.clamp_scroll();
+        }
+        if let Some(m) = out.alerts.last() {
+            self.status_message = Some(format!("The page says: {m}"));
+        }
+        for src in &out.load_scripts {
+            if let Ok(u) = self
+                .page
+                .as_ref()
+                .map(|p| p.base_url())
+                .unwrap_or(page_url.clone())
+                .join(src)
+            {
+                if matches!(u.scheme(), "http" | "https" | "cognet" | "file") {
+                    self.script_jobs.push(ScriptJob {
+                        generation: self.page_generation,
+                        url: u,
+                        page_url: page_url.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(n) = out.focus {
+            self.focus_control(n);
+        }
+        if let Some(n) = out.activate {
+            self.activate_from_script(n);
+        }
+        // Navigations last: they replace the page.
+        if out.reload {
+            self.request(NavRequest::Reload);
+        } else if let Some(h) = out.history {
+            self.request(if h < 0 {
+                NavRequest::Back
+            } else {
+                NavRequest::Forward
+            });
+        } else if let Some((target, _replace)) = out.navigate {
+            self.script_navigations += 1;
+            if self.script_navigations > MAX_SCRIPT_NAVIGATIONS {
+                self.status_message =
+                    Some("Stopped the page's script from navigating again and again".into());
+                return;
+            }
+            match page_url.join(&target) {
+                Ok(u) if matches!(u.scheme(), "http" | "https" | "cognet" | "file") => {
+                    if u.as_str().split('#').next() == page_url.as_str().split('#').next()
+                        && u.fragment().is_some()
+                    {
+                        self.navigate_to(u);
+                    } else {
+                        self.request(NavRequest::Go(u));
+                    }
+                }
+                Ok(u) => {
+                    self.status_message = Some(format!(
+                        "The page tried to open a \"{}:\" address, which Cognet doesn't open",
+                        u.scheme()
+                    ))
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// `element.click()` / `form.submit()` from script: the default action.
+    fn activate_from_script(&mut self, node: NodeId) {
+        let Some(page) = self.page.as_ref() else {
+            return;
+        };
+        let doc = &page.styled.doc;
+        if doc.tag(node) == Some("form") {
+            self.submit_from_script(node);
+            return;
+        }
+        if let Some(Ok(u)) = page.link_target(node) {
+            self.navigate_to(u);
+            return;
+        }
+        if let Some(kind) = cognet_engine::forms::control_type(doc, node) {
+            self.activate_control(node, kind);
+        }
+    }
+}
