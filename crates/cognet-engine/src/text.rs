@@ -11,6 +11,9 @@ pub struct FontSpec {
     pub size: f32,
     pub bold: bool,
     pub mono: bool,
+    /// Italic or oblique: drawn as the regular face slanted by 14°
+    /// (synthesized oblique). Advances are unchanged.
+    pub italic: bool,
 }
 
 impl FontSpec {

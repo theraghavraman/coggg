@@ -152,6 +152,7 @@ fn paint_image(
         size: st.font_size,
         bold: st.is_bold(),
         mono: st.font_family == crate::style::FontFamily::Monospace,
+        italic: st.is_italic(),
     };
     out.push(DisplayItem {
         node: Some(node),
@@ -186,20 +187,18 @@ fn paint_box(
             });
         }
         let bw = b.dims.border;
+        let bc = b.border_colors.unwrap_or(st.border_color);
         let sides = [
-            (Rect::new(bb.x, bb.y, bb.width, bw.top), st.border_color[0]),
+            (Rect::new(bb.x, bb.y, bb.width, bw.top), bc[0]),
             (
                 Rect::new(bb.right() - bw.right, bb.y, bw.right, bb.height),
-                st.border_color[1],
+                bc[1],
             ),
             (
                 Rect::new(bb.x, bb.bottom() - bw.bottom, bb.width, bw.bottom),
-                st.border_color[2],
+                bc[2],
             ),
-            (
-                Rect::new(bb.x, bb.y, bw.left, bb.height),
-                st.border_color[3],
-            ),
+            (Rect::new(bb.x, bb.y, bw.left, bb.height), bc[3]),
         ];
         for (rect, color) in sides {
             if rect.width > 0.0 && rect.height > 0.0 && !color.is_transparent() {

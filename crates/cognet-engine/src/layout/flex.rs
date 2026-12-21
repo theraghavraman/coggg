@@ -84,10 +84,27 @@ pub(crate) struct FlexOutput {
 
 /// Max-content width of a block's contents (content box).
 pub(crate) fn max_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 {
+    if b.anon_table {
+        return super::table::table_intrinsic(
+            ctx,
+            &super::table::TableSrc::Anonymous {
+                parent: b.node,
+                children: &b.children,
+            },
+            depth,
+        )
+        .1;
+    }
     if ctx.is_image(b.node) {
         return ctx.size_image(b.node, None, None).width;
     }
     let st = ctx.style(b.node);
+    if st.display == Display::Table {
+        let (ex, _) = horizontal_extras(st, 0.0);
+        return (super::table::table_intrinsic(ctx, &super::table::TableSrc::Element(b), depth).1
+            - ex)
+            .max(0.0);
+    }
     if let Size::Px(w) = st.width {
         return w;
     }
@@ -98,8 +115,11 @@ pub(crate) fn max_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 
     for child in &b.children {
         match child {
             BuildChild::Block(cb) => {
-                let cst = ctx.style(cb.node);
-                let (extras, margins) = horizontal_extras(cst, 0.0);
+                let (extras, margins) = if cb.anon_table {
+                    (0.0, 0.0)
+                } else {
+                    horizontal_extras(ctx.style(cb.node), 0.0)
+                };
                 widths.push(max_content_width(ctx, cb, depth + 1) + extras + margins);
             }
             BuildChild::Inline(items) => {
@@ -313,6 +333,7 @@ fn layout_row(ctx: &Ctx, b: &BuildBlock, x: f32, y: f32, width: f32, depth: usiz
                     marker: None,
                     notes: vec!["Anonymous flex item wrapping text".into()],
                     flex_item: None,
+                    border_colors: None,
                 }
             }
         };
@@ -418,6 +439,7 @@ fn layout_column(
                     marker: None,
                     notes: vec!["Anonymous flex item wrapping text".into()],
                     flex_item: None,
+                    border_colors: None,
                 }
             }
         })

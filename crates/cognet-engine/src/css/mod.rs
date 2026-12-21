@@ -19,6 +19,9 @@ pub enum Origin {
     Author,
     /// A `style="..."` attribute.
     Inline,
+    /// A presentational HTML attribute (`bgcolor`, `cellpadding`, …). Ranks
+    /// below every author rule.
+    Hint,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -777,19 +780,27 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
 fn expand_font(d: &Declaration, keyword: bool) -> Option<Vec<Declaration>> {
     if keyword {
         return Some(
-            ["font-weight", "font-size", "line-height", "font-family"]
-                .iter()
-                .map(|p| longhand(d, p, &d.value))
-                .collect(),
+            [
+                "font-style",
+                "font-weight",
+                "font-size",
+                "line-height",
+                "font-family",
+            ]
+            .iter()
+            .map(|p| longhand(d, p, &d.value))
+            .collect(),
         );
     }
     let parts = values::split_components(&d.value);
     let mut weight = "normal".to_string();
+    let mut style = "normal".to_string();
     let mut idx = 0;
     while idx < parts.len() {
         let p = parts[idx].to_ascii_lowercase();
         match p.as_str() {
-            "normal" | "italic" | "oblique" | "small-caps" => {}
+            "italic" | "oblique" => style = p.clone(),
+            "normal" | "small-caps" => {}
             "bold" | "bolder" | "lighter" => weight = p.clone(),
             _ if p.parse::<u32>().is_ok() => weight = p.clone(),
             _ => break,
@@ -806,6 +817,7 @@ fn expand_font(d: &Declaration, keyword: bool) -> Option<Vec<Declaration>> {
         return None;
     }
     Some(vec![
+        longhand(d, "font-style", &style),
         longhand(d, "font-weight", &weight),
         longhand(d, "font-size", &size),
         longhand(d, "line-height", &line_height),

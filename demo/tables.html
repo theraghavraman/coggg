@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: tables and italic text</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  table.grid { border-collapse: collapse; }
+  table.grid th, table.grid td { border: 1px solid #94a3b8; padding: 4px 10px; }
+  table.grid thead th { background-color: #e2e8f0; }
+  table.grid td.alert { border: 3px solid #dc2626; }
+  .cell { display: table-cell; padding: 6px 10px; background-color: #ecfdf5; border: 1px solid #a7f3d0; }
+  .cell.b { background-color: #eff6ff; border-color: #bfdbfe; }
+  td.top { vertical-align: top; }
+  td.bottom { vertical-align: bottom; }
+</style>
+</head>
+<body>
+<header class="masthead">
+  <h1>Tables and italic <span class="version">v0.6</span></h1>
+  <p class="tagline">Tables are laid out as tables now: columns sized from their cells, <code>colspan</code> and <code>rowspan</code>, both border models and <code>vertical-align</code>. Turn on Inspect and click a cell to see its column's min-content and max-content widths and how the spare width was shared.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page">
+
+<section class="card" id="attributes">
+  <h2>An old-style table</h2>
+  <p>Styled only with HTML attributes (<code>border</code>, <code>cellpadding</code>, <code>bgcolor</code>, <code>align</code>, <code>valign</code>). The inspector names the attribute behind each value.</p>
+  <table id="prices" border="1" cellpadding="4" cellspacing="2" bgcolor="#fffbeb">
+    <caption>Fruit prices, <em>December</em></caption>
+    <tr><th>Fruit</th><th>Price (₹/kg)</th><th>Note</th></tr>
+    <tr><td>Apple</td><td align="right">140</td><td id="seasonal" rowspan="2" valign="middle">Seasonal, from <i>Kashmir</i></td></tr>
+    <tr><td>Mango, Alphonso</td><td align="right">320</td></tr>
+    <tr><td colspan="2" align="center" id="total"><i>Two fruits</i></td><td>—</td></tr>
+  </table>
+</section>
+
+<section class="card" id="collapsed">
+  <h2>Collapsed borders</h2>
+  <p>With <code>border-collapse: collapse</code> neighbouring borders merge. The thick red border wins over the thin grey ones around it because it is wider.</p>
+  <table class="grid" id="grid">
+    <thead><tr><th>Engine</th><th>Language</th><th>Tables</th></tr></thead>
+    <tfoot><tr><td colspan="3">The footer group is written first in the source but placed last.</td></tr></tfoot>
+    <tbody>
+      <tr><td>Cognet</td><td>Rust</td><td class="alert" id="alert">v0.6</td></tr>
+      <tr><td class="top">Top-aligned</td><td>A cell with enough words to wrap onto a second line in a narrow window</td><td class="bottom">Bottom</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="card" id="css-cells">
+  <h2>Cells without a table</h2>
+  <p>These two <code>div</code>s have <code>display: table-cell</code> and no table around them, so Cognet generates an anonymous table, as CSS requires.</p>
+  <div class="cell" id="cell-a">First cell</div><div class="cell b" id="cell-b">Second cell, a little longer</div>
+</section>
+
+<section class="card" id="italic">
+  <h2>Italic text</h2>
+  <p id="italic-line"><em>Emphasis</em>, <i>i</i>, <cite>cite</cite> and <span style="font-style: oblique">oblique</span> are slanted now. Cognet has no italic font file, so it draws the regular face slanted by 14°, which CSS calls synthesized oblique.</p>
+</section>
+
+</main>
+</body>
+</html>

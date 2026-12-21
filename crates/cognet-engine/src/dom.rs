@@ -101,6 +101,56 @@ impl Document {
         self.nodes[parent.0].children.push(child);
     }
 
+    /// Insert `child` into `parent` just before `before` (or at the end if
+    /// `before` is not a child of `parent`).
+    pub fn insert_before(&mut self, parent: NodeId, child: NodeId, before: NodeId) {
+        self.nodes[child.0].parent = Some(parent);
+        let kids = &mut self.nodes[parent.0].children;
+        match kids.iter().position(|&k| k == before) {
+            Some(i) => kids.insert(i, child),
+            None => kids.push(child),
+        }
+    }
+
+    /// Whether the document renders in quirks mode: no doctype, or one of
+    /// the legacy doctypes the HTML standard lists (HTML 2/3.2, HTML 4.0
+    /// transitional, HTML 4.01 transitional or frameset without a system
+    /// identifier). Old table-based sites rely on its rules.
+    pub fn quirks_mode(&self) -> bool {
+        let d = self.nodes.iter().find_map(|n| match &n.data {
+            NodeData::Doctype(d) => Some(d.trim().to_string()),
+            _ => None,
+        });
+        let Some(d) = d else {
+            return true;
+        };
+        let Some(rest) = d.strip_prefix("html") else {
+            return true;
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return false;
+        }
+        let has_system =
+            rest.contains("http://") || rest.contains("https://") || rest.matches('"').count() >= 4;
+        if rest.contains("-//w3c//dtd html 4.01 transitional//")
+            || rest.contains("-//w3c//dtd html 4.01 frameset//")
+        {
+            return !has_system;
+        }
+        [
+            "-//w3c//dtd html 3",
+            "-//w3c//dtd html 2",
+            "-//ietf//dtd html",
+            "-//w3c//dtd html 4.0 transitional//",
+            "-//w3c//dtd html 4.0 frameset//",
+            "-//w3o//dtd w3 html strict 3.0//",
+            "-//netscape comm. corp.//dtd html//",
+        ]
+        .iter()
+        .any(|p| rest.contains(p))
+    }
+
     pub fn element(&self, id: NodeId) -> Option<&ElementData> {
         match &self.nodes.get(id.0)?.data {
             NodeData::Element(e) => Some(e),

@@ -1,4 +1,4 @@
-# Cognet 0.5
+# Cognet 0.6
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -96,6 +96,45 @@ start page as "Images (v0.3)").
 - Cmd+W or Cmd+Q closes the window.
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
+
+**New in 0.6: tables and italic text.**
+- **Tables are laid out as tables.** The HTML parser follows the standard's
+  table rules (implied `tbody` and `tr`, cells and rows closed by the next
+  one, content that can't sit in a table moved in front of it), and layout
+  builds a real grid: `colspan` and `rowspan`, `<col>`/`<colgroup>` widths,
+  captions, header groups first and footer groups last. Column widths come
+  from each cell's min-content and max-content widths (CSS 2.1 automatic
+  table layout), or from the first row with `table-layout: fixed`. Rows are
+  as tall as their tallest cell, and cells are stretched to their rows with
+  their content placed by `vertical-align` (`top`, `middle`, `bottom`,
+  `baseline`).
+- **Both border models.** `border-spacing` for separated borders, and
+  `border-collapse: collapse` with the CSS 2.1 conflict rules (hidden wins,
+  wider wins, then the stronger style, then cell over row over group over
+  table).
+- **HTML attributes as styles.** `border`, `cellpadding`, `cellspacing`,
+  `bgcolor`, `width`, `height`, `align`, `valign`, `nowrap` on tables and
+  cells, `<body bgcolor text>`, `<font color size face>` and `align` on
+  `div`, `p` and headings become CSS, ranked below every author rule. The
+  inspector names the attribute behind each value, for example
+  `HTML attribute cellpadding="4" on <table>`.
+- **Quirks mode.** Pages without a standards doctype get the standard's
+  quirks rule that tables don't inherit fonts or `text-align` from outside,
+  which old table layouts such as Hacker News depend on.
+- **Cells without a table.** Elements with `display: table-cell` (or
+  `table-row`) and no table around them get an anonymous table, as CSS
+  requires.
+- **Inspector.** Click a cell to see its row and column, its column's
+  min-content and max-content widths (and which cell set them), the used
+  width, how the row height was reached and how far `vertical-align` moved
+  the content; the table explains the column widths and how spare width was
+  shared; collapsed borders say which border won and why.
+- **Italic text.** `font-style: italic` and `oblique` (and `<em>`, `<i>`,
+  `<cite>`, `<var>`, `<dfn>`, `<address>`) draw the regular face slanted by
+  14°, CSS's synthesized oblique, since the bundled fonts have no italic
+  faces. Measurements don't change, so line breaks are the same.
+- Try it at **`cognet://demo/tables.html`** (linked from the start page as
+  "Tables and italic (v0.6)").
 
 No Chromium, Gecko, WebKit, Electron, WebView or third-party HTML/CSS renderer
 is involved. Cognet uses established libraries only for the window (`winit`),
@@ -489,7 +528,7 @@ hit testing), and that resizing does not refetch style sheets. To check the
 window itself, run `./target/release/cognet cognet://demo/responsive.html` and
 resize it across about 730px wide (Inspect closed) or 1150px (Inspect open).
 
-## Supported HTML and CSS (v0.4)
+## Supported HTML and CSS (v0.6)
 
 **HTML.** A WHATWG-style tokenizer (tags, attributes in all quoting styles,
 comments, doctype, character references: numeric plus a common named subset,
@@ -501,8 +540,8 @@ tree. Rendered elements: headings, paragraphs, `div` and the sectioning
 elements, links, `ul`/`ol`/`li` (with `ol start`), `dl`/`dt`/`dd`, `pre`,
 `blockquote`, `br`, `hr`, inline formatting (`strong`, `b`, `em`, `code`,
 `span`, `small`, `mark`, `u`, `s`, …). `<img>` is rendered as an image (see
-below); `<input>` shows a text placeholder. `<base href>` is honored for links. Tables are laid out as
-stacked blocks.
+below); `<input>` shows a text placeholder. `<base href>` is honored for links. Tables follow the
+HTML table insertion modes and are laid out as tables (see below).
 
 **Selectors.** Type, class, ID and universal selectors, compounds
 (`p.note#x`), descendant (`a b`) and child (`a > b`) combinators, selector
@@ -531,7 +570,13 @@ inspector names the source and line of every declaration.
 
 | Property | Values | Inherited |
 | --- | --- | --- |
-| `display` | `block`, `inline`, `list-item`, `flex`, `none` (`inline-flex` → block-level flex; `grid`, `table*` → block; `inline-block` → inline; each fallback is noted in the inspector) | no |
+| `display` | `block`, `inline`, `list-item`, `flex`, `table`, `table-row-group`, `table-header-group`, `table-footer-group`, `table-row`, `table-cell`, `table-caption`, `table-column`, `table-column-group`, `none` (`inline-flex` → block-level flex; `inline-table` → block-level table; `grid` → block; `inline-block` → inline; each fallback is noted in the inspector) | no |
+| `font-style` | `normal`, `italic`, `oblique` (drawn as synthesized oblique) | yes |
+| `border-collapse` | `separate`, `collapse` | yes |
+| `border-spacing` | one or two lengths | yes |
+| `caption-side` | `top`, `bottom` | yes |
+| `vertical-align` | `baseline`, `top`, `middle`, `bottom` in table cells (other values are accepted and act as `baseline`) | no |
+| `table-layout` | `auto`, `fixed` | no |
 | `flex-direction` | `row`, `column` (`*-reverse` is ignored as invalid) | no |
 | `flex-grow` | non-negative number | no |
 | `flex-basis` | `auto`, `content` (as auto), length, % of the container's main size | no |
@@ -585,6 +630,59 @@ containers, `justify-content`, `align-items`/`align-self` other than the
 default stretch, `align-content`, `order`, `min-width`/`min-height` automatic
 minimums, `max-width` clamping of flex items, `*-reverse` directions, and
 percentage gaps.
+
+## Tables (v0.6)
+
+**Structure.** A `display: table` element (or an anonymous table around
+stray rows and cells) is turned into a grid. Captions sit above the table,
+or below with `caption-side: bottom`, inside a wrapper box that carries the
+table's margins. `<col>` and `<colgroup>` (with `span`) give columns a
+width. Header groups are placed first and footer groups last, whatever
+their order in the source. Rows and cells that sit directly in a table, and
+text or blocks directly in a row, get anonymous row groups, rows and cells.
+`colspan` (up to 1000) and `rowspan` (up to the end of the row group;
+`rowspan="0"` means all the way) place cells on the grid, skipping slots
+taken by cells from rows above.
+
+**Widths.** Each cell's min-content width (its longest word, widest image,
+or a whole line where `white-space` doesn't wrap) and max-content width
+(nothing wrapped) plus its padding and borders give each column a minimum
+and a maximum; a cell `width` in px fixes its column, a percentage reserves
+that share of the table. Cells spanning several columns widen them in
+proportion to their max widths. With `width: auto` the table is as wide as
+its columns' maximums but no wider than its containing block and no
+narrower than their minimums; a `width` (border box, as in HTML) is
+honoured unless the columns can't fit. Spare width goes to columns without
+a fixed width in proportion to their maximums; when there isn't room for
+every maximum, each column gets its minimum plus the same fraction of the
+difference. With `table-layout: fixed` and a table width, column widths come
+from `<col>` elements and the first row only, and the rest is shared evenly.
+`margin: auto` (and `align="center"`) centres the table.
+
+**Heights.** A row is as tall as its tallest single-row cell (taking
+baseline alignment into account) and at least its `height`; a cell spanning
+rows grows the last row it spans if it doesn't fit. A table `height` larger
+than its rows is shared out over the rows. Each cell box is stretched to the
+rows it spans and its content is moved by `vertical-align`: `top`,
+`middle`, `bottom`, or `baseline` (the first lines of baseline-aligned cells
+in a row share a baseline). A cell `height` is a minimum.
+
+**Borders.** In the separated model, `border-spacing` (and `cellspacing`)
+puts gaps between cells and around the edge. In the collapsed model each
+edge's border is chosen by the CSS 2.1 rules among the cells on both sides,
+the rows, the row groups and the table: `hidden` wins, `none` loses, then
+the wider border, then the style order double, solid, dashed, dotted, the
+3D styles, then the cell's border over the row's, group's and table's. Each
+cell draws its half of the winning border in the winner's colour, and the
+table draws the outer halves. `border-spacing` and the table's padding are
+ignored in this model.
+
+**Attribute hints.** Old table markup is styled from its attributes as the
+HTML standard describes: `border` (table outset border, and a 1px inset
+border on the cells), `cellpadding`, `cellspacing`, `bgcolor`,
+`bordercolor`, `width`, `height`, `align` (`center` centres a table; on rows
+and cells it sets `text-align`), `valign`, `nowrap` and `<caption
+align="bottom">`.
 
 ## Images (v0.3)
 
@@ -653,10 +751,12 @@ restarts.
 
 JavaScript, cookies, persistent profiles, history across restarts,
 extensions, media playback, forms, image formats other than PNG and JPEG
-(and the image features listed above), italic text, floats, positioning
+(and the image features listed above), floats, positioning
 (`position`, `left` and `top` are parsed only to recognise visually hidden
 elements; everything stays in normal flow),
-the flexbox features listed above as unsupported, grid, tables, parent–child
+the flexbox features listed above as unsupported, grid, table column
+backgrounds, `empty-cells`, `align="left|right"` on tables (it means a
+float), parent–child
 margin collapsing, media features other than min-/max-width, complex text shaping
 and right-to-left text (CJK text shows as boxes: the bundled fonts have no
 CJK glyphs), selecting image alt text or list markers, find across separate blocks or

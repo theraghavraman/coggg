@@ -2,9 +2,11 @@
 //!
 //! [`tokenizer`] turns markup into tokens; [`TreeBuilder`] applies a reduced
 //! version of the WHATWG tree-construction rules (implied `html`/`head`/
-//! `body`, implied end tags for `p`, `li`, `dt`/`dd`, headings, table cells
-//! and `option`, void elements, stray end tags ignored). Any byte sequence
-//! produces a well-formed tree.
+//! `body`, implied end tags for `p`, `li`, `dt`/`dd`, headings and
+//! `option`, the table insertion modes (implied `tbody`, `tr` and
+//! `colgroup`, closing cells and rows, foster parenting of content that
+//! isn't allowed inside a table), void elements, stray end tags ignored).
+//! Any byte sequence produces a well-formed tree.
 
 pub mod entities;
 pub mod tokenizer;
@@ -253,6 +255,17 @@ impl TreeBuilder {
                     }
                     self.ensure_body();
                     self.insert_text(trimmed);
+                } else if let Some(ti) = self.table_insertion() {
+                    // Text directly inside table structure: whitespace stays,
+                    // anything else is foster-parented before the table.
+                    let is_space = t
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+                    if is_space {
+                        self.insert_text(&t);
+                    } else {
+                        self.foster_text(ti, &t);
+                    }
                 } else {
                     self.insert_text(&t);
                 }
@@ -300,6 +313,10 @@ impl TreeBuilder {
         }
 
         self.ensure_body();
+
+        if self.table_start_tag(name, &attrs) {
+            return;
+        }
 
         if CLOSES_P.contains(&name) {
             self.close_p_if_open();
@@ -379,6 +396,13 @@ impl TreeBuilder {
                     self.doc.append(parent, el);
                 }
             }
+            "table" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "caption" | "colgroup"
+                if self.body.is_some() =>
+            {
+                if let Some(i) = self.find_in_table_scope(name) {
+                    self.pop_to(i);
+                }
+            }
             _ => {
                 if self.body.is_none() {
                     // End tag of a head element (e.g. </title>).
@@ -403,6 +427,208 @@ impl TreeBuilder {
                 }
             }
         }
+    }
+
+    /// If the insertion point is inside table structure (not inside a cell
+    /// or caption), the stack index of the table.
+    fn table_insertion(&self) -> Option<usize> {
+        let cur = self.tag_of(self.current());
+        if !matches!(
+            cur,
+            "table" | "tbody" | "thead" | "tfoot" | "tr" | "colgroup"
+        ) {
+            return None;
+        }
+        self.stack.iter().rposition(|&n| self.tag_of(n) == "table")
+    }
+
+    /// "In table" insertion mode: the nearest open table, cell or caption is
+    /// a table. Returns the table's stack index. Unlike
+    /// [`table_insertion`](Self::table_insertion) this stays true while a
+    /// foster-parented element is open.
+    fn in_table_mode(&self) -> Option<usize> {
+        let floor = self.body_index().map(|b| b + 1).unwrap_or(1);
+        for i in (floor..self.stack.len()).rev() {
+            match self.tag_of(self.stack[i]) {
+                "table" => return Some(i),
+                "td" | "th" | "caption" | "template" => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Index of the nearest open `tag`, searching down to the nearest table
+    /// boundary ("table scope").
+    fn find_in_table_scope(&self, tag: &str) -> Option<usize> {
+        let floor = self.body_index().map(|b| b + 1).unwrap_or(1);
+        for i in (floor..self.stack.len()).rev() {
+            let t = self.tag_of(self.stack[i]);
+            if t == tag {
+                return Some(i);
+            }
+            if matches!(t, "table" | "template") {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Pop until the current node is one of `tags` (or the table itself).
+    fn clear_back_to(&mut self, tags: &[&str]) {
+        while self.stack.len() > 1 {
+            let t = self.tag_of(self.current());
+            if tags.contains(&t) || t == "table" || t == "html" || t == "body" {
+                break;
+            }
+            self.stack.pop();
+        }
+    }
+
+    fn insert_implied(&mut self, name: &str) {
+        let el = self.new_element(name, Vec::new());
+        let parent = self.current();
+        self.doc.append(parent, el);
+        self.stack.push(el);
+    }
+
+    /// Foster parenting: insert before the table at stack index `ti`.
+    fn foster_parent_of(&self, ti: usize) -> (NodeId, Option<NodeId>) {
+        let table = self.stack[ti];
+        match self.doc.parent(table) {
+            Some(p) => (p, Some(table)),
+            None => (self.stack[ti.saturating_sub(1)], None),
+        }
+    }
+
+    fn foster_text(&mut self, ti: usize, text: &str) {
+        let (parent, before) = self.foster_parent_of(ti);
+        // Merge with a text node that is already right before the table.
+        let kids = &self.doc.node(parent).children;
+        let prev = match before.and_then(|b| kids.iter().position(|&k| k == b)) {
+            Some(i) if i > 0 => Some(kids[i - 1]),
+            Some(_) => None,
+            None => kids.last().copied(),
+        };
+        if let Some(prev) = prev {
+            if let NodeData::Text(t) = &mut self.doc.nodes[prev.0].data {
+                t.push_str(text);
+                return;
+            }
+        }
+        let n = self.doc.create(NodeData::Text(text.to_string()));
+        match before {
+            Some(b) => self.doc.insert_before(parent, n, b),
+            None => self.doc.append(parent, n),
+        }
+    }
+
+    /// The table insertion modes. Returns true when the token was handled.
+    fn table_start_tag(&mut self, name: &str, attrs: &[(String, String)]) -> bool {
+        // In a cell (or caption), a tag that starts new table structure
+        // closes the cell first.
+        if matches!(
+            name,
+            "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr"
+        ) && self.in_table_mode().is_none()
+        {
+            let cell = self
+                .find_in_table_scope("td")
+                .max(self.find_in_table_scope("th"))
+                .max(self.find_in_table_scope("caption"));
+            if let Some(i) = cell {
+                self.pop_to(i);
+            }
+        }
+        // `<colgroup>` only holds `<col>`: anything else closes it.
+        if self.tag_of(self.current()) == "colgroup" && name != "col" {
+            let top = self.stack.len() - 1;
+            self.pop_to(top);
+        }
+        let Some(ti) = self.in_table_mode() else {
+            return false;
+        };
+        let structural = matches!(
+            name,
+            "caption"
+                | "col"
+                | "colgroup"
+                | "tbody"
+                | "td"
+                | "tfoot"
+                | "th"
+                | "thead"
+                | "tr"
+                | "table"
+        );
+        // Inside a foster-parented element, ordinary content goes into it.
+        if !structural && self.table_insertion().is_none() {
+            return false;
+        }
+        let attrs = attrs.to_vec();
+        match name {
+            "caption" | "colgroup" | "tbody" | "thead" | "tfoot" => {
+                self.clear_back_to(&[]);
+                self.insert_element(name, attrs);
+            }
+            "col" => {
+                if self.tag_of(self.current()) != "colgroup" {
+                    self.clear_back_to(&[]);
+                    self.insert_implied("colgroup");
+                }
+                self.insert_element("col", attrs);
+            }
+            "tr" => {
+                self.clear_back_to(&["tbody", "thead", "tfoot"]);
+                if self.tag_of(self.current()) == "table" {
+                    self.insert_implied("tbody");
+                }
+                self.insert_element("tr", attrs);
+            }
+            "td" | "th" => {
+                self.clear_back_to(&["tr", "tbody", "thead", "tfoot"]);
+                if self.tag_of(self.current()) == "table" {
+                    self.insert_implied("tbody");
+                }
+                if self.tag_of(self.current()) != "tr" {
+                    self.insert_implied("tr");
+                }
+                self.insert_element(name, attrs);
+            }
+            "table" => {
+                // A table directly inside table structure ends the first one.
+                self.pop_to(ti);
+                self.start_tag(name, attrs);
+            }
+            "style" | "script" | "template" => self.insert_element(name, attrs),
+            "input"
+                if attrs
+                    .iter()
+                    .any(|(n, v)| n == "type" && v.trim().eq_ignore_ascii_case("hidden")) =>
+            {
+                self.insert_element(name, attrs)
+            }
+            "form" => {
+                // A form in a table is inserted but not kept open.
+                let el = self.new_element(name, attrs);
+                let parent = self.current();
+                self.doc.append(parent, el);
+            }
+            _ => {
+                // Foster parenting: the element goes before the table, and
+                // its content follows it there.
+                let (parent, before) = self.foster_parent_of(ti);
+                let el = self.new_element(name, attrs);
+                match before {
+                    Some(b) => self.doc.insert_before(parent, el, b),
+                    None => self.doc.append(parent, el),
+                }
+                if !VOID.contains(&name) && self.stack.len() < MAX_DEPTH {
+                    self.stack.push(el);
+                }
+            }
+        }
+        true
     }
 
     fn finish(mut self) -> Document {

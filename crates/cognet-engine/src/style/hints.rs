@@ -1,0 +1,376 @@
+//! Presentational hints: HTML attributes that browsers turn into CSS
+//! (`bgcolor`, `cellpadding`, `<font color>`, `align`, …), following the
+//! HTML standard's rendering section. Each hint becomes a declaration in its
+//! own "attribute" sheet that ranks below every author rule, so any CSS on
+//! the page overrides it, and the inspector can name the attribute that a
+//! value came from.
+
+use crate::css::values::parse_color;
+use crate::dom::{Document, NodeId};
+use crate::layout::parse_dimension_attr;
+use crate::style::Size;
+
+/// One attribute's hints: a label for the inspector (`cellpadding="4" on
+/// <table>`) and the declarations it produces.
+pub struct Hint {
+    pub label: String,
+    pub declarations: Vec<(&'static str, String)>,
+}
+
+fn dim(v: &str, ignore_zero: bool) -> Option<String> {
+    match parse_dimension_attr(v)? {
+        Size::Px(p) if ignore_zero && p == 0.0 => None,
+        Size::Px(p) => Some(format!("{p}px")),
+        Size::Percent(p) if ignore_zero && p == 0.0 => None,
+        Size::Percent(p) => Some(format!("{p}%")),
+        Size::Auto => None,
+    }
+}
+
+/// A non-negative integer attribute (`border`, `cellpadding`, …), parsed the
+/// way HTML's "rules for parsing non-negative integers" do: leading digits
+/// count, the rest is ignored.
+fn non_negative(v: &str) -> Option<u32> {
+    let digits: String = v
+        .trim()
+        .trim_start_matches('+')
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Legacy colour attribute value (`#ff6600`, `ff6600`, `red`).
+fn legacy_color(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    if parse_color(&t.to_ascii_lowercase()).is_some() {
+        return Some(t.to_string());
+    }
+    let hex = t.trim_start_matches('#');
+    if matches!(hex.len(), 3 | 6) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(format!("#{hex}"));
+    }
+    None
+}
+
+/// The nearest ancestor `<table>` of a table part, stopping at another
+/// table's cell boundary is not needed: the nearest one is the owner.
+fn owning_table(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let mut cur = doc.parent_element(id);
+    while let Some(p) = cur {
+        if doc.tag(p) == Some("table") {
+            return Some(p);
+        }
+        cur = doc.parent_element(p);
+    }
+    None
+}
+
+/// `<font size>`: 1–7, or relative to 3 with a sign.
+fn font_size_keyword(v: &str) -> Option<&'static str> {
+    let t = v.trim();
+    let (sign, rest) = match t.chars().next()? {
+        '+' => (1, &t[1..]),
+        '-' => (-1, &t[1..]),
+        _ => (0, t),
+    };
+    let n: i32 = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let size = match sign {
+        1 => 3 + n,
+        -1 => 3 - n,
+        _ => n,
+    }
+    .clamp(1, 7);
+    Some(match size {
+        1 => "x-small",
+        2 => "small",
+        3 => "medium",
+        4 => "large",
+        5 => "x-large",
+        6 => "xx-large",
+        _ => "xxx-large",
+    })
+}
+
+/// All hints that apply to element `id`, including those that come from its
+/// table (`cellpadding` and `border` on `<table>` style the cells).
+pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
+    let Some(el) = doc.element(id) else {
+        return Vec::new();
+    };
+    let tag = el.tag.as_str();
+    let mut out = Vec::new();
+    let mut push = |attr: &str, owner: &str, decls: Vec<(&'static str, String)>| {
+        if decls.is_empty() {
+            return;
+        }
+        out.push(Hint {
+            label: format!("{attr} on <{owner}>"),
+            declarations: decls,
+        });
+    };
+    let attr = |name: &str| el.attr(name);
+    let shown = |name: &str, v: &str| format!("{name}=\"{v}\"");
+
+    // bgcolor on body and table elements.
+    if matches!(
+        tag,
+        "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+    ) {
+        if let Some(v) = attr("bgcolor") {
+            if let Some(c) = legacy_color(v) {
+                push(&shown("bgcolor", v), tag, vec![("background-color", c)]);
+            }
+        }
+    }
+    match tag {
+        "body" => {
+            if let Some(v) = attr("text") {
+                if let Some(c) = legacy_color(v) {
+                    push(&shown("text", v), tag, vec![("color", c)]);
+                }
+            }
+        }
+        "font" => {
+            if let Some(v) = attr("color") {
+                if let Some(c) = legacy_color(v) {
+                    push(&shown("color", v), tag, vec![("color", c)]);
+                }
+            }
+            if let Some(v) = attr("size") {
+                if let Some(k) = font_size_keyword(v) {
+                    push(&shown("size", v), tag, vec![("font-size", k.to_string())]);
+                }
+            }
+            if let Some(v) = attr("face") {
+                if !v.trim().is_empty() {
+                    push(&shown("face", v), tag, vec![("font-family", v.to_string())]);
+                }
+            }
+        }
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            if let Some(v) = attr("align") {
+                let ta = match v.trim().to_ascii_lowercase().as_str() {
+                    "left" => Some("left"),
+                    "right" => Some("right"),
+                    "center" | "middle" => Some("center"),
+                    "justify" => Some("justify"),
+                    _ => None,
+                };
+                if let Some(ta) = ta {
+                    push(&shown("align", v), tag, vec![("text-align", ta.into())]);
+                }
+            }
+        }
+        "table" => {
+            if let Some(v) = attr("width") {
+                if let Some(d) = dim(v, true) {
+                    push(&shown("width", v), tag, vec![("width", d)]);
+                }
+            }
+            if let Some(v) = attr("height") {
+                if let Some(d) = dim(v, false) {
+                    push(&shown("height", v), tag, vec![("height", d)]);
+                }
+            }
+            if let Some(v) = attr("cellspacing") {
+                if let Some(n) = non_negative(v) {
+                    push(
+                        &shown("cellspacing", v),
+                        tag,
+                        vec![("border-spacing", format!("{n}px"))],
+                    );
+                }
+            }
+            if let Some(v) = attr("border") {
+                let n = non_negative(v).unwrap_or(1);
+                let mut decls: Vec<(&'static str, String)> = [
+                    "border-top-width",
+                    "border-right-width",
+                    "border-bottom-width",
+                    "border-left-width",
+                ]
+                .into_iter()
+                .map(|p| (p, format!("{n}px")))
+                .collect();
+                if n > 0 {
+                    for p in [
+                        "border-top-style",
+                        "border-right-style",
+                        "border-bottom-style",
+                        "border-left-style",
+                    ] {
+                        decls.push((p, "outset".into()));
+                    }
+                    if attr("bordercolor").is_none() {
+                        for p in [
+                            "border-top-color",
+                            "border-right-color",
+                            "border-bottom-color",
+                            "border-left-color",
+                        ] {
+                            decls.push((p, "gray".into()));
+                        }
+                    }
+                }
+                push(&shown("border", v), tag, decls);
+            }
+            if let Some(v) = attr("bordercolor") {
+                if let Some(c) = legacy_color(v) {
+                    push(
+                        &shown("bordercolor", v),
+                        tag,
+                        [
+                            "border-top-color",
+                            "border-right-color",
+                            "border-bottom-color",
+                            "border-left-color",
+                        ]
+                        .into_iter()
+                        .map(|p| (p, c.clone()))
+                        .collect(),
+                    );
+                }
+            }
+            if let Some(v) = attr("align") {
+                if v.trim().eq_ignore_ascii_case("center") {
+                    push(
+                        &shown("align", v),
+                        tag,
+                        vec![
+                            ("margin-left", "auto".into()),
+                            ("margin-right", "auto".into()),
+                        ],
+                    );
+                }
+            }
+        }
+        "caption" => {
+            if let Some(v) = attr("align") {
+                if v.trim().eq_ignore_ascii_case("bottom") {
+                    push(
+                        &shown("align", v),
+                        tag,
+                        vec![("caption-side", "bottom".into())],
+                    );
+                }
+            }
+        }
+        "col" | "colgroup" => {
+            if let Some(v) = attr("width") {
+                if let Some(d) = dim(v, true) {
+                    push(&shown("width", v), tag, vec![("width", d)]);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if matches!(tag, "thead" | "tbody" | "tfoot" | "tr" | "td" | "th") {
+        if let Some(v) = attr("align") {
+            let ta = match v.trim().to_ascii_lowercase().as_str() {
+                "left" => Some("left"),
+                "right" => Some("right"),
+                "center" | "middle" => Some("center"),
+                "justify" => Some("justify"),
+                _ => None,
+            };
+            if let Some(ta) = ta {
+                push(&shown("align", v), tag, vec![("text-align", ta.into())]);
+            }
+        }
+        if let Some(v) = attr("valign") {
+            let va = match v.trim().to_ascii_lowercase().as_str() {
+                "top" => Some("top"),
+                "middle" | "center" => Some("middle"),
+                "bottom" => Some("bottom"),
+                "baseline" => Some("baseline"),
+                _ => None,
+            };
+            if let Some(va) = va {
+                push(
+                    &shown("valign", v),
+                    tag,
+                    vec![("vertical-align", va.into())],
+                );
+            }
+        }
+        if let Some(v) = attr("height") {
+            if let Some(d) = dim(v, true) {
+                push(&shown("height", v), tag, vec![("height", d)]);
+            }
+        }
+    }
+
+    if matches!(tag, "td" | "th") {
+        if let Some(v) = attr("width") {
+            if let Some(d) = dim(v, true) {
+                push(&shown("width", v), tag, vec![("width", d)]);
+            }
+        }
+        if attr("nowrap").is_some() {
+            push("nowrap", tag, vec![("white-space", "nowrap".into())]);
+        }
+        if let Some(table) = owning_table(doc, id) {
+            let tel = doc.element(table).expect("table is an element");
+            if let Some(v) = tel.attr("cellpadding") {
+                if let Some(n) = non_negative(v) {
+                    push(
+                        &shown("cellpadding", v),
+                        "table",
+                        [
+                            "padding-top",
+                            "padding-right",
+                            "padding-bottom",
+                            "padding-left",
+                        ]
+                        .into_iter()
+                        .map(|p| (p, format!("{n}px")))
+                        .collect(),
+                    );
+                }
+            }
+            if let Some(v) = tel.attr("border") {
+                if non_negative(v).unwrap_or(1) > 0 {
+                    let color = tel
+                        .attr("bordercolor")
+                        .and_then(legacy_color)
+                        .unwrap_or_else(|| "gray".into());
+                    let mut decls = Vec::new();
+                    for side in ["top", "right", "bottom", "left"] {
+                        decls.push((side_prop(side, "width"), "1px".to_string()));
+                        decls.push((side_prop(side, "style"), "inset".to_string()));
+                        decls.push((side_prop(side, "color"), color.clone()));
+                    }
+                    push(&shown("border", v), "table", decls);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn side_prop(side: &str, kind: &str) -> &'static str {
+    match (side, kind) {
+        ("top", "width") => "border-top-width",
+        ("right", "width") => "border-right-width",
+        ("bottom", "width") => "border-bottom-width",
+        ("left", "width") => "border-left-width",
+        ("top", "style") => "border-top-style",
+        ("right", "style") => "border-right-style",
+        ("bottom", "style") => "border-bottom-style",
+        ("left", "style") => "border-left-style",
+        ("top", _) => "border-top-color",
+        ("right", _) => "border-right-color",
+        ("bottom", _) => "border-bottom-color",
+        _ => "border-left-color",
+    }
+}
