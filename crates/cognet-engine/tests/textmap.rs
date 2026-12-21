@@ -189,6 +189,8 @@ fn selection_follows_an_image_that_pushes_text_down() {
         format: ImageFormat::Png,
         encoded_bytes: 1,
         has_alpha: false,
+        density: 1,
+        frames: Vec::new(),
     }));
     let after_load = s.render_with_images(800.0, &FixedMeasurer, &set);
     let m2 = TextMap::build(&after_load.layout);

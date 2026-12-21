@@ -7,7 +7,7 @@
 
 use crate::net::{Fetcher, NavError};
 use crate::Page;
-use cognet_engine::image::{ImageEntry, ImageFormat, ImageSet, ImageStatus, RgbaImage};
+use cognet_engine::image::{AnimFrame, ImageEntry, ImageFormat, ImageSet, ImageStatus, RgbaImage};
 use cognet_engine::NodeId;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -151,7 +151,10 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
 /// Resolve an image `src` against the page's base URL.
 pub fn resolve_src(page: &Page, src: &str) -> Result<Url, String> {
     if src.trim_start().to_ascii_lowercase().starts_with("data:") {
-        return Err("data: URLs are not supported in Cognet 0.3".into());
+        if src.len() > crate::net::MAX_DATA_URL_BYTES {
+            return Err("the data: URL is longer than Cognet accepts".into());
+        }
+        return Url::parse(src.trim()).map_err(|e| format!("the data: URL is not valid ({e})"));
     }
     let url = page
         .base_url()
@@ -168,9 +171,28 @@ fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Png)
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some(ImageFormat::Jpeg)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(ImageFormat::Gif)
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageFormat::WebP)
+    } else if looks_like_svg(bytes) {
+        Some(ImageFormat::Svg)
     } else {
         None
     }
+}
+
+/// SVG is text: an `<svg` element near the start, after any XML
+/// declaration, comments or doctype.
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let Ok(text) =
+        std::str::from_utf8(head).or_else(|e| std::str::from_utf8(&head[..e.valid_up_to()]))
+    else {
+        return false;
+    };
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    (t.starts_with('<') || t.starts_with("<?xml")) && t.contains("<svg")
 }
 
 fn check_dims(w: u32, h: u32, limits: &ImageLimits) -> Result<(), String> {
@@ -199,7 +221,12 @@ pub fn decode(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
     match sniff(bytes) {
         Some(ImageFormat::Png) => decode_png(bytes, limits),
         Some(ImageFormat::Jpeg) => decode_jpeg(bytes, limits),
-        None => Err("the data is not a PNG or JPEG image (Cognet 0.3 supports only those)".into()),
+        Some(ImageFormat::Gif) => decode_gif(bytes, limits),
+        Some(ImageFormat::WebP) => decode_webp(bytes, limits),
+        Some(ImageFormat::Svg) => decode_svg(bytes, limits),
+        None => {
+            Err("the data is not an image Cognet can decode (PNG, JPEG, GIF, WebP or SVG)".into())
+        }
     }
 }
 
@@ -291,6 +318,8 @@ fn decode_png(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
         format: ImageFormat::Png,
         encoded_bytes: bytes.len(),
         has_alpha,
+        density: 1,
+        frames: Vec::new(),
     })
 }
 
@@ -338,6 +367,8 @@ fn decode_jpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> 
         format: ImageFormat::Jpeg,
         encoded_bytes: bytes.len(),
         has_alpha: false,
+        density: 1,
+        frames: Vec::new(),
     })
 }
 
@@ -443,4 +474,203 @@ pub fn load_images_sync(fetcher: &Fetcher, page: &mut Page) {
         let status = loader.load(&r.url);
         page.set_image_status(&r.url, status);
     }
+}
+
+/// Most frames kept from an animation, and the most decoded pixels across
+/// all of them (frame count × canvas size).
+pub const MAX_FRAMES: usize = 400;
+pub const MAX_ANIMATION_PIXELS: u64 = 40_000_000;
+
+fn finish_animation(
+    width: u32,
+    height: u32,
+    mut frames: Vec<AnimFrame>,
+    format: ImageFormat,
+    encoded: usize,
+) -> Result<RgbaImage, String> {
+    if frames.is_empty() {
+        return Err(format!("the {} has no frames", format.name()));
+    }
+    let first = frames[0].pixels.clone();
+    if frames.len() == 1 {
+        frames.clear();
+    }
+    let has_alpha = first.chunks_exact(4).any(|p| p[3] != 255)
+        || frames
+            .iter()
+            .any(|f| f.pixels.chunks_exact(4).any(|p| p[3] != 255));
+    Ok(RgbaImage {
+        width,
+        height,
+        pixels: first,
+        format,
+        encoded_bytes: encoded,
+        has_alpha,
+        density: 1,
+        frames,
+    })
+}
+
+fn decode_gif(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::RGBA);
+    let mut dec = opts
+        .read_info(Cursor::new(bytes))
+        .map_err(|e| format!("the GIF could not be decoded ({e})"))?;
+    let (w, h) = (dec.width() as u32, dec.height() as u32);
+    check_dims(w, h, limits)?;
+    let canvas_px = w as u64 * h as u64;
+    let mut canvas = vec![0u8; (canvas_px * 4) as usize];
+    let mut frames: Vec<AnimFrame> = Vec::new();
+    loop {
+        let frame = match dec.read_next_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            // A damaged tail: keep the frames that decoded.
+            Err(_) if !frames.is_empty() => break,
+            Err(e) => return Err(format!("the GIF could not be decoded ({e})")),
+        };
+        if frames.len() >= MAX_FRAMES
+            || (frames.len() as u64 + 1) * canvas_px > MAX_ANIMATION_PIXELS
+        {
+            break;
+        }
+        let previous = (frame.dispose == gif::DisposalMethod::Previous).then(|| canvas.clone());
+        let (fx, fy) = (frame.left as u32, frame.top as u32);
+        let (fw, fh) = (frame.width as u32, frame.height as u32);
+        for row in 0..fh {
+            let y = fy + row;
+            if y >= h {
+                break;
+            }
+            for col in 0..fw {
+                let x = fx + col;
+                if x >= w {
+                    break;
+                }
+                let si = ((row * fw + col) * 4) as usize;
+                if si + 3 >= frame.buffer.len() || frame.buffer[si + 3] == 0 {
+                    continue;
+                }
+                let di = ((y * w + x) * 4) as usize;
+                canvas[di..di + 4].copy_from_slice(&frame.buffer[si..si + 4]);
+            }
+        }
+        frames.push(AnimFrame {
+            pixels: canvas.clone(),
+            delay_ms: frame.delay as u32 * 10,
+        });
+        match frame.dispose {
+            gif::DisposalMethod::Background => {
+                for row in fy..(fy + fh).min(h) {
+                    for col in fx..(fx + fw).min(w) {
+                        let di = ((row * w + col) * 4) as usize;
+                        canvas[di..di + 4].fill(0);
+                    }
+                }
+            }
+            gif::DisposalMethod::Previous => {
+                if let Some(p) = previous {
+                    canvas = p;
+                }
+            }
+            _ => {}
+        }
+    }
+    finish_animation(w, h, frames, ImageFormat::Gif, bytes.len())
+}
+
+fn decode_webp(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
+    let err = |e: image_webp::DecodingError| format!("the WebP could not be decoded ({e})");
+    let mut dec = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(err)?;
+    let (w, h) = dec.dimensions();
+    check_dims(w, h, limits)?;
+    let alpha = dec.has_alpha();
+    let size = dec
+        .output_buffer_size()
+        .ok_or("the WebP is too large to decode")?;
+    let mut buf = vec![0u8; size];
+    let to_rgba = |buf: &[u8]| -> Vec<u8> {
+        if alpha {
+            buf.to_vec()
+        } else {
+            let mut out = Vec::with_capacity(buf.len() / 3 * 4);
+            for px in buf.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+    };
+    let canvas_px = w as u64 * h as u64;
+    let mut frames = Vec::new();
+    if dec.is_animated() {
+        let n = dec.num_frames() as usize;
+        for _ in 0..n {
+            if frames.len() >= MAX_FRAMES
+                || (frames.len() as u64 + 1) * canvas_px > MAX_ANIMATION_PIXELS
+            {
+                break;
+            }
+            match dec.read_frame(&mut buf) {
+                Ok(delay) => frames.push(AnimFrame {
+                    pixels: to_rgba(&buf),
+                    delay_ms: delay,
+                }),
+                Err(_) if !frames.is_empty() => break,
+                Err(e) => return Err(err(e)),
+            }
+        }
+    } else {
+        dec.read_image(&mut buf).map_err(err)?;
+        frames.push(AnimFrame {
+            pixels: to_rgba(&buf),
+            delay_ms: 0,
+        });
+    }
+    finish_animation(w, h, frames, ImageFormat::WebP, bytes.len())
+}
+
+/// Vector images are drawn at this many pixels per CSS pixel.
+pub const SVG_DENSITY: u32 = 2;
+
+/// Rasterize an SVG with `resvg`. Scripts, external files and embedded
+/// raster images are never loaded, and text is not drawn (no fonts are
+/// given to the SVG renderer).
+fn decode_svg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
+    use resvg::{tiny_skia, usvg};
+    let opt = usvg::Options::default();
+    let tree = usvg::Tree::from_data(bytes, &opt)
+        .map_err(|e| format!("the SVG could not be read ({e})"))?;
+    let size = tree.size();
+    let (cw, ch) = (size.width().ceil(), size.height().ceil());
+    if !(cw >= 1.0 && ch >= 1.0) {
+        return Err("the SVG has zero width or height".into());
+    }
+    let (cw, ch) = (cw as u32, ch as u32);
+    check_dims(cw, ch, limits)?;
+    // Draw at 2× when that still fits the limits, else at 1×.
+    let density = if check_dims(cw * SVG_DENSITY, ch * SVG_DENSITY, limits).is_ok() {
+        SVG_DENSITY
+    } else {
+        1
+    };
+    let (pw, ph) = (cw * density, ch * density);
+    let mut pixmap = tiny_skia::Pixmap::new(pw, ph).ok_or("the SVG is too large to draw")?;
+    let transform =
+        tiny_skia::Transform::from_scale(pw as f32 / size.width(), ph as f32 / size.height());
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    // tiny-skia keeps premultiplied alpha; the engine wants straight alpha.
+    let mut pixels = pixmap.take();
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    let mut img = RgbaImage::still(pw, ph, pixels, ImageFormat::Svg);
+    img.encoded_bytes = bytes.len();
+    img.density = density;
+    Ok(img)
 }

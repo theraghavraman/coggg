@@ -181,3 +181,19 @@ fn tab_strip_draws_and_middle_click_closes() {
     assert_eq!(app.tab_count(), 1);
     assert_eq!(url(&app), "cognet://demo/layout.html");
 }
+
+#[test]
+fn animated_images_ask_for_the_next_frame() {
+    let fetcher = Fetcher::new();
+    let mut app = BrowserApp::with_fetcher(fetcher.clone());
+    app.set_size(1000.0, 900.0);
+    app.navigate_to(Url::parse("cognet://demo/media.html").unwrap());
+    headless::settle(&mut app, &fetcher);
+    // Headless: animations are frozen on their first frame.
+    let _ = headless::frame(&mut app, 1000, 900);
+    assert_eq!(app.next_frame_in(), None);
+    app.enable_animations();
+    let _ = headless::frame(&mut app, 1000, 900);
+    let next = app.next_frame_in().expect("the spinner is animated");
+    assert!(next.as_millis() <= 120, "{next:?}");
+}

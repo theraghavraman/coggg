@@ -5,6 +5,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FontSpec {
@@ -62,15 +64,307 @@ pub const MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSans
 
 const REF_SIZE: f32 = 1000.0;
 
-/// The bundled font faces: sans regular, sans bold and monospace.
+/// Number of bundled faces; fallback faces get ids from here on.
+pub const BUNDLED_FACES: usize = 3;
+
+/// The bundled font faces (sans regular, sans bold and monospace), plus
+/// fallback faces found among the system's fonts for characters the
+/// bundled faces don't have (Chinese, Japanese, Korean, Devanagari,
+/// Arabic, …).
+///
+/// Fallback fonts are looked up lazily, the first time a missing
+/// character is measured: font folders are listed once, likely
+/// candidates (Noto, PingFang, Hiragino, Microsoft YaHei, …) are checked
+/// first, and each file's character coverage is remembered so it is read
+/// at most once. Set `COGNET_FONT_DIRS` to a list of folders to search
+/// instead, or `COGNET_NO_SYSTEM_FONTS=1` to use only the bundled faces.
 pub struct FontSet {
     pub faces: Vec<fontdue::Font>,
     advances: RefCell<HashMap<(usize, char), f32>>,
+    fallback: RefCell<Fallback>,
+}
+
+#[derive(Default)]
+struct Fallback {
+    /// Loaded fallback faces; face id = BUNDLED_FACES + index.
+    fonts: Vec<Rc<fontdue::Font>>,
+    /// Display names of the loaded faces, for the inspector.
+    names: Vec<String>,
+    /// Font files to consider, best first (listed on first use).
+    candidates: Option<Vec<PathBuf>>,
+    /// How many candidates have been read.
+    probed: usize,
+    /// Coverage of every face read so far: (file, index in collection,
+    /// sorted codepoint ranges, loaded face id if loaded).
+    index: Vec<Coverage>,
+    /// Characters already resolved: face id, or None if no font has it.
+    resolved: HashMap<(usize, char), Option<usize>>,
+}
+
+struct Coverage {
+    path: PathBuf,
+    collection_index: u32,
+    ranges: Vec<(u32, u32)>,
+    loaded: Option<usize>,
+}
+
+impl Coverage {
+    fn has(&self, c: char) -> bool {
+        let cp = c as u32;
+        let i = self.ranges.partition_point(|r| r.1 < cp);
+        self.ranges.get(i).is_some_and(|r| r.0 <= cp)
+    }
+}
+
+/// Face of a glyph: a bundled face or a shared fallback face.
+pub enum FaceRef<'a> {
+    Bundled(&'a fontdue::Font),
+    Fallback(Rc<fontdue::Font>),
+}
+
+impl std::ops::Deref for FaceRef<'_> {
+    type Target = fontdue::Font;
+    fn deref(&self) -> &fontdue::Font {
+        match self {
+            FaceRef::Bundled(f) => f,
+            FaceRef::Fallback(f) => f,
+        }
+    }
 }
 
 impl Default for FontSet {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Fonts searched first, by file-name fragment (case-insensitive).
+const PREFERRED: &[&str] = &[
+    "notosans-regular",
+    "notosanscjk",
+    "noto sans cjk",
+    "sourcehansans",
+    "wqy",
+    "pingfang",
+    "hiragino",
+    "stheiti",
+    "applesdgothicneo",
+    "msyh",
+    "yugoth",
+    "malgun",
+    "meiryo",
+    "msgothic",
+    "simsun",
+    "arial unicode",
+    "arialuni",
+    "notosans",
+    "noto",
+    "nirmala",
+    "kohinoor",
+    "devanagari",
+    "segoeui",
+    "segoe ui",
+    "geeza",
+    "arabic",
+    "hebrew",
+    "thai",
+    "symbol",
+    "seguisym",
+    "dejavu",
+    "liberation",
+    "freesans",
+    "droid",
+];
+
+fn font_dirs() -> Vec<PathBuf> {
+    if let Some(v) = std::env::var_os("COGNET_FONT_DIRS") {
+        return std::env::split_paths(&v).collect();
+    }
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut dirs = Vec::new();
+    if cfg!(target_os = "macos") {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(h) = env("HOME") {
+            dirs.push(h.join("Library/Fonts"));
+        }
+    } else if cfg!(windows) {
+        let win = env("WINDIR").unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        dirs.push(win.join("Fonts"));
+        if let Some(l) = env("LOCALAPPDATA") {
+            dirs.push(l.join("Microsoft\\Windows\\Fonts"));
+        }
+    } else {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(h) = env("HOME") {
+            dirs.push(h.join(".local/share/fonts"));
+            dirs.push(h.join(".fonts"));
+        }
+    }
+    dirs
+}
+
+fn list_fonts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 || out.len() > 4000 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            list_fonts(&p, depth + 1, out);
+        } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ttf" | "otf" | "ttc" | "otc"
+            ) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn rank(path: &Path) -> (usize, usize, String) {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let pref = PREFERRED
+        .iter()
+        .position(|k| name.contains(k))
+        .unwrap_or(PREFERRED.len());
+    // Prefer the plain style of a family.
+    let styled = [
+        "bold",
+        "italic",
+        "oblique",
+        "light",
+        "thin",
+        "black",
+        "heavy",
+        "medium",
+        "condensed",
+        "semi",
+        "extra",
+    ]
+    .iter()
+    .any(|k| name.contains(k)) as usize;
+    (pref, styled, name)
+}
+
+fn coverage_of(face: &ttf_parser::Face) -> Vec<(u32, u32)> {
+    let mut cps: Vec<u32> = Vec::new();
+    if let Some(cmap) = face.tables().cmap {
+        for st in cmap.subtables {
+            if st.is_unicode() {
+                st.codepoints(|cp| cps.push(cp));
+            }
+        }
+    }
+    cps.sort_unstable();
+    cps.dedup();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for cp in cps {
+        match ranges.last_mut() {
+            Some(r) if r.1 + 1 == cp => r.1 = cp,
+            _ => ranges.push((cp, cp)),
+        }
+    }
+    ranges
+}
+
+impl Fallback {
+    fn candidates(&mut self) -> &[PathBuf] {
+        if self.candidates.is_none() {
+            let mut files = Vec::new();
+            if std::env::var_os("COGNET_NO_SYSTEM_FONTS").is_none() {
+                for d in font_dirs() {
+                    list_fonts(&d, 0, &mut files);
+                }
+            }
+            files.retain(|p| {
+                let n = p.to_string_lossy().to_ascii_lowercase();
+                // Colour emoji fonts are bitmaps, which can't be drawn here.
+                !(n.contains("emoji") && (n.contains("color") || n.contains("apple")))
+                    && !n.contains("lastresort")
+            });
+            files.sort_by_key(|p| rank(p));
+            files.dedup();
+            self.candidates = Some(files);
+        }
+        self.candidates.as_deref().unwrap_or(&[])
+    }
+
+    fn load(&mut self, i: usize) -> Option<usize> {
+        if let Some(id) = self.index[i].loaded {
+            return Some(id);
+        }
+        let entry = &self.index[i];
+        let bytes = std::fs::read(&entry.path).ok()?;
+        let settings = fontdue::FontSettings {
+            collection_index: entry.collection_index,
+            ..Default::default()
+        };
+        let font = fontdue::Font::from_bytes(bytes, settings).ok()?;
+        let name = entry
+            .path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("system font")
+            .to_string();
+        self.fonts.push(Rc::new(font));
+        self.names.push(name);
+        let id = BUNDLED_FACES + self.fonts.len() - 1;
+        self.index[i].loaded = Some(id);
+        Some(id)
+    }
+
+    /// A face id that has `c`, reading more font files if needed.
+    fn find(&mut self, c: char) -> Option<usize> {
+        if let Some(i) = self.index.iter().position(|e| e.has(c)) {
+            return self.load(i);
+        }
+        loop {
+            let probed = self.probed;
+            let path = {
+                let cands = self.candidates();
+                if probed >= cands.len() {
+                    return None;
+                }
+                cands[probed].clone()
+            };
+            self.probed += 1;
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            let n = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+            let mut hit = None;
+            for idx in 0..n.min(16) {
+                if let Ok(face) = ttf_parser::Face::parse(&data, idx) {
+                    let cov = Coverage {
+                        path: path.clone(),
+                        collection_index: idx,
+                        ranges: coverage_of(&face),
+                        loaded: None,
+                    };
+                    if hit.is_none() && cov.has(c) {
+                        hit = Some(self.index.len());
+                    }
+                    self.index.push(cov);
+                }
+            }
+            if let Some(i) = hit {
+                return self.load(i);
+            }
+        }
     }
 }
 
@@ -83,6 +377,7 @@ impl FontSet {
         FontSet {
             faces: vec![load(SANS_REGULAR), load(SANS_BOLD), load(MONO_REGULAR)],
             advances: RefCell::new(HashMap::new()),
+            fallback: RefCell::new(Fallback::default()),
         }
     }
 
@@ -90,11 +385,50 @@ impl FontSet {
         &self.faces[font.face_index()]
     }
 
+    /// The face that draws `c` in `font`: the bundled face if it has the
+    /// character, else a fallback face that does (or the bundled face,
+    /// which draws a box, if none does).
+    pub fn face_id_for(&self, font: &FontSpec, c: char) -> usize {
+        let primary = font.face_index();
+        if c.is_whitespace() || c.is_control() || self.faces[primary].lookup_glyph_index(c) != 0 {
+            return primary;
+        }
+        // The sans faces cover more than the monospace one: try them
+        // before the system's fonts.
+        if primary == 2 && self.faces[0].lookup_glyph_index(c) != 0 {
+            return 0;
+        }
+        let mut fb = self.fallback.borrow_mut();
+        if let Some(r) = fb.resolved.get(&(primary, c)) {
+            return r.unwrap_or(primary);
+        }
+        let found = fb.find(c);
+        fb.resolved.insert((primary, c), found);
+        found.unwrap_or(primary)
+    }
+
+    /// A face by id (see [`FontSet::face_id_for`]).
+    pub fn face_by_id(&self, id: usize) -> FaceRef<'_> {
+        if id < BUNDLED_FACES {
+            FaceRef::Bundled(&self.faces[id])
+        } else {
+            match self.fallback.borrow().fonts.get(id - BUNDLED_FACES) {
+                Some(f) => FaceRef::Fallback(f.clone()),
+                None => FaceRef::Bundled(&self.faces[0]),
+            }
+        }
+    }
+
+    /// Names of the system fonts loaded so far for missing characters.
+    pub fn fallback_names(&self) -> Vec<String> {
+        self.fallback.borrow().names.clone()
+    }
+
     fn advance(&self, face: usize, c: char) -> f32 {
         if let Some(a) = self.advances.borrow().get(&(face, c)) {
             return *a;
         }
-        let a = self.faces[face].metrics(c, REF_SIZE).advance_width;
+        let a = self.face_by_id(face).metrics(c, REF_SIZE).advance_width;
         self.advances.borrow_mut().insert((face, c), a);
         a
     }
@@ -102,20 +436,31 @@ impl FontSet {
     /// Per-character pen positions (x offsets) for `text`, including
     /// kerning, so painting places glyphs exactly where layout measured.
     pub fn positions(&self, text: &str, font: &FontSpec) -> Vec<(char, f32)> {
-        let face = font.face_index();
+        self.layout_chars(text, font)
+            .into_iter()
+            .map(|(c, x, _)| (c, x))
+            .collect()
+    }
+
+    /// Like [`FontSet::positions`], with the face id that draws each
+    /// character.
+    pub fn layout_chars(&self, text: &str, font: &FontSpec) -> Vec<(char, f32, usize)> {
         let scale = font.size / REF_SIZE;
         let mut x = 0.0;
-        let mut prev: Option<char> = None;
+        let mut prev: Option<(char, usize)> = None;
         let mut out = Vec::with_capacity(text.len());
         for c in text.chars() {
-            if let Some(p) = prev {
-                if let Some(k) = self.faces[face].horizontal_kern(p, c, font.size) {
-                    x += k;
+            let face = self.face_id_for(font, c);
+            if let Some((p, pf)) = prev {
+                if pf == face && face < BUNDLED_FACES {
+                    if let Some(k) = self.faces[face].horizontal_kern(p, c, font.size) {
+                        x += k;
+                    }
                 }
             }
-            out.push((c, x));
+            out.push((c, x, face));
             x += self.advance(face, c) * scale;
-            prev = Some(c);
+            prev = Some((c, face));
         }
         out
     }
@@ -123,18 +468,20 @@ impl FontSet {
 
 impl TextMeasurer for FontSet {
     fn width(&self, text: &str, font: &FontSpec) -> f32 {
-        let face = font.face_index();
         let scale = font.size / REF_SIZE;
         let mut w = 0.0;
-        let mut prev: Option<char> = None;
+        let mut prev: Option<(char, usize)> = None;
         for c in text.chars() {
-            if let Some(p) = prev {
-                if let Some(k) = self.faces[face].horizontal_kern(p, c, font.size) {
-                    w += k;
+            let face = self.face_id_for(font, c);
+            if let Some((p, pf)) = prev {
+                if pf == face && face < BUNDLED_FACES {
+                    if let Some(k) = self.faces[face].horizontal_kern(p, c, font.size) {
+                        w += k;
+                    }
                 }
             }
             w += self.advance(face, c) * scale;
-            prev = Some(c);
+            prev = Some((c, face));
         }
         w
     }

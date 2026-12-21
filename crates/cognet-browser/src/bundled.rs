@@ -13,6 +13,7 @@ pub const SELECT_DEMO_URL: &str = "cognet://demo/select.html";
 pub const TABLES_DEMO_URL: &str = "cognet://demo/tables.html";
 pub const LAYOUT_DEMO_URL: &str = "cognet://demo/layout.html";
 pub const FLEXBOX_DEMO_URL: &str = "cognet://demo/flexbox.html";
+pub const MEDIA_DEMO_URL: &str = "cognet://demo/media.html";
 
 const FILES: &[(&str, &str, &str)] = &[
     (
@@ -55,6 +56,12 @@ const FILES: &[(&str, &str, &str)] = &[
         "text/html",
         include_str!("../../../demo/flexbox.html"),
     ),
+    (
+        "/media.html",
+        "text/html",
+        include_str!("../../../demo/media.html"),
+    ),
+
     (
         "/tables.html",
         "text/html",
@@ -108,6 +115,26 @@ const BINARY: &[(&str, &str, &[u8])] = &[
         "/img/corrupt.png",
         "image/png",
         include_bytes!("../../../demo/img/corrupt.png"),
+    ),
+    (
+        "/img/logo.svg",
+        "image/svg+xml",
+        include_bytes!("../../../demo/img/logo.svg"),
+    ),
+    (
+        "/img/spinner.gif",
+        "image/gif",
+        include_bytes!("../../../demo/img/spinner.gif"),
+    ),
+    (
+        "/img/landscape.webp",
+        "image/webp",
+        include_bytes!("../../../demo/img/landscape.webp"),
+    ),
+    (
+        "/img/slider.webp",
+        "image/webp",
+        include_bytes!("../../../demo/img/slider.webp"),
     ),
     (
         "/img/huge.png",

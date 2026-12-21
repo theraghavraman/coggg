@@ -496,7 +496,28 @@ impl ApplicationHandler<UserEvent> for Shell {
         if let Some(start) = self.start.take() {
             self.app.navigate_to(start);
         }
+        self.app.enable_animations();
         self.after_input();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Animated images on screen: draw again when the next frame is due.
+        match self.app.next_frame_in() {
+            Some(d) => {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                    std::time::Instant::now() + d,
+                ));
+            }
+            None => event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait),
+        }
+    }
+
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+        if let winit::event::StartCause::ResumeTimeReached { .. } = cause {
+            if let Some(w) = &self.win {
+                w.window.request_redraw();
+            }
+        }
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {

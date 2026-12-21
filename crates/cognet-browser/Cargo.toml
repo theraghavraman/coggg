@@ -12,3 +12,6 @@ url = "2"
 ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip", "proxy-from-env"] }
 png = "0.17"
 jpeg-decoder = { version = "0.3", default-features = false }
+gif = "0.13"
+image-webp = "0.2"
+resvg = { version = "0.45", default-features = false }
