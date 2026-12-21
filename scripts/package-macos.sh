@@ -11,6 +11,10 @@ OUT=${2:-"$SRC/dist"}
 BIN=${COGNET_BIN:-"$SRC/target/release/cognet"}
 APP="$OUT/Cognet.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$SRC/Cargo.toml" | head -1)
+# COGNET_BUNDLE_ID: the app's identifier. Use a reverse-DNS name you own
+# (for example com.yourname.cognet) for a public release; macOS keys
+# permissions and notarization to it.
+BUNDLE_ID=${COGNET_BUNDLE_ID:-local.private.cognet}
 
 [ -x "$BIN" ] || { echo "missing $BIN: run cargo build --release first" >&2; exit 1; }
 case "$(lipo -archs "$BIN")" in
@@ -41,7 +45,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>Cognet</string>
   <key>CFBundleDisplayName</key><string>Cognet</string>
-  <key>CFBundleIdentifier</key><string>local.private.cognet</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleExecutable</key><string>cognet</string>
   <key>CFBundleIconFile</key><string>Cognet</string>
   <key>CFBundlePackageType</key><string>APPL</string>

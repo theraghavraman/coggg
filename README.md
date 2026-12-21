@@ -1,4 +1,4 @@
-# Cognet 1.0.1
+# Cognet 2.0.0-beta.1
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -96,6 +96,40 @@ start page as "Images (v0.3)").
 - Cmd+W or Cmd+Q closes the window.
 - Try it at **`cognet://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
+
+**New in 2.0 beta: safer, and closer to real sites.**
+- **Crash safety.** A bug in the engine on one page no longer closes the
+  browser: that page is replaced by a "Cognet stopped this page" page (Reload
+  tries again) and every other tab keeps working. A short report (the page's
+  address without its query, the error, the version) is saved in the
+  profile's `crash-reports` folder; private windows and headless runs save
+  nothing.
+- **Downloads.** A link to something Cognet doesn't display (a zip, a PDF, an
+  installer) or that the server marks as an attachment is streamed to your
+  Downloads folder (`COGNET_DOWNLOAD_DIR` or `--download-dir` picks another).
+  The page stays and the status bar says what was saved. Names come from the
+  server or the address, can't leave the folder, never overwrite a file
+  (`report (1).pdf`), and a broken download leaves no half file behind.
+  `cognet://downloads` lists them. Cognet never opens or runs a download.
+  An image opened on its own is shown on a page of its own.
+- **Interaction styles.** `:hover`, `:active`, `:focus`, `:focus-visible`,
+  `:focus-within` and `:target` now match, and the page restyles as you
+  move, press, tab and follow `#fragment` links (only pages that use them
+  pay for it). `:visited` never matches, so pages can't read your history.
+- **`::before` and `::after`** with `content` (strings, `attr()`,
+  `open-quote`/`close-quote`): badges, icons made of text, quotes, ticks and
+  clearfixes. Generated boxes don't count for `:first-child`, `:empty` or
+  sibling selectors, as in other browsers. `counter()` isn't generated yet.
+- **Gradients:** `linear-gradient()` (angles and `to` sides), `radial-gradient()`
+  (circle or ellipse, `at` position) and their `repeating-` forms, in
+  `background` and `background-image`.
+- **`box-shadow`**, outer and inset, with blur and spread, several layers.
+- **`opacity`, `visibility: hidden` and `text-transform`** (uppercase,
+  lowercase, capitalize).
+- **`position: fixed`** boxes stay in the window while the page scrolls, and
+  clicks reach them where they are drawn.
+- Try it at **`cognet://demo/effects.html`** (linked from the start page as
+  "Effects and interaction (v2.0)").
 
 **Fixed in 1.0.1.**
 - In a table with `border-collapse: collapse`, a wide or coloured border on
@@ -978,18 +1012,17 @@ restarts.
 
 ## Not in this release
 
-JavaScript, sync between devices, importing from other browsers,
+JavaScript (the next stage), sync between devices, importing from other browsers,
 extensions, media playback, uploading files from forms, AVIF and other image formats beyond
 PNG, JPEG, GIF, WebP and SVG (and the image features listed above), scrolling inside `overflow` boxes, web fonts, grid row templates and named areas,
-`position: fixed` and `sticky` staying put while scrolling, gradients and
-multiple background layers, rounded clipping of images and children,
+`position: sticky` staying put while scrolling, multiple background layers, rounded clipping of images and children,
 the few flexbox details listed above as unsupported, table column
-backgrounds, `empty-cells`, generated content (`::before`/`::after`),
+backgrounds, `empty-cells`, `counter()` in generated content,
 parent–child
 margin collapsing, media features other than min-/max-width, complex text shaping
 and right-to-left text (characters outside the bundled fonts need a system
 font that has them), selecting image alt text or list markers, find across separate blocks or
-in image alt text, `:hover` and `:focus` styles, shadows, transforms and animations, and broad website
+in image alt text, text shadows, transforms and animations, and broad website
 compatibility. Cognet stores only its own profile folder (see 0.7 above)
 and never reads, moves or changes
 any other browser's profile data.
