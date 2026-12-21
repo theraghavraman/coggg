@@ -4,9 +4,19 @@
 html, body, address, blockquote, center, dd, details, dialog, dir, div, dl, dt,
 fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header,
 hgroup, hr, legend, main, menu, nav, ol, p, pre, section, article, aside,
-summary, table, thead, tbody, tfoot, tr, td, th, caption, ul, li, option, optgroup {
+summary, ul, li, option, optgroup {
   display: block;
 }
+
+table { display: table; border-spacing: 2px; border-collapse: separate; }
+caption { display: table-caption; }
+colgroup { display: table-column-group; }
+col { display: table-column; }
+thead { display: table-header-group; vertical-align: middle; }
+tbody { display: table-row-group; vertical-align: middle; }
+tfoot { display: table-footer-group; vertical-align: middle; }
+tr { display: table-row; vertical-align: inherit; }
+td, th { display: table-cell; vertical-align: inherit; }
 
 li { display: list-item; }
 
@@ -48,8 +58,9 @@ mark { background-color: yellow; color: black; }
 u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
 center { text-align: center; }
-th { text-align: left; }
+th { text-align: center; }
 td, th { padding: 1px; }
+i, em, cite, var, dfn, address { font-style: italic; }
 caption { text-align: center; }
 
 hr { border-top: 1px solid #a0a0a0; margin-top: 0.5em; margin-bottom: 0.5em; }

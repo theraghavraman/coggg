@@ -17,6 +17,9 @@ pub struct Canvas {
     glyphs: HashMap<GlyphKey, (fontdue::Metrics, Vec<u8>)>,
 }
 
+/// tan(14°): the slant of synthesized oblique text (CSS Fonts 4 default).
+const OBLIQUE_SLANT: f32 = 0.2493;
+
 fn sk_color(c: Color) -> tiny_skia::Color {
     tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)
 }
@@ -227,29 +230,49 @@ impl Canvas {
                 continue;
             }
             let data = self.pixmap.data_mut();
+            let mut put = |pxx: i32, py: i32, cov: u32| {
+                if pxx < clip_x0 || pxx >= clip_x1 || cov == 0 {
+                    return;
+                }
+                let a = cov * color.a as u32 / 255;
+                let i = ((py * pw + pxx) * 4) as usize;
+                let blend = |dst: u8, src: u8| -> u8 {
+                    ((src as u32 * a + dst as u32 * (255 - a) + 127) / 255) as u8
+                };
+                data[i] = blend(data[i], color.r);
+                data[i + 1] = blend(data[i + 1], color.g);
+                data[i + 2] = blend(data[i + 2], color.b);
+                data[i + 3] = 255;
+            };
             for row in 0..m.height as i32 {
                 let py = gy + row;
                 if py < clip_y0 || py >= clip_y1 {
                     continue;
                 }
+                // Synthesized oblique: shear each row right by tan(14°) of
+                // its height above the baseline, splitting coverage between
+                // the two pixels it lands on.
+                let shear = if font.italic {
+                    (base_y - (py as f32 + 0.5)) * OBLIQUE_SLANT
+                } else {
+                    0.0
+                };
+                let whole = shear.floor();
+                let frac = shear - whole;
+                let whole = whole as i32;
                 for col in 0..m.width as i32 {
-                    let pxx = gx + col;
-                    if pxx < clip_x0 || pxx >= clip_x1 {
-                        continue;
-                    }
                     let cov = bitmap[(row as usize) * m.width + col as usize] as u32;
                     if cov == 0 {
                         continue;
                     }
-                    let a = cov * color.a as u32 / 255;
-                    let i = ((py * pw + pxx) * 4) as usize;
-                    let blend = |dst: u8, src: u8| -> u8 {
-                        ((src as u32 * a + dst as u32 * (255 - a) + 127) / 255) as u8
-                    };
-                    data[i] = blend(data[i], color.r);
-                    data[i + 1] = blend(data[i + 1], color.g);
-                    data[i + 2] = blend(data[i + 2], color.b);
-                    data[i + 3] = 255;
+                    let pxx = gx + col + whole;
+                    if frac < 0.01 {
+                        put(pxx, py, cov);
+                    } else {
+                        let right = (cov as f32 * frac).round() as u32;
+                        put(pxx, py, cov - right);
+                        put(pxx + 1, py, right);
+                    }
                 }
             }
         }

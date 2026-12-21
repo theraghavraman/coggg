@@ -17,6 +17,8 @@ use crate::css::{
 };
 use crate::dom::{Document, NodeData, NodeId};
 
+pub mod hints;
+
 pub const UA_STYLESHEET: &str = include_str!("ua.css");
 
 macro_rules! properties {
@@ -91,6 +93,12 @@ properties! {
     BorderRightColor => "border-right-color", inherited: false, initial: "currentcolor";
     BorderBottomColor => "border-bottom-color", inherited: false, initial: "currentcolor";
     BorderLeftColor => "border-left-color", inherited: false, initial: "currentcolor";
+    FontStyle => "font-style", inherited: true, initial: "normal";
+    BorderCollapse => "border-collapse", inherited: true, initial: "separate";
+    BorderSpacing => "border-spacing", inherited: true, initial: "0px";
+    CaptionSide => "caption-side", inherited: true, initial: "top";
+    VerticalAlign => "vertical-align", inherited: false, initial: "baseline";
+    TableLayout => "table-layout", inherited: false, initial: "auto";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +108,67 @@ pub enum Display {
     ListItem,
     /// A block-level flex container (single line, no wrapping).
     Flex,
+    /// A table wrapper box (`table`; `inline-table` is laid out the same,
+    /// as a block-level table).
+    Table,
+    /// `table-row-group`
+    TableRowGroup,
+    /// `table-header-group`: placed before the body rows.
+    TableHeaderGroup,
+    /// `table-footer-group`: placed after the body rows.
+    TableFooterGroup,
+    TableRow,
+    TableCell,
+    TableCaption,
+    TableColumn,
+    TableColumnGroup,
     None,
+}
+
+impl Display {
+    /// Table-internal display values (everything a table is made of
+    /// except the table box itself).
+    pub fn is_table_part(self) -> bool {
+        matches!(
+            self,
+            Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableCaption
+                | Display::TableColumn
+                | Display::TableColumnGroup
+        )
+    }
+
+    pub fn is_row_group(self) -> bool {
+        matches!(
+            self,
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+        )
+    }
+}
+
+/// `font-style`. Cognet has no italic faces, so italic and oblique text is
+/// drawn as synthesized oblique (the regular face slanted by 14°).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontStyle {
+    Normal,
+    Italic,
+    Oblique,
+}
+
+/// `vertical-align`, as far as table cells and inline content need it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+    /// sub, super, text-top, text-bottom, lengths, percentages: accepted;
+    /// cells treat them as baseline.
+    Other,
 }
 
 /// `position`. Cognet lays every element out in normal flow; the value is
@@ -275,6 +343,16 @@ pub struct ComputedStyle {
     pub position: Position,
     pub left: Size,
     pub top: Size,
+    pub font_style: FontStyle,
+    /// `border-collapse: collapse`
+    pub border_collapse: bool,
+    /// `border-spacing`: horizontal, vertical (px).
+    pub border_spacing: (f32, f32),
+    /// `caption-side: bottom`
+    pub caption_bottom: bool,
+    pub vertical_align: VerticalAlign,
+    /// `table-layout: fixed`
+    pub table_layout_fixed: bool,
     /// Set by Cognet (not a CSS property) when the element is visually
     /// hidden; layout then treats it like `display: none`.
     pub hidden: bool,
@@ -310,6 +388,12 @@ impl ComputedStyle {
             position: Position::Static,
             left: Size::Auto,
             top: Size::Auto,
+            font_style: FontStyle::Normal,
+            border_collapse: false,
+            border_spacing: (0.0, 0.0),
+            caption_bottom: false,
+            vertical_align: VerticalAlign::Baseline,
+            table_layout_fixed: false,
             hidden: false,
         }
     }
@@ -344,6 +428,10 @@ impl ComputedStyle {
             }
         }
         None
+    }
+
+    pub fn is_italic(&self) -> bool {
+        self.font_style != FontStyle::Normal
     }
 
     pub fn is_bold(&self) -> bool {
@@ -448,6 +536,8 @@ impl Styles {
     pub fn selector_text(&self, m: &Matched) -> String {
         if m.selector == usize::MAX {
             "style attribute".into()
+        } else if m.selector == HINT_SELECTOR {
+            "HTML attribute".into()
         } else {
             self.sheets[m.sheet].rules[m.rule].selectors[m.selector]
                 .text
@@ -458,12 +548,7 @@ impl Styles {
     /// Cascade sort key: higher wins.
     pub fn cascade_key(&self, m: &Matched) -> (u8, Specificity, (usize, usize, usize)) {
         let d = self.declaration(m);
-        let level = match (d.important, self.sheets[m.sheet].origin) {
-            (false, Origin::UserAgent) => 0,
-            (false, _) => 1,
-            (true, Origin::UserAgent) => 3,
-            (true, _) => 2,
-        };
+        let level = cascade_level(d.important, self.sheets[m.sheet].origin);
         (level, m.specificity, (m.sheet, m.rule, m.decl))
     }
 
@@ -515,11 +600,26 @@ impl Styles {
         let sheet = &self.sheets[m.sheet];
         let d = self.declaration(m);
         match sheet.origin {
-            Origin::Inline => sheet.label.clone(),
+            Origin::Inline | Origin::Hint => sheet.label.clone(),
             _ => format!("{}, line {}", sheet.label, d.line),
         }
     }
 }
+
+/// Cascade level of a declaration: user-agent normal, attribute hints,
+/// author normal, author `!important`, user-agent `!important`.
+fn cascade_level(important: bool, origin: Origin) -> u8 {
+    match (important, origin) {
+        (false, Origin::UserAgent) => 0,
+        (_, Origin::Hint) => 1,
+        (false, _) => 2,
+        (true, Origin::UserAgent) => 4,
+        (true, _) => 3,
+    }
+}
+
+/// Selector index used for attribute hints in [`Matched::selector`].
+pub const HINT_SELECTOR: usize = usize::MAX - 1;
 
 /// Where a page style sheet comes from, in document order.
 #[derive(Clone, Debug, PartialEq)]
@@ -581,6 +681,20 @@ pub fn ua_sheet() -> Stylesheet {
     )
 }
 
+/// Extra user-agent rules for quirks-mode documents (HTML standard,
+/// rendering section 15.3.8): tables don't inherit fonts, white-space or
+/// text-align from outside, which old table layouts depend on.
+pub const QUIRKS_STYLESHEET: &str = "table { font-weight: initial; font-style: initial; font-size: initial; line-height: initial; white-space: initial; text-align: initial; }\n";
+
+pub fn quirks_sheet() -> Stylesheet {
+    parse_stylesheet(
+        QUIRKS_STYLESHEET,
+        Origin::UserAgent,
+        "user-agent stylesheet (quirks mode: the page has no standards doctype)",
+        None,
+    )
+}
+
 /// Width used for media queries when no viewport is known yet.
 pub const DEFAULT_VIEWPORT_WIDTH: f32 = 1024.0;
 
@@ -602,6 +716,9 @@ pub fn compute_styles(
     viewport_width: f32,
 ) -> Styles {
     let mut sheets = vec![ua_sheet()];
+    if doc.quirks_mode() {
+        sheets.push(quirks_sheet());
+    }
     sheets.extend(author_sheets);
     let page_sheet_count = sheets.len();
 
@@ -660,6 +777,41 @@ pub fn compute_styles(
                     }
                 }
             }
+        }
+        for hint in hints::hints_for(doc, id) {
+            let si = sheets.len();
+            let decls: Vec<Declaration> = hint
+                .declarations
+                .iter()
+                .map(|(p, v)| Declaration {
+                    property: p.to_string(),
+                    value: v.clone(),
+                    important: false,
+                    line: 1,
+                    shorthand: None,
+                })
+                .collect();
+            for di in 0..decls.len() {
+                matched.push(Matched {
+                    sheet: si,
+                    rule: 0,
+                    decl: di,
+                    selector: HINT_SELECTOR,
+                    specificity: Specificity::default(),
+                });
+            }
+            sheets.push(Stylesheet {
+                origin: Origin::Hint,
+                label: format!("HTML attribute {}", hint.label),
+                url: None,
+                rules: vec![crate::css::Rule {
+                    selectors: Vec::new(),
+                    declarations: decls,
+                    line: 1,
+                    media: None,
+                }],
+                media: Vec::new(),
+            });
         }
         if let Some(sheet) = inline_sheet.take() {
             let si = sheets.len();
@@ -786,12 +938,7 @@ impl StylesView<'_> {
     }
     fn key(&self, m: &Matched) -> (u8, Specificity, (usize, usize, usize)) {
         let d = self.decl(m);
-        let level = match (d.important, self.sheets[m.sheet].origin) {
-            (false, Origin::UserAgent) => 0,
-            (false, _) => 1,
-            (true, Origin::UserAgent) => 3,
-            (true, _) => 2,
-        };
+        let level = cascade_level(d.important, self.sheets[m.sheet].origin);
         (level, m.specificity, (m.sheet, m.rule, m.decl))
     }
 }
@@ -841,6 +988,12 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::Position,
     Property::Left,
     Property::Top,
+    Property::FontStyle,
+    Property::BorderCollapse,
+    Property::BorderSpacing,
+    Property::CaptionSide,
+    Property::VerticalAlign,
+    Property::TableLayout,
 ];
 
 struct Ctx<'a> {
@@ -896,6 +1049,12 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         Position => cs.position = from.position,
         Left => cs.left = from.left,
         Top => cs.top = from.top,
+        FontStyle => cs.font_style = from.font_style,
+        BorderCollapse => cs.border_collapse = from.border_collapse,
+        BorderSpacing => cs.border_spacing = from.border_spacing,
+        CaptionSide => cs.caption_bottom = from.caption_bottom,
+        VerticalAlign => cs.vertical_align = from.vertical_align,
+        TableLayout => cs.table_layout_fixed = from.table_layout_fixed,
     }
 }
 
@@ -967,13 +1126,27 @@ fn apply_value(
                     notes.push("display: inline-flex is not supported; laid out as a block-level flex container".into());
                     self::Display::Flex
                 }
-                "inline-block" | "inline-grid" | "inline-table" => {
+                "table" => self::Display::Table,
+                "inline-table" => {
+                    notes.push(
+                        "display: inline-table is not supported; laid out as a block-level table"
+                            .into(),
+                    );
+                    self::Display::Table
+                }
+                "table-row-group" => self::Display::TableRowGroup,
+                "table-header-group" => self::Display::TableHeaderGroup,
+                "table-footer-group" => self::Display::TableFooterGroup,
+                "table-row" => self::Display::TableRow,
+                "table-cell" => self::Display::TableCell,
+                "table-caption" => self::Display::TableCaption,
+                "table-column" => self::Display::TableColumn,
+                "table-column-group" => self::Display::TableColumnGroup,
+                "inline-block" | "inline-grid" => {
                     notes.push(format!("display: {v} is not supported; laid out as inline"));
                     self::Display::Inline
                 }
-                "grid" | "table" | "flow-root" | "table-row" | "table-cell" | "table-row-group"
-                | "table-header-group" | "table-footer-group" | "table-caption" | "contents"
-                | "run-in" => {
+                "grid" | "flow-root" | "contents" | "run-in" => {
                     notes.push(format!("display: {v} is not supported; laid out as block"));
                     self::Display::Block
                 }
@@ -1352,6 +1525,66 @@ fn apply_value(
                 cs.column_gap = px;
             }
         }
+        FontStyle => {
+            cs.font_style = match v.as_str() {
+                "normal" => self::FontStyle::Normal,
+                "italic" => self::FontStyle::Italic,
+                _ if v == "oblique" || v.starts_with("oblique ") => self::FontStyle::Oblique,
+                _ => return false,
+            };
+        }
+        BorderCollapse => {
+            cs.border_collapse = match v.as_str() {
+                "collapse" => true,
+                "separate" => false,
+                _ => return false,
+            };
+        }
+        BorderSpacing => {
+            let mut vals = Vec::new();
+            for part in split_components(&v) {
+                let px = match parse_length(&part) {
+                    Some(Length::Px(p)) => p,
+                    Some(Length::Em(e)) => e * fs,
+                    Some(Length::Rem(r)) => r * ctx.root_font_size,
+                    _ => return false,
+                };
+                if px < 0.0 {
+                    return false;
+                }
+                vals.push(px);
+            }
+            cs.border_spacing = match vals.as_slice() {
+                [a] => (*a, *a),
+                [h, v] => (*h, *v),
+                _ => return false,
+            };
+        }
+        CaptionSide => {
+            cs.caption_bottom = match v.as_str() {
+                "top" | "block-start" => false,
+                "bottom" | "block-end" => true,
+                _ => return false,
+            };
+        }
+        VerticalAlign => {
+            cs.vertical_align = match v.as_str() {
+                "baseline" => self::VerticalAlign::Baseline,
+                "top" => self::VerticalAlign::Top,
+                "middle" => self::VerticalAlign::Middle,
+                "bottom" => self::VerticalAlign::Bottom,
+                "sub" | "super" | "text-top" | "text-bottom" => self::VerticalAlign::Other,
+                _ if parse_length(&v).is_some() => self::VerticalAlign::Other,
+                _ => return false,
+            };
+        }
+        TableLayout => {
+            cs.table_layout_fixed = match v.as_str() {
+                "fixed" => true,
+                "auto" => false,
+                _ => return false,
+            };
+        }
     }
     true
 }
@@ -1392,6 +1625,15 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             self::Display::Inline => "inline",
             self::Display::ListItem => "list-item",
             self::Display::Flex => "flex",
+            self::Display::Table => "table",
+            self::Display::TableRowGroup => "table-row-group",
+            self::Display::TableHeaderGroup => "table-header-group",
+            self::Display::TableFooterGroup => "table-footer-group",
+            self::Display::TableRow => "table-row",
+            self::Display::TableCell => "table-cell",
+            self::Display::TableCaption => "table-caption",
+            self::Display::TableColumn => "table-column",
+            self::Display::TableColumnGroup => "table-column-group",
             self::Display::None => "none",
         }
         .into(),
@@ -1475,5 +1717,40 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         .into(),
         Left => fmt_size(cs.left, "auto"),
         Top => fmt_size(cs.top, "auto"),
+        FontStyle => match cs.font_style {
+            self::FontStyle::Normal => "normal",
+            self::FontStyle::Italic => "italic",
+            self::FontStyle::Oblique => "oblique",
+        }
+        .into(),
+        BorderCollapse => if cs.border_collapse {
+            "collapse"
+        } else {
+            "separate"
+        }
+        .into(),
+        BorderSpacing => {
+            let (h, v) = cs.border_spacing;
+            if h == v {
+                format_px(h)
+            } else {
+                format!("{} {}", format_px(h), format_px(v))
+            }
+        }
+        CaptionSide => if cs.caption_bottom { "bottom" } else { "top" }.into(),
+        VerticalAlign => match cs.vertical_align {
+            self::VerticalAlign::Baseline => "baseline",
+            self::VerticalAlign::Top => "top",
+            self::VerticalAlign::Middle => "middle",
+            self::VerticalAlign::Bottom => "bottom",
+            self::VerticalAlign::Other => "baseline (other value)",
+        }
+        .into(),
+        TableLayout => if cs.table_layout_fixed {
+            "fixed"
+        } else {
+            "auto"
+        }
+        .into(),
     }
 }

@@ -10,6 +10,7 @@ pub const IMAGES_DEMO_URL: &str = "cognet://demo/images.html";
 pub const READING_DEMO_URL: &str = "cognet://demo/reading.html";
 pub const FIND_DEMO_URL: &str = "cognet://demo/find.html";
 pub const SELECT_DEMO_URL: &str = "cognet://demo/select.html";
+pub const TABLES_DEMO_URL: &str = "cognet://demo/tables.html";
 
 const FILES: &[(&str, &str, &str)] = &[
     (
@@ -41,6 +42,11 @@ const FILES: &[(&str, &str, &str)] = &[
         "/select.html",
         "text/html",
         include_str!("../../../demo/select.html"),
+    ),
+    (
+        "/tables.html",
+        "text/html",
+        include_str!("../../../demo/tables.html"),
     ),
     (
         "/find.html",

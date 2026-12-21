@@ -239,6 +239,7 @@ fn real_fonts_measure_consistently() {
         size: 16.0,
         bold: false,
         mono: false,
+        italic: false,
     };
     use cognet_engine::TextMeasurer;
     let w = fonts.width("Hello, world", &f);

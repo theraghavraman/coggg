@@ -94,6 +94,62 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
     toks
 }
 
+/// Min-content width of a run of inline content: the widest piece that
+/// can't be broken (a word, an image, or a whole line where white-space
+/// doesn't wrap).
+pub(crate) fn min_content_width(ctx: &Ctx, items: &[InlineItem]) -> f32 {
+    let toks = tokenize(ctx, items);
+    let fonts: Vec<FontSpec> = items.iter().map(|it| ctx.font(it.owner)).collect();
+    let wraps = |item: usize| ctx.style(items[item].owner).white_space.wraps();
+    let mut best = 0.0f32;
+    let mut run = 0.0f32;
+    for t in &toks {
+        match t {
+            Tok::Word { item, text } => run += ctx.measurer.width(text, &fonts[*item]),
+            Tok::Space { item } => {
+                if wraps(*item) {
+                    best = best.max(run);
+                    run = 0.0;
+                } else {
+                    run += ctx.measurer.width(" ", &fonts[*item]);
+                }
+            }
+            Tok::Hard { item, text } => {
+                if wraps(*item) {
+                    best = best.max(run);
+                    run = 0.0;
+                } else {
+                    run += ctx.measurer.width(text, &fonts[*item]);
+                }
+            }
+            Tok::Break => {
+                best = best.max(run);
+                run = 0.0;
+            }
+            Tok::Replaced { item } => {
+                let it = &items[*item];
+                let info = ctx.size_image(it.owner, None, None);
+                let st = ctx.style(it.owner);
+                let b = st.used_border();
+                let extra = st.padding[1].resolve(0.0).unwrap_or(0.0)
+                    + st.padding[3].resolve(0.0).unwrap_or(0.0)
+                    + b[1]
+                    + b[3]
+                    + st.margin[1].resolve(0.0).unwrap_or(0.0)
+                    + st.margin[3].resolve(0.0).unwrap_or(0.0);
+                let w = info.width + extra;
+                if wraps(*item) {
+                    best = best.max(run).max(w);
+                    run = 0.0;
+                } else {
+                    run += w;
+                }
+            }
+        }
+    }
+    best.max(run)
+}
+
 struct Breaker<'a, 'b> {
     ctx: &'a Ctx<'b>,
     items: &'a [InlineItem],

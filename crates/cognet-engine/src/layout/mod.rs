@@ -10,6 +10,7 @@
 mod flex;
 mod inline;
 mod replaced;
+mod table;
 
 pub use flex::FlexItemInfo;
 pub use replaced::{parse_dimension_attr, ImageLayoutInfo};
@@ -202,6 +203,10 @@ pub struct LayoutBox {
     /// Set on boxes that are flex items: the numbers the flex algorithm
     /// used for this item.
     pub flex_item: Option<FlexItemInfo>,
+    /// Border colours to paint instead of the style's (top, right, bottom,
+    /// left). Set on table cells in the collapsed border model, where the
+    /// winning border of each edge may come from a neighbour.
+    pub border_colors: Option<[Color; 4]>,
 }
 
 impl LayoutBox {
@@ -308,6 +313,10 @@ pub(crate) enum BuildChild {
 pub(crate) struct BuildBlock {
     pub node: NodeId,
     pub children: Vec<BuildChild>,
+    /// An anonymous table generated around stray table parts (rows, cells,
+    /// row groups) in a block container; `node` is that container, used
+    /// only for inherited styles.
+    pub anon_table: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -327,18 +336,72 @@ pub(crate) struct InlineItem {
 }
 
 fn is_block_level(d: Display) -> bool {
-    matches!(d, Display::Block | Display::ListItem | Display::Flex)
+    matches!(
+        d,
+        Display::Block | Display::ListItem | Display::Flex | Display::Table
+    ) || d.is_table_part()
 }
 
 fn build_block(doc: &Document, styles: &Styles, node: NodeId) -> BuildBlock {
     let mut children = Vec::new();
     let mut run = Vec::new();
+    let display = styles.get(node).map(|s| s.display);
     // Children of a flex container are flex items: inline-level child
     // elements are blockified (laid out as blocks).
-    let blockify = styles.get(node).map(|s| s.display) == Some(Display::Flex);
+    let blockify = display == Some(Display::Flex);
     collect(doc, styles, node, &[], &mut children, &mut run, blockify);
     flush_run(styles, &mut children, &mut run);
-    BuildBlock { node, children }
+    // Stray table parts (a row or cell whose parent isn't the matching table
+    // part) get an anonymous table around each consecutive run.
+    let in_table_structure = matches!(display, Some(d) if d == Display::Table || d.is_row_group() || d == Display::TableRow);
+    if !blockify && !in_table_structure {
+        children = wrap_stray_table_parts(styles, node, children);
+    }
+    BuildBlock {
+        node,
+        children,
+        anon_table: false,
+    }
+}
+
+fn wrap_stray_table_parts(
+    styles: &Styles,
+    node: NodeId,
+    children: Vec<BuildChild>,
+) -> Vec<BuildChild> {
+    let is_part = |c: &BuildChild| match c {
+        BuildChild::Block(b) => styles.get(b.node).is_some_and(|s| {
+            s.display.is_row_group() || matches!(s.display, Display::TableRow | Display::TableCell)
+        }),
+        _ => false,
+    };
+    if !children.iter().any(is_part) {
+        return children;
+    }
+    let mut out = Vec::new();
+    let mut group: Vec<BuildChild> = Vec::new();
+    for c in children {
+        if is_part(&c) {
+            group.push(c);
+        } else {
+            if !group.is_empty() {
+                out.push(BuildChild::Block(BuildBlock {
+                    node,
+                    children: std::mem::take(&mut group),
+                    anon_table: true,
+                }));
+            }
+            out.push(c);
+        }
+    }
+    if !group.is_empty() {
+        out.push(BuildChild::Block(BuildBlock {
+            node,
+            children: group,
+            anon_table: true,
+        }));
+    }
+    out
 }
 
 fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineItem>) {
@@ -474,6 +537,7 @@ impl Ctx<'_> {
             size: s.font_size,
             bold: s.is_bold(),
             mono: s.font_family == crate::style::FontFamily::Monospace,
+            italic: s.is_italic(),
         }
     }
 }
@@ -549,7 +613,32 @@ pub(crate) fn layout_block(
     depth: usize,
     forced_width: Option<(f32, String)>,
 ) -> LayoutBox {
+    if b.anon_table {
+        return table::layout_table(
+            ctx,
+            table::TableSrc::Anonymous {
+                parent: b.node,
+                children: &b.children,
+            },
+            cb_x,
+            cb_w,
+            y,
+            depth,
+            None,
+        );
+    }
     let st = ctx.style(b.node);
+    if st.display == Display::Table && !ctx.is_image(b.node) {
+        return table::layout_table(
+            ctx,
+            table::TableSrc::Element(b),
+            cb_x,
+            cb_w,
+            y,
+            depth,
+            forced_width,
+        );
+    }
     let mut notes = Vec::new();
 
     let pad: [f32; 4] = std::array::from_fn(|i| st.padding[i].resolve(cb_w).unwrap_or(0.0));
@@ -686,7 +775,11 @@ pub(crate) fn layout_block(
                     continue;
                 }
                 let cst = ctx.style(cb.node);
-                let cmt = cst.margin[0].resolve(content_w).unwrap_or(0.0);
+                let cmt = if cb.anon_table {
+                    0.0
+                } else {
+                    cst.margin[0].resolve(content_w).unwrap_or(0.0)
+                };
                 let (y_start, collapsed) = match prev_mb {
                     Some(pmb) => {
                         let c = collapse(pmb, cmt);
@@ -726,6 +819,7 @@ pub(crate) fn layout_block(
                         marker: None,
                         notes: vec!["Anonymous block wrapping inline content".into()],
                         flex_item: None,
+                        border_colors: None,
                     });
                 }
                 cursor += h;
@@ -778,11 +872,66 @@ pub(crate) fn layout_block(
         marker: None,
         notes,
         flex_item: None,
+        border_colors: None,
     };
     if st.display == Display::ListItem && st.list_style_type != ListStyle::None {
         lb.marker = Some(make_marker(ctx, b.node, &lb));
     }
     lb
+}
+
+/// Min-content width of a block's content box: the narrowest it can be
+/// without overflowing (its longest word, widest image or widest
+/// unbreakable line).
+pub(crate) fn min_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 {
+    if b.anon_table {
+        return table::table_intrinsic(
+            ctx,
+            &table::TableSrc::Anonymous {
+                parent: b.node,
+                children: &b.children,
+            },
+            depth,
+        )
+        .0;
+    }
+    if ctx.is_image(b.node) {
+        return ctx.size_image(b.node, None, None).width;
+    }
+    let st = ctx.style(b.node);
+    if st.display == Display::Table {
+        let (ex, _) = horizontal_extras(st, 0.0);
+        return (table::table_intrinsic(ctx, &table::TableSrc::Element(b), depth).0 - ex).max(0.0);
+    }
+    if let Size::Px(w) = st.width {
+        return w;
+    }
+    if depth > 64 {
+        return 0.0;
+    }
+    let mut widths = Vec::new();
+    for child in &b.children {
+        match child {
+            BuildChild::Block(cb) => {
+                let (extras, margins) = if cb.anon_table {
+                    (0.0, 0.0)
+                } else {
+                    horizontal_extras(ctx.style(cb.node), 0.0)
+                };
+                widths.push(min_content_width(ctx, cb, depth + 1) + extras + margins);
+            }
+            BuildChild::Inline(items) => widths.push(inline::min_content_width(ctx, items)),
+        }
+    }
+    let gaps = if st.display == Display::Flex
+        && st.flex_direction == crate::style::FlexDirection::Row
+    {
+        // A single-line flex row can't wrap: its minimum is its items side by side.
+        return widths.iter().sum::<f32>() + st.column_gap * widths.len().saturating_sub(1) as f32;
+    } else {
+        0.0
+    };
+    widths.into_iter().fold(0.0, f32::max) + gaps
 }
 
 fn roman(mut n: usize) -> String {
