@@ -827,8 +827,8 @@ fn classify_transport(t: &ureq::Transport, url: &Url, idle: Duration) -> NavErro
             "Could not verify the identity of {host} ({detail})"
         ));
     }
-    if t.kind() == K::ConnectionFailed && (lower.contains("timed out") || lower.contains("timeout"))
-    {
+    let timed_out = lower.contains("timed out") || lower.contains("timeout") || has_timeout(t);
+    if t.kind() == K::ConnectionFailed && timed_out {
         return NavError::Timeout(format!(
             "Cognet could not reach {host} within {} seconds. Your connection may be slow, or the site may be down.",
             CONNECT_TIMEOUT.min(idle).as_secs_f32().round()
@@ -844,14 +844,28 @@ fn classify_transport(t: &ureq::Transport, url: &Url, idle: Duration) -> NavErro
         )),
         K::InvalidUrl => NavError::InvalidAddress(url.to_string()),
         K::UnknownScheme => NavError::UnsupportedScheme(url.scheme().to_string()),
-        K::Io if lower.contains("timed out") || lower.contains("timeout") => {
-            NavError::Timeout(format!(
-                "Cognet connected to {host}, but it sent no answer for {} seconds.",
-                idle.as_secs_f32().round()
-            ))
-        }
+        K::Io if timed_out => NavError::Timeout(format!(
+            "Cognet connected to {host}, but it sent no answer for {} seconds.",
+            idle.as_secs_f32().round()
+        )),
         _ => NavError::Other(format!("{host}: {detail}")),
     }
+}
+
+/// Whether an operating-system timeout is behind `e`. The message can't tell:
+/// Windows words it "A connection attempt failed because the connected party
+/// did not properly respond after a period of time", in the user's language.
+fn has_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
 }
 
 /// What went wrong while a response body was arriving. A pause longer than
@@ -1019,5 +1033,31 @@ mod data_tests {
             get("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'/>").1,
             b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    fn classify(e: io::Error) -> NavError {
+        let ureq::Error::Transport(t) = ureq::Error::from(e) else {
+            panic!("not a transport error");
+        };
+        let url = Url::parse("http://slow.example/").unwrap();
+        classify_transport(&t, &url, Duration::from_secs(30))
+    }
+
+    #[test]
+    fn a_timeout_is_recognized_by_its_kind_not_its_wording() {
+        // What Windows says (error 10060), wrapped as ureq wraps it.
+        let windows = "Error encountered in the status line: A connection attempt failed \
+                       because the connected party did not properly respond after a period \
+                       of time. (os error 10060)";
+        let e = classify(io::Error::new(io::ErrorKind::TimedOut, windows));
+        assert!(matches!(e, NavError::Timeout(_)), "{e:?}");
+        let e = classify(io::Error::new(io::ErrorKind::ConnectionReset, "reset"));
+        assert!(!matches!(e, NavError::Timeout(_)), "{e:?}");
     }
 }

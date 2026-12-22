@@ -28,6 +28,8 @@ Rendering:
 Loading:
 - Images load up to six at a time; a slow server delays only its own images.
   The page's image limits are unchanged.
+- On Windows, a server that never answers is reported as a network delay, as
+  on Linux and macOS (it was shown as an unnamed network error).
 
 Security:
 - An SVG file can no longer make the SVG library open a picture from the
