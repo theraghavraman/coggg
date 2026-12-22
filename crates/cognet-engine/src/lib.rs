@@ -110,8 +110,12 @@ impl StyledDocument {
         let sheets = style::sheet_sources(&doc)
             .into_iter()
             .filter_map(|s| match s {
-                style::SheetSource::StyleElement { index, text } => {
-                    Some(style::style_element_sheet(index, &text))
+                style::SheetSource::StyleElement { index, text, media } => {
+                    let mut sheet = style::style_element_sheet(index, &text);
+                    if let Some(m) = media {
+                        sheet.restrict_to_media(&m);
+                    }
+                    Some(sheet)
                 }
                 style::SheetSource::Link { .. } => None,
             })

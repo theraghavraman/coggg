@@ -37,11 +37,13 @@ fn parses_supported_queries() {
     assert!(!q[0].matches(399.0) && !q[0].matches(801.0));
     assert!(!parse_media_query_list("print")[0].matches(1000.0));
     assert!(parse_media_query_list("only screen")[0].matches(10.0));
+    // 2.0.1: `not`, em/rem lengths and range syntax are supported now
+    // (tests/modern_cascade.rs).
     for bad in [
         "(orientation: landscape)",
-        "not screen",
-        "(min-width: 40em)",
-        "(width >= 600px)",
+        "not",
+        "(min-width: 40vw)",
+        "(height >= 600px)",
         "screen (min-width: 1px)",
         "(min-width 1px)",
         "fancy",
@@ -103,7 +105,7 @@ fn unsupported_blocks_are_skipped_but_neighbours_survive() {
         a { color: red }
         @media (orientation: landscape) { a { color: blue } }
         @media print { a { color: purple } }
-        @supports (display: grid) { a { color: orange } }
+        @supports (made-up: grid) { a { color: orange } }
         @font-face { font-family: x; src: url(x.woff) }
         a { background-color: yellow }
         @media screen and (min-width: 0px) { a { margin-left: 3px } }

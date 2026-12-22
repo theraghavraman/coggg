@@ -42,7 +42,7 @@ USAGE:
          [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
          [--drag X1,Y1,X2,Y2] [--select-all] [--new-tab ADDRESS] [--bookmark]
          [--type TEXT] [--key Enter|Tab|Shift+Tab|Space|Up|Down|...]
-         [--eval JS] [--wait MS] [--no-js]
+         [--eval JS] [--wait MS] [--no-js] [--timing]
          [--profile DIR] [--download-dir DIR] [ADDRESS]
     cognet --explain ELEMENT_ID [--width PX] [ADDRESS]
     cognet --dump-tree [ADDRESS]
@@ -63,6 +63,10 @@ opens or runs a downloaded file. cognet://downloads lists them.
 Page JavaScript runs in Cognet's script engine against Cognet's own document
 tree; --no-js (or COGNET_NO_JS=1) turns it off. Headless: --eval JS prints
 the value of JS on the page, --wait MS moves the page's timers forward.
+
+--timing prints where the load's time went (page request, parsing, each
+style sheet and script, style, layout, paint and images) to standard error.
+Addresses are shown without their query; nothing is saved.
 
 Cognet never checks for updates by itself. Open cognet://update and press
 Check now to ask GitHub Releases once whether a newer version is out.
@@ -141,6 +145,7 @@ fn run() -> Result<(), String> {
     let mut private = false;
     let mut download_dir: Option<std::path::PathBuf> = None;
     let mut no_js = std::env::var_os("COGNET_NO_JS").is_some();
+    let mut timing = false;
     let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -163,6 +168,7 @@ fn run() -> Result<(), String> {
             "--private" => private = true,
             "--download-dir" => download_dir = Some(next(&mut i)?.into()),
             "--no-js" => no_js = true,
+            "--timing" => timing = true,
             "--eval" => actions.push(Action::Eval(next(&mut i)?)),
             "--wait" => actions.push(Action::Wait(
                 next(&mut i)?
@@ -277,7 +283,12 @@ fn run() -> Result<(), String> {
         app.set_javascript(!no_js);
         app.set_size(size.0 as f32, size.1 as f32);
         app.navigate_to(start);
+        let settle_started = std::time::Instant::now();
         headless::settle(&mut app, &fetcher);
+        let settle_time = settle_started.elapsed();
+        if timing {
+            print_timing(&app, settle_time, size.0);
+        }
         for a in actions {
             match a {
                 Action::Inspect => app.press(cognet_shell::app::Button::Inspect),
@@ -312,7 +323,14 @@ fn run() -> Result<(), String> {
             }
             headless::settle(&mut app, &fetcher);
         }
+        let frame_started = std::time::Instant::now();
         let canvas = headless::frame(&mut app, size.0, size.1);
+        if timing {
+            eprintln!(
+                "first frame (layout and paint): {:.0} ms",
+                frame_started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         canvas
             .pixmap
             .save_png(&out)
@@ -350,9 +368,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let event_loop = EventLoop::<UserEvent>::with_user_event()
-        .build()
-        .map_err(|e| format!("could not open a window: {e}"))?;
+    let event_loop = open_event_loop()?;
     let fetcher = if private {
         Fetcher::new()
     } else {
@@ -387,6 +403,65 @@ fn run() -> Result<(), String> {
     event_loop
         .run_app(&mut shell)
         .map_err(|e| format!("event loop failed: {e}"))
+}
+
+/// `--timing`: where the first load's time went, on standard error.
+/// Addresses carry no query, and no cookies or headers are printed.
+fn print_timing(app: &BrowserApp, settle: std::time::Duration, width: u32) {
+    let Some(page) = app.page.as_ref() else {
+        return;
+    };
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    eprintln!("timing for {}", cognet_browser::redact(&page.url));
+    if let Some(e) = &page.error {
+        eprintln!("result: error page ({})", e.title());
+    }
+    eprint!("{}", page.timing.report());
+    let t = std::time::Instant::now();
+    let fonts = cognet_engine::FontSet::new();
+    let _ = page.render(width as f32, &fonts);
+    eprintln!("layout at {width} px: {:.0} ms", ms(t.elapsed()));
+    let page_total = page.timing.document.unwrap_or_default()
+        + page.timing.parse
+        + page.timing.resources_wall
+        + page.timing.style;
+    eprintln!(
+        "images and page scripts after the page was shown: {:.0} ms",
+        ms(settle.saturating_sub(page_total))
+    );
+    eprintln!("total until idle: {:.0} ms", ms(settle));
+}
+
+/// Connect to the display. On Linux a missing X11 or Wayland client
+/// library used to end in a panic naming a `.so` file; say instead which
+/// packages to install, and that the headless tools still work (2.0.1).
+fn open_event_loop() -> Result<EventLoop<UserEvent>, String> {
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let built = std::panic::catch_unwind(|| EventLoop::<UserEvent>::with_user_event().build());
+    std::panic::set_hook(quiet);
+    match built {
+        Ok(Ok(l)) => Ok(l),
+        Ok(Err(e)) => Err(format!("could not open a window: {e}")),
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| p.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown error");
+            if msg.contains("could not be loaded") {
+                Err(format!(
+                    "could not open a window: {msg}\n\
+                     The window needs the X11/Wayland client libraries. On Debian or Ubuntu:\n    \
+                     sudo apt install libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6\n\
+                     On Fedora: sudo dnf install libxkbcommon-x11 libX11 libXcursor libXrandr libXi\n\
+                     The headless tools (--screenshot, --dump-tree) work without them."
+                ))
+            } else {
+                Err(format!("could not open a window: {msg}"))
+            }
+        }
+    }
 }
 
 enum UserEvent {

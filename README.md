@@ -1,4 +1,4 @@
-# Cognet 2.0.0
+# Cognet 2.0.1
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -164,6 +164,27 @@ start page as "Images (v0.3)").
 - Try it at **`cognet://demo/script.html`** (a counter, tabs, a to-do list,
   form checks, a `fetch` and timers) and the new last section of
   **`cognet://demo/effects.html`**.
+
+**Fixed in 2.0.1.**
+- **Pages built with modern CSS hold together.** Rules inside `@layer` and
+  `@supports` blocks were dropped, `em`-based and range media queries
+  (`(width >= 768px)`) never matched, `media="print"` style sheets applied
+  on screen, and elements marked `hidden` were drawn. Navigation bars came
+  out as bulleted lists, collapsed menus filled narrow windows and hidden
+  notices showed. Fixtures: `fixtures/rendering/`.
+- **Slow pages show up sooner, and can be stopped or retried.** A page's
+  style sheets and scripts are fetched six at a time instead of one after
+  another; after 8 seconds the page is shown without any still loading, and
+  the status bar says so (Reload tries again; Esc stops a load). With
+  JavaScript off, scripts are no longer downloaded. A page that keeps
+  arriving is no longer cut off 30 seconds after it started; a connection
+  is given up only after 30 seconds of silence (2 minutes at most for a
+  page). Timeout pages say whether the server never answered or stopped
+  midway, and that it was a network delay; a page Cognet failed to build
+  says it was Cognet's problem.
+- `cognet --timing --screenshot out.png ADDRESS` prints where a load's time
+  went: page request, parsing, each style sheet and script, style, layout,
+  paint and images. Addresses are printed without their query.
 
 **New in 2.0: ready to hand out.**
 - **Update check, only when you ask.** `cognet://update` (linked from the
@@ -837,16 +858,31 @@ attributes rank above all selectors. A rule with a selector Cognet can't
 parse is dropped, as CSS requires.
 
 **Media queries.** `@media` blocks with comma-separated queries made of an
-optional media type (`all`, `screen` match; `print` and other types don't)
-and `(min-width: Npx)` / `(max-width: Npx)` features joined by `and`; both
-bounds are inclusive. Nested `@media` blocks combine their conditions. The
+optional `not` or `only`, an optional media type (`all`, `screen` match;
+`print` and other types don't) and features joined by `and`:
+`(min-width: N)` / `(max-width: N)` / `(width: N)` and the range forms
+`(width >= N)`, `(width < N)`, `(400px <= width <= 700px)`, with `px`, `em`
+or `rem` lengths (`em` and `rem` are 16px in media queries). Features that
+don't depend on the width are answered for a desktop window: light colour
+scheme, no reduced motion, a mouse that can hover (`(hover: hover)`,
+`(pointer: fine)`). Nested `@media` blocks combine their conditions. The
 viewport is the page area's width in CSS px (window width minus the
 scrollbar and, when open, the Inspect panel). A query using anything else
-(`not`, `orientation`, `resolution`, range syntax such as `(width >= 600px)`,
-`em` units) is unsupported: its block is parsed but never applies, and the
-rules around it are unaffected. Rules inside `@media` keep their source order,
-sheet and line. Other at-rules (`@supports`, `@font-face`, `@import`,
-`@keyframes`, …) are skipped with their blocks.
+(`orientation`, `height`, `resolution`, …) is unsupported: its block is
+parsed but never applies, and the rules around it are unaffected. Rules
+inside `@media` keep their source order, sheet and line. The `media`
+attribute of `<link>` and `<style>` works the same way, so a
+`media="print"` sheet doesn't change the screen.
+
+**`@supports` and `@layer` (2.0.1).** `@supports` blocks apply when their
+condition holds: `(property: value)` for properties Cognet knows (and, for
+`display`, values it lays out), `selector(...)`, `not`, `and`, `or`.
+`@layer` blocks and `@layer a, b;` statements follow CSS cascade layers:
+unlayered rules beat layered ones, later layers beat earlier ones,
+`!important` reverses that, and the inspector names a winning rule's layer.
+Other at-rules (`@font-face`, `@import`, `@keyframes`, `@container`, …) are
+skipped with their blocks. Elements with the `hidden` attribute are not
+drawn unless the page gives them a `display` of its own.
 
 **Sources.** The user-agent sheet, `<style>` elements, `<link
 rel="stylesheet">` (fetched, 2 MB limit), and `style` attributes. The

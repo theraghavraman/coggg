@@ -462,6 +462,7 @@ impl BrowserApp {
     /// A browser whose history, bookmarks, cookies and cache live in
     /// `fetcher` (use [`Fetcher::with_profile`] to keep them on disk).
     pub fn with_fetcher(fetcher: Fetcher) -> BrowserApp {
+        fetcher.set_scripts_enabled(std::env::var_os("COGNET_NO_JS").is_none());
         BrowserApp {
             fonts: FontSet::new(),
             nav: Navigation::default(),
@@ -930,6 +931,10 @@ impl BrowserApp {
                 "Redirected from {} to {}",
                 page.requested, page.url
             ));
+        }
+        // 2.0.1: say when slow style sheets or scripts were left out.
+        if let Some(note) = &page.pending_note {
+            self.status_message = Some(note.clone());
         }
         self.page = Some(page);
         self.rendering = None;

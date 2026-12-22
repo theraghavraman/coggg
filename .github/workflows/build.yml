@@ -206,7 +206,7 @@ jobs:
               file="$name.zip"
               ;;
             macOS)
-              scripts/package-macos.sh
+              COGNET_REQUIRE_UNIVERSAL=1 scripts/package-macos.sh
               file="Cognet-$VERSION-macos-universal.zip"
               (cd dist && ditto -c -k --keepParent Cognet.app "$file")
               # Notarize when the Apple account secrets are set: Apple scans
@@ -219,6 +219,33 @@ jobs:
                 rm "dist/$file"
                 (cd dist && ditto -c -k --keepParent Cognet.app "$file")
                 spctl --assess --type execute --verbose dist/Cognet.app
+              fi
+              ;;
+          esac
+          # Check the file as people will receive it (2.0.1): unpack the
+          # final archive and test what is inside.
+          check="$RUNNER_TEMP/check"
+          rm -rf "$check" && mkdir -p "$check"
+          case "$RUNNER_OS" in
+            Linux)
+              tar -C "$check" -xzf "dist/$file"
+              scripts/smoke-test.sh "$check/cognet-$VERSION-linux-x86_64/cognet" "$VERSION"
+              ;;
+            Windows)
+              7z x -o"$check" "dist/$file" > /dev/null
+              "$check/cognet-$VERSION-windows-x64/cognet.exe" --version | grep -q "cognet $VERSION"
+              if [ "$HAS_WINDOWS_CERT" = true ]; then
+                signtool=$(ls "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/signtool.exe | sort | tail -1)
+                "$signtool" verify //pa //v "$check/cognet-$VERSION-windows-x64/cognet.exe"
+              fi
+              ;;
+            macOS)
+              if [ -n "$COGNET_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
+                scripts/verify-macos.sh "dist/$file" "$VERSION"
+              else
+                ditto -x -k "dist/$file" "$check"
+                lipo "$check/Cognet.app/Contents/MacOS/cognet" -verify_arch arm64 x86_64
+                codesign --verify --deep --strict "$check/Cognet.app"
               fi
               ;;
           esac

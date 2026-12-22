@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture: code-hosting repository page</title>
+<!-- Local reproduction of the 2.0.0 symptoms seen on a repository page:
+     session notices that should be hidden, a site navigation that takes
+     most of a narrow window, and a repository tab bar drawn as a plain
+     bulleted list. It uses only patterns common on modern sites: the
+     [hidden] attribute, cascade layers, @supports, em-based breakpoints,
+     and range media queries. No real site's
+     markup or selectors. -->
+<link rel="stylesheet" href="repo-base.css">
+<style>
+  @layer reset, base, components;
+  @layer components {
+    .tabs { display: flex; gap: 4px; margin: 0; padding: 0 16px; list-style: none;
+            border-bottom: 1px solid #d0d7de; }
+    .tabs li { display: block; }
+    .tabs a { display: block; padding: 8px 12px; color: #1f2328; text-decoration: none; }
+    .tabs a.selected { border-bottom: 2px solid #fd8c73; font-weight: bold; }
+  }
+  @layer base {
+    [hidden] { display: none !important; }
+    .notice { display: flex; gap: 8px; padding: 12px 16px; background-color: #fff8c5;
+              border: 1px solid #d4a72c; margin: 0; }
+  }
+  @supports (display: grid) {
+    .files { display: grid; grid-template-columns: 220px 1fr 140px; border: 1px solid #d0d7de;
+             margin: 16px; }
+    .files div { padding: 6px 12px; border-top: 1px solid #eaeef2; }
+  }
+  @supports not (display: grid) {
+    .files { display: none; }
+  }
+</style>
+</head>
+<body>
+<header class="site-header">
+  <a class="brand" href="#">Forge</a>
+  <button class="menu-toggle" type="button">Menu</button>
+  <ul class="site-menu">
+    <li><a href="#">Product</a></li>
+    <li><a href="#">Solutions</a></li>
+    <li><a href="#">Resources</a></li>
+    <li><a href="#">Open Source</a></li>
+    <li><a href="#">Enterprise</a></li>
+    <li><a href="#">Pricing</a></li>
+    <li><a href="#">Search or jump to</a></li>
+    <li><a href="#">Sign in</a></li>
+    <li><a href="#">Sign up</a></li>
+  </ul>
+</header>
+<div class="notice" hidden>You signed in with another tab or window. Reload to refresh your session.</div>
+<div class="notice" hidden>You signed out in another tab or window. Reload to refresh your session.</div>
+<p class="flash-plain" hidden>You switched accounts on another tab or window. Reload to refresh your session.</p>
+<main>
+  <h1 class="repo-title">example / cognet</h1>
+  <nav aria-label="Repository">
+    <ul class="tabs">
+      <li><a class="selected" href="#">Code</a></li>
+      <li><a href="#">Issues</a></li>
+      <li><a href="#">Pull requests</a></li>
+      <li><a href="#">Actions</a></li>
+      <li><a href="#">Security</a></li>
+      <li><a href="#">Insights</a></li>
+    </ul>
+  </nav>
+  <div class="files">
+    <div>crates</div><div>Engine, browser core, script and shell</div><div>2 days ago</div>
+    <div>demo</div><div>Bundled demo pages</div><div>2 days ago</div>
+    <div>README.md</div><div>Download and build instructions</div><div>yesterday</div>
+  </div>
+  <p class="readme">Cognet is a small desktop browser with an independently written rendering engine.</p>
+</main>
+</body>
+</html>

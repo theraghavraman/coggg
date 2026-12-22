@@ -1,0 +1,19 @@
+/* Linked sheet of the repository fixture. */
+body { margin: 0; font-family: sans-serif; color: #1f2328; }
+.site-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+               padding: 12px 16px; background-color: #24292f; }
+.site-header a { color: #ffffff; text-decoration: none; }
+.brand { font-weight: bold; font-size: 20px; }
+.menu-toggle { margin-left: auto; }
+.site-menu { margin: 0; padding: 0; list-style: none; }
+/* Narrow windows: menu collapsed behind the toggle (em breakpoint). */
+@media (max-width: 47.99em) {
+  .site-menu { display: none; }
+}
+/* Wide windows: menu in a row, toggle hidden (range syntax). */
+@media (width >= 768px) {
+  .menu-toggle { display: none; }
+  .site-menu { display: flex; gap: 16px; }
+}
+.repo-title { font-size: 20px; margin: 16px; }
+.readme { margin: 16px; }

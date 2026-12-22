@@ -874,10 +874,8 @@ impl Styles {
     }
 
     /// Cascade sort key: higher wins.
-    pub fn cascade_key(&self, m: &Matched) -> (u8, Specificity, (usize, usize, usize)) {
-        let d = self.declaration(m);
-        let level = cascade_level(d.important, self.sheets[m.sheet].origin);
-        (level, m.specificity, (m.sheet, m.rule, m.decl))
+    pub fn cascade_key(&self, m: &Matched) -> CascadeKey {
+        cascade_key(&self.sheets, m)
     }
 
     /// Matched declarations for `prop`, highest priority first.
@@ -931,9 +929,16 @@ impl Styles {
     pub fn location(&self, m: &Matched) -> String {
         let sheet = &self.sheets[m.sheet];
         let d = self.declaration(m);
-        match sheet.origin {
-            Origin::Inline | Origin::Hint => sheet.label.clone(),
-            _ => format!("{}, line {}", sheet.label, d.line),
+        let layer = sheet
+            .rules
+            .get(m.rule)
+            .and_then(|r| r.layer)
+            .and_then(|l| sheet.layers.get(l))
+            .filter(|n| !n.contains(" anonymous "));
+        match (sheet.origin, layer) {
+            (Origin::Inline | Origin::Hint, _) => sheet.label.clone(),
+            (_, Some(name)) => format!("{}, line {}, @layer {name}", sheet.label, d.line),
+            (_, None) => format!("{}, line {}", sheet.label, d.line),
         }
     }
 }
@@ -950,39 +955,164 @@ fn cascade_level(important: bool, origin: Origin) -> u8 {
     }
 }
 
+/// Cascade sort key: origin and importance, cascade layer, specificity,
+/// then source order. Higher wins.
+pub type CascadeKey = (u8, u32, Specificity, (usize, usize, usize));
+
+fn cascade_key(sheets: &[Stylesheet], m: &Matched) -> CascadeKey {
+    let sheet = &sheets[m.sheet];
+    let d = &sheet.rules[m.rule].declarations[m.decl];
+    let level = cascade_level(d.important, sheet.origin);
+    (
+        level,
+        layer_key(sheet, m.rule, d.important),
+        m.specificity,
+        (m.sheet, m.rule, m.decl),
+    )
+}
+
+/// Where a rule's `@layer` puts it within its origin (CSS Cascade 5): for
+/// normal declarations unlayered rules beat every layer and later layers
+/// beat earlier ones; `!important` reverses that.
+fn layer_key(sheet: &Stylesheet, rule: usize, important: bool) -> u32 {
+    let rank = sheet
+        .rules
+        .get(rule)
+        .and_then(|r| r.layer)
+        .map(|l| sheet.layer_ranks.get(l).copied().unwrap_or(0));
+    match (rank, important) {
+        (None, false) => u32::MAX,
+        (Some(r), false) => r,
+        (None, true) => 0,
+        (Some(r), true) => u32::MAX - 1 - r,
+    }
+}
+
+/// Give every `@layer` of the page one document-wide order. Layers are
+/// ordered by where the sheets, read in cascade order, first name them; a
+/// nested layer (`a.b`) sits inside its parent, whose own rules beat those
+/// of its sublayers (CSS Cascade 5, "Layer Ordering").
+fn rank_layers(sheets: &mut [Stylesheet]) {
+    // Full names in order of first appearance; an unnamed layer is unique
+    // to its sheet.
+    let key_of = |si: usize, name: &str| {
+        if name.contains(" anonymous ") {
+            name.replace(" anonymous ", &format!(" anonymous {si}:"))
+        } else {
+            name.to_string()
+        }
+    };
+    let mut names: Vec<String> = Vec::new();
+    for (si, sheet) in sheets.iter().enumerate() {
+        for name in &sheet.layers {
+            let k = key_of(si, name);
+            if !names.contains(&k) {
+                names.push(k);
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    // Children of each layer (by full name; "" is the top), in order.
+    let parent_of = |n: &str| {
+        n.rsplit_once('.')
+            .map_or(String::new(), |(p, _)| p.to_string())
+    };
+    let mut children: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for n in &names {
+        children.entry(parent_of(n)).or_default().push(n.clone());
+    }
+    // Post-order: a layer's sublayers rank below the layer itself.
+    let mut rank: std::collections::HashMap<String, u32> = Default::default();
+    fn visit(
+        n: &str,
+        children: &std::collections::HashMap<String, Vec<String>>,
+        rank: &mut std::collections::HashMap<String, u32>,
+    ) {
+        if let Some(kids) = children.get(n) {
+            for k in kids {
+                visit(k, children, rank);
+            }
+        }
+        if !n.is_empty() {
+            let r = rank.len() as u32;
+            rank.insert(n.to_string(), r);
+        }
+    }
+    visit("", &children, &mut rank);
+    for (si, sheet) in sheets.iter_mut().enumerate() {
+        sheet.layer_ranks = sheet
+            .layers
+            .iter()
+            .map(|n| rank.get(&key_of(si, n)).copied().unwrap_or(0))
+            .collect();
+    }
+}
+
 /// Selector index used for attribute hints in [`Matched::selector`].
 pub const HINT_SELECTOR: usize = usize::MAX - 1;
 
 /// Where a page style sheet comes from, in document order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SheetSource {
-    /// Contents of the n-th `<style>` element (1-based).
-    StyleElement { index: usize, text: String },
-    /// `href` of a `<link rel="stylesheet">`, unresolved.
-    Link { href: String },
+    /// Contents of the n-th `<style>` element (1-based), and its `media`
+    /// attribute if any.
+    StyleElement {
+        index: usize,
+        text: String,
+        media: Option<String>,
+    },
+    /// `href` of a `<link rel="stylesheet">`, unresolved, and its `media`
+    /// attribute if any.
+    Link { href: String, media: Option<String> },
 }
 
-/// List the page's style sheets in document order.
+impl SheetSource {
+    /// The `media` attribute (2.0.1): the sheet applies only where it
+    /// matches, so a `media="print"` sheet never changes the screen.
+    pub fn media(&self) -> Option<&str> {
+        match self {
+            SheetSource::StyleElement { media, .. } | SheetSource::Link { media, .. } => {
+                media.as_deref()
+            }
+        }
+    }
+}
+
+/// List the page's style sheets in document order. Alternate style sheets
+/// (`rel="alternate stylesheet"`), which a page offers but doesn't apply,
+/// and disabled ones are left out.
 pub fn sheet_sources(doc: &Document) -> Vec<SheetSource> {
     let mut out = Vec::new();
     let mut style_index = 0;
     for n in doc.descendants(doc.root()) {
         let Some(el) = doc.element(n) else { continue };
+        let media = el
+            .attr("media")
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
         match el.tag.as_str() {
             "style" => {
                 style_index += 1;
                 out.push(SheetSource::StyleElement {
                     index: style_index,
                     text: doc.text_content(n),
+                    media,
                 });
             }
             "link" => {
                 let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
-                if rel.split_ascii_whitespace().any(|r| r == "stylesheet") {
+                let mut rels = rel.split_ascii_whitespace();
+                let is_sheet = rels.clone().any(|r| r == "stylesheet");
+                let alternate = rels.any(|r| r == "alternate");
+                if is_sheet && !alternate && el.attr("disabled").is_none() {
                     if let Some(href) = el.attr("href") {
                         if !href.trim().is_empty() {
                             out.push(SheetSource::Link {
                                 href: href.trim().to_string(),
+                                media,
                             });
                         }
                     }
@@ -1052,6 +1182,7 @@ pub fn compute_styles(
         sheets.push(quirks_sheet());
     }
     sheets.extend(author_sheets);
+    rank_layers(&mut sheets);
     let page_sheet_count = sheets.len();
 
     let index = RuleIndex::build(&sheets[..page_sheet_count]);
@@ -1078,8 +1209,11 @@ pub fn compute_styles(
                         declarations: decls,
                         line: 1,
                         media: None,
+                        layer: None,
                     }],
                     media: Vec::new(),
+                    layers: Vec::new(),
+                    layer_ranks: Vec::new(),
                 });
             }
         }
@@ -1152,8 +1286,11 @@ pub fn compute_styles(
                     declarations: decls,
                     line: 1,
                     media: None,
+                    layer: None,
                 }],
                 media: Vec::new(),
+                layers: Vec::new(),
+                layer_ranks: Vec::new(),
             });
         }
         if let Some(sheet) = inline_sheet.take() {
@@ -1673,10 +1810,8 @@ impl StylesView<'_> {
     fn decl(&self, m: &Matched) -> &Declaration {
         &self.sheets[m.sheet].rules[m.rule].declarations[m.decl]
     }
-    fn key(&self, m: &Matched) -> (u8, Specificity, (usize, usize, usize)) {
-        let d = self.decl(m);
-        let level = cascade_level(d.important, self.sheets[m.sheet].origin);
-        (level, m.specificity, (m.sheet, m.rule, m.decl))
+    fn key(&self, m: &Matched) -> CascadeKey {
+        cascade_key(self.sheets, m)
     }
 }
 

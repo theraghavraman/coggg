@@ -51,6 +51,91 @@ pub struct Page {
     /// The page's classic scripts in document order (2.0), external ones
     /// already fetched. The shell runs them once the page is shown.
     pub scripts: Vec<PageScriptSource>,
+    /// Where the time went while loading (2.0.1; `cognet --timing`).
+    pub timing: LoadTiming,
+    /// Set when the page is shown without style sheets or scripts that
+    /// were still loading after [`SUBRESOURCE_WAIT`] (2.0.1).
+    pub pending_note: Option<String>,
+}
+
+/// How long a page waits for its style sheets and scripts before it is
+/// shown without the ones still loading (2.0.1). 2.0.0 fetched them one
+/// after another and waited up to 30 seconds for each.
+pub const SUBRESOURCE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Style sheets and scripts fetched at the same time for one page.
+pub const PARALLEL_FETCHES: usize = 6;
+
+/// Timings of one page load, for `--timing`. Addresses are kept without
+/// their query, fragment or user name, and no cookies or headers are kept.
+#[derive(Clone, Debug, Default)]
+pub struct LoadTiming {
+    /// The page request, redirects included.
+    pub document: Option<std::time::Duration>,
+    pub redirects: usize,
+    pub document_bytes: usize,
+    /// Each linked style sheet and script, in document order.
+    pub resources: Vec<ResourceTiming>,
+    /// Time spent waiting for style sheets and scripts (fetched together).
+    pub resources_wall: std::time::Duration,
+    pub parse: std::time::Duration,
+    /// The cascade (style) at the default width.
+    pub style: std::time::Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResourceTiming {
+    /// "style sheet" or "script".
+    pub kind: &'static str,
+    /// Address without query, fragment or credentials.
+    pub address: String,
+    /// `None` when it was still loading when the page was shown.
+    pub time: Option<std::time::Duration>,
+    pub outcome: String,
+}
+
+impl LoadTiming {
+    /// A plain-text report, one stage per line.
+    pub fn report(&self) -> String {
+        let ms = |d: std::time::Duration| format!("{:.0} ms", d.as_secs_f64() * 1000.0);
+        let mut out = String::new();
+        if let Some(d) = self.document {
+            out.push_str(&format!(
+                "page request: {} ({} redirect(s), {} KB)\n",
+                ms(d),
+                self.redirects,
+                self.document_bytes.div_ceil(1024)
+            ));
+        }
+        out.push_str(&format!("parse: {}\n", ms(self.parse)));
+        if !self.resources.is_empty() {
+            out.push_str(&format!(
+                "style sheets and scripts: {} waited for {} file(s), up to {} at a time\n",
+                ms(self.resources_wall),
+                self.resources.len(),
+                PARALLEL_FETCHES
+            ));
+            for r in &self.resources {
+                let t = r.time.map_or("still loading".to_string(), ms);
+                out.push_str(&format!(
+                    "  {} {}: {} ({})\n",
+                    r.kind, r.address, t, r.outcome
+                ));
+            }
+        }
+        out.push_str(&format!("style: {}\n", ms(self.style)));
+        out
+    }
+}
+
+/// An address for logs and timings: no query, fragment, user name or
+/// password.
+pub fn redact(url: &Url) -> String {
+    let mut u = url.clone();
+    u.set_query(None);
+    u.set_fragment(None);
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.to_string()
 }
 
 /// One `<script>` of a page.
@@ -80,16 +165,21 @@ pub fn runnable_script_type(t: Option<&str>) -> bool {
     }
 }
 
-/// Collect a document's scripts (marking each as taken) and fetch the
-/// external ones. Failures are logged and skipped, as browsers do.
-fn gather_scripts(
+/// A page's script before its file is fetched.
+enum PlannedScript {
+    Inline(String),
+    External(Url),
+}
+
+/// Collect a document's scripts in order, marking each as taken. Nothing
+/// is fetched here. With `fetch` false (scripts turned off) none are
+/// collected at all.
+fn plan_scripts(
     doc: &mut cognet_engine::Document,
     base: &Url,
-    page_url: &Url,
-    fetcher: Option<&Fetcher>,
-    reload: bool,
+    fetch: bool,
     log: &mut Vec<String>,
-) -> Vec<PageScriptSource> {
+) -> Vec<PlannedScript> {
     let mut found = Vec::new();
     for n in doc.descendants(doc.root()) {
         let Some(el) = doc.element(n) else { continue };
@@ -103,46 +193,107 @@ fn gather_scripts(
             .map(str::to_string);
         found.push((n, src));
     }
+    if !fetch {
+        if !found.is_empty() {
+            log.push(format!(
+                "Scripts are turned off: {} script(s) not loaded",
+                found.len()
+            ));
+        }
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let mut bytes = 0usize;
     for (n, src) in found {
         doc.set_attr(n, "data-cognet-ran", "");
-        if out.len() >= MAX_PAGE_SCRIPTS || bytes >= MAX_PAGE_SCRIPT_BYTES {
+        if out.len() >= MAX_PAGE_SCRIPTS {
             log.push("Skipped the rest of the page's scripts (too many)".into());
             break;
         }
         match src {
-            None => {
-                let text = doc.text_content(n);
-                bytes += text.len();
-                out.push(PageScriptSource { url: None, text });
-            }
-            Some(src) => {
-                let Ok(u) = base.join(&src) else {
-                    log.push(format!("Skipped script with invalid address \"{src}\""));
-                    continue;
-                };
-                let opts = FetchOptions {
-                    first_party: Some(page_url.clone()),
-                    reload,
-                    post: None,
-                };
-                match fetcher.map(|f| f.fetch_script_with(&u, &opts)) {
-                    Some(Ok(text)) => {
-                        log.push(format!("Loaded script {u}"));
-                        bytes += text.len();
-                        out.push(PageScriptSource {
-                            url: Some(u.to_string()),
-                            text,
-                        });
-                    }
-                    Some(Err(e)) => log.push(format!("Could not load script {u}: {e}")),
-                    None => log.push(format!("Script {u} not loaded (offline)")),
-                }
-            }
+            None => out.push(PlannedScript::Inline(doc.text_content(n))),
+            Some(src) => match base.join(&src) {
+                Ok(u) => out.push(PlannedScript::External(u)),
+                Err(_) => log.push(format!("Skipped script with invalid address \"{src}\"")),
+            },
         }
     }
     out
+}
+
+/// A fetched style sheet or script and how long it took; `None` while it
+/// was still loading when the page stopped waiting.
+type SubResult = Option<(Result<String, NavError>, std::time::Duration)>;
+
+/// What to fetch for a page: a style sheet or a script.
+#[derive(Clone)]
+enum Sub {
+    Sheet(Url),
+    Script(Url),
+}
+
+/// Fetch a page's style sheets and scripts, up to [`PARALLEL_FETCHES`] at
+/// a time, and wait at most `wait` for all of them. Results come back in
+/// the order asked; `None` means still loading when the wait ended. Files
+/// that finish later still go into the HTTP cache, so Reload gets them.
+fn fetch_subresources(
+    fetcher: &Fetcher,
+    subs: Vec<Sub>,
+    opts: &FetchOptions,
+    wait: std::time::Duration,
+) -> (Vec<SubResult>, std::time::Duration) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    let started = std::time::Instant::now();
+    let n = subs.len();
+    let mut results: Vec<SubResult> = (0..n).map(|_| None).collect();
+    if n == 0 {
+        return (results, started.elapsed());
+    }
+    let queue = Arc::new(Mutex::new(
+        subs.into_iter()
+            .enumerate()
+            .collect::<std::collections::VecDeque<_>>(),
+    ));
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    for _ in 0..PARALLEL_FETCHES.min(n) {
+        let (queue, gave_up, tx) = (queue.clone(), gave_up.clone(), tx.clone());
+        let (fetcher, opts) = (fetcher.clone(), opts.clone());
+        std::thread::spawn(move || loop {
+            if gave_up.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some((i, sub)) = queue.lock().ok().and_then(|mut q| q.pop_front()) else {
+                break;
+            };
+            let t = std::time::Instant::now();
+            let r = match &sub {
+                Sub::Sheet(u) => fetcher.fetch_stylesheet_with(u, &opts),
+                Sub::Script(u) => fetcher.fetch_script_with(u, &opts),
+            };
+            if tx.send((i, r, t.elapsed())).is_err() {
+                break;
+            }
+        });
+    }
+    drop(tx);
+    let deadline = started + wait;
+    let mut left = n;
+    while left > 0 {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok((i, r, t)) => {
+                results[i] = Some((r, t));
+                left -= 1;
+            }
+            Err(_) => break,
+        }
+    }
+    gave_up.store(true, Ordering::Relaxed);
+    (results, started.elapsed())
 }
 
 fn escape(s: &str) -> String {
@@ -225,7 +376,9 @@ pub fn page_from_html_with(
     fetcher: Option<&Fetcher>,
     reload: bool,
 ) -> Page {
+    let t = std::time::Instant::now();
     let doc = html::parse(html_text);
+    let parse_time = t.elapsed();
     let mut base_page = Page {
         url: url.clone(),
         requested: url.clone(),
@@ -240,20 +393,37 @@ pub fn page_from_html_with(
         form_defaults: Default::default(),
         download: None,
         scripts: Vec::new(),
+        timing: LoadTiming::default(),
+        pending_note: None,
     };
     // Temporarily hold the doc to resolve <base>.
     base_page.styled.doc = doc;
     let base = base_page.base_url();
     let mut doc = std::mem::take(&mut base_page.styled.doc);
 
-    let mut sheets: Vec<Stylesheet> = Vec::new();
+    // Plan: inline sheets and scripts are ready; linked ones are fetched
+    // together below.
+    enum SheetSlot {
+        Ready(Stylesheet),
+        Linked {
+            url: Url,
+            label: String,
+            media: Option<String>,
+        },
+    }
     let mut log = Vec::new();
+    let mut slots = Vec::new();
     for src in sheet_sources(&doc) {
+        let media = src.media().map(str::to_string);
         match src {
-            SheetSource::StyleElement { index, text } => {
-                sheets.push(style_element_sheet(index, &text))
+            SheetSource::StyleElement { index, text, .. } => {
+                let mut sheet = style_element_sheet(index, &text);
+                if let Some(m) = &media {
+                    sheet.restrict_to_media(m);
+                }
+                slots.push(SheetSlot::Ready(sheet));
             }
-            SheetSource::Link { href } => {
+            SheetSource::Link { href, .. } => {
                 let Ok(sheet_url) = base.join(&href) else {
                     log.push(format!(
                         "Skipped style sheet with invalid address \"{href}\""
@@ -265,42 +435,174 @@ pub fn page_from_html_with(
                     .and_then(|mut s| s.next_back().map(str::to_string))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| sheet_url.to_string());
-                let opts = FetchOptions {
-                    first_party: Some(url.clone()),
-                    reload,
-                    post: None,
-                };
-                match fetcher.map(|f| f.fetch_stylesheet_with(&sheet_url, &opts)) {
-                    Some(Ok(text)) => {
-                        log.push(format!("Loaded style sheet {sheet_url}"));
-                        sheets.push(css::parse_stylesheet(
-                            &text,
-                            css::Origin::Author,
-                            &label,
-                            Some(sheet_url.as_str()),
-                        ));
-                    }
-                    Some(Err(e)) => {
-                        log.push(format!("Could not load style sheet {sheet_url}: {e}"))
-                    }
-                    None => log.push(format!("Style sheet {sheet_url} not loaded (offline)")),
-                }
+                slots.push(SheetSlot::Linked {
+                    url: sheet_url,
+                    label,
+                    media,
+                });
             }
         }
     }
-    let scripts = if fetcher.is_some() || url.scheme() == "cognet" {
-        gather_scripts(&mut doc, &base, url, fetcher, reload, &mut log)
+    let planned = if fetcher.is_some() || url.scheme() == "cognet" {
+        let fetch_scripts = fetcher.is_none_or(Fetcher::scripts_enabled);
+        plan_scripts(&mut doc, &base, fetch_scripts, &mut log)
     } else {
         Vec::new()
     };
+
+    let mut subs = Vec::new();
+    for slot in &slots {
+        if let SheetSlot::Linked { url, .. } = slot {
+            subs.push(Sub::Sheet(url.clone()));
+        }
+    }
+    for p in &planned {
+        if let PlannedScript::External(u) = p {
+            subs.push(Sub::Script(u.clone()));
+        }
+    }
+    let opts = FetchOptions {
+        first_party: Some(url.clone()),
+        reload,
+        post: None,
+    };
+    let mut timing = LoadTiming::default();
+    let (mut fetched, wall) = match fetcher {
+        Some(f) => fetch_subresources(f, subs.clone(), &opts, SUBRESOURCE_WAIT),
+        None => (
+            subs.iter().map(|_| None).collect(),
+            std::time::Duration::ZERO,
+        ),
+    };
+    timing.resources_wall = wall;
+    let mut late_sheets = 0;
+    let mut late_scripts = 0;
+    for (sub, r) in subs.iter().zip(fetched.iter()) {
+        let (kind, u) = match sub {
+            Sub::Sheet(u) => ("style sheet", u),
+            Sub::Script(u) => ("script", u),
+        };
+        let outcome = match (r, fetcher) {
+            (Some((Ok(_), _)), _) => "loaded".to_string(),
+            (Some((Err(e), _)), _) => format!("failed: {}", e.title()),
+            (None, Some(_)) => {
+                if matches!(sub, Sub::Sheet(_)) {
+                    late_sheets += 1;
+                } else {
+                    late_scripts += 1;
+                }
+                format!("still loading after {} s", SUBRESOURCE_WAIT.as_secs())
+            }
+            (None, None) => "not loaded (offline)".to_string(),
+        };
+        timing.resources.push(ResourceTiming {
+            kind,
+            address: redact(u),
+            time: r.as_ref().map(|(_, t)| *t),
+            outcome,
+        });
+    }
+    let mut results = fetched.iter_mut();
+
+    let mut sheets: Vec<Stylesheet> = Vec::new();
+    for slot in slots {
+        match slot {
+            SheetSlot::Ready(sheet) => sheets.push(sheet),
+            SheetSlot::Linked {
+                url: sheet_url,
+                label,
+                media,
+            } => match (results.next().and_then(Option::take), fetcher) {
+                (Some((Ok(text), _)), _) => {
+                    log.push(format!("Loaded style sheet {sheet_url}"));
+                    let mut sheet = css::parse_stylesheet(
+                        &text,
+                        css::Origin::Author,
+                        &label,
+                        Some(sheet_url.as_str()),
+                    );
+                    if let Some(m) = &media {
+                        sheet.restrict_to_media(m);
+                    }
+                    sheets.push(sheet);
+                }
+                (Some((Err(e), _)), _) => {
+                    log.push(format!("Could not load style sheet {sheet_url}: {e}"))
+                }
+                (None, Some(_)) => log.push(format!(
+                    "Style sheet {sheet_url} was still loading after {} seconds; the page is shown without it",
+                    SUBRESOURCE_WAIT.as_secs()
+                )),
+                (None, None) => {
+                    log.push(format!("Style sheet {sheet_url} not loaded (offline)"))
+                }
+            },
+        }
+    }
+    let mut scripts = Vec::new();
+    let mut script_bytes = 0usize;
+    for p in planned {
+        if script_bytes >= MAX_PAGE_SCRIPT_BYTES {
+            log.push("Skipped the rest of the page's scripts (too many)".into());
+            break;
+        }
+        match p {
+            PlannedScript::Inline(text) => {
+                script_bytes += text.len();
+                scripts.push(PageScriptSource { url: None, text });
+            }
+            PlannedScript::External(u) => match (results.next().and_then(Option::take), fetcher) {
+                (Some((Ok(text), _)), _) => {
+                    log.push(format!("Loaded script {u}"));
+                    script_bytes += text.len();
+                    scripts.push(PageScriptSource {
+                        url: Some(u.to_string()),
+                        text,
+                    });
+                }
+                (Some((Err(e), _)), _) => log.push(format!("Could not load script {u}: {e}")),
+                (None, Some(_)) => log.push(format!(
+                    "Script {u} was still loading after {} seconds; the page is shown without it",
+                    SUBRESOURCE_WAIT.as_secs()
+                )),
+                (None, None) => log.push(format!("Script {u} not loaded (offline)")),
+            },
+        }
+    }
+    let pending_note = (late_sheets + late_scripts > 0).then(|| {
+        let mut parts = Vec::new();
+        if late_sheets > 0 {
+            parts.push(format!(
+                "{late_sheets} style sheet{}",
+                if late_sheets == 1 { "" } else { "s" }
+            ));
+        }
+        if late_scripts > 0 {
+            parts.push(format!(
+                "{late_scripts} script{}",
+                if late_scripts == 1 { "" } else { "s" }
+            ));
+        }
+        format!(
+            "Shown without {} still loading after {} s · press Reload to try again",
+            parts.join(" and "),
+            SUBRESOURCE_WAIT.as_secs()
+        )
+    });
+    timing.parse = parse_time;
     let title = doc.title().unwrap_or_else(|| url.to_string());
     let form_defaults = cognet_engine::forms::FormDefaults::snapshot(&doc);
+    let t = std::time::Instant::now();
+    let styled = StyledDocument::new(doc, sheets);
+    timing.style = t.elapsed();
     let mut page = Page {
         title,
         form_defaults,
-        styled: StyledDocument::new(doc, sheets),
+        styled,
         sheet_log: log,
         scripts,
+        timing,
+        pending_note,
         ..base_page
     };
     let (images, requests) = images::plan_images(&page);
@@ -323,17 +625,29 @@ h1 {{ font-size: 24px; margin: 0 0 12px 0; }}
 <h1>{title}</h1>
 <p class="url">{url}</p>
 <p class="reason">{reason}</p>
-<p class="hint">Check the address and your connection, then press Reload. Press Back to return to the previous page.</p>
+<p class="hint">{hint}</p>
 </div></body></html>"#,
         title = escape(err.title()),
         url = escape(url.as_str()),
         reason = escape(&err.to_string()),
+        hint = escape(error_hint(err)),
     );
     let mut p = page_from_html(url, &html_text, None);
     p.title = format!("Error: {}", err.title());
     p.error = Some(err.clone());
     p.sheet_log.clear();
     p
+}
+
+/// What the reader can do about an error, and whose problem it is (2.0.1:
+/// a slow network and a page Cognet failed to build read differently).
+fn error_hint(err: &NavError) -> &'static str {
+    match err {
+        NavError::Timeout(_) => "This is a network delay, not a problem with displaying the page. Press Reload to try again; Esc stops a load that is taking too long. Press Back to return to the previous page.",
+        NavError::EngineCrash(_) => "The page arrived, but Cognet failed while building it. This is a problem in Cognet, not with your connection or the site. Press Reload to try again, or Back to return to the previous page.",
+        NavError::Dns(_) | NavError::Connection(_) | NavError::Tls(_) => "Check the address and your connection, then press Reload. Press Back to return to the previous page.",
+        _ => "Press Reload to try again, or Back to return to the previous page.",
+    }
 }
 
 /// Fetch and build a page. Never fails: failures become an error page.
@@ -366,10 +680,16 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<
         reload,
         post,
     };
+    let started = std::time::Instant::now();
     let fetched = match fetcher.fetch_with(url, &opts) {
         Ok(f) => f,
-        Err(e) => return error_page(url, &e),
+        Err(e) => {
+            let mut p = error_page(url, &e);
+            p.timing.document = Some(started.elapsed());
+            return p;
+        }
     };
+    let document_time = started.elapsed();
     if let Some(d) = fetched.download {
         let mut p = page_from_html(&fetched.final_url, &downloads::finished_page_html(&d), None);
         p.requested = fetched.requested;
@@ -424,6 +744,9 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<
         return p;
     }
     let mut page = page_from_html_with(&fetched.final_url, &html_text, Some(fetcher), reload);
+    page.timing.document = Some(document_time);
+    page.timing.redirects = fetched.redirects.len();
+    page.timing.document_bytes = html_text.len();
     page.requested = fetched.requested;
     page.redirects = fetched.redirects;
     page.status = Some(fetched.status);

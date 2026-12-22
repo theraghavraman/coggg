@@ -31,6 +31,8 @@ impl BrowserApp {
     /// `COGNET_NO_JS=1`).
     pub fn set_javascript(&mut self, on: bool) {
         self.javascript = on;
+        // With scripts off, pages don't download them either (2.0.1).
+        self.fetcher.set_scripts_enabled(on);
     }
 
     pub fn javascript_enabled(&self) -> bool {

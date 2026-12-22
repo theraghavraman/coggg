@@ -24,6 +24,18 @@ case "$(lipo -archs "$BIN")" in
   *arm64*) ;;
   *) echo "$BIN is not an arm64 binary" >&2; exit 1 ;;
 esac
+# COGNET_REQUIRE_UNIVERSAL=1 (set by the release workflow): a file named
+# "macos-universal" must hold both Apple silicon and Intel code (2.0.1).
+if [ "${COGNET_REQUIRE_UNIVERSAL:-}" = 1 ]; then
+  lipo "$BIN" -verify_arch arm64 x86_64 || {
+    echo "$BIN is not universal: $(lipo -archs "$BIN")" >&2; exit 1; }
+fi
+# A Developer ID signature for public release needs an identifier you own;
+# notarization is tied to it (2.0.1).
+if [ -n "${COGNET_SIGN_IDENTITY:-}" ] && [ "$BUNDLE_ID" = local.private.cognet ]; then
+  echo "Set COGNET_BUNDLE_ID (for example com.yourname.cognet) before signing for release" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT"
 rm -rf "$APP"
@@ -70,5 +82,5 @@ if [ -n "${COGNET_SIGN_IDENTITY:-}" ]; then
 else
   codesign --force --sign - --timestamp=none "$APP"
 fi
-codesign --verify --strict "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 echo "packaged $APP ($VERSION, $(lipo -archs "$APP/Contents/MacOS/cognet"))"

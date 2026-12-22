@@ -56,7 +56,7 @@ fn main() {
         cognet_engine::style::sheet_sources(&cognet_engine::html::parse(&html))
             .into_iter()
             .filter_map(|s| match s {
-                cognet_engine::style::SheetSource::StyleElement { index, text } => {
+                cognet_engine::style::SheetSource::StyleElement { index, text, .. } => {
                     Some(cognet_engine::style::style_element_sheet(index, &text))
                 }
                 _ => None,

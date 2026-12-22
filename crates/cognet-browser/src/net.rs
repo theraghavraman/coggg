@@ -26,6 +26,18 @@ pub const MAX_SHEET_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
 /// Longest `data:` URL accepted (as text).
 pub const MAX_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+/// How long Cognet waits to open a connection (2.0.1).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection may go without sending anything before Cognet
+/// gives up on it (2.0.1). A slow page that keeps arriving is not cut off:
+/// 2.0.0 stopped every request 30 s after it started, even mid-page.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest a page itself may take to arrive while data keeps coming
+/// (2.0.1). Checked as the page arrives, so a stalled connection still
+/// ends after [`IDLE_TIMEOUT`].
+pub const PAGE_DEADLINE: Duration = Duration::from_secs(120);
+/// Longest a style sheet, script or image may take (2.0.1).
+pub const RESOURCE_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavError {
@@ -55,7 +67,7 @@ impl NavError {
             NavError::Dns(_) => "The server's address could not be found",
             NavError::Connection(_) => "Cognet could not connect to the server",
             NavError::Tls(_) => "The secure connection failed",
-            NavError::Timeout(_) => "The server took too long to respond",
+            NavError::Timeout(_) => "The page took too long to arrive",
             NavError::TooManyRedirects => "Too many redirects",
             NavError::BadRedirect(_) => "The server sent a broken redirect",
             NavError::NotFound(_) => "Page not found",
@@ -200,6 +212,9 @@ pub struct NetState {
     /// error page instead (headless runs, unless asked).
     download_dir: Mutex<Option<PathBuf>>,
     downloads: Mutex<Vec<crate::downloads::DownloadInfo>>,
+    /// Whether page scripts run, so loading a page fetches them (2.0.1:
+    /// with scripts off they aren't downloaded at all).
+    scripts: std::sync::atomic::AtomicBool,
 }
 
 /// Network access. Cheap to clone; safe to use from a background thread.
@@ -209,6 +224,9 @@ pub struct Fetcher {
     proxied: ureq::Agent,
     direct: ureq::Agent,
     state: Arc<NetState>,
+    /// How long a connection may stay silent ([`IDLE_TIMEOUT`] unless
+    /// changed with [`Fetcher::with_idle_timeout`]).
+    idle: Duration,
 }
 
 impl Default for Fetcher {
@@ -228,6 +246,7 @@ impl Fetcher {
             profile_dir: None,
             download_dir: Mutex::new(None),
             downloads: Mutex::new(Vec::new()),
+            scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -247,15 +266,21 @@ impl Fetcher {
             profile_dir: Some(dir.to_path_buf()),
             download_dir: Mutex::new(None),
             downloads: Mutex::new(crate::downloads::load_list(dir)),
+            scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
     fn with_state(state: NetState) -> Fetcher {
+        Fetcher::build(Arc::new(state), IDLE_TIMEOUT)
+    }
+
+    fn build(state: Arc<NetState>, idle: Duration) -> Fetcher {
         let build = |proxy: bool| {
             ureq::AgentBuilder::new()
                 .redirects(0)
-                .timeout_connect(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
+                .timeout_connect(CONNECT_TIMEOUT.min(idle.max(Duration::from_millis(100))))
+                .timeout_read(idle)
+                .timeout_write(idle)
                 .user_agent(USER_AGENT)
                 .try_proxy_from_env(proxy)
                 .build()
@@ -263,8 +288,29 @@ impl Fetcher {
         Fetcher {
             proxied: build(true),
             direct: build(false),
-            state: Arc::new(state),
+            state,
+            idle,
         }
+    }
+
+    /// The same fetcher (sharing cookies, cache and profile) with another
+    /// limit on how long a connection may stay silent. For tests and tools.
+    pub fn with_idle_timeout(&self, idle: Duration) -> Fetcher {
+        Fetcher::build(self.state.clone(), idle)
+    }
+
+    /// Turn fetching of page scripts on or off (the window's and the
+    /// headless tools' JavaScript setting). Shared by all clones.
+    pub fn set_scripts_enabled(&self, on: bool) {
+        self.state
+            .scripts
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn scripts_enabled(&self) -> bool {
+        self.state
+            .scripts
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// History and bookmarks.
@@ -578,6 +624,14 @@ impl Fetcher {
             .as_ref()
             .is_none_or(|fp| same_site(fp, url));
         let agent = self.agent_for(url);
+        // A page may keep arriving for longer than a style sheet or script.
+        let page_load = accept.starts_with("text/html");
+        let deadline = if page_load {
+            PAGE_DEADLINE
+        } else {
+            RESOURCE_DEADLINE
+        };
+        let started = std::time::Instant::now();
         let mut req = match &opts.post {
             Some(p) => agent
                 .post(url.as_str())
@@ -607,7 +661,7 @@ impl Fetcher {
         let resp = match sent {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
-            Err(ureq::Error::Transport(t)) => return Err(classify_transport(&t, url)),
+            Err(ureq::Error::Transport(t)) => return Err(classify_transport(&t, url, self.idle)),
         };
         let status = resp.status();
         let set_cookies: Vec<String> = resp
@@ -667,12 +721,40 @@ impl Fetcher {
             }
         }
         let mut bytes = Vec::new();
-        resp.into_reader()
-            .take(limit + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| {
-                NavError::Connection(format!("The connection broke while reading the page: {e}"))
-            })?;
+        let mut reader = resp.into_reader().take(limit + 1);
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    // ureq's own overall timeout would override the idle
+                    // timeout, so the deadline is checked here.
+                    if started.elapsed() > deadline {
+                        let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline");
+                        return Err(body_error(
+                            &e,
+                            url,
+                            bytes.len(),
+                            started,
+                            deadline,
+                            self.idle,
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(body_error(
+                        &e,
+                        url,
+                        bytes.len(),
+                        started,
+                        deadline,
+                        self.idle,
+                    ))
+                }
+            }
+        }
         if bytes.len() as u64 > limit {
             return Err(NavError::TooLarge);
         }
@@ -735,7 +817,7 @@ impl Step {
     }
 }
 
-fn classify_transport(t: &ureq::Transport, url: &Url) -> NavError {
+fn classify_transport(t: &ureq::Transport, url: &Url, idle: Duration) -> NavError {
     use ureq::ErrorKind as K;
     let host = url.host_str().unwrap_or("").to_string();
     let detail = t.to_string();
@@ -743,6 +825,13 @@ fn classify_transport(t: &ureq::Transport, url: &Url) -> NavError {
     if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
         return NavError::Tls(format!(
             "Could not verify the identity of {host} ({detail})"
+        ));
+    }
+    if t.kind() == K::ConnectionFailed && (lower.contains("timed out") || lower.contains("timeout"))
+    {
+        return NavError::Timeout(format!(
+            "Cognet could not reach {host} within {} seconds. Your connection may be slow, or the site may be down.",
+            CONNECT_TIMEOUT.min(idle).as_secs_f32().round()
         ));
     }
     match t.kind() {
@@ -756,9 +845,47 @@ fn classify_transport(t: &ureq::Transport, url: &Url) -> NavError {
         K::InvalidUrl => NavError::InvalidAddress(url.to_string()),
         K::UnknownScheme => NavError::UnsupportedScheme(url.scheme().to_string()),
         K::Io if lower.contains("timed out") || lower.contains("timeout") => {
-            NavError::Timeout(format!("{host} did not answer in time"))
+            NavError::Timeout(format!(
+                "Cognet connected to {host}, but it sent no answer for {} seconds.",
+                idle.as_secs_f32().round()
+            ))
         }
         _ => NavError::Other(format!("{host}: {detail}")),
+    }
+}
+
+/// What went wrong while a response body was arriving. A pause longer than
+/// [`IDLE_TIMEOUT`] or a page still arriving at its deadline is a timeout
+/// that says how much had arrived; anything else is a broken connection.
+fn body_error(
+    e: &std::io::Error,
+    url: &Url,
+    received: usize,
+    started: std::time::Instant,
+    deadline: Duration,
+    idle: Duration,
+) -> NavError {
+    let host = url.host_str().unwrap_or("the server");
+    let kb = received.div_ceil(1024);
+    let timed_out = matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || e.to_string().to_ascii_lowercase().contains("timed out");
+    if !timed_out {
+        return NavError::Connection(format!(
+            "The connection to {host} broke after {kb} KB had arrived: {e}"
+        ));
+    }
+    if started.elapsed() + Duration::from_millis(500) >= deadline {
+        NavError::Timeout(format!(
+            "{host} was still sending after {} seconds ({kb} KB had arrived), so Cognet stopped waiting. The connection is very slow.",
+            deadline.as_secs()
+        ))
+    } else {
+        NavError::Timeout(format!(
+            "{host} stopped sending after {kb} KB: nothing arrived for {} seconds.",
+            idle.as_secs_f32().round()
+        ))
     }
 }
 

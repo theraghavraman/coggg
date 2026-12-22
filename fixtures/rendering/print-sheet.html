@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Fixture: print-only style sheet</title>
+<!-- A sheet linked with media="print" (and a <style media="print">) must
+     not change the page on screen. -->
+<link rel="stylesheet" href="print-only.css" media="print">
+<style media="print"> .screen-only { display: none; } </style>
+<link rel="alternate stylesheet" title="High contrast" href="print-only.css">
+<style>
+  body { margin: 16px; font-family: sans-serif; }
+  nav ul { display: flex; gap: 16px; list-style: none; padding: 0; }
+</style>
+</head><body>
+<header class="site-header"><nav><ul><li>Home</li><li>News</li><li>About</li></ul></nav></header>
+<p class="screen-only">This paragraph is for screens and should be visible.</p>
+</body></html>

@@ -45,15 +45,26 @@ pub struct Rule {
     /// Innermost `@media` block containing the rule, as an index into
     /// [`Stylesheet::media`]. `None` means the rule always applies.
     pub media: Option<usize>,
+    /// Cascade layer (`@layer`) the rule sits in, as an index into
+    /// [`Stylesheet::layers`]. `None` means unlayered (2.0.1).
+    pub layer: Option<usize>,
 }
 
 /// One feature test inside a media query.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaFeature {
-    /// `(min-width: Npx)`: viewport width ≥ N.
+    /// `(min-width: Npx)` or `(width >= Npx)`: viewport width ≥ N.
     MinWidth(f32),
-    /// `(max-width: Npx)`: viewport width ≤ N.
+    /// `(max-width: Npx)` or `(width <= Npx)`: viewport width ≤ N.
     MaxWidth(f32),
+    /// `(width > Npx)`: viewport width > N (2.0.1).
+    WidthAbove(f32),
+    /// `(width < Npx)`: viewport width < N (2.0.1).
+    WidthBelow(f32),
+    /// A feature that doesn't depend on the width, answered for Cognet's
+    /// window: light colour scheme, no reduced motion, a mouse that can
+    /// hover (2.0.1).
+    Fixed(bool),
 }
 
 impl MediaFeature {
@@ -61,6 +72,9 @@ impl MediaFeature {
         match self {
             MediaFeature::MinWidth(n) => viewport_width >= n,
             MediaFeature::MaxWidth(n) => viewport_width <= n,
+            MediaFeature::WidthAbove(n) => viewport_width > n,
+            MediaFeature::WidthBelow(n) => viewport_width < n,
+            MediaFeature::Fixed(b) => b,
         }
     }
 }
@@ -74,8 +88,10 @@ pub enum MediaQuery {
         type_matches: bool,
         features: Vec<MediaFeature>,
     },
-    /// Anything outside the supported grammar (`not`, `orientation`,
-    /// `resolution`, range syntax, non-px units, ...). It never matches.
+    /// `not` followed by a supported query: matches when it doesn't.
+    Not(Box<MediaQuery>),
+    /// Anything outside the supported grammar (`orientation`,
+    /// `resolution`, `height`, unknown units, ...). It never matches.
     Unsupported(String),
 }
 
@@ -86,6 +102,7 @@ impl MediaQuery {
                 type_matches,
                 features,
             } => *type_matches && features.iter().all(|f| f.matches(viewport_width)),
+            MediaQuery::Not(q) => !q.matches(viewport_width),
             MediaQuery::Unsupported(_) => false,
         }
     }
@@ -130,6 +147,12 @@ pub struct Stylesheet {
     pub rules: Vec<Rule>,
     /// `@media` blocks in source order; rules point into this list.
     pub media: Vec<MediaRule>,
+    /// Cascade layer names (`@layer`) in the order this sheet first
+    /// mentions them; nested layers are joined with dots (`base.reset`).
+    pub layers: Vec<String>,
+    /// Document-wide rank of each entry of [`Stylesheet::layers`] (later
+    /// layers rank higher). Filled in by the cascade; empty until then.
+    pub layer_ranks: Vec<u32>,
 }
 
 impl Stylesheet {
@@ -245,6 +268,13 @@ fn parse_media_query(q: &str) -> MediaQuery {
         i += 1;
     }
     match tokens.get(i).map(String::as_str) {
+        Some("not") if i == 0 => {
+            let rest = q["not".len()..].trim();
+            return match parse_media_query(rest) {
+                inner @ MediaQuery::Supported { .. } => MediaQuery::Not(Box::new(inner)),
+                _ => unsupported(),
+            };
+        }
         Some("not") => return unsupported(),
         Some(t) if !t.starts_with('(') => {
             type_matches = match t {
@@ -271,7 +301,7 @@ fn parse_media_query(q: &str) -> MediaQuery {
         let Some(f) = parse_media_feature(&tokens[i]) else {
             return unsupported();
         };
-        features.push(f);
+        features.extend(f);
         i += 1;
         if i < tokens.len() {
             if tokens[i] != "and" || i + 1 >= tokens.len() {
@@ -286,22 +316,337 @@ fn parse_media_query(q: &str) -> MediaQuery {
     }
 }
 
-fn parse_media_feature(group: &str) -> Option<MediaFeature> {
-    let inner = group.strip_prefix('(')?.strip_suffix(')')?;
-    let (name, value) = inner.split_once(':')?;
-    let value = value.trim();
-    let px: f32 = if value == "0" {
-        0.0
-    } else {
-        value.strip_suffix("px")?.trim().parse().ok()?
+fn parse_media_feature(group: &str) -> Option<Vec<MediaFeature>> {
+    let inner = group.strip_prefix('(')?.strip_suffix(')')?.trim();
+    if inner.contains(['<', '>', '=']) {
+        return parse_media_range(inner);
+    }
+    let Some((name, value)) = inner.split_once(':') else {
+        // Boolean form, such as `(hover)` or `(color)`.
+        return fixed_media_feature(inner, None).map(|b| vec![MediaFeature::Fixed(b)]);
     };
-    if !px.is_finite() {
+    let (name, value) = (name.trim(), value.trim());
+    match name {
+        "min-width" => Some(vec![MediaFeature::MinWidth(media_length(value)?)]),
+        "max-width" => Some(vec![MediaFeature::MaxWidth(media_length(value)?)]),
+        "width" => {
+            let n = media_length(value)?;
+            Some(vec![MediaFeature::MinWidth(n), MediaFeature::MaxWidth(n)])
+        }
+        _ => fixed_media_feature(name, Some(value)).map(|b| vec![MediaFeature::Fixed(b)]),
+    }
+}
+
+/// A length in a media query, in CSS px. `em` and `rem` are relative to
+/// the initial font size (16px), as the media queries spec says.
+fn media_length(value: &str) -> Option<f32> {
+    let v = value.trim();
+    let n: f32 = if v == "0" {
+        0.0
+    } else if let Some(n) = v.strip_suffix("px") {
+        n.trim().parse().ok()?
+    } else {
+        let n = v.strip_suffix("rem").or_else(|| v.strip_suffix("em"))?;
+        n.trim().parse::<f32>().ok()? * 16.0
+    };
+    n.is_finite().then_some(n)
+}
+
+/// Range syntax (Media Queries 4): `width >= 600px`, `width < 40em`,
+/// `400px <= width <= 700px`. Only `width` is supported.
+fn parse_media_range(inner: &str) -> Option<Vec<MediaFeature>> {
+    let mut operands = vec![String::new()];
+    let mut ops: Vec<String> = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '<' | '>' | '=') {
+            let mut op = c.to_string();
+            if c != '=' && chars.peek() == Some(&'=') {
+                chars.next();
+                op.push('=');
+            }
+            ops.push(op);
+            operands.push(String::new());
+        } else {
+            operands.last_mut()?.push(c);
+        }
+    }
+    let operands: Vec<&str> = operands.iter().map(|s| s.trim()).collect();
+    // `width OP n`, with the operator as seen from `width`.
+    let feature = |op: &str, n: f32| -> Option<Vec<MediaFeature>> {
+        Some(match op {
+            ">=" => vec![MediaFeature::MinWidth(n)],
+            "<=" => vec![MediaFeature::MaxWidth(n)],
+            ">" => vec![MediaFeature::WidthAbove(n)],
+            "<" => vec![MediaFeature::WidthBelow(n)],
+            "=" => vec![MediaFeature::MinWidth(n), MediaFeature::MaxWidth(n)],
+            _ => return None,
+        })
+    };
+    let flip = |op: &str| -> String {
+        match op {
+            ">=" => "<=",
+            "<=" => ">=",
+            ">" => "<",
+            "<" => ">",
+            o => o,
+        }
+        .to_string()
+    };
+    match (operands.as_slice(), ops.as_slice()) {
+        ([name, value], [op]) if *name == "width" => feature(op, media_length(value)?),
+        ([value, name], [op]) if *name == "width" => feature(&flip(op), media_length(value)?),
+        ([low, name, high], [op1, op2]) if *name == "width" => {
+            let same_way = (op1.starts_with('<') && op2.starts_with('<'))
+                || (op1.starts_with('>') && op2.starts_with('>'));
+            if !same_way {
+                return None;
+            }
+            let mut out = feature(&flip(op1), media_length(low)?)?;
+            out.extend(feature(op2, media_length(high)?)?);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Media features that don't depend on the viewport width, answered for
+/// Cognet's desktop window: a light colour scheme, no reduced motion or
+/// contrast preference, a mouse that can hover, a colour screen. `None`
+/// for anything else, which keeps the query unsupported.
+fn fixed_media_feature(name: &str, value: Option<&str>) -> Option<bool> {
+    Some(match (name, value) {
+        ("prefers-color-scheme", Some("light")) => true,
+        ("prefers-color-scheme", Some("dark")) => false,
+        (
+            "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-reduced-data",
+            Some(v),
+        ) => match v {
+            "no-preference" => true,
+            "reduce" => false,
+            _ => return None,
+        },
+        (
+            "prefers-reduced-motion"
+            | "prefers-reduced-transparency"
+            | "prefers-reduced-data"
+            | "prefers-contrast"
+            | "forced-colors"
+            | "inverted-colors"
+            | "monochrome"
+            | "grid",
+            None,
+        ) => false,
+        ("prefers-contrast", Some(v)) => match v {
+            "no-preference" => true,
+            "more" | "less" | "custom" => false,
+            _ => return None,
+        },
+        ("forced-colors" | "inverted-colors", Some(v)) => match v {
+            "none" => true,
+            "active" | "inverted" => false,
+            _ => return None,
+        },
+        ("hover" | "any-hover", Some(v)) => match v {
+            "hover" => true,
+            "none" => false,
+            _ => return None,
+        },
+        ("pointer" | "any-pointer", Some(v)) => match v {
+            "fine" => true,
+            "coarse" | "none" => false,
+            _ => return None,
+        },
+        ("hover" | "any-hover" | "pointer" | "any-pointer" | "color", None) => true,
+        ("display-mode", Some(v)) => v == "browser",
+        _ => return None,
+    })
+}
+
+/// Record a layer named `name` inside `parent` (if any) and return its
+/// index in [`Stylesheet::layers`].
+fn declare_layer(sheet: &mut Stylesheet, parent: Option<usize>, name: &str) -> usize {
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let full = match parent {
+        Some(p) => format!("{}.{name}", sheet.layers[p]),
+        None => name,
+    };
+    // `@layer a.b` also declares `a`, before `a.b`.
+    if let Some((outer, _)) = full.rsplit_once('.') {
+        if !outer.contains(' ') && !sheet.layers.iter().any(|l| l == outer) {
+            sheet.layers.push(outer.to_string());
+        }
+    }
+    match sheet.layers.iter().position(|l| *l == full) {
+        Some(i) => i,
+        None => {
+            sheet.layers.push(full);
+            sheet.layers.len() - 1
+        }
+    }
+}
+
+/// Evaluate an `@supports` condition (2.0.1): `(property: value)`,
+/// `selector(...)`, `not`, `and`, `or` and parentheses. A declaration is
+/// supported when Cognet knows the property and, for `display`, the
+/// value. `None` when the condition can't be read.
+pub fn supports_condition(condition: &str) -> Option<bool> {
+    // Split into parenthesised groups, `selector(...)` and words.
+    let mut tokens: Vec<String> = Vec::new();
+    let chars: Vec<char> = condition.trim().chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let mut tok = String::new();
+        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '(' {
+            tok.push(chars[i]);
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == '(' {
+            let mut depth = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                tok.push(c);
+                i += 1;
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+        }
+        tokens.push(tok);
+    }
+    let lower = |t: &str| t.to_ascii_lowercase();
+    if tokens.is_empty() {
         return None;
     }
-    match name.trim() {
-        "min-width" => Some(MediaFeature::MinWidth(px)),
-        "max-width" => Some(MediaFeature::MaxWidth(px)),
-        _ => None,
+    if lower(&tokens[0]) == "not" {
+        if tokens.len() != 2 {
+            return None;
+        }
+        return supports_in_parens(&tokens[1]).map(|b| !b);
+    }
+    let first = supports_in_parens(&tokens[0])?;
+    if tokens.len() == 1 {
+        return Some(first);
+    }
+    // All joiners must be the same word (no mixing without parentheses).
+    let joiner = lower(&tokens[1]);
+    if joiner != "and" && joiner != "or" {
+        return None;
+    }
+    let mut result = first;
+    let mut k = 1;
+    while k < tokens.len() {
+        if lower(&tokens[k]) != joiner || k + 1 >= tokens.len() {
+            return None;
+        }
+        let v = supports_in_parens(&tokens[k + 1])?;
+        result = if joiner == "and" {
+            result && v
+        } else {
+            result || v
+        };
+        k += 2;
+    }
+    Some(result)
+}
+
+fn supports_in_parens(tok: &str) -> Option<bool> {
+    if tok.len() > "selector()".len() && tok[..9].eq_ignore_ascii_case("selector(") {
+        let sel = tok["selector(".len()..].strip_suffix(')')?;
+        return Some(parse_selector_list(sel).is_some());
+    }
+    let inner = tok.strip_prefix('(')?.strip_suffix(')')?.trim();
+    if inner.starts_with('(') || inner.to_ascii_lowercase().starts_with("not ") {
+        return supports_condition(inner);
+    }
+    let Some((prop, value)) = inner.split_once(':') else {
+        // `(a) and (b)` written as one group, or something unknown.
+        return supports_condition(inner).or(Some(false));
+    };
+    let prop = prop.trim().to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return Some(false);
+    }
+    if prop.starts_with("--") {
+        return Some(true);
+    }
+    let known = crate::style::Property::from_name(&prop).is_some()
+        || expand_shorthand(Declaration {
+            property: prop.clone(),
+            value: "initial".into(),
+            important: false,
+            line: 0,
+            shorthand: None,
+        })
+        .iter()
+        .any(|d| d.property != prop);
+    if !known {
+        return Some(false);
+    }
+    if prop == "display" {
+        return Some(matches!(
+            value.as_str(),
+            "block"
+                | "inline"
+                | "inline-block"
+                | "list-item"
+                | "none"
+                | "flex"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "flow-root"
+                | "table"
+                | "inline-table"
+                | "table-row"
+                | "table-cell"
+        ));
+    }
+    Some(true)
+}
+
+/// Restrict every rule of `sheet` to a media query list, as the `media`
+/// attribute of `<link>` and `<style>` does (2.0.1).
+impl Stylesheet {
+    pub fn restrict_to_media(&mut self, condition: &str) {
+        let condition = condition.trim();
+        if condition.is_empty() || condition.eq_ignore_ascii_case("all") {
+            return;
+        }
+        let text = condition.split_whitespace().collect::<Vec<_>>().join(" ");
+        let outer = self.media.len();
+        self.media.push(MediaRule {
+            text,
+            line: 1,
+            queries: parse_media_query_list(condition),
+            parent: None,
+        });
+        for (i, m) in self.media.iter_mut().enumerate() {
+            if i != outer && m.parent.is_none() {
+                m.parent = Some(outer);
+            }
+        }
+        for r in &mut self.rules {
+            if r.media.is_none() {
+                r.media = Some(outer);
+            }
+        }
     }
 }
 
@@ -436,18 +781,22 @@ pub fn parse_stylesheet(text: &str, origin: Origin, label: &str, url: Option<&st
         url: url.map(str::to_string),
         rules: Vec::new(),
         media: Vec::new(),
+        layers: Vec::new(),
+        layer_ranks: Vec::new(),
     };
-    parse_rules(text, 1, None, &mut sheet, 0);
+    parse_rules(text, 1, None, None, &mut sheet, 0);
     sheet
 }
 
 /// Parse a list of rules (a whole sheet or the body of an `@media`
 /// block) into `sheet`, in source order. `first_line` is the line `text`
-/// starts on; `media` is the enclosing `@media` block.
+/// starts on; `media` is the enclosing `@media` block and `layer` the
+/// enclosing `@layer`.
 fn parse_rules(
     text: &str,
     first_line: usize,
     media: Option<usize>,
+    layer: Option<usize>,
     sheet: &mut Stylesheet,
     depth: usize,
 ) {
@@ -494,11 +843,12 @@ fn parse_rules(
                         .find(|c: char| c.is_whitespace() || c == '(')
                         .unwrap_or(prelude.len());
                     let name = prelude[1..name_end].to_ascii_lowercase();
-                    // @media is supported (nested up to a sane depth); other
-                    // at-rules (@supports, @font-face, @keyframes, ...) are
-                    // skipped with their block.
+                    // @media, @supports and @layer are supported (nested up
+                    // to a sane depth); other at-rules (@font-face,
+                    // @keyframes, @container, ...) are skipped with their
+                    // block.
+                    let condition = prelude[name_end..].trim();
                     if name == "media" && depth < 8 {
-                        let condition = prelude[name_end..].trim();
                         let text = condition.split_whitespace().collect::<Vec<_>>().join(" ");
                         sheet.media.push(MediaRule {
                             text: if text.is_empty() { "all".into() } else { text },
@@ -507,10 +857,39 @@ fn parse_rules(
                             parent: media,
                         });
                         let idx = sheet.media.len() - 1;
-                        parse_rules(&block, block_line, Some(idx), sheet, depth + 1);
+                        parse_rules(&block, block_line, Some(idx), layer, sheet, depth + 1);
+                    } else if name == "supports" && depth < 8 {
+                        // The answer doesn't depend on the viewport, so the
+                        // block is kept or dropped here (2.0.1).
+                        if supports_condition(condition) == Some(true) {
+                            parse_rules(&block, block_line, media, layer, sheet, depth + 1);
+                        }
+                    } else if name == "layer" && depth < 8 {
+                        // `@layer name { ... }`; an unnamed block gets a name
+                        // of its own that nothing else can add to (2.0.1).
+                        let own = if condition.is_empty() {
+                            format!(" anonymous {}", sheet.layers.len())
+                        } else {
+                            condition.to_string()
+                        };
+                        let idx = declare_layer(sheet, layer, &own);
+                        parse_rules(&block, block_line, media, Some(idx), sheet, depth + 1);
                     }
                 }
                 Some(';') => {
+                    // `@layer a, b;` fixes the order of layers before their
+                    // rules appear (2.0.1). Other statements are ignored.
+                    let name_end = prelude
+                        .find(|c: char| c.is_whitespace() || c == '(')
+                        .unwrap_or(prelude.len());
+                    if prelude[1..name_end].eq_ignore_ascii_case("layer") {
+                        for n in prelude[name_end..].split(',') {
+                            let n = n.trim();
+                            if !n.is_empty() {
+                                declare_layer(sheet, layer, n);
+                            }
+                        }
+                    }
                     cur.bump();
                 }
                 _ => {}
@@ -530,6 +909,7 @@ fn parse_rules(
                 declarations,
                 line: rule_line,
                 media,
+                layer,
             });
         }
     }
