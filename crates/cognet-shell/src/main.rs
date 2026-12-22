@@ -530,8 +530,8 @@ impl Shell {
                 let _ = proxy.send_event(UserEvent::Script(job, text));
             });
         }
-        // Images are fetched and decoded on one worker thread per page, in
-        // document order, and each result is sent back as it finishes.
+        // Images are fetched and decoded on worker threads, several at a
+        // time, and each result is sent back as it finishes.
         while let Some(batch) = self.app.take_image_batch() {
             let fetcher = self.fetcher.clone();
             let proxy = self.proxy.clone();
@@ -540,30 +540,17 @@ impl Shell {
             std::thread::spawn(move || {
                 let mut loader = ImageLoader::new(fetcher, ImageLimits::default())
                     .for_page(&batch.page_url, batch.reload);
-                let mut done: Vec<Url> = Vec::new();
-                for job in batch.jobs {
-                    // The tab navigated away, closed or pressed Stop:
-                    // abandon the rest instead of downloading images nobody
-                    // will see.
-                    let wanted = live
-                        .lock()
+                let urls: Vec<Url> = batch.jobs.into_iter().map(|j| j.url).collect();
+                // The tab navigated away, closed or pressed Stop: abandon
+                // the rest instead of downloading images nobody will see.
+                let wanted = || {
+                    live.lock()
                         .map(|l| l.contains(&generation))
-                        .unwrap_or(false);
-                    if !wanted {
-                        break;
-                    }
-                    if done.contains(&job.url) {
-                        continue;
-                    }
-                    let status = loader.load(&job.url);
-                    done.push(job.url.clone());
-                    if proxy
-                        .send_event(UserEvent::Image(generation, job.url, status))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                        .unwrap_or(false)
+                };
+                loader.load_all(&urls, &wanted, &mut |url, status| {
+                    let _ = proxy.send_event(UserEvent::Image(generation, url.clone(), status));
+                });
             });
         }
     }

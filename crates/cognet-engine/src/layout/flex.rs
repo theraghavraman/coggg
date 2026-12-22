@@ -138,6 +138,9 @@ pub(crate) fn max_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 
     if depth > 64 {
         return 0.0;
     }
+    if st.display == Display::Grid {
+        return super::grid::intrinsic_width(ctx, b, depth, true);
+    }
     let mut widths = Vec::new();
     for child in &b.children {
         match child {

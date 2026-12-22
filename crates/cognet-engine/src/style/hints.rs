@@ -120,6 +120,14 @@ pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
     let attr = |name: &str| el.attr(name);
     let shown = |name: &str, v: &str| format!("{name}=\"{v}\"");
 
+    // `fill="var(--ink)"` on a drawing: only the cascade knows the value.
+    // Plain values stay with the drawing.
+    for name in ["fill", "stroke"] {
+        if let Some(v) = attr(name).filter(|v| v.contains("var(")) {
+            push(&shown(name, v), tag, vec![(name, v.to_string())]);
+        }
+    }
+
     // bgcolor on body and table elements.
     if matches!(
         tag,
@@ -253,6 +261,23 @@ pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
                     "left" => push(&shown("align", v), tag, vec![("float", "left".into())]),
                     "right" => push(&shown("align", v), tag, vec![("float", "right".into())]),
                     _ => {}
+                }
+            }
+        }
+        // An <svg>'s width and height are presentation attributes: CSS
+        // lengths, with a plain number in px (2.1).
+        "svg" => {
+            for name in ["width", "height"] {
+                if let Some(v) = attr(name) {
+                    let t = v.trim();
+                    let css = match t.parse::<f32>() {
+                        Ok(n) if n.is_finite() && n >= 0.0 => format!("{n}px"),
+                        Ok(_) => continue,
+                        Err(_) => t.to_string(),
+                    };
+                    if crate::css::values::parse_length(&css.to_ascii_lowercase()).is_some() {
+                        push(&shown(name, v), tag, vec![(name, css)]);
+                    }
                 }
             }
         }

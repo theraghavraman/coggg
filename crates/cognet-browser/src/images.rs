@@ -1,6 +1,6 @@
-//! Image loading for `<img>`: URL resolution, fetching with the page's
-//! fetch and redirect policy, decoding (PNG via `png`, JPEG via
-//! `jpeg-decoder`, nothing else) and the limits that keep a page from
+//! Image loading for `<img>` and background images: URL resolution,
+//! fetching with the page's fetch and redirect policy, decoding (PNG, JPEG,
+//! GIF, WebP and SVG) and the limits that keep a page from
 //! exhausting memory or time. The result is an engine
 //! [`ImageSet`](cognet_engine::image::ImageSet); sizing and painting are the
 //! engine's job.
@@ -9,8 +9,10 @@ use crate::net::{Fetcher, NavError};
 use crate::Page;
 use cognet_engine::image::{AnimFrame, ImageEntry, ImageFormat, ImageSet, ImageStatus, RgbaImage};
 use cognet_engine::NodeId;
+use std::collections::HashSet;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use url::Url;
 
 /// Limits on image work.
@@ -95,13 +97,16 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
             },
         );
     }
-    // Background images: resolved against the style sheet they came from
+    // Background images and masks: resolved against the style sheet they came from
     // (or the page), one request per address.
     let styles = page
         .styled
         .styles_at(cognet_engine::style::DEFAULT_VIEWPORT_WIDTH);
     for node in doc.descendants(doc.root()) {
-        let Some(bg) = styles.get(node).and_then(|s| s.background_image.clone()) else {
+        let Some(bg) = styles
+            .get(node)
+            .and_then(|s| s.background_image.as_ref().or(s.background_mask()).cloned())
+        else {
             continue;
         };
         let resolved = if bg
@@ -110,7 +115,7 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
             .to_ascii_lowercase()
             .starts_with("data:")
         {
-            Err("data: URLs are not supported".to_string())
+            resolve_src(page, &bg.url)
         } else {
             let base = bg
                 .base
@@ -145,6 +150,8 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
             },
         );
     }
+    // Inline <svg> elements are drawn right away: nothing to fetch.
+    crate::inline_svg::add_inline_svgs(doc, &styles, &page.images, &mut set);
     (set, requests)
 }
 
@@ -291,12 +298,12 @@ fn decode_png(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
     match frame.color_type {
         png::ColorType::Rgba => pixels.extend_from_slice(&data[..n * 4]),
         png::ColorType::Rgb => {
-            for px in data.chunks_exact(3).take(n) {
+            for px in data.as_chunks::<3>().0.iter().take(n) {
                 pixels.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for px in data.chunks_exact(2).take(n) {
+            for px in data.as_chunks::<2>().0.iter().take(n) {
                 pixels.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }
@@ -310,7 +317,7 @@ fn decode_png(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
     if pixels.len() != n * 4 {
         return Err("the PNG ended before all pixels were read".into());
     }
-    let has_alpha = pixels.chunks_exact(4).any(|p| p[3] != 255);
+    let has_alpha = pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
     Ok(RgbaImage {
         width: w,
         height: h,
@@ -335,7 +342,7 @@ fn decode_jpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> 
     let mut pixels = Vec::with_capacity(n * 4);
     match info.pixel_format {
         jpeg_decoder::PixelFormat::RGB24 => {
-            for px in data.chunks_exact(3).take(n) {
+            for px in data.as_chunks::<3>().0.iter().take(n) {
                 pixels.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
@@ -345,12 +352,12 @@ fn decode_jpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> 
             }
         }
         jpeg_decoder::PixelFormat::L16 => {
-            for px in data.chunks_exact(2).take(n) {
+            for px in data.as_chunks::<2>().0.iter().take(n) {
                 pixels.extend_from_slice(&[px[0], px[0], px[0], 255]);
             }
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
-            for px in data.chunks_exact(4).take(n) {
+            for px in data.as_chunks::<4>().0.iter().take(n) {
                 let k = px[3] as u32;
                 let conv = |c: u8| ((c as u32 * k) / 255) as u8;
                 pixels.extend_from_slice(&[conv(px[0]), conv(px[1]), conv(px[2]), 255]);
@@ -372,14 +379,24 @@ fn decode_jpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> 
     })
 }
 
-/// Loads a page's images one after another within the page budget, and
-/// shares the result between `<img>` elements with the same URL.
+/// How many images load at the same time.
+pub const PARALLEL_IMAGES: usize = 6;
+
+/// What a page's images have used of its budget so far.
+#[derive(Default)]
+struct Used {
+    bytes: u64,
+    pixels: u64,
+    count: usize,
+}
+
+/// Loads a page's images, up to [`PARALLEL_IMAGES`] at a time, within the
+/// page budget, and shares the result between `<img>` elements with the
+/// same URL.
 pub struct ImageLoader {
     fetcher: Fetcher,
     limits: ImageLimits,
-    used_bytes: u64,
-    used_pixels: u64,
-    loaded: usize,
+    used: Mutex<Used>,
     cache: Vec<(Url, ImageStatus)>,
     opts: crate::FetchOptions,
 }
@@ -389,9 +406,7 @@ impl ImageLoader {
         ImageLoader {
             fetcher,
             limits,
-            used_bytes: 0,
-            used_pixels: 0,
-            loaded: 0,
+            used: Mutex::default(),
             cache: Vec::new(),
             opts: Default::default(),
         }
@@ -413,31 +428,90 @@ impl ImageLoader {
         if let Some((_, s)) = self.cache.iter().find(|(u, _)| u == url) {
             return s.clone();
         }
-        // A damaged or hostile image must not take the page down: a bug in
-        // a decoder becomes a failed image.
-        let status =
-            match crate::crash::guard("decoding an image", Some(url), || self.load_uncached(url)) {
-                Ok(s) => s,
-                Err(c) => ImageStatus::Failed(format!(
-                    "Cognet hit a bug decoding this image ({})",
-                    c.detail
-                )),
-            };
+        let status = self.load_guarded(url);
         self.cache.push((url.clone(), status.clone()));
         status
     }
 
-    fn load_uncached(&mut self, url: &Url) -> ImageStatus {
-        if self.loaded >= self.limits.max_images {
-            return ImageStatus::Failed(format!(
-                "the page has more than {} images; the rest are not loaded",
-                self.limits.max_images
-            ));
+    /// Load `urls`, starting them in order and several at once, and hand
+    /// each result to `done` on this thread as it arrives (so a slow server
+    /// holds up only its own images). Each address is loaded once.
+    /// `wanted` is asked before each load; once it says no, the rest are
+    /// left alone.
+    pub fn load_all(
+        &mut self,
+        urls: &[Url],
+        wanted: &(dyn Fn() -> bool + Sync),
+        done: &mut dyn FnMut(&Url, ImageStatus),
+    ) {
+        let mut todo: Vec<&Url> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for u in urls {
+            if !seen.insert(u.as_str()) {
+                continue;
+            }
+            match self.cache.iter().find(|(c, _)| c == u) {
+                Some((_, s)) => done(u, s.clone()),
+                None => todo.push(u),
+            }
         }
-        self.loaded += 1;
-        let remaining = self.limits.max_total_bytes.saturating_sub(self.used_bytes);
+        let next = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, ImageStatus)>();
+        let mut finished = Vec::new();
+        std::thread::scope(|s| {
+            for _ in 0..PARALLEL_IMAGES.min(todo.len()) {
+                let tx = tx.clone();
+                let (this, todo, next) = (&*self, &todo, &next);
+                s.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= todo.len() || !wanted() {
+                        break;
+                    }
+                    if tx.send((i, this.load_guarded(todo[i]))).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+            for (i, status) in rx {
+                done(todo[i], status.clone());
+                finished.push((todo[i].clone(), status));
+            }
+        });
+        self.cache.append(&mut finished);
+    }
+
+    /// A damaged or hostile image must not take the page down: a bug in a
+    /// decoder becomes a failed image.
+    fn load_guarded(&self, url: &Url) -> ImageStatus {
+        match crate::crash::guard("decoding an image", Some(url), || self.load_uncached(url)) {
+            Ok(s) => s,
+            Err(c) => ImageStatus::Failed(format!(
+                "Cognet hit a bug decoding this image ({})",
+                c.detail
+            )),
+        }
+    }
+
+    fn used(&self) -> std::sync::MutexGuard<'_, Used> {
+        self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn load_uncached(&self, url: &Url) -> ImageStatus {
+        let remaining = {
+            let mut used = self.used();
+            if used.count >= self.limits.max_images {
+                return ImageStatus::Failed(format!(
+                    "the page has more than {} images; the rest are not loaded",
+                    self.limits.max_images
+                ));
+            }
+            used.count += 1;
+            self.limits.max_total_bytes.saturating_sub(used.bytes)
+        };
+        let over = || ImageStatus::Failed("the page's image download budget is used up".into());
         if remaining == 0 {
-            return ImageStatus::Failed("the page's image download budget is used up".into());
+            return over();
         }
         let limit = self.limits.max_bytes.min(remaining);
         let fetched = match self.fetcher.fetch_bytes_with(url, limit, &self.opts) {
@@ -455,19 +529,27 @@ impl ImageLoader {
             }
             Err(e) => return ImageStatus::Failed(format!("the file could not be fetched: {e}")),
         };
-        self.used_bytes += fetched.bytes.len() as u64;
+        {
+            // Others may have finished meanwhile: check the total again.
+            let mut used = self.used();
+            used.bytes += fetched.bytes.len() as u64;
+            if used.bytes > self.limits.max_total_bytes {
+                return over();
+            }
+        }
         if fetched.status >= 400 {
             return ImageStatus::Failed(format!("the server answered HTTP {}", fetched.status));
         }
         match decode(&fetched.bytes, &self.limits) {
             Ok(img) => {
                 let px = img.width as u64 * img.height as u64;
-                if self.used_pixels + px > self.limits.max_total_pixels {
+                let mut used = self.used();
+                if used.pixels + px > self.limits.max_total_pixels {
                     return ImageStatus::Failed(
                         "the page's decoded-image budget is used up".into(),
                     );
                 }
-                self.used_pixels += px;
+                used.pixels += px;
                 ImageStatus::Loaded(Arc::new(img))
             }
             Err(why) => ImageStatus::Failed(why),
@@ -475,15 +557,18 @@ impl ImageLoader {
     }
 }
 
-/// Load every planned image synchronously (headless use and tests).
+/// Load every planned image and wait for all of them (headless use and
+/// tests).
 pub fn load_images_sync(fetcher: &Fetcher, page: &mut Page) {
     let mut loader =
         ImageLoader::new(fetcher.clone(), ImageLimits::default()).for_page(&page.url, false);
-    let requests = std::mem::take(&mut page.image_requests);
-    for r in requests {
-        let status = loader.load(&r.url);
-        page.set_image_status(&r.url, status);
-    }
+    let urls: Vec<Url> = std::mem::take(&mut page.image_requests)
+        .into_iter()
+        .map(|r| r.url)
+        .collect();
+    loader.load_all(&urls, &|| true, &mut |url, status| {
+        page.set_image_status(url, status)
+    });
 }
 
 /// Most frames kept from an animation, and the most decoded pixels across
@@ -505,10 +590,10 @@ fn finish_animation(
     if frames.len() == 1 {
         frames.clear();
     }
-    let has_alpha = first.chunks_exact(4).any(|p| p[3] != 255)
+    let has_alpha = first.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
         || frames
             .iter()
-            .any(|f| f.pixels.chunks_exact(4).any(|p| p[3] != 255));
+            .any(|f| f.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255));
     Ok(RgbaImage {
         width,
         height,
@@ -605,7 +690,7 @@ fn decode_webp(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> 
             buf.to_vec()
         } else {
             let mut out = Vec::with_capacity(buf.len() / 3 * 4);
-            for px in buf.chunks_exact(3) {
+            for px in buf.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out
@@ -648,7 +733,9 @@ pub const SVG_DENSITY: u32 = 2;
 /// given to the SVG renderer).
 fn decode_svg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
     use resvg::{tiny_skia, usvg};
-    let opt = usvg::Options::default();
+    let mut opt = usvg::Options::default();
+    // By default usvg opens files named by <image href>: never here.
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = usvg::Tree::from_data(bytes, &opt)
         .map_err(|e| format!("the SVG could not be read ({e})"))?;
     let size = tree.size();
@@ -671,7 +758,7 @@ fn decode_svg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     // tiny-skia keeps premultiplied alpha; the engine wants straight alpha.
     let mut pixels = pixmap.take();
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a != 0 && a != 255 {
             for c in &mut px[..3] {

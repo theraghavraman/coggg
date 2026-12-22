@@ -11,6 +11,7 @@ mod control;
 mod flex;
 mod float;
 mod grid;
+pub use grid::grid_template_areas;
 mod inline;
 mod replaced;
 mod table;
@@ -310,6 +311,9 @@ pub struct LayoutTree {
     /// Boxes whose content scrolls (`overflow: auto` or `scroll`), parents
     /// before their descendants.
     pub scrollers: Vec<Scroller>,
+    /// Boxes that cut off what sticks out of them (`overflow` other than
+    /// `visible`), with their padding box.
+    pub clips: std::collections::HashMap<NodeId, Rect>,
 }
 
 /// A box whose content can scroll, after layout.
@@ -445,7 +449,8 @@ fn is_block_level(d: Display) -> bool {
 
 fn build_block(doc: &Document, styles: &Styles, node: NodeId) -> BuildBlock {
     // A form control draws its own content (a button's label included).
-    if crate::forms::is_rendered_control(doc, node) {
+    // So does a drawing: its shapes are not boxes.
+    if crate::forms::is_rendered_control(doc, node) || doc.tag(node) == Some("svg") {
         return BuildBlock {
             node,
             children: Vec::new(),
@@ -603,6 +608,8 @@ fn collect(
                 match st.display {
                     _ if st.hidden => {}
                     Display::None => {}
+                    // No box of its own: its children take its place.
+                    Display::Contents => collect(doc, styles, child, path, out, run, blockify),
                     // Floats and absolutely positioned elements are
                     // blockified and leave the line they're on: when they
                     // sit in inline content, the run around them stays one
@@ -638,7 +645,7 @@ fn collect(
                                 path: p,
                                 kind: ItemKind::Break,
                             }),
-                            "img" => run.push(InlineItem {
+                            "img" | "svg" => run.push(InlineItem {
                                 source: child,
                                 owner: child,
                                 path: p,
@@ -728,9 +735,11 @@ impl Ctx<'_> {
         v.split_off(n)
     }
 
-    /// A replaced element: an `<img>` or a form control Cognet draws.
+    /// A replaced element: an `<img>`, an inline `<svg>` or a form control
+    /// Cognet draws.
     pub fn is_image(&self, n: NodeId) -> bool {
-        self.doc.tag(n) == Some("img") || crate::forms::is_rendered_control(self.doc, n)
+        matches!(self.doc.tag(n), Some("img" | "svg"))
+            || crate::forms::is_rendered_control(self.doc, n)
     }
 
     /// Size an image and remember the result for the inspector.
@@ -740,7 +749,7 @@ impl Ctx<'_> {
         cb_width: Option<f32>,
         forced: Option<f32>,
     ) -> ImageLayoutInfo {
-        let info = if self.doc.tag(n) == Some("img") {
+        let info = if matches!(self.doc.tag(n), Some("img" | "svg")) {
             replaced::size_image(self, n, cb_width, forced)
         } else {
             control::size_control(self, n, cb_width, forced)
@@ -795,6 +804,7 @@ pub fn layout_document(
             images: Default::default(),
             backgrounds: Default::default(),
             scrollers: Vec::new(),
+            clips: Default::default(),
         };
     };
     let ctx = Ctx {
@@ -817,9 +827,26 @@ pub fn layout_document(
         ),
     );
     let height = root.dims.margin_box().bottom();
+    apply_translate(styles, &mut root);
     let mut scrollers = Vec::new();
     apply_box_scroll(doc, styles, &mut root, &mut scrollers);
+    let mut clips = std::collections::HashMap::new();
+    root.walk(&mut |b| {
+        let Some(n) = b.node else { return };
+        // `hidden` on the page itself is about the window, not about the
+        // box: a body without height still shows its positioned content.
+        let page = matches!(doc.tag(n), Some("html" | "body"));
+        let cuts = match styles.get(n).map_or(Overflow::Visible, |s| s.overflow) {
+            Overflow::Visible => false,
+            Overflow::Hidden | Overflow::Clip => !page,
+            Overflow::Scroll => true,
+        };
+        if cuts {
+            clips.insert(n, b.dims.padding_box());
+        }
+    });
     LayoutTree {
+        clips,
         scrollers,
         root: Some(root),
         viewport_width,
@@ -907,7 +934,14 @@ pub(crate) fn layout_block(
 
         // Replaced element: the image sizing rules give the content size.
         let replaced = if ctx.is_image(b.node) {
-            Some(ctx.size_image(b.node, Some(cb_w), forced_width.as_ref().map(|f| f.0)))
+            // The space for its content, once its own edges are taken off.
+            let room = if ctx.doc.tag(b.node) == Some("svg") {
+                let margins = margin[1].unwrap_or(0.0) + margin[3].unwrap_or(0.0);
+                (cb_w - horiz_extra - margins).max(0.0)
+            } else {
+                cb_w
+            };
+            Some(ctx.size_image(b.node, Some(room), forced_width.as_ref().map(|f| f.0)))
         } else {
             None
         };
@@ -916,7 +950,7 @@ pub(crate) fn layout_block(
         } else if forced_width.is_some() {
             None
         } else {
-            st.width.resolve(cb_w)
+            st.width.resolve(cb_w).or_else(|| width_from_ratio(st))
         };
         let mut content_w;
         match (explicit_w, &forced_width) {
@@ -940,6 +974,11 @@ pub(crate) fn layout_block(
                         "Width {}: width is {p}% of the containing block ({})",
                         px(w),
                         px(cb_w)
+                    ),
+                    Size::Auto => format!(
+                        "Width {}: the height ({}) times the aspect-ratio",
+                        px(w),
+                        fmt_auto(st.height)
                     ),
                     _ => format!("Width {}: set by the width property", px(w)),
                 });
@@ -1037,7 +1076,7 @@ pub(crate) fn layout_block(
         || st.display == Display::Flex
         || st.display == Display::Grid
         || replaced.is_some();
-    let abs_cb = depth == 0 || st.is_positioned();
+    let abs_cb = depth == 0 || st.is_positioned() || st.translate.is_some();
     if establishes_bfc {
         ctx.floats.borrow_mut().push(Default::default());
     }
@@ -1053,7 +1092,10 @@ pub(crate) fn layout_block(
     let is_grid = st.display == Display::Grid && replaced.is_none();
     let is_flex = st.display == Display::Flex || is_grid;
     if is_grid {
-        let out = grid::layout_grid(ctx, b, x, content_y, content_w, depth);
+        let mut out = grid::layout_grid(ctx, b, x, content_y, content_w, depth);
+        for c in &mut out.children {
+            place_positioned_item(ctx, c, content_w);
+        }
         children = out.children;
         cursor = content_y + out.content_height;
         notes.extend(out.notes);
@@ -1073,7 +1115,10 @@ pub(crate) fn layout_block(
                 ),
                 _ => None,
             };
-            let out = flex::layout_flex(ctx, b, x, content_y, content_w, definite_h, depth);
+            let mut out = flex::layout_flex(ctx, b, x, content_y, content_w, definite_h, depth);
+            for c in &mut out.children {
+                place_positioned_item(ctx, c, content_w);
+            }
             children = out.children;
             cursor = content_y + out.content_height;
             notes.extend(out.notes);
@@ -1272,10 +1317,22 @@ pub(crate) fn layout_block(
                 "Height {}: percentage height ignored because the containing block's height is auto",
                 px(content_h)
             )),
-                Size::Auto => notes.push(format!(
-                    "Height {}: height is auto, so it is the height of the content",
-                    px(content_h)
-                )),
+                Size::Auto => match height_from_ratio(st, content_w, pad, border) {
+                    // Content that needs more room still gets it, unless
+                    // the box clips.
+                    Some(h) if h >= content_h || st.overflow != Overflow::Visible => {
+                        notes.push(format!(
+                            "Height {}: the width ({}) divided by the aspect-ratio",
+                            px(h),
+                            px(content_w)
+                        ));
+                        content_h = h;
+                    }
+                    _ => notes.push(format!(
+                        "Height {}: height is auto, so it is the height of the content",
+                        px(content_h)
+                    )),
+                },
             }
             if let Size::Px(mx) = st.max_height {
                 if content_h > mx {
@@ -1333,6 +1390,82 @@ pub(crate) fn layout_block(
     lb
 }
 
+fn fmt_auto(s: Size) -> String {
+    match s {
+        Size::Px(v) => px(v),
+        _ => "auto".into(),
+    }
+}
+
+/// `aspect-ratio` with a fixed height and `width: auto`: the content width.
+fn width_from_ratio(st: &ComputedStyle) -> Option<f32> {
+    match (st.aspect_ratio, st.width, st.height) {
+        (Some(r), Size::Auto, Size::Px(h)) => Some(h * r.ratio),
+        _ => None,
+    }
+}
+
+/// `aspect-ratio` with `height: auto`: the content height for a width.
+/// With `box-sizing: border-box` the ratio is the border box's.
+fn height_from_ratio(
+    st: &ComputedStyle,
+    content_w: f32,
+    pad: [f32; 4],
+    border: [f32; 4],
+) -> Option<f32> {
+    let r = st.aspect_ratio?;
+    if !st.border_box {
+        return Some(content_w / r.ratio);
+    }
+    let w = content_w + pad[1] + pad[3] + border[1] + border[3];
+    Some((w / r.ratio - pad[0] - pad[2] - border[0] - border[2]).max(0.0))
+}
+
+/// `position: relative` (or `sticky`) on a flex or grid item: move it by
+/// its offsets and paint it with the positioned boxes.
+fn place_positioned_item(ctx: &Ctx, lb: &mut LayoutBox, cb_w: f32) {
+    let Some(st) = lb.node.map(|n| ctx.style(n)) else {
+        return;
+    };
+    if !st.is_positioned() || st.is_out_of_flow() {
+        return;
+    }
+    if st.position == Position::Relative {
+        let (dx, dy) = relative_offset(st, cb_w);
+        if dx != 0.0 || dy != 0.0 {
+            lb.translate(dx, dy);
+        }
+    }
+    lb.layer = Layer::Positioned {
+        z: st.z_index.unwrap_or(0),
+    };
+}
+
+/// `transform: translate(…)` and `translate` (2.1): move boxes after
+/// layout, without changing the space they take. Percentages are of the
+/// box itself.
+fn apply_translate(styles: &Styles, b: &mut LayoutBox) {
+    if let Some(t) = b.node.and_then(|n| styles.get(n)).and_then(|s| s.translate) {
+        let bb = b.dims.border_box();
+        let dx = t.0.resolve(bb.width).unwrap_or(0.0);
+        let dy = t.1.resolve(bb.height).unwrap_or(0.0);
+        if dx != 0.0 || dy != 0.0 {
+            b.translate(dx, dy);
+            b.notes.push(format!(
+                "transform moves it by ({}, {}) without changing the space it takes",
+                px(dx),
+                px(dy)
+            ));
+        }
+        if b.layer == Layer::Normal {
+            b.layer = Layer::Positioned { z: 0 };
+        }
+    }
+    for c in &mut b.children {
+        apply_translate(styles, c);
+    }
+}
+
 /// `left`/`top` (or `right`/`bottom`) offsets of a relatively positioned
 /// box. Percentages of an auto height are ignored.
 fn relative_offset(st: &ComputedStyle, cb_w: f32) -> (f32, f32) {
@@ -1354,6 +1487,9 @@ fn relative_offset(st: &ComputedStyle, cb_w: f32) -> (f32, f32) {
 /// space available and no narrower than their min-content width.
 pub(crate) fn shrink_to_fit(ctx: &Ctx, b: &BuildBlock, avail: f32, depth: usize) -> f32 {
     let st = ctx.style(b.node);
+    if let Some(w) = width_from_ratio(st).filter(|_| !b.anon_table) {
+        return w;
+    }
     let (extras, margins) = horizontal_extras(st, avail);
     let pref = flex::max_content_width(ctx, b, depth);
     let min = min_content_width(ctx, b, depth);
@@ -1545,6 +1681,9 @@ pub(crate) fn min_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 
     }
     if depth > 64 {
         return 0.0;
+    }
+    if st.display == Display::Grid {
+        return grid::intrinsic_width(ctx, b, depth, false);
     }
     let mut widths = Vec::new();
     for child in &b.children {

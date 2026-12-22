@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cognet demo: icons, page grids and pictures</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  .demo * { box-sizing: border-box; }
+  .icons { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; margin: 12px 0; }
+  .icons span { display: inline-flex; gap: 6px; align-items: center; }
+  .blue { color: #2563eb; } .green { color: #15803d; } .red { color: #b91c1c; }
+  .icon { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; }
+  .solid { fill: currentColor; stroke: none; }
+  .masked { width: 40px; height: 40px; background-color: #7c3aed; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='24' height='24'%3E%3Cpath d='M12 2a6 6 0 0 0-6 6v5l-2 4h16l-2-4V8a6 6 0 0 0-6-6zM9.500 19a2.500 2.500 0 0 0 5 0z'/%3E%3C/svg%3E") no-repeat center / contain; }
+  .masked.teal { background-color: #0f766e; }
+  .site { display: grid; gap: 10px; margin-top: 12px;
+    grid-template: "head head head" auto "nav main side" minmax(110px, auto) "nav foot foot" auto / 130px 1fr 130px; }
+  .site > * { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 10px; }
+  .site footer { grid-area: foot; } .site aside { grid-area: side; } .site main { grid-area: main; background: white; }
+  .site nav { grid-area: nav; } .site header { grid-area: head; }
+  .lines { display: grid; margin-top: 12px; row-gap: 8px;
+    grid-template-columns: [full-start] 1fr [text-start] minmax(200px, 420px) [text-end] 1fr [full-end]; }
+  .lines p { grid-column: text; margin: 0; } .lines .band { grid-column: full; background: #fef3c7; padding: 10px; border-radius: 8px; }
+  .wrapper { display: contents; }
+  .shots { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 12px; }
+  .shots figure { margin: 0; width: 130px; font-size: 14px; }
+  .shots img { display: block; width: 130px; aspect-ratio: 1; background: #e2e8f0; border-radius: 0; }
+  .stage { position: relative; height: 90px; overflow: hidden; background: #f1f5f9; border-radius: 0; margin-top: 12px; }
+  .stage .mid { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: #2563eb; color: white; padding: 8px 14px; border-radius: 8px; }
+  .stage .long { position: absolute; left: 16px; top: 60px; width: 60px; height: 400px; background: #fbbf24; }
+</style>
+</head>
+<body>
+<svg style="display:none"><symbol id="star" viewBox="0 0 24 24"><path d="M12 2l3 7 7 .6-5.300 4.700 1.700 7.200L12 17.500 5.600 21.500l1.700-7.200L2 9.600 9 9z"/></symbol></svg>
+<header class="masthead">
+  <h1>Icons, page grids and pictures <span class="version">v2.1</span></h1>
+  <p class="tagline">What live sites use for their icons and page frames. Turn on Inspect and click anything to see how it was placed.</p>
+  <nav class="links"><a href="index.html">Back to the demo</a></nav>
+</header>
+<main class="page demo">
+<section class="card">
+  <h2>Drawings written into the page</h2>
+  <div class="icons">
+    <span class="blue"><svg id="search" class="icon" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M15 15l7 7"/></svg> takes the text colour</span>
+    <span class="green"><svg id="check" class="icon" viewBox="0 0 24 24"><path d="M3 13l6 6L21 5"/></svg> green text, green icon</span>
+    <span class="red"><svg id="star-use" class="icon solid"><use href="#star"/></svg> a shared symbol</span>
+  </div>
+  <div class="icons">
+    <div class="masked" id="mask"></div><div class="masked teal"></div> <span>one picture as a mask, two background colours</span>
+  </div>
+</section>
+<section class="card">
+  <h2>Named grid areas</h2>
+  <div class="site" id="site"><footer>foot</footer><aside>side</aside><main>main: written third, placed by name</main><nav>nav spans two rows</nav><header>head</header></div>
+</section>
+<section class="card">
+  <h2>Named lines and display: contents</h2>
+  <div class="lines" id="lines"><p>This text sits between the lines “text-start” and “text-end”.</p>
+    <div class="wrapper"><div class="band" id="band">A band across the full width, inside a wrapper that has no box.</div><p>Back in the text column.</p></div></div>
+</section>
+<section class="card">
+  <h2>object-fit and aspect-ratio</h2>
+  <div class="shots">
+    <figure><img src="img/card-photo.jpg" alt="Photo" style="object-fit: fill">fill (stretched)</figure>
+    <figure><img src="img/card-photo.jpg" alt="Photo" style="object-fit: cover">cover</figure>
+    <figure><img src="img/card-photo.jpg" alt="Photo" style="object-fit: contain">contain</figure>
+  </div>
+</section>
+<section class="card">
+  <h2>translate() and clipping</h2>
+  <div class="stage" id="stage"><div class="long"></div><div class="mid" id="mid">centred with translate(-50%, -50%)</div></div>
+  <p>The yellow bar is 400px tall and is cut off by the grey box.</p>
+</section>
+</main>
+</body>
+</html>

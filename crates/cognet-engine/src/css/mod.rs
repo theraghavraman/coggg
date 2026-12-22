@@ -616,6 +616,7 @@ fn supports_in_parens(tok: &str) -> Option<bool> {
                 | "inline-table"
                 | "table-row"
                 | "table-cell"
+                | "contents"
         ));
     }
     Some(true)
@@ -990,7 +991,11 @@ fn longhand(d: &Declaration, prop: &str, value: &str) -> Declaration {
 /// Expand `margin`, `padding`, `border*` and `background` into longhands.
 /// Values that cannot be split are passed through unchanged and will be
 /// rejected (and reported as invalid) by the cascade.
-pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
+pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
+    // Older sites still write masks with the prefix only.
+    if d.property.starts_with("-webkit-mask") {
+        d.property.drain(.."-webkit-".len());
+    }
     let sides = ["top", "right", "bottom", "left"];
     let parts = values::split_components(&d.value);
     let four = |parts: &[String]| -> Option<[String; 4]> {
@@ -1075,20 +1080,33 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
             }
             out
         }
-        "background" => {
+        "background" | "mask" => {
             // Color, the first layer's url() image or gradient, repeat,
-            // position and size. Further layers are ignored.
+            // position and size. Further layers are ignored. A mask has
+            // the same parts, without a colour.
+            let mask = d.property == "mask";
+            let named = |mut list: Vec<Declaration>| {
+                if mask {
+                    list.retain(|d| d.property != "background-color");
+                    for d in &mut list {
+                        d.property = d.property.replacen("background", "mask", 1);
+                    }
+                }
+                list
+            };
             if keyword {
-                return [
-                    "background-color",
-                    "background-image",
-                    "background-repeat",
-                    "background-position",
-                    "background-size",
-                ]
-                .iter()
-                .map(|p| longhand(&d, p, &d.value))
-                .collect();
+                return named(
+                    [
+                        "background-color",
+                        "background-image",
+                        "background-repeat",
+                        "background-position",
+                        "background-size",
+                    ]
+                    .iter()
+                    .map(|p| longhand(&d, p, &d.value))
+                    .collect(),
+                );
             }
             // Only the last layer carries a colour; take the first layer's
             // image.
@@ -1164,7 +1182,7 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
                     size.join(" ")
                 },
             ));
-            out
+            named(out)
         }
         "border-radius" => {
             let before_slash = d.value.split('/').next().unwrap_or("").to_string();
@@ -1297,14 +1315,232 @@ pub fn expand_shorthand(d: Declaration) -> Vec<Declaration> {
                 "place-items" => "align-items",
                 _ => "align-self",
             };
-            let mut out = vec![longhand(&d, name, &first)];
-            if d.property == "place-content" {
-                out.push(longhand(&d, "justify-content", &second));
-            }
-            out
+            let other = match name {
+                "align-content" => "justify-content",
+                "align-items" => "justify-items",
+                _ => "justify-self",
+            };
+            vec![longhand(&d, name, &first), longhand(&d, other, &second)]
         }
+        "grid-row" | "grid-column" | "grid-area" => {
+            let given = split_slash(&d.value);
+            if given.is_empty() || given.len() > if d.property == "grid-area" { 4 } else { 2 } {
+                return vec![d];
+            }
+            // A side left out repeats a name (`grid-area: main`), and is
+            // `auto` otherwise.
+            let side = |i: usize, from: usize| -> String {
+                if keyword {
+                    return d.value.clone();
+                }
+                if let Some(v) = given.get(i) {
+                    return v.clone();
+                }
+                let v = given
+                    .get(from)
+                    .or(given.first())
+                    .cloned()
+                    .unwrap_or_default();
+                let named = !v.is_empty()
+                    && !v.contains(char::is_whitespace)
+                    && !v.eq_ignore_ascii_case("auto")
+                    && !v.eq_ignore_ascii_case("span")
+                    && v.parse::<f32>().is_err();
+                if named {
+                    v
+                } else {
+                    "auto".into()
+                }
+            };
+            match d.property.as_str() {
+                "grid-row" => vec![
+                    longhand(&d, "grid-row-start", &side(0, 0)),
+                    longhand(&d, "grid-row-end", &side(1, 0)),
+                ],
+                "grid-column" => vec![
+                    longhand(&d, "grid-column-start", &side(0, 0)),
+                    longhand(&d, "grid-column-end", &side(1, 0)),
+                ],
+                _ => vec![
+                    longhand(&d, "grid-row-start", &side(0, 0)),
+                    longhand(&d, "grid-column-start", &side(1, 0)),
+                    longhand(&d, "grid-row-end", &side(2, 0)),
+                    longhand(&d, "grid-column-end", &side(3, 1)),
+                ],
+            }
+        }
+        "grid-template" | "grid" => match expand_grid(&d, keyword) {
+            Some(v) => v,
+            None => vec![d],
+        },
         _ => vec![d],
     }
+}
+
+/// Split at the slashes outside brackets and quotes.
+fn split_slash(v: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let (mut depth, mut quote) = (0i32, None);
+    for c in v.chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth -= 1,
+            (None, '/') if depth == 0 => {
+                out.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        out.last_mut().expect("never empty").push(c);
+    }
+    let out: Vec<String> = out.iter().map(|s| s.trim().to_string()).collect();
+    if out.iter().any(String::is_empty) {
+        return Vec::new();
+    }
+    out
+}
+
+/// `grid-template` and `grid`: `none`, `rows / columns`, rows of area
+/// names with optional sizes, and (for `grid`) `auto-flow` on either side.
+fn expand_grid(d: &Declaration, keyword: bool) -> Option<Vec<Declaration>> {
+    let mut rows = "none".to_string();
+    let mut columns = "none".to_string();
+    let mut areas = "none".to_string();
+    let mut flow = "row".to_string();
+    let (mut auto_rows, mut auto_columns) = ("auto".to_string(), "auto".to_string());
+    if keyword {
+        for v in [
+            &mut rows,
+            &mut columns,
+            &mut areas,
+            &mut flow,
+            &mut auto_rows,
+            &mut auto_columns,
+        ] {
+            v.clone_from(&d.value);
+        }
+    } else if !d.value.trim().eq_ignore_ascii_case("none") {
+        let sides = split_slash(&d.value);
+        if sides.is_empty() || sides.len() > 2 {
+            return None;
+        }
+        let first = &sides[0];
+        // `auto-flow [dense] <size>?`
+        let auto_side = |s: &str| -> Option<(bool, String)> {
+            let words: Vec<&str> = s.split_whitespace().collect();
+            words
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case("auto-flow"))
+                .then(|| {
+                    let dense = words.iter().any(|w| w.eq_ignore_ascii_case("dense"));
+                    let rest: Vec<&str> = words
+                        .into_iter()
+                        .filter(|w| {
+                            !w.eq_ignore_ascii_case("auto-flow") && !w.eq_ignore_ascii_case("dense")
+                        })
+                        .collect();
+                    let size = rest.join(" ");
+                    (dense, if size.is_empty() { "auto".into() } else { size })
+                })
+        };
+        let dense_word = |dense: bool| if dense { " dense" } else { "" };
+        if first.contains(['"', '\'']) {
+            let (r, a) = area_rows(first)?;
+            rows = r;
+            areas = a;
+            if let Some(c) = sides.get(1) {
+                columns.clone_from(c);
+            }
+        } else {
+            let second = sides.get(1)?;
+            match (d.property == "grid", auto_side(first), auto_side(second)) {
+                (true, Some((dense, size)), None) => {
+                    flow = format!("row{}", dense_word(dense));
+                    auto_rows = size;
+                    columns.clone_from(second);
+                }
+                (true, None, Some((dense, size))) => {
+                    flow = format!("column{}", dense_word(dense));
+                    auto_columns = size;
+                    rows.clone_from(first);
+                }
+                (_, None, None) => {
+                    rows.clone_from(first);
+                    columns.clone_from(second);
+                }
+                _ => return None,
+            }
+        }
+    }
+    let mut out = vec![
+        longhand(d, "grid-template-rows", &rows),
+        longhand(d, "grid-template-columns", &columns),
+        longhand(d, "grid-template-areas", &areas),
+    ];
+    if d.property == "grid" {
+        out.push(longhand(d, "grid-auto-flow", &flow));
+        out.push(longhand(d, "grid-auto-rows", &auto_rows));
+        out.push(longhand(d, "grid-auto-columns", &auto_columns));
+    }
+    Some(out)
+}
+
+/// `[name]? "a b" 40px [name]? "c d" …` → (row sizes, area strings).
+fn area_rows(v: &str) -> Option<(String, String)> {
+    let (mut rows, mut areas) = (Vec::<String>::new(), Vec::<String>::new());
+    let mut size_due = false;
+    let mut rest = v.trim();
+    while let Some(c) = rest.chars().next() {
+        let end = match c {
+            '"' | '\'' => rest[1..].find(c)? + 2,
+            '[' => rest.find(']')? + 1,
+            _ => {
+                let mut depth = 0i32;
+                rest.char_indices()
+                    .find(|&(_, c)| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0 && (c.is_whitespace() || matches!(c, '"' | '\'' | '['))
+                    })
+                    .map_or(rest.len(), |(i, _)| i)
+            }
+        };
+        let token = &rest[..end];
+        match c {
+            '"' | '\'' => {
+                if size_due {
+                    rows.push("auto".into());
+                }
+                areas.push(token.to_string());
+                size_due = true;
+            }
+            '[' => {
+                if size_due {
+                    rows.push("auto".into());
+                    size_due = false;
+                }
+                rows.push(token.to_string());
+            }
+            _ => {
+                if !size_due {
+                    return None;
+                }
+                rows.push(token.to_string());
+                size_due = false;
+            }
+        }
+        rest = rest[end..].trim_start();
+    }
+    if size_due {
+        rows.push("auto".into());
+    }
+    (!areas.is_empty()).then(|| (rows.join(" "), areas.join(" ")))
 }
 
 /// `font: [style] [variant] [weight] size[/line-height] family`

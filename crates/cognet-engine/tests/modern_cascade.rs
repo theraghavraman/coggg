@@ -128,7 +128,9 @@ fn supports_blocks_are_evaluated() {
     assert_eq!(display(html, "o"), "flex");
     assert_eq!(display(html, "u"), "block");
     assert_eq!(color(html, "s"), "#008000");
-    assert_eq!(supports_condition("(display: contents)"), Some(false));
+    // `contents` is laid out since 2.1; `ruby` still isn't.
+    assert_eq!(supports_condition("(display: contents)"), Some(true));
+    assert_eq!(supports_condition("(display: ruby)"), Some(false));
     assert_eq!(supports_condition("((display: flex))"), Some(true));
     assert_eq!(supports_condition("(display: flex) and"), None);
     assert_eq!(supports_condition("(--brand: red)"), Some(true));

@@ -744,7 +744,7 @@ impl Canvas {
 
     /// Copy into a softbuffer-style 0x00RRGGBB buffer.
     pub fn copy_to_xrgb(&self, out: &mut [u32]) {
-        for (dst, px) in out.iter_mut().zip(self.pixmap.data().chunks_exact(4)) {
+        for (dst, px) in out.iter_mut().zip(self.pixmap.data().as_chunks::<4>().0) {
             *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32;
         }
     }

@@ -53,6 +53,12 @@ const VOID: &[&str] = &[
 
 const HEAD_ONLY: &[&str] = &["base", "link", "meta", "title", "style", "noscript"];
 
+/// HTML start tags that end an unclosed `<svg>` (with [`CLOSES_P`]).
+const ENDS_SVG: &[&str] = &[
+    "b", "big", "body", "br", "code", "dd", "dt", "em", "embed", "head", "i", "img", "li", "meta",
+    "nobr", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup", "tt", "u", "var",
+];
+
 /// Start tags that close an open `<p>`.
 const CLOSES_P: &[&str] = &[
     "address",
@@ -291,11 +297,62 @@ impl TreeBuilder {
             Token::StartTag {
                 name,
                 attrs,
-                self_closing: _,
-            } => self.start_tag(&name, attrs),
+                self_closing,
+            } => {
+                if !self.start_tag_in_svg(&name, &attrs, self_closing) {
+                    self.start_tag(&name, attrs)
+                }
+            }
             Token::EndTag { name } => self.end_tag(&name),
             Token::Eof => {}
         }
+    }
+
+    /// Inside `<svg>`, tags follow XML-like rules: `<path/>` has no
+    /// content, and names such as `a` or `title` have no HTML meaning. An
+    /// HTML tag that can't be part of a drawing ends it. Returns true when
+    /// the tag was handled here.
+    fn start_tag_in_svg(
+        &mut self,
+        name: &str,
+        attrs: &[(String, String)],
+        self_closing: bool,
+    ) -> bool {
+        let mut svg = None;
+        for (i, &n) in self.stack.iter().enumerate().rev() {
+            match self.tag_of(n) {
+                "svg" => {
+                    svg = Some(i);
+                    break;
+                }
+                "foreignobject" | "desc" | "title" => return false,
+                _ => {}
+            }
+        }
+        let Some(svg) = svg else {
+            if name == "svg" && self_closing && self.body.is_some() {
+                let el = self.new_element(name, attrs.to_vec());
+                let parent = self.current();
+                self.doc.append(parent, el);
+                return true;
+            }
+            return false;
+        };
+        if ENDS_SVG.contains(&name) || CLOSES_P.contains(&name) {
+            // Leave every drawing this one is nested in, too.
+            let outer = (0..=svg)
+                .find(|&i| self.tag_of(self.stack[i]) == "svg")
+                .unwrap_or(svg);
+            self.pop_to(outer);
+            return false;
+        }
+        let el = self.new_element(name, attrs.to_vec());
+        let parent = self.current();
+        self.doc.append(parent, el);
+        if !self_closing && self.stack.len() < MAX_DEPTH {
+            self.stack.push(el);
+        }
+        true
     }
 
     fn start_tag(&mut self, name: &str, attrs: Vec<(String, String)>) {

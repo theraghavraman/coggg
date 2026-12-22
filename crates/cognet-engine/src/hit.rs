@@ -5,7 +5,8 @@
 //! parent. Anonymous boxes defer to their parent element.
 
 use crate::dom::{Document, NodeId};
-use crate::layout::{LayoutBox, LayoutTree};
+use crate::layout::{LayoutBox, LayoutTree, Rect};
+use std::collections::HashMap;
 
 /// The element under (`x`, `y`), in document coordinates.
 pub fn hit_test(layout: &LayoutTree, x: f32, y: f32) -> Option<NodeId> {
@@ -18,15 +19,12 @@ pub fn hit_test_scrolled(layout: &LayoutTree, x: f32, y: f32, scroll: f32) -> Op
     let root = layout.root.as_ref()?;
     let mut fixed = Vec::new();
     collect_fixed(root, &mut fixed);
-    let no_clips: &[(NodeId, crate::layout::Rect)] = &[];
     for f in fixed.iter().rev() {
-        if let Some(n) = hit_box_clipped(f, x, y - scroll, true, no_clips) {
+        if let Some(n) = hit_box_clipped(f, x, y - scroll, true, &layout.clips) {
             return Some(n);
         }
     }
-    let clips: Vec<(NodeId, crate::layout::Rect)> =
-        layout.scrollers.iter().map(|s| (s.node, s.rect)).collect();
-    hit_box_clipped(root, x, y, false, &clips).or(root.node)
+    hit_box_clipped(root, x, y, false, &layout.clips).or(root.node)
 }
 
 /// The innermost scrolling box at (`x`, `y`) that can still scroll by `dy`
@@ -58,16 +56,16 @@ fn hit_box_clipped(
     x: f32,
     y: f32,
     top: bool,
-    clips: &[(NodeId, crate::layout::Rect)],
+    clips: &HashMap<NodeId, Rect>,
 ) -> Option<NodeId> {
     if !top && matches!(b.layer, crate::layout::Layer::Fixed { .. }) {
         return None;
     }
-    // Content scrolled out of a scrolling box can't be clicked.
+    // Content that is cut off or scrolled away can't be clicked.
     let outside = b
         .node
-        .and_then(|n| clips.iter().find(|(c, _)| *c == n))
-        .is_some_and(|(_, r)| !r.contains(x, y));
+        .and_then(|n| clips.get(&n))
+        .is_some_and(|r| !r.contains(x, y));
     if outside {
         return b.node.filter(|_| b.dims.border_box().contains(x, y));
     }

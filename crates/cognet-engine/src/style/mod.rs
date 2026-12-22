@@ -115,6 +115,10 @@ properties! {
     BackgroundRepeat => "background-repeat", inherited: false, initial: "repeat";
     BackgroundPosition => "background-position", inherited: false, initial: "0% 0%";
     BackgroundSize => "background-size", inherited: false, initial: "auto";
+    MaskImage => "mask-image", inherited: false, initial: "none";
+    MaskRepeat => "mask-repeat", inherited: false, initial: "repeat";
+    MaskPosition => "mask-position", inherited: false, initial: "0% 0%";
+    MaskSize => "mask-size", inherited: false, initial: "auto";
     FlexShrink => "flex-shrink", inherited: false, initial: "1";
     FlexWrap => "flex-wrap", inherited: false, initial: "nowrap";
     JustifyContent => "justify-content", inherited: false, initial: "normal";
@@ -127,7 +131,24 @@ properties! {
     MaxHeight => "max-height", inherited: false, initial: "none";
     BoxSizing => "box-sizing", inherited: false, initial: "content-box";
     GridTemplateColumns => "grid-template-columns", inherited: false, initial: "none";
-    GridColumn => "grid-column", inherited: false, initial: "auto";
+    GridTemplateRows => "grid-template-rows", inherited: false, initial: "none";
+    GridTemplateAreas => "grid-template-areas", inherited: false, initial: "none";
+    GridAutoColumns => "grid-auto-columns", inherited: false, initial: "auto";
+    GridAutoRows => "grid-auto-rows", inherited: false, initial: "auto";
+    GridAutoFlow => "grid-auto-flow", inherited: false, initial: "row";
+    GridRowStart => "grid-row-start", inherited: false, initial: "auto";
+    GridColumnStart => "grid-column-start", inherited: false, initial: "auto";
+    GridRowEnd => "grid-row-end", inherited: false, initial: "auto";
+    GridColumnEnd => "grid-column-end", inherited: false, initial: "auto";
+    JustifyItems => "justify-items", inherited: false, initial: "normal";
+    JustifySelf => "justify-self", inherited: false, initial: "auto";
+    AspectRatio => "aspect-ratio", inherited: false, initial: "auto";
+    ObjectFit => "object-fit", inherited: false, initial: "fill";
+    ObjectPosition => "object-position", inherited: false, initial: "50% 50%";
+    Transform => "transform", inherited: false, initial: "none";
+    Fill => "fill", inherited: true, initial: "black";
+    Stroke => "stroke", inherited: true, initial: "none";
+    StrokeWidth => "stroke-width", inherited: true, initial: "1px";
     Content => "content", inherited: false, initial: "normal";
     BoxShadow => "box-shadow", inherited: false, initial: "none";
     Visibility => "visibility", inherited: true, initial: "visible";
@@ -193,6 +214,8 @@ pub enum Display {
     TableCaption,
     TableColumn,
     TableColumnGroup,
+    /// `display: contents`: no box; the children take its place.
+    Contents,
     /// A grid container (columns from `grid-template-columns`, items
     /// placed row by row).
     Grid,
@@ -262,6 +285,185 @@ pub enum BgRepeat {
     RepeatX,
     RepeatY,
     NoRepeat,
+}
+
+/// `fill` and `stroke` of an inline drawing (2.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SvgPaint {
+    None,
+    CurrentColor,
+    Color(Color),
+}
+
+/// `object-fit`: how a picture fills a box of another shape (2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFit {
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+impl ObjectFit {
+    pub fn css(self) -> &'static str {
+        match self {
+            ObjectFit::Fill => "fill",
+            ObjectFit::Contain => "contain",
+            ObjectFit::Cover => "cover",
+            ObjectFit::None => "none",
+            ObjectFit::ScaleDown => "scale-down",
+        }
+    }
+}
+
+/// `aspect-ratio`: width ÷ height. With `auto` an image keeps its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AspectRatio {
+    pub ratio: f32,
+    pub auto: bool,
+}
+
+impl AspectRatio {
+    fn parse(v: &str) -> Option<AspectRatio> {
+        let auto = v.split_whitespace().any(|t| t == "auto");
+        let rest: Vec<&str> = v.split_whitespace().filter(|t| *t != "auto").collect();
+        let rest = rest.join(" ");
+        let (w, h) = match rest.split_once('/') {
+            Some((w, h)) => (w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?),
+            None => (rest.trim().parse::<f32>().ok()?, 1.0),
+        };
+        let ratio = w / h;
+        (w > 0.0 && h > 0.0 && ratio.is_finite() && ratio > 0.0)
+            .then_some(AspectRatio { ratio, auto })
+    }
+
+    pub fn css(self) -> String {
+        let r = (self.ratio * 1000.0).round() / 1000.0;
+        format!("{}{r}", if self.auto { "auto " } else { "" })
+    }
+}
+
+/// The grid properties that are kept as written and read by grid layout,
+/// which knows the container's size. Shared, since most elements have none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridStyle {
+    pub template_columns: String,
+    pub template_rows: String,
+    pub template_areas: String,
+    pub auto_columns: String,
+    pub auto_rows: String,
+    /// `grid-auto-flow`: fill columns first, and go back to fill holes.
+    pub flow_column: bool,
+    pub dense: bool,
+    /// Placement as an item: row start, column start, row end, column end.
+    pub lines: [String; 4],
+}
+
+impl GridStyle {
+    fn initial() -> std::sync::Arc<GridStyle> {
+        static INITIAL: std::sync::OnceLock<std::sync::Arc<GridStyle>> = std::sync::OnceLock::new();
+        INITIAL
+            .get_or_init(|| {
+                std::sync::Arc::new(GridStyle {
+                    template_columns: "none".into(),
+                    template_rows: "none".into(),
+                    template_areas: "none".into(),
+                    auto_columns: "auto".into(),
+                    auto_rows: "auto".into(),
+                    flow_column: false,
+                    dense: false,
+                    lines: std::array::from_fn(|_| "auto".into()),
+                })
+            })
+            .clone()
+    }
+}
+
+/// Which of [`GridStyle::lines`] a placement property sets.
+fn grid_line_index(p: Property) -> usize {
+    match p {
+        Property::GridRowStart => 0,
+        Property::GridColumnStart => 1,
+        Property::GridRowEnd => 2,
+        _ => 3,
+    }
+}
+
+/// The address in the first `url(…)` of a value.
+fn first_url(value: &str) -> Option<String> {
+    let start = value.to_ascii_lowercase().find("url(")?;
+    let rest = value[start + 4..].trim_start();
+    let url = match rest.chars().next()? {
+        // A quoted address may hold brackets.
+        q @ ('"' | '\'') => rest[1..].split(q).next()?,
+        _ => rest.split(')').next()?.trim(),
+    };
+    (!url.is_empty()).then(|| url.to_string())
+}
+
+/// `background-repeat` and `mask-repeat`.
+fn parse_bg_repeat(v: &str) -> Option<BgRepeat> {
+    Some(match v {
+        "repeat" | "repeat repeat" | "space" | "round" => BgRepeat::Repeat,
+        "repeat-x" | "repeat no-repeat" => BgRepeat::RepeatX,
+        "repeat-y" | "no-repeat repeat" => BgRepeat::RepeatY,
+        "no-repeat" | "no-repeat no-repeat" => BgRepeat::NoRepeat,
+        _ => return None,
+    })
+}
+
+/// `background-size` and `mask-size`.
+fn parse_bg_size(v: &str, fs: f32, root: f32) -> Option<BgSize> {
+    let one = |p: &str| -> Option<Option<Size>> {
+        if p == "auto" {
+            return Some(None);
+        }
+        parse_length(p).map(|l| Some(resolve_len(l, fs, root)))
+    };
+    Some(match v {
+        "auto" | "auto auto" => BgSize::Auto,
+        "cover" => BgSize::Cover,
+        "contain" => BgSize::Contain,
+        _ => match split_components(v).as_slice() {
+            [w] => BgSize::Explicit(one(w)?, None),
+            [w, h] => BgSize::Explicit(one(w)?, one(h)?),
+            _ => return None,
+        },
+    })
+}
+
+/// The `translate(…)` part of a `transform` value; `None` when it has none.
+/// Rotation, scaling and skewing are not drawn.
+fn parse_translate(v: &str, fs: f32, root: f32) -> Option<(Size, Size)> {
+    let len = |s: &str| parse_length(s.trim()).map(|l| resolve_len(l, fs, root));
+    let zero = Size::Px(0.0);
+    let mut found = None;
+    let mut rest = v;
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open].trim();
+        let mut depth = 0i32;
+        let close = rest[open..].char_indices().find_map(|(i, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(open + i)
+        })?;
+        let args = effects::split_commas(&rest[open + 1..close]);
+        let arg = |i: usize| args.get(i).and_then(|a| len(a));
+        let t = match name {
+            "translate" | "translate3d" => Some((arg(0)?, arg(1).unwrap_or(zero))),
+            "translatex" => Some((arg(0)?, zero)),
+            "translatey" => Some((zero, arg(0)?)),
+            _ => None,
+        };
+        // Only the first one: adding lengths and percentages up is rare.
+        found = found.or(t);
+        rest = &rest[close + 1..];
+    }
+    found.filter(|t| *t != (zero, zero))
 }
 
 /// One axis of `background-position`.
@@ -583,11 +785,19 @@ pub struct ComputedStyle {
     /// An atomic inline box: `inline-block`, `inline-flex`, `inline-table`
     /// (`display` then says how its inside is laid out).
     pub inline_level: bool,
-    /// `grid-template-columns` as written (parsed by grid layout, which
-    /// knows the container width).
-    pub grid_template_columns: String,
-    /// `grid-column` as written.
-    pub grid_column: String,
+    pub grid: std::sync::Arc<GridStyle>,
+    /// `justify-items` and `justify-self` (grid only).
+    pub justify_items: ItemAlign,
+    pub justify_self: Option<ItemAlign>,
+    pub aspect_ratio: Option<self::AspectRatio>,
+    pub object_fit: self::ObjectFit,
+    pub object_position: (BgPos, BgPos),
+    /// The `translate()` part of `transform`.
+    pub translate: Option<(Size, Size)>,
+    pub fill: SvgPaint,
+    pub stroke: SvgPaint,
+    /// `stroke-width`, in the drawing's own units.
+    pub stroke_width: f32,
     /// `Size::Auto` is `auto`: 0 for blocks, the content's minimum for
     /// flex items.
     pub min_width: Size,
@@ -617,6 +827,12 @@ pub struct ComputedStyle {
     /// top-left, top-right, bottom-right, bottom-left (px or %).
     pub border_radius: [Size; 4],
     pub background_image: Option<BgImage>,
+    /// `mask-image: url(…)`: the background colour shows through this
+    /// picture (how many sites draw their icons).
+    pub mask_image: Option<BgImage>,
+    pub mask_repeat: BgRepeat,
+    pub mask_position: (BgPos, BgPos),
+    pub mask_size: BgSize,
     pub background_repeat: BgRepeat,
     pub background_position: (BgPos, BgPos),
     pub background_size: BgSize,
@@ -673,8 +889,16 @@ impl ComputedStyle {
             order: 0,
             border_box: false,
             inline_level: false,
-            grid_template_columns: "none".into(),
-            grid_column: "auto".into(),
+            grid: GridStyle::initial(),
+            justify_items: ItemAlign::Stretch,
+            justify_self: None,
+            aspect_ratio: None,
+            object_fit: self::ObjectFit::Fill,
+            object_position: (BgPos::Percent(50.0), BgPos::Percent(50.0)),
+            translate: None,
+            fill: SvgPaint::Color(Color::BLACK),
+            stroke: SvgPaint::None,
+            stroke_width: 1.0,
             min_width: Size::Auto,
             min_height: Size::Auto,
             max_height: Size::Auto,
@@ -695,6 +919,10 @@ impl ComputedStyle {
             overflow: Overflow::Visible,
             border_radius: [Size::Px(0.0); 4],
             background_image: None,
+            mask_image: None,
+            mask_repeat: BgRepeat::Repeat,
+            mask_position: (BgPos::Percent(0.0), BgPos::Percent(0.0)),
+            mask_size: BgSize::Auto,
             background_repeat: BgRepeat::Repeat,
             background_position: (BgPos::Percent(0.0), BgPos::Percent(0.0)),
             background_size: BgSize::Auto,
@@ -707,6 +935,14 @@ impl ComputedStyle {
             opacity: 1.0,
             background_gradient: None,
         }
+    }
+
+    /// The picture the background colour is seen through, if any. A box
+    /// that also has a background picture of its own is painted unmasked.
+    pub fn background_mask(&self) -> Option<&BgImage> {
+        self.mask_image
+            .as_ref()
+            .filter(|_| self.background_image.is_none())
     }
 
     /// The "visually hidden" pattern sites use for screen-reader text and
@@ -1467,12 +1703,13 @@ pub fn compute_styles(
             };
             sources.push((prop, source));
         }
-        // A background image's URL resolves against the sheet it came from.
-        if let Some(bg) = cs.background_image.as_mut() {
-            let src = sources
-                .iter()
-                .find(|(p, _)| *p == Property::BackgroundImage)
-                .map(|(_, s)| *s);
+        // A picture's URL resolves against the sheet it came from.
+        for (prop, image) in [
+            (Property::BackgroundImage, &mut cs.background_image),
+            (Property::MaskImage, &mut cs.mask_image),
+        ] {
+            let Some(bg) = image.as_mut() else { continue };
+            let src = sources.iter().find(|(p, _)| *p == prop).map(|(_, s)| *s);
             if let Some(Source::Declared(ci)) = src {
                 bg.base = sheets[matched[ci].sheet].url.clone();
             }
@@ -1864,7 +2101,24 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::Order,
     Property::BoxSizing,
     Property::GridTemplateColumns,
-    Property::GridColumn,
+    Property::GridTemplateRows,
+    Property::GridTemplateAreas,
+    Property::GridAutoColumns,
+    Property::GridAutoRows,
+    Property::GridAutoFlow,
+    Property::GridRowStart,
+    Property::GridColumnStart,
+    Property::GridRowEnd,
+    Property::GridColumnEnd,
+    Property::JustifyItems,
+    Property::JustifySelf,
+    Property::AspectRatio,
+    Property::ObjectFit,
+    Property::ObjectPosition,
+    Property::Transform,
+    Property::Fill,
+    Property::Stroke,
+    Property::StrokeWidth,
     Property::MinWidth,
     Property::MinHeight,
     Property::MaxHeight,
@@ -1893,6 +2147,10 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::BackgroundRepeat,
     Property::BackgroundPosition,
     Property::BackgroundSize,
+    Property::MaskImage,
+    Property::MaskRepeat,
+    Property::MaskPosition,
+    Property::MaskSize,
     Property::Content,
     Property::BoxShadow,
     Property::Visibility,
@@ -1959,8 +2217,38 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         AlignContent => cs.align_content = from.align_content,
         Order => cs.order = from.order,
         BoxSizing => cs.border_box = from.border_box,
-        GridTemplateColumns => cs.grid_template_columns = from.grid_template_columns.clone(),
-        GridColumn => cs.grid_column = from.grid_column.clone(),
+        GridTemplateColumns | GridTemplateRows | GridTemplateAreas | GridAutoColumns
+        | GridAutoRows | GridAutoFlow | GridRowStart | GridColumnStart | GridRowEnd
+        | GridColumnEnd => {
+            if std::sync::Arc::ptr_eq(&cs.grid, &from.grid) {
+                return;
+            }
+            let g = std::sync::Arc::make_mut(&mut cs.grid);
+            match p {
+                GridTemplateColumns => g.template_columns.clone_from(&from.grid.template_columns),
+                GridTemplateRows => g.template_rows.clone_from(&from.grid.template_rows),
+                GridTemplateAreas => g.template_areas.clone_from(&from.grid.template_areas),
+                GridAutoColumns => g.auto_columns.clone_from(&from.grid.auto_columns),
+                GridAutoRows => g.auto_rows.clone_from(&from.grid.auto_rows),
+                GridAutoFlow => {
+                    g.flow_column = from.grid.flow_column;
+                    g.dense = from.grid.dense;
+                }
+                _ => {
+                    let i = grid_line_index(p);
+                    g.lines[i].clone_from(&from.grid.lines[i]);
+                }
+            }
+        }
+        JustifyItems => cs.justify_items = from.justify_items,
+        JustifySelf => cs.justify_self = from.justify_self,
+        AspectRatio => cs.aspect_ratio = from.aspect_ratio,
+        ObjectFit => cs.object_fit = from.object_fit,
+        ObjectPosition => cs.object_position = from.object_position,
+        Transform => cs.translate = from.translate,
+        Fill => cs.fill = from.fill,
+        Stroke => cs.stroke = from.stroke,
+        StrokeWidth => cs.stroke_width = from.stroke_width,
         MinWidth => cs.min_width = from.min_width,
         MinHeight => cs.min_height = from.min_height,
         MaxHeight => cs.max_height = from.max_height,
@@ -1997,6 +2285,10 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         BackgroundRepeat => cs.background_repeat = from.background_repeat,
         BackgroundPosition => cs.background_position = from.background_position,
         BackgroundSize => cs.background_size = from.background_size,
+        MaskImage => cs.mask_image = from.mask_image.clone(),
+        MaskRepeat => cs.mask_repeat = from.mask_repeat,
+        MaskPosition => cs.mask_position = from.mask_position,
+        MaskSize => cs.mask_size = from.mask_size,
     }
 }
 
@@ -2083,7 +2375,8 @@ fn apply_value(
                 "inline-block" => self::Display::Block,
                 "inline-grid" | "grid" => self::Display::Grid,
                 "flow-root" => self::Display::Block,
-                "contents" | "run-in" => {
+                "contents" => self::Display::Contents,
+                "run-in" => {
                     notes.push(format!("display: {v} is not supported; laid out as block"));
                     self::Display::Block
                 }
@@ -2420,67 +2713,50 @@ fn apply_value(
                 }
             } else {
                 cs.background_gradient = None;
-                // The first url() layer; gradients and other images are
-                // not supported.
-                let raw = value.trim();
-                let lower = raw.to_ascii_lowercase();
-                let Some(start) = lower.find("url(") else {
+                // The first url() layer; other images are not supported.
+                let Some(url) = first_url(value) else {
                     return false;
                 };
-                let rest = &raw[start + 4..];
-                let Some(end) = rest.find(')') else {
-                    return false;
-                };
-                let url = rest[..end]
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .to_string();
-                if url.is_empty() {
-                    return false;
-                }
                 cs.background_image = Some(BgImage { url, base: None });
             }
         }
         BackgroundRepeat => {
-            cs.background_repeat = match v.as_str() {
-                "repeat" | "repeat repeat" | "space" | "round" => BgRepeat::Repeat,
-                "repeat-x" | "repeat no-repeat" => BgRepeat::RepeatX,
-                "repeat-y" | "no-repeat repeat" => BgRepeat::RepeatY,
-                "no-repeat" | "no-repeat no-repeat" => BgRepeat::NoRepeat,
-                _ => return false,
+            cs.background_repeat = match parse_bg_repeat(&v) {
+                Some(r) => r,
+                None => return false,
             };
         }
+        MaskImage => {
+            cs.mask_image = if v == "none" {
+                None
+            } else {
+                // Gradient masks (fading edges) are not applied.
+                match first_url(value) {
+                    Some(url) if !v.contains("gradient(") => Some(BgImage { url, base: None }),
+                    _ => return false,
+                }
+            };
+        }
+        MaskRepeat => match parse_bg_repeat(&v) {
+            Some(r) => cs.mask_repeat = r,
+            None => return false,
+        },
+        MaskPosition => match parse_bg_position(&v, fs, ctx.root_font_size) {
+            Some(p) => cs.mask_position = p,
+            None => return false,
+        },
+        MaskSize => match parse_bg_size(&v, fs, ctx.root_font_size) {
+            Some(s) => cs.mask_size = s,
+            None => return false,
+        },
         BackgroundPosition => match parse_bg_position(&v, fs, ctx.root_font_size) {
             Some(p) => cs.background_position = p,
             None => return false,
         },
-        BackgroundSize => {
-            cs.background_size = match v.as_str() {
-                "auto" | "auto auto" => BgSize::Auto,
-                "cover" => BgSize::Cover,
-                "contain" => BgSize::Contain,
-                _ => {
-                    let parts = split_components(&v);
-                    let one = |p: &str| -> Option<Option<Size>> {
-                        if p == "auto" {
-                            return Some(None);
-                        }
-                        parse_length(p).map(|l| Some(resolve_len(l, fs, ctx.root_font_size)))
-                    };
-                    match parts.as_slice() {
-                        [w] => match one(w) {
-                            Some(w) => BgSize::Explicit(w, None),
-                            None => return false,
-                        },
-                        [w, h] => match (one(w), one(h)) {
-                            (Some(w), Some(h)) => BgSize::Explicit(w, h),
-                            _ => return false,
-                        },
-                        _ => return false,
-                    }
-                }
-            };
-        }
+        BackgroundSize => match parse_bg_size(&v, fs, ctx.root_font_size) {
+            Some(s) => cs.background_size = s,
+            None => return false,
+        },
         MaxWidth => {
             let s = if v == "none" {
                 Size::Auto
@@ -2611,9 +2887,12 @@ fn apply_value(
                 cs.align_content = a;
             }
         }
-        AlignItems | AlignSelf => {
+        AlignItems | AlignSelf | JustifyItems | JustifySelf => {
             let a = match v.trim_start_matches("safe ").trim_start_matches("unsafe ") {
-                "auto" if prop == AlignSelf => None,
+                "auto" if matches!(prop, AlignSelf | JustifySelf) => None,
+                "left" if matches!(prop, JustifyItems | JustifySelf) => Some(ItemAlign::Start),
+                "right" if matches!(prop, JustifyItems | JustifySelf) => Some(ItemAlign::End),
+                "legacy" if prop == JustifyItems => Some(ItemAlign::Stretch),
                 "normal" | "stretch" => Some(ItemAlign::Stretch),
                 "flex-start" | "start" | "self-start" => Some(ItemAlign::Start),
                 "flex-end" | "end" | "self-end" => Some(ItemAlign::End),
@@ -2621,14 +2900,101 @@ fn apply_value(
                 "baseline" | "first baseline" | "last baseline" => Some(ItemAlign::Baseline),
                 _ => return false,
             };
-            if prop == AlignItems {
-                cs.align_items = a.unwrap_or(ItemAlign::Stretch);
-            } else {
-                cs.align_self = a;
+            match prop {
+                AlignItems => cs.align_items = a.unwrap_or(ItemAlign::Stretch),
+                AlignSelf => cs.align_self = a,
+                JustifyItems => cs.justify_items = a.unwrap_or(ItemAlign::Stretch),
+                _ => cs.justify_self = a,
             }
         }
-        GridTemplateColumns => cs.grid_template_columns = v.clone(),
-        GridColumn => cs.grid_column = v.clone(),
+        GridTemplateColumns | GridTemplateRows | GridTemplateAreas | GridAutoColumns
+        | GridAutoRows | GridAutoFlow | GridRowStart | GridColumnStart | GridRowEnd
+        | GridColumnEnd => {
+            if prop == GridTemplateAreas
+                && v != "none"
+                && crate::layout::grid_template_areas(&v).is_none()
+            {
+                return false;
+            }
+            if prop == GridAutoFlow
+                && !v
+                    .split_whitespace()
+                    .all(|t| matches!(t, "row" | "column" | "dense"))
+            {
+                return false;
+            }
+            let g = std::sync::Arc::make_mut(&mut cs.grid);
+            match prop {
+                GridTemplateColumns => g.template_columns = v.clone(),
+                GridTemplateRows => g.template_rows = v.clone(),
+                GridTemplateAreas => g.template_areas = v.clone(),
+                GridAutoColumns => g.auto_columns = v.clone(),
+                GridAutoRows => g.auto_rows = v.clone(),
+                GridAutoFlow => {
+                    g.flow_column = v.split_whitespace().any(|t| t == "column");
+                    g.dense = v.split_whitespace().any(|t| t == "dense");
+                }
+                _ => g.lines[grid_line_index(prop)] = v.clone(),
+            }
+        }
+        AspectRatio => {
+            cs.aspect_ratio = if v == "auto" {
+                None
+            } else {
+                match self::AspectRatio::parse(&v) {
+                    Some(r) => Some(r),
+                    None => return false,
+                }
+            }
+        }
+        ObjectFit => {
+            cs.object_fit = match v.as_str() {
+                "fill" => self::ObjectFit::Fill,
+                "contain" => self::ObjectFit::Contain,
+                "cover" => self::ObjectFit::Cover,
+                "none" => self::ObjectFit::None,
+                "scale-down" => self::ObjectFit::ScaleDown,
+                _ => return false,
+            }
+        }
+        ObjectPosition => match parse_bg_position(&v, fs, ctx.root_font_size) {
+            Some(p) => cs.object_position = p,
+            None => return false,
+        },
+        Transform => {
+            if v != "none" && !v.contains('(') {
+                return false;
+            }
+            cs.translate = parse_translate(&v, fs, ctx.root_font_size);
+        }
+        StrokeWidth => {
+            // A plain number counts in the drawing's units, like px.
+            let w = v.parse().ok().or_else(|| {
+                match resolve_len(parse_length(&v)?, fs, ctx.root_font_size) {
+                    Size::Px(p) => Some(p),
+                    _ => None,
+                }
+            });
+            match w.filter(|w: &f32| w.is_finite() && *w >= 0.0) {
+                Some(w) => cs.stroke_width = w,
+                None => return false,
+            }
+        }
+        Fill | Stroke => {
+            let p = match v.as_str() {
+                "none" | "transparent" => SvgPaint::None,
+                "currentcolor" => SvgPaint::CurrentColor,
+                _ => match parse_color(&v) {
+                    Some(c) => SvgPaint::Color(c),
+                    None => return false,
+                },
+            };
+            if prop == Fill {
+                cs.fill = p;
+            } else {
+                cs.stroke = p;
+            }
+        }
         BoxSizing => match v.as_str() {
             "border-box" => cs.border_box = true,
             "content-box" => cs.border_box = false,
@@ -2876,6 +3242,7 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             self::Display::ListItem => "list-item",
             self::Display::Flex => "flex",
             self::Display::Grid => "grid",
+            self::Display::Contents => "contents",
             self::Display::Table => "table",
             self::Display::TableRowGroup => "table-row-group",
             self::Display::TableHeaderGroup => "table-header-group",
@@ -2969,8 +3336,32 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             "content-box"
         }
         .into(),
-        GridTemplateColumns => cs.grid_template_columns.clone(),
-        GridColumn => cs.grid_column.clone(),
+        GridTemplateColumns => cs.grid.template_columns.clone(),
+        GridTemplateRows => cs.grid.template_rows.clone(),
+        GridTemplateAreas => cs.grid.template_areas.clone(),
+        GridAutoColumns => cs.grid.auto_columns.clone(),
+        GridAutoRows => cs.grid.auto_rows.clone(),
+        GridAutoFlow => format!(
+            "{}{}",
+            if cs.grid.flow_column { "column" } else { "row" },
+            if cs.grid.dense { " dense" } else { "" }
+        ),
+        GridRowStart | GridColumnStart | GridRowEnd | GridColumnEnd => {
+            cs.grid.lines[grid_line_index(prop)].clone()
+        }
+        JustifyItems => cs.justify_items.css().into(),
+        JustifySelf => cs.justify_self.map_or("auto", ItemAlign::css).into(),
+        AspectRatio => cs.aspect_ratio.map_or("auto".into(), |r| r.css()),
+        ObjectFit => cs.object_fit.css().into(),
+        Transform => cs.translate.map_or("none".into(), |(x, y)| {
+            format!("translate({}, {})", fmt_size(x, "0"), fmt_size(y, "0"))
+        }),
+        StrokeWidth => format_px(cs.stroke_width),
+        Fill | Stroke => match if prop == Fill { cs.fill } else { cs.stroke } {
+            SvgPaint::None => "none".into(),
+            SvgPaint::CurrentColor => "currentcolor".into(),
+            SvgPaint::Color(c) => fmt_color(c),
+        },
         MinWidth => fmt_size(cs.min_width, "auto"),
         MinHeight => fmt_size(cs.min_height, "auto"),
         MaxHeight => fmt_size(cs.max_height, "none"),
@@ -3075,33 +3466,47 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         Visibility => if cs.invisible { "hidden" } else { "visible" }.into(),
         TextTransform => format!("{:?}", cs.text_transform).to_ascii_lowercase(),
         Opacity => format!("{}", cs.opacity),
-        BackgroundRepeat => match cs.background_repeat {
-            BgRepeat::Repeat => "repeat",
-            BgRepeat::RepeatX => "repeat-x",
-            BgRepeat::RepeatY => "repeat-y",
-            BgRepeat::NoRepeat => "no-repeat",
-        }
-        .into(),
-        BackgroundPosition => {
-            let f = |p: BgPos| match p {
-                BgPos::Px(v) => format_px(v),
-                BgPos::Percent(q) => format!("{q}%"),
-            };
-            format!(
-                "{} {}",
-                f(cs.background_position.0),
-                f(cs.background_position.1)
-            )
-        }
-        BackgroundSize => match cs.background_size {
-            BgSize::Auto => "auto".into(),
-            BgSize::Cover => "cover".into(),
-            BgSize::Contain => "contain".into(),
-            BgSize::Explicit(w, h) => format!(
-                "{} {}",
-                w.map_or("auto".into(), |s| fmt_size(s, "auto")),
-                h.map_or("auto".into(), |s| fmt_size(s, "auto"))
-            ),
+        MaskImage => match &cs.mask_image {
+            Some(b) => format!("url(\"{}\")", b.url),
+            None => "none".into(),
         },
+        BackgroundRepeat => fmt_bg_repeat(cs.background_repeat),
+        MaskRepeat => fmt_bg_repeat(cs.mask_repeat),
+        BackgroundPosition => fmt_bg_position(cs.background_position),
+        MaskPosition => fmt_bg_position(cs.mask_position),
+        ObjectPosition => fmt_bg_position(cs.object_position),
+        BackgroundSize => fmt_bg_size(cs.background_size),
+        MaskSize => fmt_bg_size(cs.mask_size),
+    }
+}
+
+fn fmt_bg_repeat(r: BgRepeat) -> String {
+    match r {
+        BgRepeat::Repeat => "repeat",
+        BgRepeat::RepeatX => "repeat-x",
+        BgRepeat::RepeatY => "repeat-y",
+        BgRepeat::NoRepeat => "no-repeat",
+    }
+    .into()
+}
+
+fn fmt_bg_position(p: (BgPos, BgPos)) -> String {
+    let one = |p: BgPos| match p {
+        BgPos::Px(v) => format_px(v),
+        BgPos::Percent(q) => format!("{q}%"),
+    };
+    format!("{} {}", one(p.0), one(p.1))
+}
+
+fn fmt_bg_size(s: BgSize) -> String {
+    match s {
+        BgSize::Auto => "auto".into(),
+        BgSize::Cover => "cover".into(),
+        BgSize::Contain => "contain".into(),
+        BgSize::Explicit(w, h) => format!(
+            "{} {}",
+            w.map_or("auto".into(), |s| fmt_size(s, "auto")),
+            h.map_or("auto".into(), |s| fmt_size(s, "auto"))
+        ),
     }
 }

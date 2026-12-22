@@ -8,7 +8,7 @@ use crate::css::values::Color;
 use crate::dom::{Document, NodeId};
 use crate::image::RgbaImage;
 use crate::layout::{ImageLayoutInfo, Layer, LayoutBox, LayoutTree, Rect};
-use crate::style::{BgPos, BgRepeat, BgSize, ComputedStyle, Overflow, Styles};
+use crate::style::{BgPos, BgRepeat, BgSize, ComputedStyle, ObjectFit, Styles};
 use crate::text::FontSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -208,6 +208,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             skip_bg,
             images: &layout.images,
             backgrounds: &layout.backgrounds,
+            clips: &layout.clips,
             scrollers: &layout.scrollers,
             fixed: std::cell::RefCell::new(Vec::new()),
         };
@@ -299,6 +300,46 @@ fn paint_inline_box(
     }
 }
 
+/// `object-fit` and `object-position`: where the whole picture goes, and
+/// the clip that keeps it inside its box.
+fn fit_object(
+    st: &ComputedStyle,
+    img: &RgbaImage,
+    content: Rect,
+    clip: Option<Rect>,
+) -> (Rect, Option<Rect>) {
+    let (iw, ih) = (img.css_size().0 as f32, img.css_size().1 as f32);
+    if st.object_fit == ObjectFit::Fill || iw <= 0.0 || ih <= 0.0 {
+        return (content, clip);
+    }
+    let contain = (content.width / iw).min(content.height / ih);
+    let scale = match st.object_fit {
+        ObjectFit::Fill => return (content, clip),
+        ObjectFit::Contain => contain,
+        ObjectFit::Cover => (content.width / iw).max(content.height / ih),
+        ObjectFit::None => 1.0,
+        ObjectFit::ScaleDown => contain.min(1.0),
+    };
+    let (w, h) = (iw * scale, ih * scale);
+    let at = |p: BgPos, free: f32| match p {
+        BgPos::Px(v) => v,
+        BgPos::Percent(q) => free * q / 100.0,
+    };
+    let rect = Rect::new(
+        content.x + at(st.object_position.0, content.width - w),
+        content.y + at(st.object_position.1, content.height - h),
+        w,
+        h,
+    );
+    let spills = w > content.width + 0.01 || h > content.height + 0.01;
+    let clip = if spills || st.object_position != (BgPos::Percent(50.0), BgPos::Percent(50.0)) {
+        clip_with(clip, content)
+    } else {
+        clip
+    };
+    (rect, clip)
+}
+
 /// Paint an image's pixels, or its alt-text fallback box, into `content`.
 fn paint_image(
     node: NodeId,
@@ -317,10 +358,14 @@ fn paint_image(
         return;
     }
     if let Some(img) = &info.pixels {
+        let (rect, clip) = match styles.get(node) {
+            Some(st) => fit_object(st, img, content, clip),
+            None => (content, clip),
+        };
         out.push(DisplayItem {
             node: Some(node),
             paint: Paint::Image {
-                rect: content,
+                rect,
                 image: img.clone(),
             },
             clip,
@@ -369,6 +414,7 @@ struct Painter<'a> {
     skip_bg: Option<NodeId>,
     images: &'a HashMap<NodeId, ImageLayoutInfo>,
     backgrounds: &'a HashMap<NodeId, Arc<RgbaImage>>,
+    clips: &'a HashMap<NodeId, Rect>,
     scrollers: &'a [crate::layout::Scroller],
     /// Fixed layers found while painting: (z-index, their paint).
     fixed: std::cell::RefCell<Vec<(i32, Vec<DisplayItem>)>>,
@@ -389,18 +435,21 @@ impl Painter<'_> {
     fn paint_stack(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
         let mut normal = Vec::new();
         let mut floats: Vec<(&LayoutBox, Option<Rect>)> = Vec::new();
-        let mut positioned: Vec<(i32, &LayoutBox)> = Vec::new();
+        // Each with the clip where it was found: a positioned box sits under
+        // its containing block in the layout tree, so that is the clip of
+        // the boxes that really contain it.
+        let mut positioned: Vec<(i32, &LayoutBox, Option<Rect>)> = Vec::new();
         self.paint_flow(b, clip, true, &mut normal, &mut floats, &mut positioned);
-        positioned.sort_by_key(|(z, _)| *z);
-        for (_, pb) in positioned.iter().filter(|(z, _)| *z < 0) {
-            self.paint_stack(pb, None, out);
+        positioned.sort_by_key(|(z, ..)| *z);
+        for (_, pb, pclip) in positioned.iter().filter(|(z, ..)| *z < 0) {
+            self.paint_stack(pb, *pclip, out);
         }
         out.append(&mut normal);
         for (fb, fclip) in floats {
             self.paint_stack(fb, fclip, out);
         }
-        for (_, pb) in positioned.iter().filter(|(z, _)| *z >= 0) {
-            self.paint_stack(pb, None, out);
+        for (_, pb, pclip) in positioned.iter().filter(|(z, ..)| *z >= 0) {
+            self.paint_stack(pb, *pclip, out);
         }
     }
 
@@ -411,7 +460,7 @@ impl Painter<'_> {
         is_root: bool,
         out: &mut Vec<DisplayItem>,
         floats: &mut Vec<(&'b LayoutBox, Option<Rect>)>,
-        positioned: &mut Vec<(i32, &'b LayoutBox)>,
+        positioned: &mut Vec<(i32, &'b LayoutBox, Option<Rect>)>,
     ) {
         if !is_root {
             match b.layer {
@@ -421,7 +470,7 @@ impl Painter<'_> {
                     return;
                 }
                 Layer::Positioned { z } => {
-                    positioned.push((z, b));
+                    positioned.push((z, b, clip));
                     return;
                 }
                 Layer::Fixed { z } => {
@@ -459,8 +508,8 @@ impl Painter<'_> {
                     clip,
                 });
             }
-            if st.overflow != Overflow::Visible {
-                child_clip = clip_with(clip, b.dims.padding_box());
+            if let Some(r) = self.clips.get(&node) {
+                child_clip = clip_with(clip, *r);
             }
         }
         for c in &b.children {
@@ -549,7 +598,8 @@ impl Painter<'_> {
                 clip,
             });
         }
-        if !st.background_color.is_transparent() && Some(node) != self.skip_bg {
+        let masked = st.background_mask().is_some();
+        if !st.background_color.is_transparent() && !masked && Some(node) != self.skip_bg {
             out.push(DisplayItem {
                 node: Some(node),
                 paint: if rounded {
@@ -568,12 +618,25 @@ impl Painter<'_> {
             });
         }
         if let Some(g) = &st.background_gradient {
-            if Some(node) != self.skip_bg || st.background_color.is_transparent() {
+            if !masked && (Some(node) != self.skip_bg || st.background_color.is_transparent()) {
                 out.push(gradient_item(node, g, bb, radii, clip));
             }
         }
         if let Some(img) = self.backgrounds.get(&node) {
-            paint_background_image(node, st, b, img, clip, out);
+            if !masked {
+                let how = (
+                    st.background_size,
+                    st.background_position,
+                    st.background_repeat,
+                );
+                paint_background_image(node, how, b, img, clip, out);
+            } else if !st.background_color.is_transparent() {
+                // Until the mask arrives nothing is painted, as in other
+                // browsers.
+                let how = (st.mask_size, st.mask_position, st.mask_repeat);
+                let tinted = Arc::new(img.tinted(st.background_color));
+                paint_background_image(node, how, b, &tinted, clip, out);
+            }
         }
         // Inset shadows: inside the padding box, over the background.
         for sh in st.box_shadow.iter().rev().filter(|s| s.inset) {
@@ -746,7 +809,7 @@ const MAX_TILES: usize = 4000;
 /// `background-position`.
 fn paint_background_image(
     node: NodeId,
-    st: &ComputedStyle,
+    (size, position, repeat): (BgSize, (BgPos, BgPos), BgRepeat),
     b: &LayoutBox,
     img: &Arc<RgbaImage>,
     clip: Option<Rect>,
@@ -758,7 +821,7 @@ fn paint_background_image(
         return;
     }
     let (iw, ih) = (img.css_size().0 as f32, img.css_size().1 as f32);
-    let (w, h) = match st.background_size {
+    let (w, h) = match size {
         BgSize::Auto => (iw, ih),
         BgSize::Cover => {
             let s = (area.width / iw).max(area.height / ih);
@@ -786,9 +849,9 @@ fn paint_background_image(
         BgPos::Px(v) => v,
         BgPos::Percent(q) => room * q / 100.0,
     };
-    let x0 = area.x + pos(st.background_position.0, area.width - w);
-    let y0 = area.y + pos(st.background_position.1, area.height - h);
-    let (rx, ry) = match st.background_repeat {
+    let x0 = area.x + pos(position.0, area.width - w);
+    let y0 = area.y + pos(position.1, area.height - h);
+    let (rx, ry) = match repeat {
         BgRepeat::Repeat => (true, true),
         BgRepeat::RepeatX => (true, false),
         BgRepeat::RepeatY => (false, true),
@@ -940,11 +1003,11 @@ fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec
             }
             Paint::Image { image, .. } => {
                 let mut img = (**image).clone();
-                for px in img.pixels.chunks_exact_mut(4) {
+                for px in img.pixels.as_chunks_mut::<4>().0 {
                     px[3] = (px[3] as f32 * f).round() as u8;
                 }
                 for fr in img.frames.iter_mut() {
-                    for px in fr.pixels.chunks_exact_mut(4) {
+                    for px in fr.pixels.as_chunks_mut::<4>().0 {
                         px[3] = (px[3] as f32 * f).round() as u8;
                     }
                 }

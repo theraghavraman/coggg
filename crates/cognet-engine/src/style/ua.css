@@ -21,7 +21,7 @@ td, th { display: table-cell; vertical-align: inherit; }
 li { display: list-item; }
 
 head, style, script, title, meta, link, base, template, noscript, datalist,
-param, area, map, source, track, audio, video, iframe, object, embed, canvas, svg {
+param, area, map, source, track, audio, video, iframe, object, embed, canvas {
   display: none;
 }
 

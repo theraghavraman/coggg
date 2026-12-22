@@ -17,6 +17,7 @@ pub const MEDIA_DEMO_URL: &str = "cognet://demo/media.html";
 pub const FORMS_DEMO_URL: &str = "cognet://demo/forms.html";
 pub const MODERN_DEMO_URL: &str = "cognet://demo/modern.html";
 pub const EFFECTS_DEMO_URL: &str = "cognet://demo/effects.html";
+pub const ICONS_DEMO_URL: &str = "cognet://demo/icons.html";
 pub const SCRIPT_DEMO_URL: &str = "cognet://demo/script.html";
 
 const FILES: &[(&str, &str, &str)] = &[
@@ -24,6 +25,11 @@ const FILES: &[(&str, &str, &str)] = &[
         "/index.html",
         "text/html",
         include_str!("../../../demo/index.html"),
+    ),
+    (
+        "/icons.html",
+        "text/html",
+        include_str!("../../../demo/icons.html"),
     ),
     (
         "/modern.html",

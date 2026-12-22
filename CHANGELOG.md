@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.1.0
+
+What live sites needed beyond 2.0.1, found by loading GitHub, The Guardian,
+BBC News, Wikipedia, MDN and others and comparing before and after. No
+site-specific rules.
+
+Rendering:
+- Inline `<svg>` is drawn (icons, logos): `currentColor`, `fill`, `stroke`,
+  `stroke-width` and `color` from the page's CSS, `var()` in SVG attributes, and symbols and
+  gradients shared through `<use href="#id">` and `url(#id)`. Scripts, event
+  handlers, links to files and embedded pictures in a drawing are left out.
+- `mask` and `mask-image: url()` (also with `-webkit-`): the background
+  colour shows through the picture. These icons were solid squares.
+- CSS grid: `grid-template-rows`, `grid-template-areas`, `grid-template` and
+  `grid`; named lines; `grid-row`, `grid-area` and the four line properties;
+  `grid-auto-rows`, `-columns` and `-flow` (`column`, `dense`); `order`;
+  `justify-items`, `justify-self`, `align-*`, auto margins and
+  `justify-content`/`align-content` for the tracks. Absolutely positioned
+  children of a grid are drawn (they were lost).
+- `display: contents`, `aspect-ratio`, `object-fit`, `object-position`, and
+  the `translate()` part of `transform`.
+- Positioned boxes are cut off by an `overflow: hidden` ancestor that
+  contains them, and what is cut off can no longer be clicked.
+- `data:` addresses work for background images.
+
+Loading:
+- Images load up to six at a time; a slow server delays only its own images.
+  The page's image limits are unchanged.
+
+Security:
+- An SVG file can no longer make the SVG library open a picture from the
+  local disk.
+
 ## 2.0.1
 
 Follow-up to 2.0.0: modern CSS on real pages, slow pages, packaging.

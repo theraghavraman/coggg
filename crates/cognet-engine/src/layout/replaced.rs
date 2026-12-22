@@ -90,10 +90,21 @@ pub(crate) fn size_image(
     let st = ctx.style(node);
     let el = ctx.doc.element(node);
     let attr = |n: &str| el.and_then(|e| e.attr(n)).map(str::to_string);
-    let src = attr("src").unwrap_or_default();
-    let alt = attr("alt");
-    let attr_width = attr("width");
-    let attr_height = attr("height");
+    // An inline <svg>: its width and height attributes already count as
+    // CSS, and nothing is shown in its place when it can't be drawn.
+    let svg = ctx.doc.tag(node) == Some("svg");
+    let src = if svg {
+        "inline <svg>".to_string()
+    } else {
+        attr("src").unwrap_or_default()
+    };
+    let alt = if svg {
+        Some(String::new())
+    } else {
+        attr("alt")
+    };
+    let attr_width = attr("width").filter(|_| !svg);
+    let attr_height = attr("height").filter(|_| !svg);
     let entry = ctx.images.get(node);
     // An author `width: auto` or `height: auto` still beats the attribute,
     // as in browsers, so "declared" matters, not just the value.
@@ -267,6 +278,23 @@ pub(crate) fn size_image(
             _ => None,
         },
     };
+
+    // `aspect-ratio` replaces the image's own ratio, except in its `auto`
+    // form, where it only stands in until the image is known.
+    let ratio = match st.aspect_ratio {
+        Some(r) if !r.auto || ratio.is_none() => {
+            Some((r.ratio, format!("aspect-ratio ({})", r.css())))
+        }
+        _ => ratio,
+    };
+    // A drawing with a view box but no size fills the space there is.
+    if svg && w.is_none() && h_given.is_none() && intrinsic.is_some() {
+        let has_box = el.is_some_and(|e| e.attr("viewbox").is_some());
+        if has_box {
+            w = Some(cb_width.unwrap_or(300.0));
+            w_src = "auto: a drawing without a size fills the space available".into();
+        }
+    }
 
     let mut h = h_given;
     let mut h_src = h_src_given.clone();

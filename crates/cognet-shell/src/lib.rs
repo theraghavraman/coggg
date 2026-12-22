@@ -58,10 +58,10 @@ pub mod headless {
             if let Some(batch) = app.take_image_batch() {
                 let mut loader = ImageLoader::new(fetcher.clone(), ImageLimits::default())
                     .for_page(&batch.page_url, batch.reload);
-                for job in batch.jobs {
-                    let status = loader.load(&job.url);
-                    app.finish_image(batch.generation, &job.url, status);
-                }
+                let urls: Vec<_> = batch.jobs.into_iter().map(|j| j.url).collect();
+                loader.load_all(&urls, &|| true, &mut |url, status| {
+                    app.finish_image(batch.generation, url, status)
+                });
                 continue;
             }
             break;

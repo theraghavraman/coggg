@@ -57,9 +57,24 @@ pub struct RgbaImage {
 }
 
 impl RgbaImage {
+    /// This picture used as a mask: `color` wherever it is opaque.
+    pub fn tinted(&self, color: crate::css::values::Color) -> RgbaImage {
+        let mut pixels = self.pixels.clone();
+        for p in pixels.chunks_mut(4) {
+            let a = (p[3] as u32 * color.a as u32 + 127) / 255;
+            p.copy_from_slice(&[color.r, color.g, color.b, a as u8]);
+        }
+        RgbaImage {
+            density: self.density,
+            encoded_bytes: self.encoded_bytes,
+            has_alpha: true,
+            ..RgbaImage::still(self.width, self.height, pixels, self.format)
+        }
+    }
+
     /// A still image with the given pixels.
     pub fn still(width: u32, height: u32, pixels: Vec<u8>, format: ImageFormat) -> RgbaImage {
-        let has_alpha = pixels.chunks_exact(4).any(|p| p[3] != 255);
+        let has_alpha = pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
         RgbaImage {
             width,
             height,
@@ -146,6 +161,10 @@ pub struct ImageSet {
     pub entries: HashMap<NodeId, ImageEntry>,
     /// `background-image` of elements, by element.
     pub backgrounds: HashMap<NodeId, ImageEntry>,
+    /// Inline `<svg>` drawings already rasterized, by a hash of their
+    /// markup, so equal icons share pixels and a script changing the page
+    /// doesn't draw them all again (2.1).
+    pub drawings: HashMap<u64, ImageStatus>,
 }
 
 impl ImageSet {

@@ -12,6 +12,7 @@ pub mod cookies;
 pub mod crash;
 pub mod downloads;
 pub mod images;
+mod inline_svg;
 pub mod net;
 pub mod profile;
 pub mod scriptnet;

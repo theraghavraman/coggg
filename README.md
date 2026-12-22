@@ -1,4 +1,4 @@
-# Cognet 2.0.1
+# Cognet 2.1.0
 
 > Cognet was called Lens up to 0.3. The app, the command (`cognet`), the
 > crates (`cognet-engine`, `cognet-browser`, `cognet-shell`) and the bundled
@@ -165,6 +165,22 @@ start page as "Images (v0.3)").
   form checks, a `fetch` and timers) and the new last section of
   **`cognet://demo/effects.html`**.
 
+**New in 2.1: icons, page grids and pictures as on live sites.**
+- **Inline `<svg>`** icons and logos are drawn, in the colours the page's CSS
+  gives them (`currentColor`, `fill`, `stroke`, `var()`), with symbols shared
+  through `<use>`. Drawings can't run scripts or open other files.
+- **`mask-image: url()`** icons take their background colour instead of
+  showing as solid squares.
+- **Grid rows, named areas and named lines**, `grid-row`, `grid-area`,
+  automatic column flow, `dense`, and item and track alignment.
+- **`display: contents`, `aspect-ratio`, `object-fit`, `object-position`** and
+  `transform: translate()`.
+- **Images load six at a time**, so one slow server no longer holds up the
+  rest.
+- Not yet: SVG inside `<button>` controls and SVG text, `subgrid`, rotation
+  and scaling, gradient masks.
+- Try it at **`cognet://demo/icons.html`**.
+
 **Fixed in 2.0.1.**
 - **Pages built with modern CSS hold together.** Rules inside `@layer` and
   `@supports` blocks were dropped, `em`-based and range media queries
@@ -230,8 +246,7 @@ start page as "Images (v0.3)").
   percentages, `fr`, `auto`, `minmax()` and `repeat()` (including
   `auto-fill` and `auto-fit`), `grid-column: span N` and `a / b`, `gap`, and
   rows as tall as their tallest item with items stretched to fill them.
-  Row templates, named areas and `grid-row` aren't supported yet; items
-  fill the rows in order.
+  Rows, named areas and `grid-row` came in 2.1.
 - **Faster styling:** rules are indexed by the ID, class or tag of their
   last selector part, so the cascade on a 40,000-element page went from
   about 720 ms to 220 ms. `cargo run --release -p cognet-engine --example
@@ -909,7 +924,7 @@ inspector names the source and line of every declaration.
 | `justify-content` | `flex-start`/`start`/`left`, `flex-end`/`end`/`right`, `center`, `space-between`, `space-around`, `space-evenly`, `normal` | no |
 | `align-items`, `align-self` | `stretch`/`normal`, `flex-start`/`start`, `flex-end`/`end`, `center`, `baseline`; `align-self` also `auto` | no |
 | `align-content` | as `justify-content`, plus `stretch` (the default) | no |
-| `place-content`, `place-items`, `place-self` | shorthands (the `justify-*` half of `place-items`/`place-self` is for grid and is ignored) | no |
+| `place-content`, `place-items`, `place-self` | shorthands (the `justify-*` half of `place-items`/`place-self` applies in grids) | no |
 | `gap`, `row-gap`, `column-gap` | fixed lengths (px, em, rem) and `normal`; percentages are invalid | no |
 | `color` | named colors, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`, `currentcolor` | yes |
 | `background-color`, `background` (color, first image, repeat, position, size) | colors | no |
@@ -1101,7 +1116,7 @@ WebGL, Web Workers, WebSockets, service workers, `<iframe>` pages, layout
 reads that reflow mid-script) and JavaScript modules (`type="module"`
 scripts are skipped), sync between devices, importing from other browsers,
 extensions, media playback, uploading files from forms, AVIF and other image formats beyond
-PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, web fonts, grid row templates and named areas,
+PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, web fonts, `subgrid`,
 `position: sticky` staying put while scrolling, multiple background layers, rounded clipping of images and children,
 the few flexbox details listed above as unsupported, table column
 backgrounds, `empty-cells`, `counter()` in generated content,
@@ -1109,7 +1124,7 @@ parent–child
 margin collapsing, media features other than min-/max-width, complex text shaping
 and right-to-left text (characters outside the bundled fonts need a system
 font that has them), selecting image alt text or list markers, find across separate blocks or
-in image alt text, text shadows, transforms and animations, and broad website
+in image alt text, text shadows, transforms other than `translate()`, animations, and broad website
 compatibility. Cognet stores only its own profile folder (see 0.7 above)
 and never reads, moves or changes
 any other browser's profile data.

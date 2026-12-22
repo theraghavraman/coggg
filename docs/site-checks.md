@@ -35,10 +35,10 @@ For each screenshot, compare with the same page in your usual browser:
 - **Web fonts** are not downloaded; pages use the bundled fonts.
 - `position: fixed` and `sticky` scroll with the page; there is no
   scrolling inside boxes with `overflow: auto`.
-- Grid supports column templates and spans; named areas, row templates and
-  `grid-row` are ignored (items fill rows in order).
+- `subgrid` is not supported, and `fr` columns can be narrower than their
+  longest word.
 - `:hover` and `:focus` styles never apply.
-- Gradients, shadows, transforms, transitions and animations are not drawn.
+- Transitions, animations, and transforms other than `translate()`.
 
 When a page looks wrong, `cognet --explain ELEMENT_ID ADDRESS` (or Inspect
 in the window) shows which rule won each property and how the box was
