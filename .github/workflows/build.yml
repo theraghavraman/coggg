@@ -44,8 +44,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Not ubuntu-latest: the build needs at least the C library (glibc) of
+          # the system it is built on. 24.04 has 2.39.
           - name: linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - name: windows-x64
             os: windows-latest
           - name: macos-universal

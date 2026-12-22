@@ -13,8 +13,9 @@ page:
   holds `Cognet.app`. (0.5.0 shipped `…-macos-arm64.zip`, Apple silicon only.)
   It is ad-hoc signed, not notarized, so the first time right-click the app
   and choose **Open** (or run `xattr -dr com.apple.quarantine Cognet.app`).
-- **Linux x86_64** (`.tar.gz`): the `cognet` binary. The window needs the
-  X11/Wayland client libraries listed under Setup.
+- **Linux x86_64** (`.tar.gz`): the `cognet` binary, for Ubuntu 24.04, Debian
+  13 or newer (glibc 2.39). The window needs the X11/Wayland client libraries
+  listed under Setup.
 - **Windows x64** (`.zip`): `cognet.exe`. From 0.5.1 it opens without a
   console window; run from a terminal, the headless tools still print there.
 

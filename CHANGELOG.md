@@ -35,6 +35,10 @@ Security:
 - An SVG file can no longer make the SVG library open a picture from the
   local disk.
 
+Packaging:
+- The Linux build is made on Ubuntu 24.04, so it runs there and on Debian 13
+  or newer systems (glibc 2.39 or later).
+
 ## 2.0.1
 
 Follow-up to 2.0.0: modern CSS on real pages, slow pages, packaging.
