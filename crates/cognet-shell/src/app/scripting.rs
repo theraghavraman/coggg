@@ -91,7 +91,7 @@ impl BrowserApp {
     /// tests), then run the timers that became due.
     pub fn advance_script_clock(&mut self, ms: f64) {
         self.script_clock_offset += ms;
-        self.run_script_timers();
+        self.run_page_scripts();
     }
 
     fn script_env(&mut self) -> Env {

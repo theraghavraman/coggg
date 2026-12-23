@@ -10,6 +10,7 @@
 
 pub mod entities;
 pub mod tokenizer;
+pub mod xml;
 
 use crate::dom::{Document, ElementData, NodeData, NodeId};
 use tokenizer::Token;

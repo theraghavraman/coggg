@@ -45,12 +45,13 @@ pub use geometry::{Geometry, Measure};
 
 /// The JavaScript side of the web API.
 pub const PRELUDE: &str = include_str!("prelude.js");
-/// Streams, what talks to servers, and XPath: each makes a function that
-/// the prelude calls and takes away.
-const PARTS: [&str; 3] = [
+/// Streams, what talks to servers, XPath, observers and the like: each makes
+/// a function that the prelude calls and takes away.
+const PARTS: [&str; 4] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
+    include_str!("more.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -878,13 +879,50 @@ fn register_natives(vm: &mut Vm) {
     native!(vm, "__c_byId", 1, |vm, a| {
         let want = arg_str(vm, a, 0)?;
         host(vm, |h| {
-            let found = h
-                .doc
-                .descendants(h.doc.root())
-                .into_iter()
-                .find(|&n| h.doc.element(n).and_then(|e| e.id()) == Some(want.as_str()));
-            Ok(Value::from(found.map_or(-1.0, |n| n.0 as f64)))
+            let mut todo = vec![h.doc.root()];
+            while let Some(n) = todo.pop() {
+                if h.doc.element(n).and_then(|e| e.id()) == Some(want.as_str()) {
+                    return Ok(Value::from(n.0 as f64));
+                }
+                todo.extend(h.doc.node(n).children.iter().rev());
+            }
+            Ok(Value::from(-1.0))
         })
+    });
+    native!(vm, "__c_newDoc", 2, |vm, a| {
+        // newDoc(text, xml): a document apart from the page. For XML, what
+        // comes back is a list: the document, then each element and its
+        // name; or what is wrong with the text.
+        let text = arg_str(vm, a, 0)?;
+        let xml = vm.arg(a, 1).truthy();
+        let (doc, names) = if xml {
+            match cognet_engine::html::xml::parse(&text) {
+                Ok(x) => (x.doc, x.names),
+                Err(e) => return Ok(s(&e)),
+            }
+        } else {
+            (cognet_engine::html::parse(&text), Vec::new())
+        };
+        let first = host(vm, |h| {
+            // In the same order, after all there are: each number goes up
+            // by as much.
+            let first = h.doc.nodes.len();
+            let up = |n: NodeId| NodeId(n.0 + first);
+            for mut n in doc.nodes {
+                n.parent = n.parent.map(up);
+                n.children.iter_mut().for_each(|c| *c = up(*c));
+                h.doc.nodes.push(n);
+            }
+            let contents = doc.contents.iter().map(|(t, f)| (up(*t), up(*f)));
+            h.doc.contents.extend(contents);
+            never_run(&mut h.doc, first);
+            Ok(first)
+        })?;
+        let mut list = vec![Value::from(first as f64)];
+        for (n, name) in names {
+            list.extend([Value::from((n.0 + first) as f64), s(&name)]);
+        }
+        Ok(array(vm, list))
     });
     native!(vm, "__c_content", 1, |vm, a| {
         // The fragment with what is in a <template>.
@@ -1027,6 +1065,13 @@ fn register_natives(vm: &mut Vm) {
                 "historyLength" => Value::from(h.env.history_length.max(1) as f64),
                 _ => Value::Undefined,
             })
+        })
+    });
+    native!(vm, "__c_media", 1, |vm, a| {
+        let q = cognet_engine::css::parse_media_query_list(&arg_str(vm, a, 0)?);
+        host(vm, |h| {
+            let width = h.env.viewport.0;
+            Ok(Value::from(q.iter().any(|q| q.matches(width))))
         })
     });
     native!(vm, "__c_supports", 2, |vm, a| {
