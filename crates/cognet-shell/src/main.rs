@@ -431,7 +431,7 @@ fn run() -> Result<(), String> {
                 Action::Type(t) => headless::type_text(&mut app, &fetcher, &t),
                 Action::Key(k) => headless::press_key(&mut app, &fetcher, &k)?,
                 Action::Eval(code) => println!("eval: {}", app.eval_script(&code)),
-                Action::Wait(ms) => app.advance_script_clock(ms),
+                Action::Wait(ms) => headless::wait(&mut app, &fetcher, ms),
             }
             headless::settle(&mut app, &fetcher);
         }

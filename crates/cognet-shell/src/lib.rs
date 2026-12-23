@@ -16,7 +16,25 @@ pub mod headless {
 
     const MAX_STEPS: usize = 1000;
     /// Rounds of timers that are due at once: some pages never stop.
+    /// Most timers one wait runs one by one.
+    const MAX_WAITS: usize = 5000;
     const MAX_ROUNDS: usize = 50;
+
+    /// Let `ms` milliseconds of the page's time go by, one timer after the
+    /// other, without waiting for them.
+    pub fn wait(app: &mut BrowserApp, fetcher: &Fetcher, ms: f64) {
+        let mut left = ms;
+        for _ in 0..MAX_WAITS {
+            let next = app.next_script_timer_in().map(|d| d.as_millis() as f64);
+            let Some(step) = next.map(|t| t.max(1.0)).filter(|t| *t < left) else {
+                break;
+            };
+            app.advance_script_clock(step);
+            settle(app, fetcher);
+            left -= step;
+        }
+        app.advance_script_clock(left);
+    }
 
     /// Run pending page and image loads synchronously until the app is
     /// idle. The window does the same work on background threads.
