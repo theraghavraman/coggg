@@ -59,6 +59,8 @@ struct LocalScope {
     function: bool,
     /// Free registers begin here again after it.
     base: R,
+    /// What [`Comp::ground`] was before.
+    ground: R,
 }
 
 /// Where a name's value is.
@@ -145,6 +147,9 @@ pub(crate) struct Comp<'a> {
     pending_labels: Vec<Atom>,
     /// Where `?.` goes when it finds nothing.
     pub shorts: Vec<L>,
+    /// Registers from here on only hold what the expression at hand has
+    /// worked out so far: they can be put aside while more is worked out.
+    pub ground: R,
     /// The value of the last statement, for scripts and `eval`.
     completion: Option<R>,
     numbers: QuickMap<u64, u32>,
@@ -162,6 +167,9 @@ pub(crate) enum How {
 }
 
 const MAX_REGISTERS: R = 250;
+/// With so many in use, what a deeply nested expression has worked out so
+/// far is put aside (see [`Op::Stash`]) before going further in.
+pub(crate) const MANY_REGISTERS: R = 200;
 /// Most registers for variables; more of them go to memory.
 const FOR_VARIABLES: R = 190;
 /// The same for a function that needs many registers for other things.
@@ -290,6 +298,7 @@ impl<'a> Comp<'a> {
             ctxs: Vec::new(),
             pending_labels: Vec::new(),
             shorts: Vec::new(),
+            ground: R::MAX,
             completion: None,
             numbers: Default::default(),
             names: Default::default(),
@@ -445,6 +454,7 @@ impl<'a> Comp<'a> {
         let vars = &unit.info.scopes[id as usize].vars;
         let mut s = LocalScope {
             base: self.next,
+            ground: self.ground,
             ..Default::default()
         };
         let mut slots: QuickMap<Atom, (u32, VarKind)> = Default::default();
@@ -536,6 +546,7 @@ impl<'a> Comp<'a> {
             self.op(Op::Empty { d });
         }
         self.scopes.push(s);
+        self.ground = self.next;
     }
 
     /// Mark the innermost scope as a function's own level. `params`: the
@@ -565,6 +576,7 @@ impl<'a> Comp<'a> {
             self.op(Op::PopEnv { n: 1 });
         }
         self.next = s.base;
+        self.ground = s.ground;
     }
 
     pub fn enter_scope(&mut self, id: u32) {
@@ -1513,7 +1525,9 @@ impl<'a> Comp<'a> {
             envs: self.envs(),
             region,
         });
+        let ground = std::mem::replace(&mut self.ground, self.next);
         body(self)?;
+        self.ground = ground;
         let Some(Ctx::Finally { exits, region, .. }) = self.ctxs.pop() else {
             unreachable!()
         };
@@ -1563,7 +1577,9 @@ impl<'a> Comp<'a> {
             is_async,
             region,
         });
+        let ground = std::mem::replace(&mut self.ground, self.next);
         body(self)?;
+        self.ground = ground;
         let Some(Ctx::Iter { region, .. }) = self.ctxs.pop() else {
             unreachable!()
         };
@@ -1682,6 +1698,7 @@ impl<'a> Comp<'a> {
     fn stmt(&mut self, s: &Stmt) -> PResult<()> {
         self.deep(s.pos)?;
         let mark = self.next;
+        self.ground = mark;
         let labels = match &s.s {
             S::Label(..) => Vec::new(),
             _ => std::mem::take(&mut self.pending_labels),

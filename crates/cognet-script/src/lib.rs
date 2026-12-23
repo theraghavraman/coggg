@@ -62,6 +62,9 @@ const STOPPED: &str = "The page's scripts took too long or too much memory and w
 pub const LOAD_TIME_LIMIT: Duration = Duration::from_secs(10);
 /// Longest one event, timer or network reply may work (2.2).
 pub const EVENT_TIME_LIMIT: Duration = Duration::from_secs(4);
+/// How much longer a page's WebAssembly may go on: a program in another
+/// language, such as a whole Python, can need a while to begin.
+const WASM_TIME: Duration = Duration::from_secs(30);
 
 /// Most memory one run of a page's scripts may add, when the program uses
 /// [`CountingAllocator`].
@@ -325,6 +328,8 @@ pub struct EventInit {
 struct Host {
     doc: Document,
     env: Env,
+    /// When this turn of the page's scripts began, at `env.now_ms`.
+    begun: Instant,
     out: Outcome,
     /// Inline `<script>` elements inserted by script, to run next.
     pending_inline: VecDeque<(NodeId, String)>,
@@ -1056,7 +1061,7 @@ fn register_natives(vm: &mut Vm) {
                 "height" => Value::from(h.env.viewport.1 as f64),
                 "scrollY" => Value::from(h.env.scroll_y as f64),
                 "cookie" => s(&h.env.cookie),
-                "now" => Value::from(h.env.now_ms),
+                "now" => Value::from(h.env.now_ms + h.begun.elapsed().as_secs_f64() * 1e3),
                 "pageHeight" => Value::from(h.geometry().map_or(0.0, |g| g.height as f64)),
                 "focus" => Value::from(h.env.focus.map_or(-1.0, |n| n.0 as f64)),
                 "caretStart" => Value::from(h.env.caret.0 as f64),
@@ -1336,6 +1341,17 @@ impl Default for PageScript {
     }
 }
 
+/// The limit in seconds that `COGNET_SCRIPT_SECONDS` asks for: heavy
+/// programs, such as a whole Python, need more than an ordinary page.
+fn patience() -> Option<Duration> {
+    static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let v = std::env::var("COGNET_SCRIPT_SECONDS").ok()?;
+        let v = v.trim().parse::<f64>().ok().filter(|v| *v > 0.0)?;
+        Some(Duration::from_secs_f64(v.min(3600.0)))
+    })
+}
+
 impl PageScript {
     pub fn new() -> PageScript {
         let modules: Rc<Modules> = Rc::default();
@@ -1353,8 +1369,8 @@ impl PageScript {
             console: Vec::new(),
             errors: Vec::new(),
             deadline: None,
-            load_limit: LOAD_TIME_LIMIT,
-            event_limit: EVENT_TIME_LIMIT,
+            load_limit: patience().unwrap_or(LOAD_TIME_LIMIT),
+            event_limit: patience().unwrap_or(EVENT_TIME_LIMIT),
             stopped: false,
             modules,
             queue: VecDeque::new(),
@@ -1414,6 +1430,7 @@ impl PageScript {
             .deadline
             .unwrap_or_else(|| Instant::now() + self.event_limit);
         self.vm.limits.until = Some(until);
+        self.vm.limits.wasm = WASM_TIME;
         self.vm.limits.memory = Some((allocated, allocated() + SCRIPT_MEMORY));
         let lent = std::mem::take(doc);
         let (new_rules, stale) = (env.new_rules, env.restyle_due);
@@ -1421,6 +1438,7 @@ impl PageScript {
             *h.borrow_mut() = Some(Host {
                 doc: lent,
                 env,
+                begun: Instant::now(),
                 out: Outcome::default(),
                 pending_inline: VecDeque::new(),
                 current: None,

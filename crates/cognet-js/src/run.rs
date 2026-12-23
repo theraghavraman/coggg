@@ -1605,6 +1605,22 @@ impl Vm {
                 r!(d) = Value::Obj(self.heap.alloc_array(v));
             }
 
+            Op::Stash { r, n } => {
+                let from = r as usize;
+                let all = (from..from + n as usize).map(|i| r!(i).clone()).collect();
+                r!(r) = Value::Obj(self.heap.alloc_array(all));
+            }
+            Op::Unstash { r, n, s, d } => {
+                let v = r!(s).clone();
+                if let Value::Obj(o) = r!(r) {
+                    let all = std::mem::take(&mut self.heap.obj_mut(o).elems);
+                    for (i, x) in all.into_iter().take(n as usize).enumerate() {
+                        r!(r as usize + i) = x;
+                    }
+                }
+                r!(d) = v;
+            }
+
             Op::ListFrom { a, n } => {
                 if let Value::Obj(o) = r!(a) {
                     let all = &mut self.heap.obj_mut(o).elems;

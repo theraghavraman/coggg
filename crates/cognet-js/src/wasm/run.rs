@@ -7,6 +7,7 @@ use super::simd;
 use super::*;
 use crate::heap::*;
 use crate::vm::*;
+use std::time::{Duration, Instant};
 
 /// How far a function's registers reach. The stack always has that much, so
 /// that no register has to be checked.
@@ -897,6 +898,25 @@ impl Vm {
                         globals[i as usize] = r!(s);
                         continue;
                     }
+                    // Globals that others see too, such as the stack pointer
+                    // of what Emscripten makes: often, so not the slow way.
+                    Op::SharedGet { d, i } => {
+                        let o = inst.shared.borrow()[i as usize];
+                        match self.wasm(o) {
+                            Some(WasmObj::Global(g)) if g.ty != Ty::V128 => put!(d, g.bits[0]),
+                            _ => break Why::Slow,
+                        }
+                    }
+                    Op::SharedSet { s, i } => {
+                        let o = inst.shared.borrow()[i as usize];
+                        match self.wasm_mut(o) {
+                            Some(WasmObj::Global(g)) if g.ty != Ty::V128 => {
+                                g.bits[0] = r!(s);
+                                continue;
+                            }
+                            _ => break Why::Slow,
+                        }
+                    }
                     Op::GlobalGetV { d, i } => {
                         let (x, y) = (globals[i as usize], globals[i as usize + 1]);
                         put_wide!(d, x as u128 | (y as u128) << 64)
@@ -1187,6 +1207,15 @@ impl Vm {
     fn wasm_turn(&mut self) -> Res<()> {
         if self.heap.bytes > self.heap.collect_at {
             self.collect();
+        }
+        if let (Some(until), false) = (self.limits.until, self.limits.wasm.is_zero()) {
+            // A little more time each time it is up, while there is some.
+            const MORE: Duration = Duration::from_millis(500);
+            if self.fuel <= TURNS && Instant::now() + MORE / 2 > until {
+                let more = MORE.min(self.limits.wasm);
+                self.limits.wasm -= more;
+                self.limits.until = Some(until + more);
+            }
         }
         self.tick(TURNS)
     }

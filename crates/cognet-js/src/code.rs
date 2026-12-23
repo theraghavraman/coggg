@@ -238,6 +238,20 @@ pub enum Op {
         s: R,
     },
 
+    /// Put `n` registers from `r` on aside, in a list that takes the place
+    /// of the first.
+    Stash {
+        r: R,
+        n: R,
+    },
+    /// Bring them back, and then `d` is what `s` was.
+    Unstash {
+        r: R,
+        n: R,
+        s: R,
+        d: R,
+    },
+
     // Making things.
     /// `room`: how many properties it will soon have.
     NewObject {

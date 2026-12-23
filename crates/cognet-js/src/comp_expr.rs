@@ -215,9 +215,37 @@ impl Comp<'_> {
         true
     }
 
+    /// Work out `e` with the registers of the expression around it put
+    /// aside, as there are few left.
+    fn put_aside(&mut self, e: &Expr, d: R) -> PResult<()> {
+        let (r, next) = (self.ground, self.next);
+        let n = next - r;
+        self.op(Op::Stash { r, n });
+        self.next = r + 1;
+        let s = self.tmp();
+        self.ex(e, s)?;
+        self.op(Op::Unstash { r, n, s, d });
+        self.next = next;
+        Ok(())
+    }
+
+    /// Whether `e` needs registers of its own and can stand alone.
+    fn is_apart(&self, e: &Expr) -> bool {
+        match e.e {
+            E::Ident(_) | E::This | E::Num(_) | E::Str(_) | E::Bool(_) | E::Null => false,
+            E::Function(_) | E::Paren(_) => false,
+            // A `?.` in one of these can leave the whole chain.
+            E::Member(..) | E::Index(..) | E::Private(..) | E::Call(..) => self.shorts.is_empty(),
+            _ => true,
+        }
+    }
+
     pub fn ex(&mut self, e: &Expr, d: R) -> PResult<()> {
         self.deep(e.pos)?;
         let mark = self.next;
+        if mark >= MANY_REGISTERS && mark.saturating_sub(self.ground) >= 16 && self.is_apart(e) {
+            return self.put_aside(e, d);
+        }
         match &e.e {
             E::Paren(i) => self.ex(i, d)?,
             E::Ident(a) => self.load(*a, e.pos, d),

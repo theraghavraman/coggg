@@ -191,6 +191,9 @@ intrinsics! {
 #[derive(Clone)]
 pub struct Limits {
     pub until: Option<Instant>,
+    /// How much longer than that WebAssembly may go on: a whole program in
+    /// another language can need a while to begin.
+    pub wasm: std::time::Duration,
     /// Most memory for objects, in bytes, roughly.
     pub heap: usize,
     /// Memory the whole program uses, if the host counts it, and the most
@@ -204,6 +207,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             until: None,
+            wasm: Default::default(),
             heap: 3 << 30,
             memory: None,
             frames: 10_000,
