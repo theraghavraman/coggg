@@ -230,10 +230,14 @@ pub(crate) fn size_image(
         ));
     }
 
-    // Height input. Percentage heights need a definite containing block
-    // height, which Cognet's block layout never has, so they count as auto.
+    // Height input. Percentage heights need a containing block whose height
+    // doesn't depend on its content; otherwise they count as auto.
     let (h_given, h_src_given): (Option<f32>, String) = match st.height {
         Size::Px(v) => (Some(v), format!("CSS height ({})", px(v))),
+        s if ctx.known_height(s).is_some() => (
+            ctx.known_height(s),
+            format!("CSS height ({})", describe_size(s)),
+        ),
         Size::Percent(_) | Size::Calc(..) => {
             let p = describe_size(st.height);
             steps.push(format!(
@@ -298,6 +302,8 @@ pub(crate) fn size_image(
 
     let mut h = h_given;
     let mut h_src = h_src_given.clone();
+    // Whether the width is set, rather than following from the image.
+    let w_given = w.is_some();
     match (w, h, &ratio) {
         (Some(_), Some(_), _) => {
             if let (Some((r, _)), Some(wv), Some(hv)) = (&ratio, w, h) {
@@ -349,6 +355,56 @@ pub(crate) fn size_image(
                     "The height is fixed, so clamping the width changes the aspect ratio".into(),
                 );
             }
+        }
+    }
+
+    // max-height, then min-width and min-height; a side that is auto follows
+    // the ratio, within its own limits.
+    let around = cb_width.unwrap_or(f32::INFINITY);
+    let finite = |s: Size| s.resolve(around).filter(|v| v.is_finite());
+    let (min_w, max_w) = (finite(st.min_width), finite(st.max_width));
+    let (min_h, max_h) = (
+        ctx.known_height(st.min_height),
+        ctx.known_height(st.max_height),
+    );
+    if let (Some(wv), Some(hv)) = (w, h) {
+        let (mut nw, mut nh) = (wv, hv);
+        let r = ratio.as_ref().map(|r| r.0);
+        let free_w = !w_given;
+        if let Some(m) = max_h.filter(|m| nh > *m) {
+            nh = m;
+            if let (Some(r), true) = (r, free_w) {
+                nw = m * r;
+            }
+        }
+        if let Some(m) = min_w.filter(|m| nw < *m) {
+            nw = m;
+            if let (Some(r), true) = (r, h_given.is_none()) {
+                nh = max_h.map_or(m / r, |x| x.min(m / r));
+            }
+        }
+        if let Some(m) = min_h.filter(|m| nh < *m) {
+            nh = m;
+            if let (Some(r), true) = (r, free_w) {
+                nw = max_w.map_or(m * r, |x| x.min(m * r));
+            }
+        }
+        if (nw, nh) != (wv, hv) {
+            let why = "within min-width, min-height and max-height";
+            steps.push(format!(
+                "{} × {} becomes {} × {} to stay {why}",
+                px(wv),
+                px(hv),
+                px(nw),
+                px(nh)
+            ));
+            if nw != wv {
+                w_src = format!("{why}, from {}", px(wv));
+            }
+            if nh != hv {
+                h_src = format!("{why}, from {}", px(hv));
+            }
+            (w, h) = (Some(nw), Some(nh));
         }
     }
 

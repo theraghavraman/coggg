@@ -37,9 +37,9 @@ text and pictures, and anyone learning or debugging CSS.
 
 It isn't a replacement for your main browser yet. These don't work:
 
-- video and audio, web apps built on `<canvas>`, WebGL, WebSockets or workers,
-  and pages inside pages (`<iframe>`), which many sign-in and payment forms
-  need
+- video and audio, web apps built on JavaScript modules, `<canvas>`, WebGL,
+  WebSockets or workers, and pages inside pages (`<iframe>`), which many
+  sign-in and payment forms need
 - web fonts (pages use the bundled fonts), uploading files, printing
 - extensions, and sync between computers
 - screen readers: Cognet doesn't describe its window to them yet

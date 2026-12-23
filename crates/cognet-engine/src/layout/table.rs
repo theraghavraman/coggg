@@ -61,6 +61,10 @@ enum CellSrc<'a> {
     Element(&'a BuildBlock),
     /// A non-cell block in a row: wrapped in an anonymous cell.
     Wrapped(&'a BuildBlock),
+    /// Several things in a row that aren't cells, one after the other: they
+    /// share an anonymous cell. With the row or table they are in, and the
+    /// index there of the first one.
+    Loose(&'a [BuildChild], NodeId, usize),
     /// Text directly in a row or table: an anonymous cell; `style` is the
     /// element whose style the text uses for its strut.
     Inline(&'a [InlineItem], NodeId),
@@ -144,14 +148,27 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
 
     fn row_cells<'b>(ctx: &Ctx, row: &'b BuildBlock) -> Vec<CellSrc<'b>> {
         let mut cells = Vec::new();
-        for c in &row.children {
+        let mut loose = None;
+        for (i, c) in row.children.iter().enumerate() {
             match c {
                 BuildChild::Block(cb) if display_of(ctx, cb) == Display::TableCell => {
+                    if let Some(from) = loose.take() {
+                        cells.push(loose_cell(row.node, &row.children, from, i));
+                    }
                     cells.push(CellSrc::Element(cb))
                 }
-                BuildChild::Block(cb) => cells.push(CellSrc::Wrapped(cb)),
-                BuildChild::Inline(items) => cells.push(CellSrc::Inline(items, row.node)),
+                _ => {
+                    loose.get_or_insert(i);
+                }
             }
+        }
+        if let Some(from) = loose {
+            cells.push(loose_cell(
+                row.node,
+                &row.children,
+                from,
+                row.children.len(),
+            ));
         }
         cells
     }
@@ -159,7 +176,18 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
     fn group_rows<'b>(ctx: &Ctx, g: &'b BuildBlock) -> Vec<(Option<NodeId>, Vec<CellSrc<'b>>)> {
         let mut rows: Vec<(Option<NodeId>, Vec<CellSrc<'b>>)> = Vec::new();
         let mut anon: Option<Vec<CellSrc<'b>>> = None;
-        for c in &g.children {
+        let mut loose = None;
+        for (i, c) in g.children.iter().enumerate() {
+            let part = matches!(c, BuildChild::Block(b)
+                if matches!(display_of(ctx, b), Display::TableRow | Display::TableCell));
+            if !part {
+                loose.get_or_insert(i);
+                continue;
+            }
+            if let Some(from) = loose.take() {
+                anon.get_or_insert_with(Vec::new)
+                    .push(loose_cell(g.node, &g.children, from, i));
+            }
             match c {
                 BuildChild::Block(rb) if display_of(ctx, rb) == Display::TableRow => {
                     if let Some(cells) = anon.take() {
@@ -170,14 +198,16 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
                 BuildChild::Block(cb) if display_of(ctx, cb) == Display::TableCell => {
                     anon.get_or_insert_with(Vec::new).push(CellSrc::Element(cb));
                 }
-                BuildChild::Block(cb) => {
-                    anon.get_or_insert_with(Vec::new).push(CellSrc::Wrapped(cb));
-                }
-                BuildChild::Inline(items) => {
-                    anon.get_or_insert_with(Vec::new)
-                        .push(CellSrc::Inline(items, g.node));
-                }
+                _ => {}
             }
+        }
+        if let Some(from) = loose {
+            anon.get_or_insert_with(Vec::new).push(loose_cell(
+                g.node,
+                &g.children,
+                from,
+                g.children.len(),
+            ));
         }
         if let Some(cells) = anon.take() {
             rows.push((None, cells));
@@ -193,7 +223,20 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
             loose.get_or_insert_with(Vec::new).push((None, c));
         }
     };
-    for child in src.children() {
+    let children = src.children();
+    let mut run = None;
+    for (i, child) in children.iter().enumerate() {
+        let part = matches!(child, BuildChild::Block(b)
+            if display_of(ctx, b).is_table_part());
+        if !part {
+            run.get_or_insert(i);
+            continue;
+        }
+        if let Some(from) = run.take() {
+            loose_cells
+                .get_or_insert_with(Vec::new)
+                .push(loose_cell(style_node, children, from, i));
+        }
         match child {
             BuildChild::Block(b) => {
                 let d = display_of(ctx, b);
@@ -263,19 +306,19 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
                             .get_or_insert_with(Vec::new)
                             .push(CellSrc::Element(b));
                     }
-                    _ => {
-                        loose_cells
-                            .get_or_insert_with(Vec::new)
-                            .push(CellSrc::Wrapped(b));
-                    }
+                    _ => {}
                 }
             }
-            BuildChild::Inline(items) => {
-                loose_cells
-                    .get_or_insert_with(Vec::new)
-                    .push(CellSrc::Inline(items, style_node));
-            }
+            BuildChild::Inline(_) => {}
         }
+    }
+    if let Some(from) = run {
+        loose_cells.get_or_insert_with(Vec::new).push(loose_cell(
+            style_node,
+            children,
+            from,
+            children.len(),
+        ));
     }
     flush_cells(&mut loose, &mut loose_cells);
     if let Some(rows) = loose.take() {
@@ -468,6 +511,11 @@ fn cell_intrinsic(
             let max = max_content_width(ctx, b, depth + 1) + ex + m;
             (min, max.max(min), None)
         }
+        CellSrc::Loose(children, node, from) => {
+            let b = loose_block(children, node, from);
+            let min = min_content_width(ctx, &b, depth + 1);
+            (min, max_content_width(ctx, &b, depth + 1).max(min), None)
+        }
         CellSrc::Inline(items, _) => {
             let min = inline::min_content_width(ctx, items);
             let max = super::flex::inline_max_width(ctx, items, cell_style_node(cell));
@@ -479,7 +527,25 @@ fn cell_intrinsic(
 fn cell_style_node(cell: &Cell) -> NodeId {
     match cell.src {
         CellSrc::Element(b) | CellSrc::Wrapped(b) => b.node,
-        CellSrc::Inline(_, n) => n,
+        CellSrc::Inline(_, n) | CellSrc::Loose(_, n, _) => n,
+    }
+}
+
+/// The anonymous cell around `children[from..to]` of a row or table.
+fn loose_cell(b_node: NodeId, children: &[BuildChild], from: usize, to: usize) -> CellSrc<'_> {
+    match &children[from..to] {
+        [BuildChild::Block(b)] => CellSrc::Wrapped(b),
+        [BuildChild::Inline(items)] => CellSrc::Inline(items, b_node),
+        several => CellSrc::Loose(several, b_node, from),
+    }
+}
+
+fn loose_block(children: &[BuildChild], node: NodeId, from: usize) -> BuildBlock {
+    BuildBlock {
+        node,
+        children: children.to_vec(),
+        anon_table: false,
+        anon_cell: Some(from),
     }
 }
 
@@ -588,7 +654,7 @@ fn measure_columns(
 /// Table (min, max) width of its border box, for when the table itself is
 /// inside something being measured (a cell, a flex item).
 pub(crate) fn table_intrinsic(ctx: &Ctx, src: &TableSrc, depth: usize) -> (f32, f32) {
-    if depth > 64 {
+    if depth > crate::html::MAX_DEPTH {
         return (0.0, 0.0);
     }
     let st = ctx.style(src.style_node());
@@ -661,6 +727,30 @@ pub(crate) fn layout_table(
     y: f32,
     depth: usize,
     forced_width: Option<(f32, String)>,
+) -> LayoutBox {
+    let snode = src.style_node();
+    let st = ctx.style(snode);
+    let is_element = matches!(src, TableSrc::Element(_));
+    let table_h = ctx.known_height(st.height).filter(|_| is_element);
+    // A cell's own height depends on its row: percentages inside don't count.
+    ctx.heights.borrow_mut().push(None);
+    let mut table = layout_table_boxes(ctx, src, cb_x, cb_w, y, depth, forced_width, table_h);
+    ctx.heights.borrow_mut().pop();
+    table.fit.own = table.dims.content.height;
+    table.fit.done = table.dims.content.height;
+    table
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_table_boxes(
+    ctx: &Ctx,
+    src: TableSrc,
+    cb_x: f32,
+    cb_w: f32,
+    y: f32,
+    depth: usize,
+    forced_width: Option<(f32, String)>,
+    table_h: Option<f32>,
 ) -> LayoutBox {
     let snode = src.style_node();
     let st = ctx.style(snode);
@@ -1147,7 +1237,15 @@ pub(crate) fn layout_table(
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
+                    fit: Default::default(),
                 }
+            }
+            CellSrc::Loose(children, node, from) => {
+                let b = loose_block(children, node, from);
+                let why = "the width of its column".to_string();
+                let mut lb = layout_block(ctx, &b, x, w, 0.0, depth + 1, Some((w, why)));
+                lb.notes = vec!["Anonymous table cell around what isn't a cell".into()];
+                lb
             }
             CellSrc::Inline(items, style) => {
                 let mark = ctx.inline_mark();
@@ -1167,6 +1265,7 @@ pub(crate) fn layout_table(
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
+                    fit: Default::default(),
                 }
             }
         };
@@ -1186,8 +1285,12 @@ pub(crate) fn layout_table(
             _ => VerticalAlign::Baseline,
         }
     };
-    let is_baseline =
-        |c: &Cell| matches!(valign(c), VerticalAlign::Baseline | VerticalAlign::Other);
+    let is_baseline = |c: &Cell| {
+        !matches!(
+            valign(c),
+            VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom
+        )
+    };
     let mut row_h = vec![0.0f32; nrows];
     let mut row_baseline = vec![0.0f32; nrows];
     for (ci, c) in grid.cells.iter().enumerate() {
@@ -1236,7 +1339,7 @@ pub(crate) fn layout_table(
     let grid_h_natural = if nrows > 0 { acc } else { 0.0 };
     let mut grid_h = grid_h_natural;
     if is_element {
-        if let Size::Px(h) = st.height {
+        if let Some(h) = table_h {
             let inner = (h - pad[0] - pad[2] - border[0] - border[2]).max(0.0);
             if inner > grid_h && nrows > 0 {
                 // Extra height goes to the rows evenly.
@@ -1269,7 +1372,7 @@ pub(crate) fn layout_table(
             VerticalAlign::Top => 0.0,
             VerticalAlign::Middle => free / 2.0,
             VerticalAlign::Bottom => free,
-            VerticalAlign::Baseline | VerticalAlign::Other => {
+            _ => {
                 if c.rowspan == 1 {
                     match l.baseline {
                         Some(b) => (row_baseline[c.row] - b).max(0.0).min(free),
@@ -1331,7 +1434,7 @@ pub(crate) fn layout_table(
                 VerticalAlign::Middle => "middle",
                 VerticalAlign::Bottom => "bottom",
                 VerticalAlign::Baseline => "baseline",
-                VerticalAlign::Other => "baseline (other values act as baseline in cells)",
+                _ => "baseline (other values act as baseline in cells)",
             },
             px(dy_align)
         ));
@@ -1392,6 +1495,7 @@ pub(crate) fn layout_table(
             flex_item: None,
             border_colors: None,
             layer: Layer::Normal,
+            fit: Default::default(),
         }));
     }
     let mut children = caption_boxes;
@@ -1427,6 +1531,7 @@ pub(crate) fn layout_table(
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
+                    fit: Default::default(),
                 });
             }
             None => table_children.extend(rows),
@@ -1472,6 +1577,7 @@ pub(crate) fn layout_table(
             None
         },
         layer: Layer::Normal,
+        fit: Default::default(),
     };
     if grid.captions.is_empty() {
         let mut tb = table_box;
@@ -1518,6 +1624,7 @@ pub(crate) fn layout_table(
         flex_item: None,
         border_colors: None,
         layer: Layer::Normal,
+        fit: Default::default(),
     }
 }
 

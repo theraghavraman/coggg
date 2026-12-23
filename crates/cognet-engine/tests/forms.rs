@@ -61,10 +61,7 @@ fn form_data_follows_the_html_rules() {
         ]
     );
     assert_eq!(forms::urlencode(&sub.pairs[..1]), "q=a+b");
-    assert_eq!(
-        forms::urlencode(&[("k&".into(), "é=1".into())]),
-        "k%26=%C3%A9%3D1"
-    );
+    assert_eq!(forms::urlencode(&[("k&", "é=1")]), "k%26=%C3%A9%3D1");
 }
 
 #[test]
@@ -120,7 +117,13 @@ fn controls_lay_out_as_replaced_boxes() {
     let sel = info("s").unwrap();
     assert_eq!(sel.control.as_ref().unwrap().lines[0].0, "Short");
     assert!(sel.width > 20.0 * 6.66, "widest option sets the width");
-    assert_eq!(info("b").unwrap().control.unwrap().lines[0].0, "Go now");
+    // A button is a box around whatever is in it.
+    assert!(info("b").is_none());
+    let b = r
+        .layout
+        .find(s.doc.get_element_by_id("b").unwrap())
+        .unwrap();
+    assert_eq!(b.lines[0].fragments[0].text, "Go now");
     assert!(info("h").is_none(), "hidden inputs make no box");
     let ta = info("ta").unwrap();
     assert!(

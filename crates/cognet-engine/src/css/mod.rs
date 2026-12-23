@@ -5,6 +5,7 @@
 //! declaration is skipped up to the next `;`. Each declaration remembers the
 //! line it came from so the inspector can point at it.
 
+pub mod color;
 pub mod selector;
 pub mod values;
 
@@ -139,12 +140,16 @@ impl MediaRule {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stylesheet {
     pub origin: Origin,
+    /// The `<link>` or `<style>` element it comes from, if known.
+    pub owner: Option<crate::dom::NodeId>,
     /// Human-readable source, e.g. `style.css` or `<style> #1`.
     pub label: String,
     /// Full URL of an external sheet, if any.
     pub url: Option<String>,
     /// Rules in source order, including those inside `@media` blocks.
     pub rules: Vec<Rule>,
+    /// The element's `media` attribute, and the entry of `media` it became.
+    pub media_attr: Option<(String, usize)>,
     /// `@media` blocks in source order; rules point into this list.
     pub media: Vec<MediaRule>,
     /// Cascade layer names (`@layer`) in the order this sheet first
@@ -625,6 +630,27 @@ fn supports_in_parens(tok: &str) -> Option<bool> {
 /// Restrict every rule of `sheet` to a media query list, as the `media`
 /// attribute of `<link>` and `<style>` does (2.0.1).
 impl Stylesheet {
+    /// The `media` attribute became something else (or went away).
+    pub fn change_media(&mut self, condition: Option<&str>) {
+        let new = condition.map(str::trim).filter(|c| !c.is_empty());
+        if self.media_attr.as_ref().map(|(m, _)| m.as_str()) == new {
+            return;
+        }
+        match self.media_attr.take() {
+            Some((_, at)) => {
+                let text = new.unwrap_or("all");
+                self.media[at].text = text.to_string();
+                self.media[at].queries = parse_media_query_list(text);
+                self.media_attr = new.map(|n| (n.to_string(), at));
+                if new.is_none() {
+                    // Still there, as a condition that always holds.
+                    self.media_attr = Some(("all".into(), at));
+                }
+            }
+            None => self.restrict_to_media(new.unwrap_or("all")),
+        }
+    }
+
     pub fn restrict_to_media(&mut self, condition: &str) {
         let condition = condition.trim();
         if condition.is_empty() || condition.eq_ignore_ascii_case("all") {
@@ -632,6 +658,7 @@ impl Stylesheet {
         }
         let text = condition.split_whitespace().collect::<Vec<_>>().join(" ");
         let outer = self.media.len();
+        self.media_attr = Some((condition.to_string(), outer));
         self.media.push(MediaRule {
             text,
             line: 1,
@@ -800,6 +827,8 @@ pub fn nested_too_deeply(s: &str) -> bool {
 /// Parse a style sheet.
 pub fn parse_stylesheet(text: &str, origin: Origin, label: &str, url: Option<&str>) -> Stylesheet {
     let mut sheet = Stylesheet {
+        owner: None,
+        media_attr: None,
         origin,
         label: label.to_string(),
         url: url.map(str::to_string),
@@ -1017,6 +1046,46 @@ fn longhand(d: &Declaration, prop: &str, value: &str) -> Declaration {
     }
 }
 
+/// The name of a flow-relative property (`margin-inline-start`) for text
+/// written from left to right and top to bottom, the only way Cognet writes.
+fn physical_name(p: &str) -> Option<String> {
+    let sizes = [("inline-size", "width"), ("block-size", "height")];
+    for (logical, physical) in sizes {
+        if let Some(pre) = p.strip_suffix(logical) {
+            if matches!(pre, "" | "min-" | "max-") {
+                return Some(format!("{pre}{physical}"));
+            }
+        }
+    }
+    let corners = [
+        ("border-start-start-radius", "border-top-left-radius"),
+        ("border-start-end-radius", "border-top-right-radius"),
+        ("border-end-end-radius", "border-bottom-right-radius"),
+        ("border-end-start-radius", "border-bottom-left-radius"),
+    ];
+    if let Some((_, c)) = corners.iter().find(|(l, _)| *l == p) {
+        return Some(c.to_string());
+    }
+    let sides = [
+        ("inline-start", "left"),
+        ("inline-end", "right"),
+        ("block-start", "top"),
+        ("block-end", "bottom"),
+    ];
+    for (logical, side) in sides {
+        let Some((pre, post)) = p.split_once(logical) else {
+            continue;
+        };
+        return match (pre, post) {
+            ("inset-", "") => Some(side.to_string()),
+            ("margin-" | "padding-" | "border-", "") => Some(format!("{pre}{side}")),
+            ("border-", "-width" | "-style" | "-color") => Some(format!("{pre}{side}{post}")),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Expand `margin`, `padding`, `border*` and `background` into longhands.
 /// Values that cannot be split are passed through unchanged and will be
 /// rejected (and reported as invalid) by the cascade.
@@ -1024,6 +1093,21 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
     // Older sites still write masks with the prefix only.
     if d.property.starts_with("-webkit-mask") {
         d.property.drain(.."-webkit-".len());
+    }
+    if let Some(name) = physical_name(&d.property) {
+        let one = longhand(&d, &name, &d.value);
+        // `border-inline-start` is itself a shorthand.
+        let written = d.property.clone();
+        return expand_shorthand(Declaration {
+            shorthand: None,
+            ..one
+        })
+        .into_iter()
+        .map(|l| Declaration {
+            shorthand: Some(written.clone()),
+            ..l
+        })
+        .collect();
     }
     let sides = ["top", "right", "bottom", "left"];
     let parts = values::split_components(&d.value);
@@ -1041,6 +1125,64 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
         "inherit" | "initial" | "unset"
     );
     match d.property.as_str() {
+        "inset" => {
+            let vals = if keyword {
+                Some([0; 4].map(|_| d.value.clone()))
+            } else {
+                four(&parts)
+            };
+            match vals {
+                Some(v) => sides
+                    .iter()
+                    .zip(v.iter())
+                    .map(|(s, v)| longhand(&d, s, v))
+                    .collect(),
+                None => vec![d],
+            }
+        }
+        "inset-inline" | "inset-block" | "margin-inline" | "margin-block" | "padding-inline"
+        | "padding-block" => {
+            let (first, second) = match &parts[..] {
+                _ if keyword => (&d.value, &d.value),
+                [one] => (one, one),
+                [a, b] => (a, b),
+                _ => return vec![d],
+            };
+            let (what, axis) = d.property.split_once('-').unwrap_or_default();
+            let (a, b) = if axis == "inline" {
+                ("left", "right")
+            } else {
+                ("top", "bottom")
+            };
+            let name = |s: &str| match what {
+                "inset" => s.to_string(),
+                _ => format!("{what}-{s}"),
+            };
+            vec![
+                longhand(&d, &name(a), first),
+                longhand(&d, &name(b), second),
+            ]
+        }
+        "border-inline" | "border-block" => {
+            let ends = if d.property == "border-inline" {
+                ["border-left", "border-right"]
+            } else {
+                ["border-top", "border-bottom"]
+            };
+            ends.iter()
+                .flat_map(|e| {
+                    expand_shorthand(Declaration {
+                        property: e.to_string(),
+                        shorthand: None,
+                        ..d.clone()
+                    })
+                })
+                .map(|l| Declaration {
+                    shorthand: Some(d.property.clone()),
+                    ..l
+                })
+                .collect()
+        }
         "margin" | "padding" => {
             let vals = if keyword {
                 Some([0; 4].map(|_| d.value.clone()))
@@ -1142,11 +1284,7 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
             let layer_list = crate::style::effects::split_commas(&d.value);
             let layers: Vec<&str> = layer_list.iter().map(String::as_str).collect();
             let last: Vec<String> = values::split_components(layers.last().copied().unwrap_or(""));
-            let color = last
-                .iter()
-                .rev()
-                .find(|p| values::parse_color(&p.to_ascii_lowercase()).is_some())
-                .cloned();
+            let color = last.iter().rev().find(|p| values::is_color(p)).cloned();
             let first = values::split_components(layers.first().copied().unwrap_or(""));
             let mut image = "none".to_string();
             let mut repeat = "repeat".to_string();
@@ -1250,6 +1388,8 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
                 "upper-roman",
                 "none",
                 "decimal-leading-zero",
+                "disclosure-open",
+                "disclosure-closed",
             ];
             let found = if keyword {
                 Some(d.value.clone())
@@ -1259,11 +1399,19 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
                     .map(|p| p.to_ascii_lowercase())
                     .find(|p| types.contains(&p.as_str()))
             };
-            vec![longhand(
-                &d,
-                "list-style-type",
-                found.as_deref().unwrap_or("disc"),
-            )]
+            let inside = parts.iter().any(|p| p.eq_ignore_ascii_case("inside"));
+            vec![
+                longhand(&d, "list-style-type", found.as_deref().unwrap_or("disc")),
+                longhand(
+                    &d,
+                    "list-style-position",
+                    match (keyword, inside) {
+                        (true, _) => &d.value,
+                        (_, true) => "inside",
+                        _ => "outside",
+                    },
+                ),
+            ]
         }
         "font" => expand_font(&d, keyword).unwrap_or_else(|| vec![d]),
         "gap" | "grid-gap" => {

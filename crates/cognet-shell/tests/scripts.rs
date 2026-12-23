@@ -217,3 +217,37 @@ mod network {
         );
     }
 }
+
+#[test]
+fn the_window_tells_scripts_about_scrolling_and_its_size() {
+    let dir = std::env::temp_dir().join(format!("cognet-window-events-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.html");
+    std::fs::write(
+        &file,
+        "<p id=log></p><div style='height:5000px'></div><script>
+         const log = document.getElementById('log');
+         addEventListener('scroll', () => log.textContent += ' at ' + scrollY);
+         document.addEventListener('scroll', () => log.textContent += ' doc');
+         onresize = () => log.textContent += ' size ' + innerWidth;
+         setTimeout(() => location.href = 'b.html', 100000)</script>",
+    )
+    .unwrap();
+    let (mut app, _f) = open(url::Url::from_file_path(&file).unwrap().as_str());
+    app.run_page_scripts();
+    assert_eq!(text(&app, "log"), "", "nothing moved yet");
+    app.scroll_by(120.0);
+    app.run_page_scripts();
+    app.run_page_scripts();
+    assert_eq!(text(&app, "log").trim(), "doc at 120");
+    app.set_size(700.0, 900.0);
+    app.run_page_scripts();
+    let width = app.view_rect().width.round();
+    assert!(text(&app, "log").ends_with(&format!("size {width}")));
+    // What a timer asks for is work for the host straight away.
+    assert!(!app.has_work());
+    app.advance_script_clock(100_001.0);
+    app.run_page_scripts();
+    assert!(app.has_work());
+    let _ = std::fs::remove_dir_all(&dir);
+}

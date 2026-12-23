@@ -31,7 +31,8 @@ For each screenshot, compare with the same page in your usual browser:
 
 - **Web apps**: JavaScript runs, but without modules, `<canvas>`, workers,
   WebSockets or `<iframe>`; pages built entirely by a large script may stay
-  empty or be stopped after ten seconds.
+  empty or be stopped after ten seconds. A page that is empty because it needs
+  modules says so in the status bar.
 - **Web fonts** are not downloaded; pages use the bundled fonts, and
   characters of icon fonts are left out.
 - `position: sticky` scrolls with the page.
@@ -42,6 +43,24 @@ For each screenshot, compare with the same page in your usual browser:
 When a page looks wrong, `cognet --explain ELEMENT_ID ADDRESS` (or Inspect
 in the window) shows which rule won each property and how the box was
 sized, which is usually enough to see which missing feature is to blame.
+
+## Checked for 2.2
+
+The list above has not been run for 2.2 yet: the machine it was built on
+can't reach most websites. Instead, copies of these sites were opened in
+Cognet and in Chrome side by side: the Rust Blog, Jekyll, PostCSS, Vue 2,
+Bevy, Normalize.css, PyPI (one project page), mdBook, Python's list of PEPs,
+Tacit, Underscore, Tufte CSS, and Bootstrap 2.1 and 5.3. Apart from
+typefaces, layout, colours and spacing agree closely. Differences seen:
+
+- Vue's header buttons: letters are not spaced apart (`letter-spacing`).
+- Bootstrap's dashboard: the empty chart area takes no room (`<canvas>`).
+- PEPs: the search box is missing (a JavaScript module makes it).
+- Jekyll: the title bar of the quick-start box has no gradient (one drawn as
+  an SVG picture). Rust Blog: the name in the logo is in a plain typeface (text
+  inside an SVG picture).
+- Underscore: the page's content starts a few pixels lower.
+- Pages without any style of their own use a sans-serif typeface.
 
 ## Speed
 

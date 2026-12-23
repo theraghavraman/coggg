@@ -404,3 +404,30 @@ fn resize_reuses_the_same_pixels() {
         "decoded pixels are shared, not re-decoded"
     );
 }
+
+#[test]
+fn min_and_max_sizes_keep_the_ratio() {
+    // A 400 x 200 picture.
+    for (css, want) in [
+        ("max-height:100px", (200.0, 100.0)),
+        ("max-height:100px;max-width:100px", (100.0, 50.0)),
+        ("min-width:600px", (600.0, 300.0)),
+        ("min-height:300px", (600.0, 300.0)),
+        ("width:300px;max-height:100px", (300.0, 100.0)),
+        ("height:300px;max-height:100px", (200.0, 100.0)),
+        ("width:100px;min-height:80px", (100.0, 80.0)),
+        ("max-height:50%", (400.0, 200.0)),
+    ] {
+        let (s, r) = render_with(
+            &format!("img {{ {css} }}"),
+            "<img id=i src=a.png>",
+            1000.0,
+            loaded(400, 200),
+        );
+        let (w, h) = size(&r, &s, "i");
+        assert!(
+            (w - want.0).abs() < 0.5 && (h - want.1).abs() < 0.5,
+            "{css}: {w} x {h}"
+        );
+    }
+}

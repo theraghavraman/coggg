@@ -26,6 +26,10 @@ enum Track {
     /// `auto`: as wide as its widest item's max-content, sharing leftover
     /// space like 1fr when there is room.
     Auto,
+    /// `fit-content(limit)`: as wide as its content needs, up to the limit
+    /// but never narrower than its longest word. `max-content` is the same
+    /// without a limit, and `min-content` with a limit of 0.
+    Fit(f32),
     /// `minmax(min, max)` with a length min and an fr or length max.
     MinMax(f32, Max),
 }
@@ -84,8 +88,11 @@ fn track(t: &str, width: f32) -> Option<Track> {
     if let Some(fr) = t.strip_suffix("fr") {
         return fr.parse().ok().map(Track::Fr);
     }
-    if t == "auto" || t == "min-content" || t == "max-content" {
-        return Some(Track::Auto);
+    match t.as_str() {
+        "auto" => return Some(Track::Auto),
+        "min-content" => return Some(Track::Fit(0.0)),
+        "max-content" => return Some(Track::Fit(f32::INFINITY)),
+        _ => {}
     }
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|r| r.strip_suffix(')')) {
         let parts = split_top(inner, ',');
@@ -101,6 +108,7 @@ fn track(t: &str, width: f32) -> Option<Track> {
             Track::Fr(f) => Max::Fr(f),
             Track::Px(p) => Max::Px(p),
             Track::Auto => Max::Fr(1.0),
+            Track::Fit(_) => Max::Fr(1.0),
             Track::MinMax(..) => return None,
         };
         return Some(Track::MinMax(min, max));
@@ -109,7 +117,7 @@ fn track(t: &str, width: f32) -> Option<Track> {
         .strip_prefix("fit-content(")
         .and_then(|r| r.strip_suffix(')'))
     {
-        return length(inner, width).map(|p| Track::MinMax(0.0, Max::Px(p)));
+        return length(inner, width).map(Track::Fit);
     }
     length(&t, width).map(Track::Px)
 }
@@ -657,6 +665,9 @@ fn column_sizes(
             Track::Px(p) => sizes[i] = p,
             Track::MinMax(m, Max::Px(p)) => sizes[i] = p.max(m),
             Track::Auto => sizes[i] = of_track(i, true),
+            Track::Fit(limit) => {
+                sizes[i] = of_track(i, true).min(limit.max(of_track(i, false)));
+            }
             Track::Fr(f) | Track::MinMax(_, Max::Fr(f)) => fr_total += f,
         }
     }
@@ -665,7 +676,7 @@ fn column_sizes(
         let span = c.col..c.col + c.cols;
         let autos = tracks[span.clone()]
             .iter()
-            .filter(|t| **t == Track::Auto)
+            .filter(|t| matches!(t, Track::Auto | Track::Fit(_)))
             .count();
         let flexible = tracks[span.clone()]
             .iter()
@@ -677,7 +688,7 @@ fn column_sizes(
         let extra = contribution(ctx, b, it, width, depth, true) - have;
         if extra > 0.0 {
             for i in span {
-                if tracks[i] == Track::Auto {
+                if matches!(tracks[i], Track::Auto | Track::Fit(_)) {
                     sizes[i] += extra / autos as f32;
                 }
             }
@@ -869,6 +880,7 @@ pub(crate) fn layout_grid(
     x: f32,
     y: f32,
     width: f32,
+    fixed_h: Option<f32>,
     depth: usize,
 ) -> GridOutput {
     let st = ctx.style(b.node);
@@ -895,10 +907,6 @@ pub(crate) fn layout_grid(
     }
 
     // The height to share out: a fixed one, or a minimum to reach.
-    let fixed_h = match st.height {
-        Size::Px(h) => Some(h),
-        _ => None,
-    };
     let min_h = match st.min_height {
         Size::Px(h) if h > 0.0 => Some(h),
         _ => None,
@@ -918,7 +926,9 @@ pub(crate) fn layout_grid(
         sizes.iter().map(|s| px(*s)).collect::<Vec<_>>().join(", ")
     ));
 
-    // Lay out each item in its cell's width.
+    // Lay out each item in its cell's width. How tall the cells are isn't
+    // known yet.
+    ctx.heights.borrow_mut().push(None);
     let mut boxes: Vec<(LayoutBox, f32, f32)> = Vec::new();
     for (it, c) in a.items.iter().zip(&a.cells) {
         let last = c.col + c.cols - 1;
@@ -939,6 +949,7 @@ pub(crate) fn layout_grid(
         };
         boxes.push((lb, left + dx, w));
     }
+    ctx.heights.borrow_mut().pop();
 
     let heights: Vec<f32> = boxes
         .iter()
@@ -958,13 +969,25 @@ pub(crate) fn layout_grid(
     }
     let row_y = offsets(&row_h, st.row_gap, room, st.align_content);
     let mut children = Vec::new();
-    for ((mut lb, left, _), c) in boxes.into_iter().zip(&a.cells) {
+    for (((mut lb, left, _), c), item) in boxes.into_iter().zip(&a.cells).zip(&a.items) {
         let last = c.row + c.rows - 1;
         let top = row_y[c.row];
         let h = row_y[last] + row_h[last] - top;
         let mut dy = 0.0;
         if let Some(n) = lb.node {
             let ist = ctx.style(n);
+            if let BuildChild::Block(cb) = item {
+                let sizes = [ist.height, ist.min_height, ist.max_height];
+                if !cb.anon_table && sizes.iter().any(|s| s.is_relative()) {
+                    // Percentages of the cell's height.
+                    ctx.heights.borrow_mut().push(Some(h));
+                    let own = lb.fit.own;
+                    let wanted = ctx.known_height(ist.height).unwrap_or(own);
+                    let wanted = ctx.clamp_height(ist, wanted);
+                    ctx.heights.borrow_mut().pop();
+                    super::fit_height(ctx, cb, &mut lb, wanted, depth + 1);
+                }
+            }
             let free = h - lb.dims.margin_box().height;
             let auto = (ist.margin[0] == Size::Auto, ist.margin[2] == Size::Auto);
             dy = match (auto, ist.align_self.unwrap_or(st.align_items)) {
@@ -981,7 +1004,13 @@ pub(crate) fn layout_grid(
                         && free > 0.0
                         && !ctx.is_image(n)
                     {
-                        lb.dims.content.height += free;
+                        let tall = lb.dims.content.height + free;
+                        match item {
+                            BuildChild::Block(cb) => {
+                                super::fit_height(ctx, cb, &mut lb, tall, depth + 1)
+                            }
+                            BuildChild::Inline(_) => lb.dims.content.height = tall,
+                        }
                     }
                     0.0
                 }
@@ -1028,6 +1057,7 @@ fn layout_item(
     let fill = (w - ex - mg).max(0.0);
     let mut content = match ist.width.resolve(w) {
         Some(cw) => cw,
+        None if ist.width_keyword.is_some() => super::content_width(ctx, cb, w, depth + 1),
         None if justify == ItemAlign::Stretch && auto == (false, false) => fill,
         None => shrink_to_fit(ctx, cb, w, depth + 1),
     };

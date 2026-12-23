@@ -84,10 +84,12 @@ pub fn control_type(doc: &Document, node: NodeId) -> Option<ControlType> {
     })
 }
 
-/// Drawn by Cognet itself rather than from child boxes (everything but a
-/// hidden input; a `<button>` is drawn as a box with its text as label).
+/// Drawn by Cognet itself rather than from child boxes: everything but a
+/// hidden input and `<button>`, whose contents are laid out like any
+/// element's.
 pub fn is_rendered_control(doc: &Document, node: NodeId) -> bool {
-    control_type(doc, node).is_some_and(|t| t != ControlType::Hidden)
+    doc.tag(node) != Some("button")
+        && control_type(doc, node).is_some_and(|t| t != ControlType::Hidden)
 }
 
 /// Disabled by its own attribute or by a disabled `<fieldset>` around it.
@@ -426,10 +428,14 @@ pub struct Submission {
     pub action: String,
     /// The form data set: (name, value) pairs in tree order.
     pub pairs: Vec<(String, String)>,
-    /// `enctype` (only `application/x-www-form-urlencoded` and
-    /// `text/plain` are encoded as such; `multipart/form-data` sends the
-    /// same pairs url-encoded, without files).
+    /// Which of the pairs are file fields (always empty: Cognet can't
+    /// choose files yet).
+    pub files: Vec<usize>,
+    /// `application/x-www-form-urlencoded`, `multipart/form-data` or
+    /// `text/plain`.
     pub enctype: String,
+    /// `accept-charset` as written.
+    pub accept_charset: String,
     /// `target=_blank`: open in a new tab.
     pub new_tab: bool,
 }
@@ -460,17 +466,35 @@ pub fn submission(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Su
         .unwrap_or_else(|| "application/x-www-form-urlencoded".into());
     let new_tab =
         attr("target", "formtarget").is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
+    let data = form_entries(doc, form, submitter);
     Submission {
         method,
         action: attr("action", "formaction").unwrap_or_default(),
-        pairs: form_data(doc, form, submitter),
+        files: (0..data.len()).filter(|&i| data[i].2).collect(),
+        pairs: data.into_iter().map(|(k, v, _)| (k, v)).collect(),
         enctype,
+        accept_charset: fel
+            .and_then(|e| e.attr("accept-charset"))
+            .unwrap_or_default()
+            .to_string(),
         new_tab,
     }
 }
 
 /// The form data set (HTML "constructing the entry list").
 pub fn form_data(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+    form_entries(doc, form, submitter)
+        .into_iter()
+        .map(|(k, v, _)| (k, v))
+        .collect()
+}
+
+/// (name, value, whether it is a file field) for each entry.
+fn form_entries(
+    doc: &Document,
+    form: NodeId,
+    submitter: Option<NodeId>,
+) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     for c in form_controls(doc, form) {
         if is_disabled(doc, c) {
@@ -488,8 +512,8 @@ pub fn form_data(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec
                 } else {
                     format!("{name}.")
                 };
-                out.push((format!("{p}x"), "0".into()));
-                out.push((format!("{p}y"), "0".into()));
+                out.push((format!("{p}x"), "0".into(), false));
+                out.push((format!("{p}y"), "0".into(), false));
             }
             continue;
         }
@@ -499,32 +523,32 @@ pub fn form_data(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec
         match ty {
             ControlType::Submit | ControlType::Reset | ControlType::Button => {
                 if ty == ControlType::Submit && Some(c) == submitter {
-                    out.push((name, value(doc, c)));
+                    out.push((name, value(doc, c), false));
                 }
             }
             ControlType::Checkbox | ControlType::Radio => {
                 if is_checked(doc, c) {
-                    out.push((name, value(doc, c)));
+                    out.push((name, value(doc, c), false));
                 }
             }
             ControlType::Select => {
                 for o in select_options(doc, c) {
                     if o.selected && !o.disabled {
-                        out.push((name.clone(), o.value));
+                        out.push((name.clone(), o.value, false));
                     }
                 }
             }
-            ControlType::File => out.push((name, String::new())),
+            ControlType::File => out.push((name, String::new(), true)),
             ControlType::TextArea => {
                 // Newlines are normalised to CRLF on submission.
                 let v = value(doc, c).replace("\r\n", "\n").replace('\n', "\r\n");
-                out.push((name, v));
+                out.push((name, v, false));
             }
             _ => {
                 if name == "_charset_" && ty == ControlType::Hidden {
-                    out.push((name, "UTF-8".into()));
+                    out.push((name, "UTF-8".into(), false));
                 } else {
-                    out.push((name, value(doc, c)));
+                    out.push((name, value(doc, c), false));
                 }
             }
         }
@@ -533,9 +557,9 @@ pub fn form_data(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec
 }
 
 /// `application/x-www-form-urlencoded` serialisation.
-pub fn urlencode(pairs: &[(String, String)]) -> String {
-    fn enc(s: &str, out: &mut String) {
-        for b in s.bytes() {
+pub fn urlencode<T: AsRef<[u8]>>(pairs: &[(T, T)]) -> String {
+    fn enc(s: &[u8], out: &mut String) {
+        for &b in s {
             match b {
                 b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
                     out.push(b as char)
@@ -550,16 +574,11 @@ pub fn urlencode(pairs: &[(String, String)]) -> String {
         if i > 0 {
             out.push('&');
         }
-        enc(k, &mut out);
+        enc(k.as_ref(), &mut out);
         out.push('=');
-        enc(v, &mut out);
+        enc(v.as_ref(), &mut out);
     }
     out
-}
-
-/// `text/plain` serialisation.
-pub fn plain_encode(pairs: &[(String, String)]) -> String {
-    pairs.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect()
 }
 
 /// A control's state as the page first had it.

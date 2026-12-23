@@ -20,7 +20,7 @@ td, th { display: table-cell; vertical-align: inherit; }
 
 li { display: list-item; }
 
-head, style, script, title, meta, link, base, template, noscript, datalist,
+head, style, script, title, meta, link, base, template, datalist,
 param, area, map, source, track, audio, video, iframe, object, embed, canvas {
   display: none;
 }
@@ -50,13 +50,17 @@ ul ul, ol ul { list-style-type: circle; margin-top: 0; margin-bottom: 0; }
 ul ul ul, ol ul ul, ul ol ul { list-style-type: square; }
 ol ol, ul ol { margin-top: 0; margin-bottom: 0; }
 
-a { color: #0000ee; text-decoration: underline; }
+a[href] { color: #0000ee; text-decoration: underline; }
 
-b, strong, th, dt, legend, summary { font-weight: bold; }
+b, strong, th, dt, legend { font-weight: bold; }
+details > summary { display: list-item; list-style: disclosure-closed inside; }
+details[open] > summary { list-style-type: disclosure-open; }
 pre, code, kbd, samp, tt, var { font-family: monospace; }
 pre, xmp, plaintext, listing { white-space: pre; }
 textarea { white-space: pre-wrap; }
-small { font-size: smaller; }
+small, sub, sup { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
 big { font-size: larger; }
 mark { background-color: yellow; color: black; }
 u, ins { text-decoration: underline; }
@@ -81,9 +85,11 @@ input[type=file] { border: 0; padding: 0; background-color: transparent; }
 input[type=color] { background-color: #efefef; padding: 1px 2px; border-radius: 3px; }
 button, input[type=submit], input[type=reset], input[type=button], input[type=image] {
   border: 1px solid #767676; border-radius: 3px; padding: 1px 6px; background-color: #efefef;
+  box-sizing: border-box; text-transform: none;
 }
-select { background-color: white; border: 1px solid #767676; border-radius: 3px; padding: 0 0 0 4px; }
+button { display: inline-block; text-align: center; }
+select { box-sizing: border-box; background-color: white; border: 1px solid #767676; border-radius: 3px; padding: 0 0 0 4px; }
 select[multiple], select[size] { padding: 0; border-radius: 0; }
 input:disabled, textarea:disabled, select:disabled { background-color: #fafafa; border-color: #c4c4c4; }
-button:disabled, input[type=submit]:disabled, input[type=reset]:disabled, input[type=button]:disabled { background-color: #f6f6f6; border-color: #c4c4c4; }
+button:disabled, input[type=submit]:disabled, input[type=reset]:disabled, input[type=button]:disabled { background-color: #f6f6f6; border-color: #c4c4c4; color: #757575; }
 option, optgroup { display: none; }

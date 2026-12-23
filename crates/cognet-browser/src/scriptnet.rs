@@ -19,7 +19,7 @@
 use crate::cookies::same_site;
 use crate::net::{Fetcher, NavError, USER_AGENT};
 use std::io::Read;
-use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use url::Url;
 
 pub const MAX_SCRIPT_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
@@ -47,28 +47,47 @@ pub struct ScriptResponse {
     pub headers: Vec<(String, String)>,
 }
 
-/// `localhost`, loopback, private (RFC 1918 / ULA) and link-local hosts.
+/// `localhost`, loopback, private and link-local addresses, and names that
+/// only exist on a local network.
 pub fn is_private_host(u: &Url) -> bool {
     match u.host() {
         Some(url::Host::Domain(d)) => {
-            let d = d.to_ascii_lowercase();
-            d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local")
+            // "localhost." is the same name.
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost"
+                || [".localhost", ".local", ".lan", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|t| d.ends_with(t))
         }
-        Some(url::Host::Ipv4(ip)) => {
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-        }
+        Some(url::Host::Ipv4(ip)) => private_v4(ip),
         Some(url::Host::Ipv6(ip)) => {
+            let s = ip.segments();
+            // An IPv4 address written as IPv6: ::ffff:a.b.c.d (mapped),
+            // ::a.b.c.d (compatible) or 64:ff9b::a.b.c.d (NAT64).
+            let holds_v4 = matches!(
+                s[..6],
+                [0, 0, 0, 0, 0, 0xffff] | [0, 0, 0, 0, 0, 0] | [0x64, 0xff9b, 0, 0, 0, 0]
+            );
+            let [.., a, b, c, d] = ip.octets();
             ip.is_loopback()
                 || ip.is_unspecified()
-                || (ip.segments()[0] & 0xfe00) == 0xfc00
-                || (ip.segments()[0] & 0xffc0) == 0xfe80
-                || ip.to_ipv4_mapped().is_some_and(|v4| {
-                    let a = IpAddr::V4(v4);
-                    a.is_loopback() || v4.is_private()
-                })
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (holds_v4 && private_v4(Ipv4Addr::new(a, b, c, d)))
         }
         None => false,
     }
+}
+
+fn private_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    // 0.0.0.0/8 is this computer; 100.64.0.0/10 is shared by a provider's
+    // customers and used by private networks such as Tailscale.
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b))
 }
 
 /// Request headers a page may not set.
@@ -421,10 +440,39 @@ mod tests {
             "http://10.0.0.5/",
             "http://[::1]/",
             "http://printer.local/",
+            // Other ways to write the same places.
+            "http://localhost./",
+            "http://LOCALHOST/",
+            "http://app.localhost./",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0x7f.0.0.1/",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://169.254.169.254/",
+            "http://100.100.1.1/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::ffff:0.0.0.0]/",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::192.168.1.1]/",
+            "http://[fe80::1]/",
+            "http://[fd00::1]/",
+            "http://nas.lan/",
+            "http://metadata.google.internal/",
         ] {
             assert!(is_private_host(&Url::parse(u).unwrap()), "{u}");
         }
-        for u in ["https://example.com/", "http://8.8.8.8/"] {
+        for u in [
+            "https://example.com/",
+            "http://8.8.8.8/",
+            "http://100.128.0.1/",
+            "http://[2606:4700::1111]/",
+            "http://[::ffff:8.8.8.8]/",
+            "https://localhost.example.com/",
+            "https://international/",
+        ] {
             assert!(!is_private_host(&Url::parse(u).unwrap()), "{u}");
         }
     }

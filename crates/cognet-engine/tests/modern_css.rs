@@ -161,3 +161,28 @@ fn grid_columns_spans_and_stretch() {
     assert_eq!(bb("f").width, 520.0);
     assert!(bb("f").y > bb("e").y);
 }
+
+/// `currentcolor` inside something larger, and colours in shorthands (2.2).
+#[test]
+fn new_colours_work_wherever_a_colour_goes() {
+    let s = doc(
+        "<style>
+           p { color: hsl(120 100% 25%); }
+           #a { background: color-mix(in srgb, currentcolor 50%, transparent); border: 2px solid oklch(62.3% .214 259.815); }
+           #b { background: linear-gradient(to right in oklab, currentcolor, oklch(1 0 0)); }
+           #c { --c: oklch(62.3% .214 259.815); background-color: var(--c); text-decoration: underline color-mix(in srgb, currentcolor, red); }
+           @supports (color: oklch(0 0 0)) { #d { color: darkgoldenrod } }
+         </style><p id=a>x<p id=b>x<p id=c>x<p id=d>x",
+    );
+    assert_eq!(
+        text(&s, "a", Property::BackgroundColor),
+        "rgba(0, 128, 0, 0.50)"
+    );
+    assert_eq!(text(&s, "a", Property::BorderTopColor), "#2b7fff");
+    let b = s.styles.get(s.doc.get_element_by_id("b").unwrap()).unwrap();
+    let g = b.background_gradient.as_ref().expect("a gradient");
+    assert_eq!(g.stops[0].1.to_string(), "rgb(0, 128, 0)");
+    assert_eq!(text(&s, "c", Property::BackgroundColor), "#2b7fff");
+    assert_eq!(text(&s, "c", Property::TextDecoration), "underline");
+    assert_eq!(text(&s, "d", Property::Color), "#b8860b");
+}

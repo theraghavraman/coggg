@@ -223,7 +223,8 @@ fn inserted_scripts_run_and_external_ones_are_requested() {
     );
     let p = doc.get_element_by_id("p").unwrap();
     assert_eq!(doc.text_content(p), "inline ran");
-    assert_eq!(out.load_scripts, vec!["/lib.js".to_string()]);
+    let files: Vec<&str> = out.load_scripts.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(files, ["/lib.js"]);
 }
 
 #[test]
@@ -315,4 +316,114 @@ fn scripts_cant_nest_elements_without_end() {
     );
     assert!(out.errors.iter().any(|e| e.contains("too deeply")));
     assert!(!doc.limit_depth(cognet_script::MAX_SCRIPT_TREE_DEPTH));
+}
+
+#[test]
+fn custom_elements_are_upgraded_and_told_what_happens_to_them() {
+    let (mut ps, mut doc) = page(
+        "<my-menu open=yes><b>old</b></my-menu><div id=d></div>
+         <script></script>",
+    );
+    let define = "
+        window.log = [];
+        class Menu extends HTMLElement {
+            static get observedAttributes() { return ['open']; }
+            constructor() { super(); this.made = true; log.push('new ' + this.localName); }
+            connectedCallback() { this.innerHTML = '<i>menu</i>'; log.push('in'); }
+            disconnectedCallback() { log.push('out'); }
+            attributeChangedCallback(n, a, b) { log.push(n + ':' + a + '>' + b); }
+            get size() { return this.children.length; }
+        }
+        customElements.whenDefined('my-menu').then(() => log.push('known'));
+        customElements.define('my-menu', Menu);
+        log.join(' ')";
+    assert_eq!(
+        eval(&mut ps, &mut doc, define),
+        "new my-menu open:null>yes in"
+    );
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "const m = document.querySelector('my-menu');
+             [m.made, m.size, m.textContent, m instanceof Menu0(), m === document.querySelector('my-menu')].join(' ');
+             function Menu0() { return customElements.get('my-menu'); }"
+        ),
+        "true 1 menu true true"
+    );
+    // Inserted, changed and removed ones.
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "log.length = 0;
+             const d = document.getElementById('d');
+             d.innerHTML = '<p><my-menu></my-menu></p>';
+             const e = document.createElement('my-menu');
+             d.appendChild(e);
+             e.setAttribute('open', 'a'); e.setAttribute('other', 'a'); e.removeAttribute('open');
+             e.remove();
+             log.join(' ')"
+        ),
+        "new my-menu in new my-menu in open:null>a open:a>null out"
+    );
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "const Made = customElements.get('my-menu');
+             const n = new Made();
+             [n.localName, n.made, n.isConnected].join(' ')"
+        ),
+        "my-menu true false"
+    );
+    // What isn't allowed.
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "const tries = [() => customElements.define('menu', class extends HTMLElement {}),
+                 () => customElements.define('my-menu', class extends HTMLElement {}),
+                 () => new HTMLElement()];
+             tries.map((f) => { try { f(); return 'fine'; } catch (e) { return 'no'; } }).join(' ')"
+        ),
+        "no no no"
+    );
+}
+
+#[test]
+fn elements_are_reachable_by_their_id() {
+    let (mut ps, mut doc) = page("<p id=total>5</p><p id=name>n</p><p id=mine>m</p>");
+    assert_eq!(eval(&mut ps, &mut doc, "total.textContent"), "5");
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "window.total === document.getElementById('total')"
+        ),
+        "true"
+    );
+    // The page's own names win, and unknown ones are still errors.
+    assert_eq!(
+        eval(
+            &mut ps,
+            &mut doc,
+            "var mine = 7; total = 8;
+             let e = ''; try { nothing } catch (x) { e = x.name }
+             [mine, total, e, typeof nothing, 'total' in window, String(window)].join(' ')"
+        ),
+        "7 8 ReferenceError undefined true [object Object]"
+    );
+}
+
+#[test]
+fn window_listeners_need_no_window_in_front() {
+    let (mut ps, mut doc) = page("<p>x</p>");
+    let code = "let n = 0; const f = () => n++;
+        addEventListener('custom', f);
+        window.addEventListener('custom', () => n += 10);
+        dispatchEvent(new Event('custom'));
+        removeEventListener('custom', f);
+        window.dispatchEvent(new Event('custom')); n";
+    assert_eq!(eval(&mut ps, &mut doc, code), "21");
 }

@@ -39,11 +39,19 @@ pub enum Paint {
         color: Color,
     },
     /// A rounded border: the ring between `rect` and `rect` shrunk by
-    /// `widths` (top, right, bottom, left).
+    /// `widths` (top, right, bottom, left). When the sides differ in colour,
+    /// `part` outlines the piece of the ring that has this one.
     RoundedBorder {
         rect: Rect,
         radii: [f32; 4],
         widths: [f32; 4],
+        color: Color,
+        part: Vec<(f32, f32)>,
+    },
+    /// A filled shape with straight sides (a border next to one of another
+    /// colour).
+    Polygon {
+        points: Vec<(f32, f32)>,
         color: Color,
     },
     /// Connected line segments (a tick mark, a drop-down arrow).
@@ -139,6 +147,20 @@ impl DisplayItem {
                 }
             }
             Paint::ClippedText { clip, .. } => *clip,
+            Paint::Polygon { points, .. } => {
+                let xs = points.iter().map(|p| p.0);
+                let ys = points.iter().map(|p| p.1);
+                let (x0, y0) = (
+                    xs.clone().fold(f32::MAX, f32::min),
+                    ys.clone().fold(f32::MAX, f32::min),
+                );
+                Rect::new(
+                    x0,
+                    y0,
+                    xs.fold(f32::MIN, f32::max) - x0,
+                    ys.fold(f32::MIN, f32::max) - y0,
+                )
+            }
             Paint::Polyline { points, width, .. } => {
                 let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                 for &(x, y) in points {
@@ -228,6 +250,113 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
     }
 }
 
+/// The part of a border that belongs to one side (top, right, bottom, left):
+/// where two sides meet, the corner is split along the diagonal, which is
+/// what makes a box without a size and with one coloured side a triangle.
+/// `reach` extends the part inwards, up to where its two diagonals meet, for
+/// a rounded border to be cut with.
+fn side_shape(bb: Rect, widths: [f32; 4], side: usize, reach: bool) -> Vec<(f32, f32)> {
+    // Seen from the side: its width, the widths of the sides at its start
+    // and end, its length and the room behind it.
+    let [t, r, b, l] = widths;
+    let (w, start, end, length, room) = match side {
+        0 => (t, l, r, bb.width, bb.height),
+        1 => (r, t, b, bb.height, bb.width),
+        2 => (b, l, r, bb.width, bb.height),
+        _ => (l, t, b, bb.height, bb.width),
+    };
+    let mut depth = w;
+    if reach {
+        depth = room;
+        if start + end > 0.0 {
+            depth = depth.min(length * w / (start + end));
+        }
+    }
+    let (s, e) = (start / w * depth, end / w * depth);
+    let points = [(0.0, 0.0), (length, 0.0), (length - e, depth), (s, depth)];
+    points
+        .into_iter()
+        .map(|(along, inwards)| match side {
+            0 => (bb.x + along, bb.y + inwards),
+            1 => (bb.right() - inwards, bb.y + along),
+            2 => (bb.x + along, bb.bottom() - inwards),
+            _ => (bb.x + inwards, bb.y + along),
+        })
+        .collect()
+}
+
+/// Paint the borders of a box; widths and colours are top, right, bottom,
+/// left.
+fn paint_borders(
+    node: NodeId,
+    bb: Rect,
+    radii: [f32; 4],
+    widths: [f32; 4],
+    colors: [Color; 4],
+    clip: Option<Rect>,
+    out: &mut Vec<DisplayItem>,
+) {
+    let mut push = |paint| {
+        out.push(DisplayItem {
+            node: Some(node),
+            paint,
+            clip,
+        })
+    };
+    let there: Vec<usize> = (0..4).filter(|&i| widths[i] > 0.0).collect();
+    let Some(&first) = there.first() else { return };
+    let one_color = there.iter().all(|&i| colors[i] == colors[first]);
+    if one_color && colors[first].is_transparent() {
+        return;
+    }
+    let rounded = radii.iter().any(|r| *r > 0.0);
+    if rounded {
+        for &i in if one_color { &there[..1] } else { &there[..] } {
+            if colors[i].is_transparent() {
+                continue;
+            }
+            push(Paint::RoundedBorder {
+                rect: bb,
+                radii,
+                widths,
+                color: colors[i],
+                part: if one_color {
+                    Vec::new()
+                } else {
+                    side_shape(bb, widths, i, true)
+                },
+            });
+        }
+        return;
+    }
+    let [t, r, b, l] = widths;
+    for i in there {
+        let color = colors[i];
+        if color.is_transparent() {
+            continue;
+        }
+        // One colour: the top and bottom take the corners.
+        let between = (bb.height - t - b).max(0.0);
+        let rect = match i {
+            0 => Rect::new(bb.x, bb.y, bb.width, t),
+            1 => Rect::new(bb.right() - r, bb.y + t, r, between),
+            2 => Rect::new(bb.x, bb.bottom() - b, bb.width, b),
+            _ => Rect::new(bb.x, bb.y + t, l, between),
+        };
+        let alone = widths[(i + 1) % 4] == 0.0 && widths[(i + 3) % 4] == 0.0;
+        if one_color || alone {
+            if rect.width > 0.0 && rect.height > 0.0 {
+                push(Paint::Rect { rect, color });
+            }
+        } else {
+            push(Paint::Polygon {
+                points: side_shape(bb, widths, i, false),
+                color,
+            });
+        }
+    }
+}
+
 /// Background and borders of an inline replaced box (border box `bb`).
 fn paint_inline_box(
     node: NodeId,
@@ -263,41 +392,15 @@ fn paint_inline_box(
             clip,
         });
     }
-    let bw = st.used_border();
-    if rounded && bw[0] > 0.0 && !st.border_color[0].is_transparent() {
-        out.push(DisplayItem {
-            node: Some(node),
-            paint: Paint::RoundedBorder {
-                rect: bb,
-                radii,
-                widths: bw,
-                color: st.border_color[0],
-            },
-            clip,
-        });
-        return;
-    }
-    let sides = [
-        (Rect::new(bb.x, bb.y, bb.width, bw[0]), st.border_color[0]),
-        (
-            Rect::new(bb.right() - bw[1], bb.y, bw[1], bb.height),
-            st.border_color[1],
-        ),
-        (
-            Rect::new(bb.x, bb.bottom() - bw[2], bb.width, bw[2]),
-            st.border_color[2],
-        ),
-        (Rect::new(bb.x, bb.y, bw[3], bb.height), st.border_color[3]),
-    ];
-    for (rect, color) in sides {
-        if rect.width > 0.0 && rect.height > 0.0 && !color.is_transparent() {
-            out.push(DisplayItem {
-                node: Some(node),
-                paint: Paint::Rect { rect, color },
-                clip,
-            });
-        }
-    }
+    paint_borders(
+        node,
+        bb,
+        radii,
+        st.used_border(),
+        st.border_color,
+        clip,
+        out,
+    );
 }
 
 /// `object-fit` and `object-position`: where the whole picture goes, and
@@ -663,42 +766,15 @@ impl Painter<'_> {
             });
         }
         let bw = b.dims.border;
-        let bc = b.border_colors.unwrap_or(st.border_color);
-        if rounded && bw.top > 0.0 {
-            // Rounded borders: one ring in the top border's colour.
-            out.push(DisplayItem {
-                node: Some(node),
-                paint: Paint::RoundedBorder {
-                    rect: bb,
-                    radii,
-                    widths: [bw.top, bw.right, bw.bottom, bw.left],
-                    color: bc[0],
-                },
-                clip,
-            });
-            return;
-        }
-        let sides = [
-            (Rect::new(bb.x, bb.y, bb.width, bw.top), bc[0]),
-            (
-                Rect::new(bb.right() - bw.right, bb.y, bw.right, bb.height),
-                bc[1],
-            ),
-            (
-                Rect::new(bb.x, bb.bottom() - bw.bottom, bb.width, bw.bottom),
-                bc[2],
-            ),
-            (Rect::new(bb.x, bb.y, bw.left, bb.height), bc[3]),
-        ];
-        for (rect, color) in sides {
-            if rect.width > 0.0 && rect.height > 0.0 && !color.is_transparent() {
-                out.push(DisplayItem {
-                    node: Some(node),
-                    paint: Paint::Rect { rect, color },
-                    clip,
-                });
-            }
-        }
+        paint_borders(
+            node,
+            bb,
+            radii,
+            [bw.top, bw.right, bw.bottom, bw.left],
+            b.border_colors.unwrap_or(st.border_color),
+            clip,
+            out,
+        );
     }
 
     fn paint_lines(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
@@ -995,6 +1071,7 @@ fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec
             | Paint::RoundedRect { color, .. }
             | Paint::RoundedBorder { color, .. }
             | Paint::Polyline { color, .. }
+            | Paint::Polygon { color, .. }
             | Paint::ClippedText { color, .. }
             | Paint::Shadow { color, .. } => scale_alpha(color, f),
             Paint::Gradient { stops, .. } => {

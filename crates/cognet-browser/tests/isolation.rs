@@ -198,3 +198,130 @@ fn the_profile_is_only_readable_by_its_owner() {
     assert_eq!(mode(&dir.join("cookies.tsv")), 0o600);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Signing in sets one cookie of each kind; then another site sends the
+/// user (or a form) here.
+#[test]
+fn another_site_cant_use_your_sign_in_to_post_a_form() {
+    let (port, seen) = serve(|head| {
+        if head.starts_with("GET /login") {
+            ok(
+                "Set-Cookie: plain=1; Path=/\r\nSet-Cookie: lax=1; Path=/; SameSite=Lax\r\nSet-Cookie: strict=1; Path=/; SameSite=Strict\r\nContent-Type: text/html\r\n",
+                "in",
+            )
+        } else {
+            ok("Content-Type: text/html\r\n", "page")
+        }
+    });
+    let f = Fetcher::new();
+    let site = format!("http://127.0.0.1:{port}");
+    load_page(&f, &u(&format!("{site}/login")));
+    let post = || {
+        Some(cognet_browser::PostData {
+            content_type: "application/x-www-form-urlencoded".into(),
+            body: b"to=mallory&amount=100".to_vec(),
+        })
+    };
+    let go = |from: Option<&str>, post| {
+        let opts = FetchOptions {
+            initiator: from.map(u),
+            post,
+            ..Default::default()
+        };
+        cognet_browser::load_page_for(&f, &u(&format!("{site}/transfer")), &opts);
+        let head = seen.lock().unwrap().last().unwrap().clone();
+        let field = |k: &str| {
+            head.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .map(|v| v.trim().to_string())
+        };
+        (field("Origin:"), field("Cookie:").unwrap_or_default())
+    };
+    // (On this computer too, or its form would not be sent at all.)
+    let evil = Some("http://localhost:1/trap.html");
+    let own = format!("{site}/form.html");
+
+    let (origin, cookies) = go(evil, post());
+    assert_eq!(origin.as_deref(), Some("http://localhost:1"));
+    assert_eq!(cookies, "", "another site's form is not signed in");
+
+    let (origin, cookies) = go(Some(&own), post());
+    assert_eq!(origin.as_deref(), Some(site.as_str()));
+    assert_eq!(cookies, "plain=1; lax=1; strict=1");
+
+    let (_, cookies) = go(evil, None);
+    assert_eq!(cookies, "plain=1; lax=1", "a link from another site");
+    let (_, cookies) = go(None, None);
+    assert_eq!(
+        cookies, "plain=1; lax=1; strict=1",
+        "typed into the address bar"
+    );
+    let (origin, _) = go(Some("file:///home/me/form.html"), post());
+    assert_eq!(origin.as_deref(), Some("null"));
+}
+
+#[test]
+fn a_redirected_form_doesnt_vouch_for_the_site_that_sent_it() {
+    let (bank, seen) = serve(|_| ok("Content-Type: text/html\r\n", "done"));
+    let to = format!("http://127.0.0.1:{bank}/transfer");
+    let (hop, _) = serve(move |_| {
+        format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    });
+    let opts = FetchOptions {
+        initiator: Some(u("http://localhost:1/")),
+        post: Some(cognet_browser::PostData {
+            content_type: "text/plain".into(),
+            body: b"x".to_vec(),
+        }),
+        ..Default::default()
+    };
+    cognet_browser::load_page_for(
+        &Fetcher::new(),
+        &u(&format!("http://127.0.0.1:{hop}/")),
+        &opts,
+    );
+    let head = seen.lock().unwrap()[0].clone();
+    assert!(head.contains("\r\nOrigin: null\r\n"), "{head}");
+}
+
+#[test]
+fn scripts_cant_touch_http_only_cookies() {
+    let f = Fetcher::new();
+    let page = u("https://example.com/");
+    f.cookies()
+        .store(&page, "sid=real; HttpOnly; Path=/", 1)
+        .unwrap();
+    f.set_script_cookie(&page, "sid=forged; Path=/");
+    f.set_script_cookie(&page, "sid=; Max-Age=0; Path=/");
+    f.set_script_cookie(&page, "mine=1; httponly");
+    f.set_script_cookie(&page, "note=httponly");
+    assert_eq!(
+        f.cookies().header_for(&page, 2).unwrap(),
+        "sid=real; note=httponly"
+    );
+}
+
+#[test]
+fn internet_pages_cant_send_forms_to_the_local_network() {
+    let (router, seen) = serve(|_| ok("Content-Type: text/html\r\n", "saved"));
+    let go = |from: Option<&str>, post: bool| {
+        let opts = FetchOptions {
+            initiator: from.map(u),
+            post: post.then(|| cognet_browser::PostData {
+                content_type: "application/x-www-form-urlencoded".into(),
+                body: b"dns=6.6.6.6".to_vec(),
+            }),
+            ..Default::default()
+        };
+        let to = u(&format!("http://127.0.0.1:{router}/settings"));
+        let page = cognet_browser::load_page_for(&Fetcher::new(), &to, &opts);
+        let sent = !std::mem::take(&mut *seen.lock().unwrap()).is_empty();
+        assert_eq!(sent, !page.is_error());
+        sent
+    };
+    assert!(!go(Some("https://evil.example/"), true));
+    // The router's own form, a link to the router, and the user's own way.
+    assert!(go(Some("http://192.168.1.1/"), true));
+    assert!(go(Some("https://help.example/"), false));
+    assert!(go(None, true));
+}

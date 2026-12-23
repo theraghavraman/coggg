@@ -12,9 +12,13 @@ Only the newest release gets fixes.
 
 ## What Cognet protects
 
-- A web page can't read files on the computer, open Cognet's own pages (such as
-  settings), or load anything from the local network, whether by a link, a
-  script, a form or a server's redirect.
+- A web page can't read files on the computer or open Cognet's own pages (such
+  as settings), whether by a link, a script, a form or a server's redirect.
+- A page on the internet can't load anything from your local network, ask it
+  for data or send forms to it. It can link to an address there, as in other
+  browsers.
+- A form sent from another site doesn't carry your sign-in (cookies follow
+  `SameSite`), and the receiving site is told where it comes from.
 - Scripts read other sites' answers only with those sites' permission (CORS),
   and third-party cookies are blocked, using the Public Suffix List to tell
   sites apart.

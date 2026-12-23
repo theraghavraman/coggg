@@ -98,7 +98,7 @@ fn explanation_reports_inherited_values_with_origin() {
     assert_eq!(fs.kind, ValueKind::Default);
     // Color is declared by the UA sheet for links.
     let c = e.property(Property::Color).unwrap();
-    assert_eq!(c.winner.as_ref().unwrap().selector, "a");
+    assert_eq!(c.winner.as_ref().unwrap().selector, "a[href]");
     // An element with no own rules inherits from body.
     let s2 = StyledDocument::from_html(
         "<style>body { color: #222222 }</style><div><span id=x>t</span></div>",

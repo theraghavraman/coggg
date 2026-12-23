@@ -27,17 +27,24 @@ pub enum Token {
 }
 
 /// Elements whose content is not parsed as markup.
-fn raw_text_kind(tag: &str) -> Option<bool> {
+fn raw_text_kind(tag: &str, scripting: bool) -> Option<bool> {
     // Some(true) = RCDATA (character references decoded), Some(false) = RAWTEXT.
     match tag {
         "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => Some(false),
+        "noscript" if scripting => Some(false),
         "title" | "textarea" => Some(true),
         _ => None,
     }
 }
 
 pub fn tokenize(input: &str) -> Vec<Token> {
+    tokenize_as(input, false)
+}
+
+/// With `scripting`, `<noscript>` holds raw text.
+pub fn tokenize_as(input: &str, scripting: bool) -> Vec<Token> {
     let mut t = Tokenizer {
+        scripting,
         chars: input.chars().collect(),
         pos: 0,
         tokens: Vec::new(),
@@ -48,6 +55,7 @@ pub fn tokenize(input: &str) -> Vec<Token> {
 }
 
 struct Tokenizer {
+    scripting: bool,
     chars: Vec<char>,
     pos: usize,
     tokens: Vec<Token>,
@@ -327,7 +335,7 @@ impl Tokenizer {
             // EOF inside a tag: the tag is dropped.
             return;
         };
-        let raw = raw_text_kind(&name);
+        let raw = raw_text_kind(&name, self.scripting);
         self.emit(Token::StartTag {
             name: name.clone(),
             attrs,

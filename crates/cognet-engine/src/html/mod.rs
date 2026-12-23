@@ -18,20 +18,33 @@ use tokenizer::Token;
 /// still inserted, but as siblings, so layout recursion stays bounded.
 pub const MAX_DEPTH: usize = 200;
 
-/// Parse an HTML document.
+/// Parse an HTML document whose scripts won't run: `<noscript>` holds
+/// ordinary content.
 pub fn parse(html: &str) -> Document {
-    let tokens = tokenizer::tokenize(html);
+    parse_as(html, false)
+}
+
+/// Parse an HTML document whose scripts will run: what is in `<noscript>`
+/// is only text, so nothing in it is shown, styled or loaded.
+pub fn parse_scripted(html: &str) -> Document {
+    parse_as(html, true)
+}
+
+fn parse_as(html: &str, scripting: bool) -> Document {
+    let tokens = tokenizer::tokenize_as(html, scripting);
     let mut b = TreeBuilder::new();
     for t in tokens {
         b.process(t);
     }
-    b.finish()
+    let mut doc = b.finish();
+    doc.scripting = scripting;
+    doc
 }
 
-/// Parse an HTML fragment (for `innerHTML`): the nodes that would be the
+/// Parse an HTML fragment (for `innerHTML`, so scripts are on): the nodes that would be the
 /// children of `<body>`, in a document of their own.
 pub fn parse_fragment(html: &str) -> (Document, Vec<NodeId>) {
-    let doc = parse(&format!(
+    let doc = parse_scripted(&format!(
         "<!DOCTYPE html><html><head></head><body>{html}</body></html>"
     ));
     let kids = doc

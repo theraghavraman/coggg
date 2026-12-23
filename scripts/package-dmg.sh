@@ -13,7 +13,14 @@ trap 'rm -rf "$STAGE"' EXIT
 ditto "$OUT/Cognet.app" "$STAGE/Cognet.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
-hdiutil create -volname "Cognet $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null
+# On GitHub's machines this now and then fails with "Resource busy" while the
+# system is still looking at the new files; waiting a little is enough.
+n=0
+until hdiutil create -volname "Cognet $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null; do
+  n=$((n + 1))
+  [ "$n" -lt 5 ] || { echo "could not create $DMG" >&2; exit 1; }
+  sleep $((n * 5))
+done
 if [ -n "${COGNET_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$COGNET_SIGN_IDENTITY" "$DMG"
 fi

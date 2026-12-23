@@ -8,8 +8,16 @@ reading a manual, and installable.
 Security (please update from 2.1.0):
 - A web page could run a `.js` file from your disk as its own script and read
   what it held, with `<script src="file:///…">` or through a server's
-  redirect. Web pages can no longer reach files, Cognet's own pages or (as the
-  2.0 notes promised only for scripts) your local network, by any route.
+  redirect. Web pages can no longer reach files or Cognet's own pages by any
+  route, and pages on the internet can no longer load anything from your local
+  network or send forms to it. (A public name that points at a private address
+  is not detected; see SECURITY.md.)
+- Another site could send a form with your sign-in cookies, and Cognet told the
+  receiving site that the form was its own. The receiving site now learns which
+  site a form comes from (`Origin`), and cookies follow `SameSite`: those that
+  don't set it stay out of other sites' forms, as in other browsers.
+- Scripts can no longer create or replace `HttpOnly` cookies.
+- A page of a few kilobytes with boxes nested in a certain way froze Cognet.
 - One page could freeze Cognet for good (loops spread over functions,
   promises, built-in methods or regular expressions) or end it (deeply nested
   `calc()`, scripts or objects; strings and arrays without end). Scripts now
@@ -56,10 +64,44 @@ Pages:
 - The bundled fonts are Liberation Sans, Serif and Mono, which have the same
   letter widths as Arial, Times New Roman and Courier New. Pages wrap where
   their authors meant them to; serif text is serif; italics are real italics.
+- **Heights work.** Percentage heights, `min-height`, `max-height`, boxes
+  stretched to their neighbours' height, and `vw` and `vh` in the size of the
+  window. Bars fixed to the bottom of the window show, and what should be
+  centred in a tall box is.
+- **All CSS colours**: every named colour, `hsl()`, `hwb()`, `lab()`, `lch()`,
+  `oklab()`, `oklch()`, `color()`, `color-mix()` and `light-dark()`.
+- **Buttons with pictures and formatted text** in them, and **`<details>`**
+  that open and close.
+- **Pages in any encoding**, not only UTF-8, and forms sent in the page's
+  encoding, with `multipart/form-data` and `text/plain`.
+- `vertical-align` on a line, `inset`, `margin-inline` and the other properties
+  named after the direction of the text, borders that meet at an angle (the
+  usual way to draw a triangle), `width: max-content`, `min-content` and
+  `fit-content`, `fit-content()` columns, and minimum and maximum sizes of
+  pictures.
+- Floated menus sit in a row, text is measured with its kerning (labels no
+  longer wrap in buttons that fit them), and several boxes in one table without
+  rows or cells stay one below the other.
+- **Pages that send you on** with `<meta http-equiv="refresh">`; Back skips
+  them. Pages that send you in circles are stopped.
+- `<noscript>` shows when scripts are off, and only then. Its pictures (often
+  trackers) and styles used to load with scripts on.
+- A page that stays empty because it is built with JavaScript modules, which
+  Cognet can't run yet, says so in the status bar.
 - Characters of icon fonts Cognet can't load leave no boxes.
 - `clientX` and `clientY` of clicks count from the page, not the window.
 
+Page scripts:
+- What a timer asks for (a page, a request, a picture) starts at once. In the
+  window it waited until you moved the mouse.
+- `addEventListener(…)` works without `window.` in front.
+- `scroll` and `resize` events; `load` and `error` for scripts, style sheets
+  and pictures; elements reachable by their `id`.
+- Style sheets that scripts add, change, turn on or turn off.
+- Custom elements (`customElements.define`), without shadow trees.
+
 Fixed:
+- `em` and `rem` in grid columns followed a fixed 16 px.
 - Dragging a selection out of the window no longer jumps to the top.
 - Cookies set by a script's request were lost when Cognet closed.
 - Two Cognet windows no longer overwrite each other's bookmarks.

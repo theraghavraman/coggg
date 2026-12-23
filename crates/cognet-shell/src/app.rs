@@ -176,8 +176,8 @@ struct Loading {
     url: Url,
 }
 
-/// A page load the host should run: its generation, address, and whether
-/// it is a Reload (which revalidates cached responses).
+/// A page load the host should run: its generation, address, whether it is
+/// a Reload (which revalidates cached responses) and who asked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchJob {
     pub generation: u64,
@@ -185,6 +185,21 @@ pub struct FetchJob {
     pub reload: bool,
     /// A form's body to POST.
     pub post: Option<PostData>,
+    /// The page whose link, form or script asked for it; `None` when the
+    /// user did.
+    pub initiator: Option<Url>,
+}
+
+impl FetchJob {
+    /// How to fetch it (see [`cognet_browser::load_page_for`]).
+    pub fn options(&self) -> cognet_browser::FetchOptions {
+        cognet_browser::FetchOptions {
+            reload: self.reload,
+            post: self.post.clone(),
+            initiator: self.initiator.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 /// A page's images for the host to load: the page's generation, its
@@ -198,6 +213,10 @@ pub struct ImageBatch {
     pub jobs: Vec<ImageRequest>,
 }
 
+/// Most times in a row pages may send the user on within a second of being
+/// shown.
+const MAX_QUICK_MOVES: u32 = 20;
+
 /// Everything that belongs to one tab. The active tab's state lives in
 /// [`BrowserApp`]'s own fields; the other tabs' state is kept here and
 /// swapped in when they are selected.
@@ -210,7 +229,7 @@ struct TabState {
     selected: Option<NodeId>,
     explanation: Option<Explanation>,
     loading: Option<Loading>,
-    pending_fetch: Option<(u64, Url, bool, Option<PostData>)>,
+    pending_fetch: Option<FetchJob>,
     pending_images: Option<(u64, Vec<ImageRequest>, bool)>,
     page_generation: u64,
     page_serial: u64,
@@ -227,6 +246,11 @@ struct TabState {
     script_clock: Instant,
     script_clock_offset: f64,
     script_navigations: u32,
+    refresh: Option<(Instant, Url)>,
+    shown_at: Instant,
+    quick_moves: u32,
+    /// Scroll position and view size the page's scripts last heard of.
+    told: (f32, f32, f32),
     zoom: f32,
 }
 
@@ -257,6 +281,10 @@ impl TabState {
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
             script_navigations: 0,
+            refresh: None,
+            shown_at: Instant::now(),
+            quick_moves: 0,
+            told: (0.0, 0.0, 0.0),
             status_message: None,
             pending_fragment: None,
         }
@@ -294,7 +322,7 @@ pub struct BrowserApp {
     pressed_button: Option<Button>,
     mouse: (f32, f32),
     loading: Option<Loading>,
-    pending_fetch: Option<(u64, Url, bool, Option<PostData>)>,
+    pending_fetch: Option<FetchJob>,
     generation: u64,
     /// Generation of the page now shown, so late image results for an
     /// earlier page are ignored.
@@ -349,6 +377,11 @@ pub struct BrowserApp {
     script_clock: Instant,
     script_clock_offset: f64,
     script_navigations: u32,
+    refresh: Option<(Instant, Url)>,
+    shown_at: Instant,
+    quick_moves: u32,
+    /// Scroll position and view size the page's scripts last heard of.
+    told: (f32, f32, f32),
     javascript: bool,
     /// An open drop-down list.
     dropdown: Option<forms::Dropdown>,
@@ -557,6 +590,10 @@ impl BrowserApp {
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
             script_navigations: 0,
+            refresh: None,
+            shown_at: Instant::now(),
+            quick_moves: 0,
+            told: (0.0, 0.0, 0.0),
             javascript,
             dropdown: None,
             zoom: settings.zoom as f32 / 100.0,
@@ -694,13 +731,17 @@ impl BrowserApp {
 
     /// Layout and display list for the current viewport width (cached).
     pub fn rendering(&mut self) -> Option<&Rendering> {
-        let w = self.view_rect().width;
-        let stale = match &self.rendering {
-            Some((rw, _)) => (*rw - w).abs() > 0.5,
-            None => true,
+        let (w, h) = (self.view_rect().width, self.view_rect().height);
+        let stale = match (&self.rendering, &self.page) {
+            (Some((rw, _)), Some(p)) => {
+                (*rw - w).abs() > 0.5 || (p.styled.viewport_height - h).abs() > 0.5
+            }
+            _ => true,
         };
         if stale {
-            let page = self.page.as_ref()?;
+            let page = self.page.as_mut()?;
+            page.styled.viewport_height = h;
+            let page = &*page;
             let url = page.url.clone();
             let fonts = &self.fonts;
             // A bug in the engine on this page shows Cognet's crash page in
@@ -785,11 +826,13 @@ impl BrowserApp {
     }
 
     pub fn request(&mut self, req: NavRequest) {
-        self.request_with(req, None);
+        self.quick_moves = 0;
+        self.request_with(req, None, None);
     }
 
-    /// Start a navigation; `post` sends a form's body as a POST.
-    fn request_with(&mut self, req: NavRequest, post: Option<PostData>) {
+    /// Start a navigation; `post` sends a form's body as a POST and
+    /// `initiator` is the page that asked, if one did.
+    fn request_with(&mut self, req: NavRequest, post: Option<PostData>, initiator: Option<Url>) {
         let Some(url) = self.nav.target(&req) else {
             return;
         };
@@ -806,7 +849,13 @@ impl BrowserApp {
             request: req,
             url: url.clone(),
         });
-        self.pending_fetch = Some((self.generation, url.clone(), reload, post));
+        self.pending_fetch = Some(FetchJob {
+            generation: self.generation,
+            url: url.clone(),
+            reload,
+            post,
+            initiator,
+        });
         if !self.address.focused {
             self.address.set_text(url.as_str());
         }
@@ -814,6 +863,90 @@ impl BrowserApp {
 
     pub fn navigate_to(&mut self, url: Url) {
         self.request(NavRequest::Go(url));
+    }
+
+    /// The page shown sends the user on by itself, from a script or with
+    /// `<meta http-equiv="refresh">`. With `Replace`, Back doesn't return to
+    /// it, only to be sent on again.
+    fn moved_by_page(&mut self, go: NavRequest) {
+        // Pages that send each other round and round.
+        if self.shown_at.elapsed() < Duration::from_secs(1) {
+            self.quick_moves += 1;
+        } else {
+            self.quick_moves = 0;
+        }
+        if self.quick_moves > MAX_QUICK_MOVES {
+            self.status_message = Some("Stopped: the page keeps sending you to another one".into());
+            return;
+        }
+        let from = self.initiator();
+        self.request_with(go, None, from);
+    }
+
+    /// Note where the page shown wants to go by itself, and when.
+    fn plan_refresh(&mut self) {
+        self.refresh = None;
+        self.shown_at = Instant::now();
+        let Some(page) = self.page.as_ref().filter(|p| !p.is_error()) else {
+            return;
+        };
+        let Some((wait, target)) = cognet_browser::meta_refresh(&page.styled.doc) else {
+            return;
+        };
+        let url = match target {
+            Some(t) => match page.base_url().join(&t) {
+                Ok(u) => u,
+                Err(_) => return,
+            },
+            None => page.url.clone(),
+        };
+        if cognet_browser::net::check_reach(&page.url, &url).is_err()
+            || !matches!(url.scheme(), "http" | "https" | "cognet" | "file")
+        {
+            self.status_message = Some(format!(
+                "Blocked: the page tried to open a \"{}:\" address",
+                url.scheme()
+            ));
+            return;
+        }
+        self.refresh = Some((self.shown_at + wait, url));
+    }
+
+    /// Follow the page's own redirect once it is due.
+    pub(crate) fn follow_refresh(&mut self) {
+        if self.loading.is_some() || self.refresh_in() != Some(Duration::ZERO) {
+            return;
+        }
+        if let Some((_, url)) = self.refresh.take() {
+            let same = self.page.as_ref().is_some_and(|p| p.url == url);
+            self.moved_by_page(if same {
+                NavRequest::Reload
+            } else {
+                NavRequest::Replace(url)
+            });
+        }
+    }
+
+    /// How long until the page's own redirect.
+    pub(crate) fn refresh_in(&self) -> Option<Duration> {
+        let (at, _) = self.refresh.as_ref()?;
+        Some(at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Go where the page shown asked to: a link, a form or a script.
+    fn navigate_from_page(&mut self, url: Url, post: Option<PostData>) {
+        let from = self.initiator();
+        self.request_with(NavRequest::Go(url), post, from);
+    }
+
+    /// The page shown, when it is a website or a file: requests it starts
+    /// are not the user's own. Cognet's own pages (bookmarks, history) only
+    /// list what the user chose.
+    fn initiator(&self) -> Option<Url> {
+        self.page
+            .as_ref()
+            .map(|p| p.url.clone())
+            .filter(|u| u.scheme() != "cognet")
     }
 
     /// Image loads the host should run off the event thread for the page
@@ -873,10 +1006,21 @@ impl BrowserApp {
         let Some(page) = self.page.as_mut() else {
             return;
         };
+        let arrived = matches!(status, ImageStatus::Loaded(_));
         page.set_image_status(url, status);
         // The next `rendering()` re-lays out and re-explains the selection.
         self.rendering = None;
         self.clamp_scroll();
+        // `onload` and `onerror` of the images that show it.
+        if self.script.is_some() {
+            let shown: Vec<NodeId> = match &self.page {
+                Some(p) => p.images.nodes_of(url.as_str()),
+                None => Vec::new(),
+            };
+            for n in shown {
+                self.tell(n, if arrived { "load" } else { "error" });
+            }
+        }
     }
 
     /// The fetch the host should perform next (generation, url).
@@ -886,20 +1030,12 @@ impl BrowserApp {
 
     /// The next page load to run, from any tab.
     pub fn take_fetch_job(&mut self) -> Option<FetchJob> {
-        let job = |(generation, url, reload, post)| FetchJob {
-            generation,
-            url,
-            reload,
-            post,
-        };
-        if let Some(f) = self.pending_fetch.take() {
-            return Some(job(f));
-        }
-        self.tabs
-            .iter_mut()
-            .flatten()
-            .find_map(|t| t.pending_fetch.take())
-            .map(job)
+        self.pending_fetch.take().or_else(|| {
+            self.tabs
+                .iter_mut()
+                .flatten()
+                .find_map(|t| t.pending_fetch.take())
+        })
     }
 
     pub fn is_loading(&self) -> bool {
@@ -1017,7 +1153,12 @@ impl BrowserApp {
         {
             self.settings_changed();
         }
+        self.plan_refresh();
         self.start_page_scripts();
+        if self.status_message.is_none() && self.loading.is_none() {
+            let why = self.page.as_ref().and_then(Page::empty_without_modules);
+            self.status_message = why.map(str::to_string);
+        }
     }
 
     /// The engine hit a bug while showing or using the current page. The
@@ -1032,6 +1173,7 @@ impl BrowserApp {
             .unwrap_or_else(|| Url::parse("cognet://newtab/").expect("static url"));
         self.page = Some(cognet_browser::crash::crash_page(&url, crash));
         self.script = None;
+        self.refresh = None;
         self.script_jobs.clear();
         self.script_fetches.clear();
         self.pending_images = None;
@@ -1067,7 +1209,7 @@ impl BrowserApp {
             return false;
         }
         match req {
-            NavRequest::Go(_) => url.fragment().is_some(),
+            NavRequest::Go(_) | NavRequest::Replace(_) => url.fragment().is_some(),
             _ => true,
         }
     }
@@ -1248,6 +1390,10 @@ impl BrowserApp {
             script_clock: self.script_clock,
             script_clock_offset: self.script_clock_offset,
             script_navigations: self.script_navigations,
+            refresh: self.refresh.take(),
+            shown_at: self.shown_at,
+            quick_moves: self.quick_moves,
+            told: self.told,
             zoom: self.zoom,
         }
     }
@@ -1279,6 +1425,10 @@ impl BrowserApp {
         self.script_clock = t.script_clock;
         self.script_clock_offset = t.script_clock_offset;
         self.script_navigations = t.script_navigations;
+        self.refresh = t.refresh;
+        self.shown_at = t.shown_at;
+        self.quick_moves = t.quick_moves;
+        self.told = t.told;
         self.zoom = t.zoom;
         self.scroll_grab = None;
         self.page_press = None;
@@ -1376,10 +1526,16 @@ impl BrowserApp {
     /// Cmd/Ctrl+click or middle-click on a link: open it in a new tab
     /// behind the active one.
     pub fn open_in_background(&mut self, url: Url) {
+        let from = self.initiator();
+        self.open_behind(url, None, from);
+    }
+
+    fn open_behind(&mut self, url: Url, post: Option<PostData>, from: Option<Url>) {
         let at = self.active + 1;
         self.tabs
             .insert(at, Some(TabState::fresh(self.default_zoom())));
-        self.with_tab(at, |app| app.navigate_to(url.clone()));
+        let go = NavRequest::Go(url.clone());
+        self.with_tab(at, |app| app.request_with(go, post, from));
         self.status_message = Some(format!("Opened {url} in a new tab"));
     }
 
@@ -1950,10 +2106,59 @@ impl BrowserApp {
         }
         match press.link {
             Some(Ok(url)) if press.new_tab => self.open_in_background(url),
-            Some(Ok(url)) => self.navigate_to(url),
+            Some(Ok(url)) => self.navigate_from_page(url, None),
             Some(Err(msg)) => self.status_message = Some(msg),
-            None => self.page_caret = press.anchor,
+            None => {
+                self.page_caret = press.anchor;
+                if let Some(n) = press.node {
+                    self.toggle_details(n);
+                }
+            }
         }
+    }
+
+    /// A click on `node` opens or closes the `<details>` it is the summary
+    /// of, if it is one.
+    fn toggle_details(&mut self, node: NodeId) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let doc = &mut page.styled.doc;
+        let mut cur = Some(node);
+        let details = loop {
+            let Some(n) = cur else { return };
+            let up = doc.parent(n);
+            match up {
+                Some(d) if doc.tag(d) == Some("details") && doc.first_summary(d) == Some(n) => {
+                    break d
+                }
+                _ => cur = up,
+            }
+        };
+        let name = |doc: &cognet_engine::Document, n| {
+            doc.element(n)
+                .and_then(|e| e.attr("name"))
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        if doc
+            .element(details)
+            .is_some_and(|e| e.attr("open").is_some())
+        {
+            doc.remove_attr(details, "open");
+        } else {
+            // One of several with the same name closes the others.
+            if let Some(group) = name(doc, details) {
+                for other in doc.find_all("details") {
+                    if other != details && name(doc, other).as_ref() == Some(&group) {
+                        doc.remove_attr(other, "open");
+                    }
+                }
+            }
+            doc.set_attr(details, "open", "");
+        }
+        self.page_changed(true);
+        self.script_event(details, "toggle", cognet_script::EventInit::default());
     }
 
     fn clear_page_selection(&mut self) {
@@ -2507,7 +2712,7 @@ impl BrowserApp {
     // ---------------------------------------------------------------- drawing
 
     pub fn draw(&mut self, canvas: &mut Canvas) {
-        self.run_script_timers();
+        self.run_page_scripts();
         self.sync_dynamic_state();
         let (w, h) = canvas.logical_size();
         if (w - self.width).abs() > 0.5 || (h - self.height).abs() > 0.5 {
@@ -2623,13 +2828,24 @@ impl BrowserApp {
                     radii,
                     widths,
                     color,
-                } => canvas.fill_rounded_ring(
-                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
-                    *radii,
-                    *widths,
-                    *color,
-                    pr,
-                ),
+                    part,
+                } => {
+                    let part: Vec<(f32, f32)> =
+                        part.iter().map(|(x, y)| (x + ox, y + oy)).collect();
+                    canvas.fill_rounded_ring(
+                        Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
+                        *radii,
+                        *widths,
+                        *color,
+                        &part,
+                        pr,
+                    )
+                }
+                Paint::Polygon { points, color } => {
+                    let pts: Vec<(f32, f32)> =
+                        points.iter().map(|(x, y)| (x + ox, y + oy)).collect();
+                    canvas.fill_polygon(&pts, *color, pr)
+                }
                 Paint::Text {
                     x,
                     baseline,

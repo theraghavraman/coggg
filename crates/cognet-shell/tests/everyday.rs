@@ -315,3 +315,48 @@ fn a_page_that_never_finishes_its_script_is_stopped() {
     assert!(app.select_by_id("p"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `<details>`: a click on the summary opens and closes it, and one of
+/// several with the same name closes the others.
+#[test]
+fn a_summary_opens_and_closes_its_details() {
+    let dir = std::env::temp_dir().join(format!("cognet-details-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("page.html");
+    std::fs::write(
+        &file,
+        "<details id=a name=g><summary id=sa>First <b id=bold>one</b></summary><p id=pa>alpha</p></details>
+         <details id=b name=g open><summary id=sb>Second</summary>beta</details>
+         <script>document.getElementById('a').addEventListener('toggle', () => document.title = 'toggled')</script>",
+    )
+    .unwrap();
+    let (mut app, f) = app();
+    open(&mut app, &f, Url::from_file_path(&file).unwrap().as_str());
+    let opened = |app: &BrowserApp, id: &str| {
+        let doc = &app.page.as_ref().unwrap().styled.doc;
+        let n = doc.get_element_by_id(id).unwrap();
+        doc.element(n).unwrap().attr("open").is_some()
+    };
+    assert!(!opened(&app, "a") && opened(&app, "b"));
+    let click = |app: &mut BrowserApp, id: &str| {
+        let n = {
+            let doc = &app.page.as_ref().unwrap().styled.doc;
+            doc.get_element_by_id(id).unwrap()
+        };
+        let pr = app.page_rect();
+        let r = app.rendering().unwrap();
+        let b = match r.layout.find(n) {
+            // The triangle.
+            Some(b) => b.lines[0].fragments[0].rect,
+            None => r.layout.inline_rects(n)[0],
+        };
+        let (x, y) = middle(b);
+        headless::click(app, &f, pr.x + x, pr.y + y);
+    };
+    click(&mut app, "bold");
+    assert!(opened(&app, "a") && !opened(&app, "b"));
+    assert_eq!(app.page.as_ref().unwrap().title, "toggled");
+    click(&mut app, "sa");
+    assert!(!opened(&app, "a"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

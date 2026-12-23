@@ -16,8 +16,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use cognet_browser::{
-    bundled::DEMO_URL, load_images_sync, load_page, load_page_opts, parse_address, profile,
-    Fetcher, ImageLimits, ImageLoader, Page,
+    bundled::DEMO_URL, load_images_sync, load_page, load_page_for, parse_address, profile, Fetcher,
+    ImageLimits, ImageLoader, Page,
 };
 use cognet_shell::app::{BrowserApp, CursorKind, HostCommand, Key, Mods};
 use cognet_shell::canvas::Canvas;
@@ -624,7 +624,7 @@ impl Shell {
                 .name("page".into())
                 .stack_size(PAGE_STACK)
                 .spawn(move || {
-                    let page = load_page_opts(&fetcher, &job.url, job.reload, job.post);
+                    let page = load_page_for(&fetcher, &job.url, &job.options());
                     let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
                 });
         }
@@ -642,14 +642,7 @@ impl Shell {
             let fetcher = self.fetcher.clone();
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
-                let opts = cognet_browser::FetchOptions {
-                    first_party: Some(job.page_url.clone()),
-                    reload: false,
-                    post: None,
-                };
-                let text = fetcher
-                    .fetch_script_with(&job.url, &opts)
-                    .map_err(|e| e.to_string());
+                let text = BrowserApp::fetch_script_job(&fetcher, &job);
                 let _ = proxy.send_event(UserEvent::Script(job, text));
             });
         }
@@ -854,9 +847,17 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
         if let winit::event::StartCause::ResumeTimeReached { .. } = cause {
-            if let Some(w) = &self.win {
-                w.window.request_redraw();
-            }
+            // A page timer, or the next picture of an animation. What a
+            // timer asks for (a page, a file, a request) starts now, not at
+            // the next mouse move.
+            self.guarded("running the page's timers", |shell| {
+                shell.app.run_page_scripts();
+                if shell.app.has_work() {
+                    shell.after_input();
+                } else if let Some(w) = &shell.win {
+                    w.window.request_redraw();
+                }
+            });
         }
     }
 
@@ -1084,6 +1085,10 @@ impl Shell {
                 if title != self.title {
                     w.window.set_title(&title);
                     self.title = title;
+                }
+                // Scripts that ran for this picture may have asked for more.
+                if self.app.has_work() {
+                    self.after_input();
                 }
             }
             _ => {}

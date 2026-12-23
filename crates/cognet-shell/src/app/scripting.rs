@@ -21,9 +21,15 @@ pub struct ScriptFetchJob {
 /// A script the page inserted with `src`, waiting to be fetched.
 #[derive(Clone, Debug)]
 pub struct ScriptJob {
+    /// The `<script>` or `<link>` element.
+    pub node: NodeId,
+    /// A `<link>`'s style sheet rather than a script.
+    pub sheet: bool,
     pub generation: u64,
     pub url: Url,
     pub page_url: Url,
+    /// The page's encoding, for a script that doesn't name its own.
+    pub encoding: Option<&'static cognet_browser::charset::Encoding>,
 }
 
 impl BrowserApp {
@@ -91,6 +97,8 @@ impl BrowserApp {
     pub(crate) fn start_page_scripts(&mut self) {
         self.script = None;
         self.script_navigations = 0;
+        let view = self.view_rect();
+        self.told = (self.scroll_y, view.width, view.height);
         if !self.javascript {
             return;
         }
@@ -122,9 +130,39 @@ impl BrowserApp {
         let env = self.script_env();
         let mut ps = PageScript::new();
         let page = self.page.as_mut().unwrap();
-        let out = ps.run(&mut page.styled.doc, env, &sources);
+        let mut out = ps.run(&mut page.styled.doc, env, &sources);
         self.script = Some(ps);
+        // A page that goes elsewhere while it loads was only on the way.
+        if let Some((_, replace)) = &mut out.navigate {
+            *replace = true;
+        }
         self.apply_script_outcome(out);
+        // The page's own `<link>` elements: their files are here already.
+        let Some(page) = self.page.as_ref() else {
+            return;
+        };
+        let rel = |n: NodeId, r: &str| {
+            let rel = page.styled.doc.element(n).and_then(|e| e.attr("rel"));
+            rel.is_some_and(|v| {
+                v.split_ascii_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case(r))
+            })
+        };
+        let links: Vec<(NodeId, &str)> = page
+            .styled
+            .doc
+            .find_all("link")
+            .into_iter()
+            .filter_map(|n| {
+                let loaded = page.styled.has_link_sheet(n) || rel(n, "preload");
+                (loaded || rel(n, "stylesheet"))
+                    .then_some((n, if loaded { "load" } else { "error" }))
+            })
+            .take(100)
+            .collect();
+        for (n, kind) in links {
+            self.tell(n, kind);
+        }
     }
 
     /// Dispatch a DOM event to the page's scripts. Returns true when the
@@ -143,8 +181,47 @@ impl BrowserApp {
         prevented
     }
 
+    /// What the page's scripts do by themselves: timers that are due, and
+    /// `scroll` and `resize` events when the page moved or its view changed
+    /// size. The host then has to look for new work, as after input.
+    pub fn run_page_scripts(&mut self) {
+        self.run_script_timers();
+        let view = self.view_rect();
+        let now = (self.scroll_y, view.width, view.height);
+        let was = std::mem::replace(&mut self.told, now);
+        if self.script.is_none() || self.page.is_none() || was == now {
+            return;
+        }
+        let kinds = [
+            ("resize", (was.1, was.2) != (now.1, now.2)),
+            ("scroll", was.0 != now.0),
+        ];
+        for (kind, _) in kinds.into_iter().filter(|k| k.1) {
+            if !self.script.as_mut().is_some_and(|s| s.window_listens(kind)) {
+                continue;
+            }
+            // Sizes and places as they are now.
+            let _ = self.rendering();
+            let env = self.script_env();
+            let (Some(ps), Some(page)) = (self.script.as_mut(), self.page.as_mut()) else {
+                return;
+            };
+            let out = ps.window_event(&mut page.styled.doc, env, kind);
+            self.apply_script_outcome(out);
+        }
+    }
+
+    /// Whether the page shown wants something fetched.
+    pub fn has_work(&self) -> bool {
+        self.pending_fetch.is_some()
+            || self.pending_images.is_some()
+            || !self.script_jobs.is_empty()
+            || !self.script_fetches.is_empty()
+    }
+
     /// Run the page's timers that are due.
     pub fn run_script_timers(&mut self) {
+        self.follow_refresh();
         let due = match self.script.as_mut().and_then(|s| s.next_timer()) {
             Some(t) => t <= self.script_now_ms(),
             None => false,
@@ -163,8 +240,14 @@ impl BrowserApp {
     /// When the page's next timer is due.
     pub fn next_script_timer_in(&mut self) -> Option<Duration> {
         let now = self.script_now_ms();
-        let t = self.script.as_mut()?.next_timer()?;
-        Some(Duration::from_millis((t - now).max(0.0) as u64))
+        let timer = self.script.as_mut().and_then(|s| s.next_timer());
+        let timer = timer.map(|t| Duration::from_millis((t - now).max(0.0) as u64));
+        // The page may also be about to go elsewhere by itself.
+        let refresh = self.refresh_in().filter(|_| self.loading.is_none());
+        match (timer, refresh) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The next script the page inserted with `src`, to fetch.
@@ -176,7 +259,7 @@ impl BrowserApp {
         }
     }
 
-    /// A script the page inserted finished loading.
+    /// A script or style sheet the page inserted finished loading.
     pub fn finish_script(&mut self, job: &ScriptJob, text: Result<String, String>) {
         if job.generation != self.page_generation || self.script.is_none() {
             return;
@@ -185,12 +268,35 @@ impl BrowserApp {
             Ok(t) => t,
             Err(e) => {
                 if let Some(p) = self.page.as_mut() {
+                    let what = if job.sheet { "style sheet" } else { "script" };
                     p.sheet_log
-                        .push(format!("Could not load script {}: {e}", job.url));
+                        .push(format!("Could not load {what} {}: {e}", job.url));
                 }
+                self.tell(job.node, "error");
                 return;
             }
         };
+        if job.sheet {
+            if let Some(p) = self.page.as_mut() {
+                let label = job.url.path_segments().and_then(|mut s| s.next_back());
+                let label = label.filter(|l| !l.is_empty()).unwrap_or(job.url.as_str());
+                p.sheet_log.push(format!("Loaded style sheet {}", job.url));
+                p.styled.add_link_sheet(
+                    job.node,
+                    cognet_engine::css::parse_stylesheet(
+                        &text,
+                        cognet_engine::css::Origin::Author,
+                        label,
+                        Some(job.url.as_str()),
+                    ),
+                );
+                p.styled.restyle();
+                self.rendering = None;
+                self.text_map = None;
+            }
+            self.tell(job.node, "load");
+            return;
+        }
         let env = self.script_env();
         let mut ps = self.script.take().unwrap();
         let page = self.page.as_mut().unwrap();
@@ -204,6 +310,39 @@ impl BrowserApp {
         );
         self.script = Some(ps);
         self.apply_script_outcome(out);
+        self.tell(job.node, "load");
+    }
+
+    /// Tell the page that `node`'s file arrived (`load`) or didn't
+    /// (`error`), if it asked to know.
+    pub(crate) fn tell(&mut self, node: NodeId, kind: &str) {
+        if self.script.is_none() || self.page.is_none() {
+            return;
+        }
+        let env = self.script_env();
+        let page = self.page.as_mut().unwrap();
+        let ps = self.script.as_mut().unwrap();
+        if ps.listens(&mut page.styled.doc, env, node, kind) {
+            self.script_event(node, kind, EventInit::default());
+        }
+    }
+
+    /// Fetch what a [`ScriptJob`] asks for.
+    pub fn fetch_script_job(
+        fetcher: &cognet_browser::Fetcher,
+        job: &ScriptJob,
+    ) -> Result<String, String> {
+        let opts = cognet_browser::FetchOptions {
+            first_party: Some(job.page_url.clone()),
+            encoding: job.encoding,
+            ..Default::default()
+        };
+        if job.sheet {
+            fetcher.fetch_stylesheet_with(&job.url, &opts)
+        } else {
+            fetcher.fetch_script_with(&job.url, &opts)
+        }
+        .map_err(|e| e.to_string())
     }
 
     /// The next network request a page script made.
@@ -346,19 +485,26 @@ impl BrowserApp {
                 },
             });
         }
-        for src in &out.load_scripts {
-            if let Ok(u) = self
-                .page
-                .as_ref()
-                .map(|p| p.base_url())
-                .unwrap_or(page_url.clone())
-                .join(src)
-            {
-                if matches!(u.scheme(), "http" | "https" | "cognet" | "file") {
+        let encoding = self.page.as_ref().map(|p| p.encoding);
+        let links = match self.page.as_mut() {
+            Some(p) if out.mutated => p.styled.take_new_links(),
+            _ => Vec::new(),
+        };
+        let base = self.page.as_ref().map(|p| p.base_url());
+        let base = base.unwrap_or(page_url.clone());
+        let parts = out.load_scripts.iter().map(|p| (p, false));
+        for ((node, src), sheet) in parts.chain(links.iter().map(|p| (p, true))) {
+            if let Ok(u) = base.join(src) {
+                if matches!(u.scheme(), "http" | "https" | "cognet" | "file")
+                    && cognet_browser::net::check_reach(&page_url, &u).is_ok()
+                {
                     self.script_jobs.push(ScriptJob {
+                        node: *node,
+                        sheet,
                         generation: self.page_generation,
                         url: u,
                         page_url: page_url.clone(),
+                        encoding,
                     });
                 }
             }
@@ -371,14 +517,14 @@ impl BrowserApp {
         }
         // Navigations last: they replace the page.
         if out.reload {
-            self.request(NavRequest::Reload);
+            self.moved_by_page(NavRequest::Reload);
         } else if let Some(h) = out.history {
             self.request(if h < 0 {
                 NavRequest::Back
             } else {
                 NavRequest::Forward
             });
-        } else if let Some((target, _replace)) = out.navigate {
+        } else if let Some((target, replace)) = out.navigate {
             self.script_navigations += 1;
             if self.script_navigations > MAX_SCRIPT_NAVIGATIONS {
                 self.status_message =
@@ -393,13 +539,11 @@ impl BrowserApp {
                     ))
                 }
                 Ok(u) if matches!(u.scheme(), "http" | "https" | "cognet" | "file") => {
-                    if u.as_str().split('#').next() == page_url.as_str().split('#').next()
-                        && u.fragment().is_some()
-                    {
-                        self.navigate_to(u);
+                    self.moved_by_page(if replace {
+                        NavRequest::Replace(u)
                     } else {
-                        self.request(NavRequest::Go(u));
-                    }
+                        NavRequest::Go(u)
+                    });
                 }
                 Ok(u) => {
                     self.status_message = Some(format!(
@@ -423,7 +567,7 @@ impl BrowserApp {
             return;
         }
         if let Some(Ok(u)) = page.link_target(node) {
-            self.navigate_to(u);
+            self.navigate_from_page(u, None);
             return;
         }
         if let Some(kind) = cognet_engine::forms::control_type(doc, node) {

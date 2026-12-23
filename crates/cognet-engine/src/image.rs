@@ -185,6 +185,19 @@ impl ImageSet {
             .count()
     }
 
+    /// The `<img>` elements that show the image at `url`.
+    pub fn nodes_of(&self, url: &str) -> Vec<NodeId> {
+        let shows = |e: &ImageEntry| e.url.as_deref() == Some(url);
+        let mut out: Vec<NodeId> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| shows(e))
+            .map(|(n, _)| *n)
+            .collect();
+        out.sort_by_key(|n| n.0);
+        out
+    }
+
     /// Every entry, `<img>` elements and background images alike.
     pub fn all(&self) -> impl Iterator<Item = &ImageEntry> {
         self.entries.values().chain(self.backgrounds.values())

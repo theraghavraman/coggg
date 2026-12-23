@@ -8,6 +8,7 @@
 
 pub mod bundled;
 pub mod cache;
+pub mod charset;
 pub mod cookies;
 pub mod crash;
 pub mod downloads;
@@ -17,6 +18,7 @@ pub mod net;
 pub mod profile;
 pub mod scriptnet;
 pub mod settings;
+pub mod submit;
 pub mod updates;
 
 use cognet_engine::css::Stylesheet;
@@ -45,6 +47,8 @@ pub struct Page {
     pub images: cognet_engine::image::ImageSet,
     /// Images still to fetch and decode (taken by whoever loads them).
     pub image_requests: Vec<ImageRequest>,
+    /// What the page is written in; its forms are sent in the same.
+    pub encoding: &'static charset::Encoding,
     /// The forms as the page first had them, for reset buttons.
     pub form_defaults: cognet_engine::forms::FormDefaults,
     /// Set when this load saved a file to the downloads folder; the page is
@@ -167,6 +171,70 @@ pub fn runnable_script_type(t: Option<&str>) -> bool {
     }
 }
 
+/// Where `<meta http-equiv="refresh">` sends the page, and after how long.
+/// No address (or an empty one) means the page itself.
+pub fn meta_refresh(
+    doc: &cognet_engine::Document,
+) -> Option<(std::time::Duration, Option<String>)> {
+    let content = doc.live_nodes().into_iter().find_map(|n| {
+        let el = doc.element(n)?;
+        let refresh = el.tag == "meta"
+            && el
+                .attr("http-equiv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"));
+        refresh.then(|| el.attr("content").map(str::to_string))?
+    })?;
+    parse_refresh(&content)
+}
+
+/// `5`, `0; url=/next`, `0;URL='next.html'`, `0, next.html`.
+fn parse_refresh(content: &str) -> Option<(std::time::Duration, Option<String>)> {
+    let s = content.trim();
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 && !s.starts_with('.') {
+        return None;
+    }
+    let seconds: u64 = if digits == 0 {
+        0
+    } else {
+        s[..digits].parse().ok()?
+    };
+    let rest = s[digits..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if !rest.is_empty() && !rest.starts_with(|c: char| c == ';' || c == ',' || c.is_whitespace()) {
+        return None;
+    }
+    let mut rest = rest.trim_start();
+    if let Some(r) = rest.strip_prefix([';', ',']) {
+        rest = r.trim_start();
+    }
+    if rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("url")) {
+        if let Some(r) = rest[3..].trim_start().strip_prefix('=') {
+            rest = r.trim_start();
+        }
+    }
+    let url = match rest.chars().next() {
+        Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+        _ => rest,
+    };
+    let url = url.trim();
+    Some((
+        std::time::Duration::from_secs(seconds.min(86_400)),
+        (!url.is_empty()).then(|| url.to_string()),
+    ))
+}
+
+/// Whether the document has JavaScript modules, which Cognet doesn't run.
+fn has_modules(doc: &cognet_engine::Document) -> bool {
+    doc.descendants(doc.root()).into_iter().any(|n| {
+        doc.element(n).is_some_and(|el| {
+            el.tag == "script"
+                && el
+                    .attr("type")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
+        })
+    })
+}
+
 /// A page's script before its file is fetched.
 enum PlannedScript {
     Inline(String),
@@ -183,7 +251,7 @@ fn plan_scripts(
     log: &mut Vec<String>,
 ) -> Vec<PlannedScript> {
     let mut found = Vec::new();
-    for n in doc.descendants(doc.root()) {
+    for n in doc.live_nodes() {
         let Some(el) = doc.element(n) else { continue };
         if el.tag != "script" || !runnable_script_type(el.attr("type")) {
             continue;
@@ -194,6 +262,9 @@ fn plan_scripts(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         found.push((n, src));
+    }
+    if fetch && has_modules(doc) {
+        log.push("Skipped JavaScript modules, which Cognet can't run yet".into());
     }
     if !fetch {
         if !found.is_empty() {
@@ -306,6 +377,29 @@ fn escape(s: &str) -> String {
 }
 
 impl Page {
+    /// Why the page is empty, if it is because Cognet can't run what builds
+    /// it: nothing to see, and scripts that are JavaScript modules.
+    pub fn empty_without_modules(&self) -> Option<&'static str> {
+        let doc = &self.styled.doc;
+        if self.is_error() || !has_modules(doc) {
+            return None;
+        }
+        let mut stack = vec![doc.root()];
+        while let Some(n) = stack.pop() {
+            match &doc.node(n).data {
+                cognet_engine::dom::NodeData::Text(t) if !t.trim().is_empty() => return None,
+                cognet_engine::dom::NodeData::Element(e) => match e.tag.as_str() {
+                    "head" | "script" | "style" | "noscript" | "template" => continue,
+                    "img" | "svg" | "input" | "button" | "select" | "textarea" => return None,
+                    _ => {}
+                },
+                _ => {}
+            }
+            stack.extend(&doc.node(n).children);
+        }
+        Some("This page is empty without JavaScript modules, which Cognet can't run yet")
+    }
+
     /// URL that relative links resolve against: `<base href>` if present
     /// (itself resolved against the final URL), else the final URL.
     pub fn base_url(&self) -> Url {
@@ -322,9 +416,9 @@ impl Page {
 
     /// Resolve an `href` against the base URL.
     pub fn resolve(&self, href: &str) -> Result<Url, String> {
-        let u = self
-            .base_url()
-            .join(href.trim())
+        // The query is in the page's encoding, as its server expects it.
+        let base = self.base_url();
+        let u = charset::join(&base, href.trim(), self.encoding)
             .map_err(|e| format!("Invalid link \"{href}\": {e}"))?;
         match u.scheme() {
             "http" | "https" | "file" | "cognet" => match net::check_reach(&self.url, &u) {
@@ -381,8 +475,26 @@ pub fn page_from_html_with(
     fetcher: Option<&Fetcher>,
     reload: bool,
 ) -> Page {
+    page_from_text(url, html_text, charset::UTF_8, fetcher, reload)
+}
+
+fn page_from_text(
+    url: &Url,
+    html_text: &str,
+    encoding: &'static charset::Encoding,
+    fetcher: Option<&Fetcher>,
+    reload: bool,
+) -> Page {
     let t = std::time::Instant::now();
-    let doc = html::parse(html_text);
+    let scripting = match fetcher {
+        Some(f) => f.scripts_enabled(),
+        None => url.scheme() == "cognet",
+    };
+    let doc = if scripting {
+        html::parse_scripted(html_text)
+    } else {
+        html::parse(html_text)
+    };
     let parse_time = t.elapsed();
     let mut base_page = Page {
         url: url.clone(),
@@ -395,6 +507,7 @@ pub fn page_from_html_with(
         sheet_log: Vec::new(),
         images: Default::default(),
         image_requests: Vec::new(),
+        encoding,
         form_defaults: Default::default(),
         download: None,
         scripts: Vec::new(),
@@ -411,6 +524,7 @@ pub fn page_from_html_with(
     enum SheetSlot {
         Ready(Stylesheet),
         Linked {
+            node: NodeId,
             url: Url,
             label: String,
             media: Option<String>,
@@ -420,9 +534,11 @@ pub fn page_from_html_with(
     let mut slots = Vec::new();
     for src in sheet_sources(&doc) {
         let media = src.media().map(str::to_string);
+        let node = src.node();
         match src {
             SheetSource::StyleElement { index, text, .. } => {
                 let mut sheet = style_element_sheet(index, &text);
+                sheet.owner = Some(node);
                 if let Some(m) = &media {
                     sheet.restrict_to_media(m);
                 }
@@ -441,6 +557,7 @@ pub fn page_from_html_with(
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| sheet_url.to_string());
                 slots.push(SheetSlot::Linked {
+                    node,
                     url: sheet_url,
                     label,
                     media,
@@ -469,7 +586,8 @@ pub fn page_from_html_with(
     let opts = FetchOptions {
         first_party: Some(url.clone()),
         reload,
-        post: None,
+        encoding: Some(encoding),
+        ..FetchOptions::default()
     };
     let mut timing = LoadTiming::default();
     let (mut fetched, wall) = match fetcher {
@@ -514,6 +632,7 @@ pub fn page_from_html_with(
         match slot {
             SheetSlot::Ready(sheet) => sheets.push(sheet),
             SheetSlot::Linked {
+                node,
                 url: sheet_url,
                 label,
                 media,
@@ -526,6 +645,7 @@ pub fn page_from_html_with(
                         &label,
                         Some(sheet_url.as_str()),
                     );
+                    sheet.owner = Some(node);
                     if let Some(m) = &media {
                         sheet.restrict_to_media(m);
                     }
@@ -667,26 +787,31 @@ pub fn load_page_with(fetcher: &Fetcher, url: &Url, reload: bool) -> Page {
 }
 
 /// Like [`load_page_with`]; `post` sends a form's body as a POST.
+pub fn load_page_opts(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<PostData>) -> Page {
+    let opts = FetchOptions {
+        reload,
+        post,
+        ..FetchOptions::default()
+    };
+    load_page_for(fetcher, url, &opts)
+}
+
+/// Like [`load_page`], also saying who asked for the page and how.
 ///
 /// A bug in the engine while building the page is caught and shown as
 /// [`crash::crash_page`] instead of taking the browser down.
-pub fn load_page_opts(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<PostData>) -> Page {
+pub fn load_page_for(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Page {
     match crash::guard("loading the page", Some(url), || {
-        load_page_unguarded(fetcher, url, reload, post)
+        load_page_unguarded(fetcher, url, opts)
     }) {
         Ok(p) => p,
         Err(c) => crash::crash_page(url, &c),
     }
 }
 
-fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<PostData>) -> Page {
-    let opts = FetchOptions {
-        first_party: None,
-        reload,
-        post,
-    };
+fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Page {
     let started = std::time::Instant::now();
-    let fetched = match fetcher.fetch_with(url, &opts) {
+    let fetched = match fetcher.fetch_with(url, opts) {
         Ok(f) => f,
         Err(e) => {
             let mut p = error_page(url, &e);
@@ -748,7 +873,13 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, reload: bool, post: Option<
         p.redirects = fetched.redirects;
         return p;
     }
-    let mut page = page_from_html_with(&fetched.final_url, &html_text, Some(fetcher), reload);
+    let mut page = page_from_text(
+        &fetched.final_url,
+        &html_text,
+        fetched.encoding,
+        Some(fetcher),
+        opts.reload,
+    );
     page.timing.document = Some(document_time);
     page.timing.redirects = fetched.redirects.len();
     page.timing.document_bytes = html_text.len();
@@ -838,6 +969,9 @@ impl History {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NavRequest {
     Go(Url),
+    /// Like `Go`, but in place of the page shown: Back skips that one. What
+    /// a page that sends you on by itself does.
+    Replace(Url),
     Back,
     Forward,
     Reload,
@@ -854,7 +988,7 @@ pub struct Navigation {
 impl Navigation {
     pub fn target(&self, req: &NavRequest) -> Option<Url> {
         match req {
-            NavRequest::Go(u) => Some(u.clone()),
+            NavRequest::Go(u) | NavRequest::Replace(u) => Some(u.clone()),
             NavRequest::Back => self.history.back_target().cloned(),
             NavRequest::Forward => self.history.forward_target().cloned(),
             NavRequest::Reload => self.history.current().cloned(),
@@ -873,7 +1007,7 @@ impl Navigation {
                 self.history.go_forward();
                 self.history.replace_current(url);
             }
-            NavRequest::Reload => self.history.replace_current(url),
+            NavRequest::Reload | NavRequest::Replace(_) => self.history.replace_current(url),
         }
     }
 }

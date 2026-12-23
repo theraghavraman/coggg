@@ -194,6 +194,15 @@ pub fn parse_gradient(value: &str, fs: f32, root: f32) -> Option<Gradient> {
     if parts.is_empty() {
         return None;
     }
+    // `to right in oklab`: colours are mixed in sRGB whatever is asked.
+    if parts[0].starts_with("in ") {
+        parts.remove(0);
+    } else if let Some((shape, _)) = parts[0].split_once(" in ") {
+        parts[0] = shape.trim().to_string();
+    }
+    if parts.is_empty() {
+        return None;
+    }
     let kind = if radial {
         let first = parts[0].clone();
         if parse_stop(&first, fs, root).is_none() {

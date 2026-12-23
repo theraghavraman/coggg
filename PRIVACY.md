@@ -28,9 +28,10 @@ Your network and the sites you visit can still see your visits.
 - **Pages you open**, and the pictures, styles and scripts they use, are asked
   for from their own servers, which see your internet address as with any
   browser. Cognet names itself and its version, says it prefers English, and
-  sends no `Referer`. (When a page's script asks another site for data, that
-  site is told the first site's name, as the web's rules require.) Cookies are sent only to the
-  site of the page you are on; third-party cookies are blocked.
+  sends no `Referer`. (When a page's script asks another site for data, or its
+  form is sent to one, that site is told the first site's name, as the web's
+  rules require.) Cookies are sent only to the site of the page you are on;
+  third-party cookies are blocked.
 - **Searches** go to the search engine chosen in Settings (DuckDuckGo at
   first), and only when you press Enter or pick one. Nothing is sent while you
   type.

@@ -87,6 +87,8 @@ pub struct Document {
     /// How far each scrolling box (`overflow: auto` or `scroll`) has been
     /// scrolled down, in px. Layout clamps it to the content.
     pub scroll: std::collections::HashMap<NodeId, f32>,
+    /// The page's scripts run, so `<noscript>` isn't shown.
+    pub scripting: bool,
 }
 
 impl Default for Document {
@@ -105,6 +107,7 @@ impl Document {
             }],
             state: DynamicState::default(),
             scroll: Default::default(),
+            scripting: false,
         }
     }
 
@@ -334,6 +337,20 @@ impl Document {
     }
 
     /// All nodes in tree order (pre-order), starting at `from`.
+    /// Every node but what is in a `<template>`, which is only a stock of
+    /// content for scripts, in document order.
+    pub fn live_nodes(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root()];
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            if self.tag(n) != Some("template") {
+                stack.extend(self.nodes[n.0].children.iter().rev());
+            }
+        }
+        out
+    }
+
     pub fn descendants(&self, from: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut stack = vec![from];
@@ -390,6 +407,15 @@ impl Document {
             }
         }
         s
+    }
+
+    /// The `<summary>` a `<details>` is opened and closed with.
+    pub fn first_summary(&self, details: NodeId) -> Option<NodeId> {
+        self.nodes[details.0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.tag(c) == Some("summary"))
     }
 
     pub fn title(&self) -> Option<String> {
@@ -514,10 +540,9 @@ impl Document {
                 let _ = write!(out, "<!--{c}-->");
             }
             NodeData::Text(t) => {
-                let raw = self
-                    .parent(id)
-                    .and_then(|p| self.tag(p))
-                    .is_some_and(|t| matches!(t, "script" | "style"));
+                let raw = self.parent(id).and_then(|p| self.tag(p)).is_some_and(|t| {
+                    matches!(t, "script" | "style") || (t == "noscript" && self.scripting)
+                });
                 if raw {
                     out.push_str(t);
                 } else {

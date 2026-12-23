@@ -12,14 +12,19 @@ pub mod textfield;
 pub mod headless {
     use crate::app::{BrowserApp, Key, Mods};
     use crate::canvas::Canvas;
-    use cognet_browser::{load_page_opts, Fetcher, ImageLimits, ImageLoader};
+    use cognet_browser::{load_page_for, Fetcher, ImageLimits, ImageLoader};
+
+    const MAX_STEPS: usize = 1000;
 
     /// Run pending page and image loads synchronously until the app is
     /// idle. The window does the same work on background threads.
+    ///
+    /// A page can go on asking for files for ever (a script that loads
+    /// itself again): that ends here after [`MAX_STEPS`] of them.
     pub fn settle(app: &mut BrowserApp, fetcher: &Fetcher) {
-        loop {
+        for _ in 0..MAX_STEPS {
             if let Some(job) = app.take_fetch_job() {
-                let page = load_page_opts(fetcher, &job.url, job.reload, job.post);
+                let page = load_page_for(fetcher, &job.url, &job.options());
                 app.finish_load(job.generation, page);
                 continue;
             }
@@ -29,14 +34,7 @@ pub mod headless {
                 continue;
             }
             if let Some(job) = app.take_script_job() {
-                let opts = cognet_browser::FetchOptions {
-                    first_party: Some(job.page_url.clone()),
-                    reload: false,
-                    post: None,
-                };
-                let text = fetcher
-                    .fetch_script_with(&job.url, &opts)
-                    .map_err(|e| e.to_string());
+                let text = BrowserApp::fetch_script_job(fetcher, &job);
                 app.finish_script(&job, text);
                 continue;
             }

@@ -34,12 +34,72 @@
         : tag === "select" ? HTMLSelectElement : tag === "template" ? HTMLTemplateElement
         : HTMLElement;
       w = new C(id);
+      wrappers.set(id, w);
+      if (registry.size && registry.has(tag)) upgrade(w);
     } else if (t === 3) w = new Text(id);
     else if (t === 8) w = new Comment(id);
     else w = new Node(id);
     wrappers.set(id, w);
     return w;
   }
+  // ------------------------------------------------------- custom elements
+  // Name -> class, and back. Only elements with a name of their own
+  // (`<my-menu>`), not `is=`.
+  const registry = new Map();
+  const names = new Map();
+  const waiting = new Map(); // name -> callbacks of whenDefined()
+  const upgraded = new WeakSet();
+  const connectedSet = new WeakSet();
+  let constructing = null;
+
+  function upgrade(el) {
+    const C = registry.get(nat.tag(el[ID]));
+    if (!C || upgraded.has(el)) return;
+    upgraded.add(el);
+    constructing = el;
+    try { new C(); } catch (e) { reportError(e); } finally { constructing = null; }
+    const watched = C.observedAttributes || [];
+    for (const a of watched) {
+      const v = nat.getAttr(el[ID], a);
+      if (v !== null && v !== undefined) call(el, "attributeChangedCallback", a, null, v);
+    }
+  }
+  function call(el, name, ...args) {
+    if (typeof el[name] === "function") try { el[name](...args); } catch (e) { reportError(e); }
+  }
+  // Elements were put into or taken out of the tree at or below `id`.
+  function moved(id, inserted) {
+    if (!registry.size || nat.nodeType(id) !== 1) return;
+    const all = registry.has(nat.tag(id)) ? [id] : [];
+    for (const name of registry.keys()) all.push(...nat.qsa(id, name));
+    for (const i of all) {
+      const el = wrap(i);
+      if (inserted) {
+        upgrade(el);
+        if (el.isConnected && !connectedSet.has(el)) { connectedSet.add(el); call(el, "connectedCallback"); }
+      } else if (connectedSet.has(el) && !el.isConnected) { connectedSet.delete(el); call(el, "disconnectedCallback"); }
+    }
+  }
+  const customElements = {
+    define(name, C) {
+      name = String(name);
+      if (!/^[a-z][^A-Z\s]*-[^A-Z\s]*$/.test(name)) throw new SyntaxError(`"${name}" is not a valid custom element name`);
+      if (typeof C !== "function") throw new TypeError("The second argument is not a constructor");
+      if (registry.has(name) || names.has(C)) throw new Error(`NotSupportedError: "${name}" or its class is already defined`);
+      registry.set(name, C);
+      names.set(C, name);
+      const root = document.documentElement;
+      if (root) for (const id of nat.qsa(root[ID], name)) moved(id, true);
+      for (const f of waiting.get(name) || []) f(C);
+      waiting.delete(name);
+    },
+    get: (name) => registry.get(name),
+    getName: (C) => names.get(C) || null,
+    whenDefined: (name) => registry.has(name) ? Promise.resolve(registry.get(name))
+      : new Promise((f) => { waiting.set(name, (waiting.get(name) || []).concat(f)); }),
+    upgrade(root) { moved(idOf(root), true); },
+  };
+
   const list = (ids) => { const a = ids.map(wrap); a.item = (i) => a[i] || null; return a; };
 
   // ---------------------------------------------------------------- events
@@ -215,15 +275,15 @@
       }
       return [idOf(n)];
     }
-    appendChild(n) { for (const k of this._adopt(n)) nat.insert(this[ID], k, -1); return n; }
+    appendChild(n) { for (const k of this._adopt(n)) { nat.insert(this[ID], k, -1); moved(k, true); } return n; }
     insertBefore(n, ref) {
       const r = ref === null || ref === undefined ? -1 : idOf(ref);
-      for (const k of this._adopt(n)) nat.insert(this[ID], k, r);
+      for (const k of this._adopt(n)) { nat.insert(this[ID], k, r); moved(k, true); }
       return n;
     }
-    removeChild(n) { if (nat.parent(idOf(n)) !== this[ID]) throw new Error("NotFoundError: not a child"); nat.detach(n[ID]); return n; }
+    removeChild(n) { if (nat.parent(idOf(n)) !== this[ID]) throw new Error("NotFoundError: not a child"); nat.detach(n[ID]); moved(n[ID], false); return n; }
     replaceChild(n, old) { this.insertBefore(n, old); return this.removeChild(old); }
-    remove() { nat.detach(this[ID]); }
+    remove() { nat.detach(this[ID]); moved(this[ID], false); }
     cloneNode(deep) { return wrap(nat.clone(this[ID], !!deep)); }
     isEqualNode(o) { return o && o.outerHTML === this.outerHTML; }
     isSameNode(o) { return o === this; }
@@ -367,8 +427,19 @@
       return a;
     }
     getAttribute(n) { return nat.getAttr(this[ID], String(n)); }
-    setAttribute(n, v) { nat.setAttr(this[ID], String(n), String(v)); }
-    removeAttribute(n) { nat.removeAttr(this[ID], String(n)); }
+    setAttribute(n, v) {
+      const old = upgraded.has(this) ? this.getAttribute(n) : null;
+      nat.setAttr(this[ID], String(n), String(v));
+      this._attributeChanged(n, old, String(v));
+    }
+    removeAttribute(n) {
+      const old = upgraded.has(this) ? this.getAttribute(n) : null;
+      nat.removeAttr(this[ID], String(n));
+      if (old !== null) this._attributeChanged(n, old, null);
+    }
+    _attributeChanged(n, old, now) {
+      if (upgraded.has(this) && (this.constructor.observedAttributes || []).includes(String(n))) call(this, "attributeChangedCallback", String(n), old, now);
+    }
     hasAttribute(n) { return nat.getAttr(this[ID], String(n)) !== null; }
     hasAttributes() { return nat.attrNames(this[ID]).length > 0; }
     getAttributeNames() { return nat.attrNames(this[ID]); }
@@ -385,7 +456,10 @@
     get nextElementSibling() { return this._sibling(1, true); }
     get previousElementSibling() { return this._sibling(-1, true); }
     get innerHTML() { return nat.innerHTML(this[ID], false); }
-    set innerHTML(v) { nat.setInnerHTML(this[ID], v === null ? "" : String(v)); }
+    set innerHTML(v) {
+      nat.setInnerHTML(this[ID], v === null ? "" : String(v));
+      if (registry.size) for (const c of nat.children(this[ID])) moved(c, true);
+    }
     get outerHTML() { return nat.innerHTML(this[ID], true); }
     set outerHTML(v) {
       const p = this.parentNode;
@@ -402,6 +476,8 @@
       const w = { beforebegin: 0, afterbegin: 1, beforeend: 2, afterend: 3 }[String(where).toLowerCase()];
       if (w === undefined) throw new SyntaxError("bad position");
       nat.insertHTML(this[ID], w, String(html));
+      const p = w === 0 || w === 3 ? nat.parent(this[ID]) : this[ID];
+      if (registry.size && p >= 0) for (const c of nat.children(p)) moved(c, true);
     }
     insertAdjacentElement(where, el) {
       const w = String(where).toLowerCase();
@@ -449,9 +525,29 @@
     getAnimations() { return []; }
     requestFullscreen() { return Promise.reject(new Error("not supported")); }
   }
-  class HTMLElement extends Element {}
+  class HTMLElement extends Element {
+    constructor(id) {
+      if (id === undefined) {
+        // `super()` in a custom element's class: the element being upgraded,
+        // or a new one for `new MyElement()`.
+        let el = constructing;
+        constructing = null;
+        if (!el) {
+          const name = names.get(new.target);
+          if (!name) throw new TypeError("Illegal constructor");
+          const fresh = nat.create(name);
+          el = new HTMLElement(fresh);
+          wrappers.set(fresh, el);
+          upgraded.add(el);
+        }
+        Object.setPrototypeOf(el, new.target.prototype);
+        return el;
+      }
+      super(id);
+    }
+  }
   reflect(HTMLElement, ["title", "lang", "dir", ["hidden", "hidden", "b"], ["tabIndex", "tabindex", "n"],
-    "href", "src", "alt", "name", "rel", "target", "placeholder", "action", "method", "type", "role",
+    "href", "src", "alt", "name", "rel", "media", "as", "target", "placeholder", "action", "method", "type", "role",
     ["disabled", "disabled", "b"], ["required", "required", "b"], ["readOnly", "readonly", "b"],
     ["multiple", "multiple", "b"], ["autofocus", "autofocus", "b"], ["open", "open", "b"], "htmlFor",
     ["width", "width", "n"], ["height", "height", "n"], ["colSpan", "colspan", "n"], ["rowSpan", "rowspan", "n"]]);
@@ -1005,7 +1101,7 @@
     scrollBy: (x, y) => out("scroll", nat.env("scrollY") + (typeof x === "object" ? (x.top || 0) : Number(y) || 0)),
     performance: { now: () => nat.env("now"), timeOrigin: 0, mark() {}, measure() {}, getEntriesByName: () => [], getEntriesByType: () => [] },
     btoa, atob, Image: function (w, h) { const i = document.createElement("img"); if (w) i.width = w; if (h) i.height = h; return i; },
-    customElements: { define() {}, get() { return undefined; }, whenDefined: () => Promise.resolve() },
+    customElements,
     crypto: { getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; },
       randomUUID() { return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (c ^ (Math.random() * 16) >> (c / 4)).toString(16)); } },
     structuredClone: (v) => JSON.parse(JSON.stringify(v)),
@@ -1024,13 +1120,25 @@
   for (const [k, v] of Object.entries(api)) {
     Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: false });
   }
-  G.addEventListener = EventTarget.prototype.addEventListener;
-  G.removeEventListener = EventTarget.prototype.removeEventListener;
+  // Often called without `window.`, so `this` can't be relied on.
+  G.addEventListener = (...a) => EventTarget.prototype.addEventListener.apply(G, a);
+  G.removeEventListener = (...a) => EventTarget.prototype.removeEventListener.apply(G, a);
   G.dispatchEvent = (ev) => dispatchEvent(G, ev);
   for (const t of ["load", "error", "resize", "scroll", "hashchange", "popstate", "message", "beforeunload", "unload", "click", "keydown"]) G["on" + t] = null;
 
   // ------------------------------------------------------ shell entry points
   const hidden = (name, f) => Object.defineProperty(G, name, { value: f, writable: false, enumerable: false, configurable: false });
+  // An element with an id is reachable by that name: `<p id=total>` as
+  // `total`, unless a script or the browser uses the name.
+  Object.setPrototypeOf(G, new Proxy(Object.getPrototypeOf(G), {
+    has(t, k) { return Reflect.has(t, k) || (typeof k === "string" && !k.startsWith("__") && nat.byId(k) >= 0); },
+    get(t, k, r) {
+      if (Reflect.has(t, k) || typeof k !== "string" || k.startsWith("__")) return Reflect.get(t, k, r);
+      const id = nat.byId(k);
+      return id >= 0 ? wrap(id) : undefined;
+    },
+  }));
+
   hidden("__cognet_loaded", () => {
     document.readyState = "interactive";
     dispatchEvent(document, new Event("readystatechange"));
@@ -1072,6 +1180,20 @@
     let m = -1;
     for (const t of timers) if (m < 0 || t.due < m) m = t.due;
     return m;
+  });
+  // `scroll` and `resize` on the window (`scroll` comes up from the document).
+  const windowTargets = (type) => type === "scroll" ? [document, G] : [G];
+  hidden("__cognet_windowListens", (type) => windowTargets(type).some((t) => {
+    const entry = listeners.get(keyOf(t));
+    return !!(entry && entry[type] && entry[type].length) || typeof t["on" + type] === "function";
+  }));
+  hidden("__cognet_windowEvent", (type) => {
+    dispatchEvent(windowTargets(type)[0], new Event(type, { bubbles: type === "scroll" }));
+  });
+  hidden("__cognet_listens", (id, type) => {
+    if (nat.getAttr(id, "on" + type) !== null) return true;
+    const el = wrap(id), entry = listeners.get(keyOf(el));
+    return !!(entry && entry[type] && entry[type].length) || typeof el["on" + type] === "function";
   });
   hidden("__cognet_hasListeners", () => listenerCount > 0);
   hidden("__cognet_fetchDone", (...a) => hiddenFetchDone(...a));

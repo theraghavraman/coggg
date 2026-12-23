@@ -4,9 +4,9 @@
 //!
 //! Cognet blocks third-party cookies: a cookie is only stored or sent when
 //! the request's site matches the site of the page that made it (see
-//! [`same_site`]). Sites are found with a small built-in list of
-//! two-part country suffixes (`co.uk`, `com.au`, …) instead of the full
-//! Public Suffix List.
+//! [`same_site`]), using the Public Suffix List to tell sites apart. When
+//! one site opens or posts to another, `SameSite` decides which cookies go
+//! along (see [`SentBy`]).
 
 use url::Url;
 
@@ -15,6 +15,30 @@ pub const MAX_PER_DOMAIN: usize = 50;
 pub const MAX_TOTAL: usize = 3000;
 /// Longest name + value accepted, in bytes.
 pub const MAX_COOKIE_BYTES: usize = 4096;
+
+/// A cookie's `SameSite` attribute; without one it is `Lax`, as in Chrome
+/// and Edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SameSite {
+    /// Only when the site itself (or the user) asks.
+    Strict,
+    /// Also when another site links here, but not when it posts a form.
+    #[default]
+    Lax,
+    /// Always (the cookie must then be `Secure`).
+    None,
+}
+
+/// Who caused a request, for `SameSite`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SentBy {
+    /// The site itself, or the user (address bar, bookmark, Reload).
+    SameSite,
+    /// Another site's link, script or GET form.
+    OtherSite,
+    /// Another site's POST form.
+    OtherSitePost,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cookie {
@@ -29,6 +53,7 @@ pub struct Cookie {
     pub expires: Option<u64>,
     pub secure: bool,
     pub http_only: bool,
+    pub same_site: SameSite,
     /// Unix seconds when first stored (keeps the sending order stable).
     pub created: u64,
 }
@@ -36,6 +61,14 @@ pub struct Cookie {
 impl Cookie {
     fn expired(&self, now: u64) -> bool {
         self.expires.is_some_and(|e| e <= now)
+    }
+
+    fn goes_with(&self, by: SentBy) -> bool {
+        match by {
+            SentBy::SameSite => true,
+            SentBy::OtherSite => self.same_site != SameSite::Strict,
+            SentBy::OtherSitePost => self.same_site == SameSite::None,
+        }
     }
 
     fn matches(&self, host: &str, path: &str, secure: bool, now: u64) -> bool {
@@ -172,6 +205,7 @@ impl CookieJar {
         let mut path_attr: Option<String> = None;
         let mut secure = false;
         let mut http_only = false;
+        let mut samesite = SameSite::default();
         for attr in parts {
             let (k, v) = match attr.split_once('=') {
                 Some((k, v)) => (k.trim(), v.trim()),
@@ -194,6 +228,13 @@ impl CookieJar {
                 "path" if v.starts_with('/') => path_attr = Some(v.to_string()),
                 "secure" => secure = true,
                 "httponly" => http_only = true,
+                "samesite" => {
+                    samesite = match v.to_ascii_lowercase().as_str() {
+                        "strict" => SameSite::Strict,
+                        "none" => SameSite::None,
+                        _ => SameSite::Lax,
+                    }
+                }
                 _ => {}
             }
         }
@@ -218,6 +259,9 @@ impl CookieJar {
         let https = url.scheme() == "https";
         if secure && !https {
             return Err("a Secure cookie can only be set over https".into());
+        }
+        if samesite == SameSite::None && !secure {
+            return Err("a SameSite=None cookie must be Secure".into());
         }
         if name.starts_with("__Secure-") && !secure {
             return Err("__Secure- cookies must be Secure".into());
@@ -253,6 +297,7 @@ impl CookieJar {
             expires,
             secure,
             http_only,
+            same_site: samesite,
             created,
         };
         if cookie.expired(now) {
@@ -295,8 +340,40 @@ impl CookieJar {
         }
     }
 
-    /// The `Cookie` header to send with a request to `url`, if any.
+    /// A page script set `document.cookie`. It may not create, replace or
+    /// delete an `HttpOnly` cookie; the rest is as for `Set-Cookie`.
+    pub fn store_from_script(&mut self, url: &Url, value: &str, now: u64) -> Result<(), String> {
+        let sets_http_only = value
+            .split(';')
+            .skip(1)
+            .any(|a| a.trim().eq_ignore_ascii_case("httponly"));
+        if sets_http_only {
+            return Err("scripts can't set HttpOnly cookies".into());
+        }
+        let mut next = self.clone();
+        next.store(url, value, now)?;
+        let kept = |c: &&Cookie| c.http_only;
+        if self
+            .cookies
+            .iter()
+            .filter(kept)
+            .eq(next.cookies.iter().filter(kept))
+        {
+            *self = next;
+            Ok(())
+        } else {
+            Err("scripts can't replace HttpOnly cookies".into())
+        }
+    }
+
+    /// The `Cookie` header to send with a request to `url`, if any, when
+    /// the site itself or the user makes the request.
     pub fn header_for(&self, url: &Url, now: u64) -> Option<String> {
+        self.header_for_request(url, now, SentBy::SameSite)
+    }
+
+    /// The `Cookie` header to send with a request to `url`, if any.
+    pub fn header_for_request(&self, url: &Url, now: u64, by: SentBy) -> Option<String> {
         if !matches!(url.scheme(), "http" | "https") {
             return None;
         }
@@ -306,7 +383,7 @@ impl CookieJar {
         let mut sel: Vec<&Cookie> = self
             .cookies
             .iter()
-            .filter(|c| c.matches(&host, path, secure, now))
+            .filter(|c| c.matches(&host, path, secure, now) && c.goes_with(by))
             .collect();
         if sel.is_empty() {
             return None;
@@ -355,7 +432,7 @@ impl CookieJar {
 
     /// Persistent cookies (those with an expiry) as text, one per line.
     pub fn to_text(&self, now: u64) -> String {
-        let mut out = String::from("# Cognet cookies v1\n");
+        let mut out = String::from("# Cognet cookies v2\n");
         for c in self
             .cookies
             .iter()
@@ -371,6 +448,12 @@ impl CookieJar {
                 c.created.to_string(),
                 c.name.clone(),
                 c.value.clone(),
+                match c.same_site {
+                    SameSite::Strict => "strict",
+                    SameSite::Lax => "lax",
+                    SameSite::None => "none",
+                }
+                .to_string(),
             ];
             out.push_str(&fields.map(|f| escape_field(&f)).join("\t"));
             out.push('\n');
@@ -379,6 +462,7 @@ impl CookieJar {
     }
 
     /// Read cookies written by [`CookieJar::to_text`]; bad lines are skipped.
+    /// Lines from before 2.2 have no `SameSite` field.
     pub fn from_text(text: &str, now: u64) -> CookieJar {
         let mut jar = CookieJar::new();
         for line in text.lines() {
@@ -386,7 +470,7 @@ impl CookieJar {
                 continue;
             }
             let f: Vec<String> = line.split('\t').map(unescape_field).collect();
-            if f.len() != 9 {
+            if !matches!(f.len(), 9 | 10) {
                 continue;
             }
             let (Ok(expires), Ok(created)) = (f[3].parse::<u64>(), f[6].parse::<u64>()) else {
@@ -399,6 +483,11 @@ impl CookieJar {
                 expires: Some(expires),
                 secure: f[4] == "1",
                 http_only: f[5] == "1",
+                same_site: match f.get(9).map(String::as_str) {
+                    Some("strict") => SameSite::Strict,
+                    Some("none") => SameSite::None,
+                    _ => SameSite::Lax,
+                },
                 created,
                 name: f[7].clone(),
                 value: f[8].clone(),

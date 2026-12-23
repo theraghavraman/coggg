@@ -224,6 +224,7 @@ pub(crate) fn paint_control(
                         } else {
                             EDGE
                         },
+                        part: Vec::new(),
                     },
                 );
             }
@@ -250,6 +251,7 @@ pub(crate) fn paint_control(
                     radii: circle(r),
                     widths: [if c.checked { 1.5 } else { 1.0 }; 4],
                     color: if c.checked { accent } else { EDGE },
+                    part: Vec::new(),
                 },
             );
             if c.checked {
@@ -289,6 +291,7 @@ pub(crate) fn paint_control(
                     radii: [2.0; 4],
                     widths: [1.0; 4],
                     color: Color::rgb(0xb2, 0xb2, 0xb2),
+                    part: Vec::new(),
                 },
             );
             let thumb_d = 16.0f32.min(content.height.max(8.0));
@@ -341,6 +344,7 @@ pub(crate) fn paint_control(
                     radii: [0.0; 4],
                     widths: [1.0; 4],
                     color: EDGE,
+                    part: Vec::new(),
                 },
             );
         }
@@ -365,6 +369,7 @@ pub(crate) fn paint_control(
                     radii: [3.0; 4],
                     widths: [1.0; 4],
                     color: EDGE,
+                    part: Vec::new(),
                 },
             );
             text(out, b.x + 6.0, one_baseline, "Choose File", c.color);

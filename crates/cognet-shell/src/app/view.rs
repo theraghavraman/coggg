@@ -203,7 +203,7 @@ impl BrowserApp {
                 self.navigate_to(url);
             } else {
                 self.select_tab(self.tabs.len() - 1);
-                self.open_in_background(url);
+                self.open_behind(url, None, None);
             }
             if on {
                 show = first + n;

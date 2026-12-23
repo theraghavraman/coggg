@@ -17,9 +17,15 @@ use std::sync::Arc;
 /// then its own declarations), values already substituted.
 pub type CustomProps = Arc<HashMap<String, String>>;
 
-/// The viewport height `vh` is measured against. Styles are computed per
-/// viewport width only, so a typical window height stands in.
-pub const ASSUMED_VIEWPORT_HEIGHT: f32 = 800.0;
+/// Whether a value depends on the size of the window.
+pub fn uses_viewport(value: &str) -> bool {
+    let b = value.as_bytes();
+    // vw, vh, vmin and vmax, also as svh, lvh and dvh.
+    b.windows(2).enumerate().any(|(i, w)| {
+        matches!(w, b"vw" | b"vh" | b"VW" | b"VH")
+            || (matches!(w, b"vm") && matches!(b.get(i + 2), Some(b'i' | b'a')))
+    })
+}
 
 /// Index of the `)` closing the `(` just before `start`.
 fn closing(s: &str, start: usize) -> Option<usize> {

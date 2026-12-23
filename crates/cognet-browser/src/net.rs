@@ -5,7 +5,8 @@
 
 use crate::bundled;
 use crate::cache::{self, CachedResponse, HttpCache};
-use crate::cookies::{same_site, CookieJar};
+use crate::charset;
+use crate::cookies::{same_site, CookieJar, SentBy};
 use crate::profile::{self, ProfileData};
 use crate::settings::Settings;
 use std::fmt;
@@ -199,11 +200,7 @@ pub fn parse_address(input: &str) -> Result<Url, NavError> {
         // Devices on your own network rarely have certificates.
         let local = Url::parse(&format!("http://{s}")).is_ok_and(|u| {
             crate::scriptnet::is_private_host(&u)
-                || u.host_str().is_some_and(|h| {
-                    [".lan", ".home", ".internal"]
-                        .iter()
-                        .any(|t| h.ends_with(t))
-                })
+                || u.host_str().is_some_and(|h| h.ends_with(".home"))
         });
         let scheme = if local { "http" } else { "https" };
         return Url::parse(&format!("{scheme}://{s}"))
@@ -221,6 +218,8 @@ pub struct Fetched {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    /// What the server or the page said it is written in.
+    pub encoding: &'static charset::Encoding,
     /// Set when the response was saved to the downloads folder instead of
     /// being read (`body` is then empty).
     pub download: Option<crate::downloads::DownloadInfo>,
@@ -246,6 +245,13 @@ pub struct FetchOptions {
     /// when the request goes to the same site (third-party cookies are
     /// blocked). `None` means a top-level navigation.
     pub first_party: Option<Url>,
+    /// The page whose link, form or script started this navigation; `None`
+    /// when the user did (address bar, bookmark, Reload). Servers are told
+    /// where a form comes from, and `SameSite` cookies stay behind when it
+    /// was another site.
+    pub initiator: Option<Url>,
+    /// The page's encoding, for a style sheet or script that names none.
+    pub encoding: Option<&'static charset::Encoding>,
     /// Revalidate cached responses even when they are fresh (Reload).
     pub reload: bool,
     /// Send a POST with this body instead of a GET (a form submission).
@@ -451,13 +457,10 @@ impl Fetcher {
     /// A page script set `document.cookie`. Scripts can't create `HttpOnly`
     /// cookies; everything else follows the same rules as `Set-Cookie`.
     pub fn set_script_cookie(&self, url: &Url, value: &str) {
-        if value.to_ascii_lowercase().contains("httponly") {
-            return;
-        }
-        if !matches!(url.scheme(), "http" | "https") {
-            return;
-        }
-        let stored = self.cookies().store(url, value, profile::now()).is_ok();
+        let stored = self
+            .cookies()
+            .store_from_script(url, value, profile::now())
+            .is_ok();
         if stored {
             self.save_cookies();
         }
@@ -469,7 +472,11 @@ impl Fetcher {
         if f.status >= 400 {
             return Err(NavError::Http(f.status));
         }
-        Ok(String::from_utf8_lossy(&f.bytes).into_owned())
+        Ok(charset::decode_part(
+            &f.bytes,
+            &f.content_type,
+            opts.encoding,
+        ))
     }
 
     /// Whether this fetcher writes to a profile folder.
@@ -677,13 +684,15 @@ impl Fetcher {
             "text/html,text/plain;q=0.9,*/*;q=0.1",
             opts,
         )?;
+        let (body, encoding) = charset::decode_page(&f.bytes, &f.content_type);
         Ok(Fetched {
             requested: f.requested,
             final_url: f.final_url,
             redirects: f.redirects,
             status: f.status,
             content_type: f.content_type,
-            body: String::from_utf8_lossy(&f.bytes).into_owned(),
+            body,
+            encoding,
             download: f.download,
         })
     }
@@ -703,7 +712,11 @@ impl Fetcher {
         if f.status >= 400 {
             return Err(NavError::Http(f.status));
         }
-        Ok(String::from_utf8_lossy(&f.bytes).into_owned())
+        Ok(charset::decode_part(
+            &f.bytes,
+            &f.content_type,
+            opts.encoding,
+        ))
     }
 
     /// Fetch an image's bytes with the same redirect and TLS policy as
@@ -741,9 +754,26 @@ impl Fetcher {
         // request becomes a GET (as browsers do for 301, 302 and 303), except
         // for 307 and 308, which repeat the POST.
         let mut post = opts.post.clone();
+        // Where the server is told a form comes from: the page it was on,
+        // and nowhere in particular once another site has passed it on.
+        let mut origin = opts
+            .initiator
+            .as_ref()
+            .map_or_else(|| "null".into(), |p| p.origin().ascii_serialization());
         loop {
             if let Some(page) = &opts.first_party {
                 current = check_subresource(page, current)?;
+            }
+            // A form that changes the settings of a router or a program on
+            // this computer; a redirect can lead there too.
+            if let (Some(page), Some(_)) = (&opts.initiator, &post) {
+                let private = crate::scriptnet::is_private_host;
+                if matches!(page.scheme(), "http" | "https") && private(&current) && !private(page)
+                {
+                    return Err(NavError::Blocked(
+                        "A website tried to send a form to a device on your own network. Websites on the internet are not allowed to do that.".into(),
+                    ));
+                }
             }
             let hop_opts;
             let opts = if post != opts.post {
@@ -780,7 +810,7 @@ impl Fetcher {
                 },
                 "file" => fetch_file(&current, limit),
                 "data" => fetch_data(&current, limit),
-                "http" | "https" => self.fetch_http(&current, limit, accept, opts),
+                "http" | "https" => self.fetch_http(&current, limit, accept, opts, &origin),
                 s => Err(NavError::UnsupportedScheme(s.to_string())),
             }?;
             match step {
@@ -802,6 +832,11 @@ impl Fetcher {
                             "The server tried to redirect to a \"{}:\" address.",
                             next.scheme()
                         )));
+                    }
+                    if next.origin() != current.origin()
+                        && current.origin().ascii_serialization() != origin
+                    {
+                        origin = "null".into();
                     }
                     redirects.push(current);
                     current = next;
@@ -842,6 +877,7 @@ impl Fetcher {
         limit: u64,
         accept: &str,
         opts: &FetchOptions,
+        origin: &str,
     ) -> Result<Step, NavError> {
         let now = profile::now();
         // Cache: a fresh entry needs no network; a stale one with a
@@ -865,6 +901,16 @@ impl Fetcher {
             .first_party
             .as_ref()
             .is_none_or(|fp| same_site(fp, url));
+        let sent_by = match &opts.initiator {
+            Some(page) if !same_site(page, url) => {
+                if opts.post.is_some() {
+                    SentBy::OtherSitePost
+                } else {
+                    SentBy::OtherSite
+                }
+            }
+            _ => SentBy::SameSite,
+        };
         let agent = self.agent_for(url);
         // A page may keep arriving for longer than a style sheet or script.
         let page_load = accept.starts_with("text/html");
@@ -878,13 +924,13 @@ impl Fetcher {
             Some(p) => agent
                 .post(url.as_str())
                 .set("Content-Type", &p.content_type)
-                .set("Origin", &url.origin().ascii_serialization()),
+                .set("Origin", origin),
             None => agent.get(url.as_str()),
         }
         .set("Accept", accept)
         .set("Accept-Language", "en");
         if cookies_allowed {
-            if let Some(h) = self.cookies().header_for(url, now) {
+            if let Some(h) = self.cookies().header_for_request(url, now, sent_by) {
                 req = req.set("Cookie", &h);
             }
         }

@@ -40,8 +40,10 @@ const EDGE: &str = "\u{E000}";
 
 /// Width of an inline element's start or end edge on the line.
 fn edge_width(ctx: &Ctx, it: &InlineItem, base: f32) -> f32 {
-    let ItemKind::Edge { start, pad } = it.kind else {
-        return 0.0;
+    let (start, pad) = match it.kind {
+        ItemKind::Edge { start, pad } => (start, pad),
+        ItemKind::MarkerSpace => return super::marker_space(ctx, it.owner),
+        _ => return 0.0,
     };
     let st = ctx.style(it.owner);
     let side = if start { 3 } else { 1 };
@@ -88,6 +90,10 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
                 item: idx,
                 start: *start,
             }),
+            ItemKind::MarkerSpace => toks.push(Tok::Edge {
+                item: idx,
+                start: true,
+            }),
             ItemKind::Text(t) => {
                 let ws = ctx.style(it.owner).white_space;
                 for c in t.chars() {
@@ -128,20 +134,36 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
 /// can't be broken (a word, an image, or a whole line where white-space
 /// doesn't wrap).
 pub(crate) fn min_content_width(ctx: &Ctx, items: &[InlineItem]) -> f32 {
+    ctx.width_of(super::WidthKey::run(items, false), || {
+        measure_min_content(ctx, items)
+    })
+}
+
+/// The line width [`layout_lines`] is given to find out how wide the content
+/// is by itself. Each line's `rect` is then as wide as what is on it.
+pub(crate) const MEASURING: f32 = 1.0e7;
+
+fn measure_min_content(ctx: &Ctx, items: &[InlineItem]) -> f32 {
     let toks = tokenize(ctx, items);
     let fonts: Vec<FontSpec> = items.iter().map(|it| ctx.font(it.owner)).collect();
     let wraps = |item: usize| ctx.style(items[item].owner).white_space.wraps();
     let mut best = 0.0f32;
     let mut run = 0.0f32;
+    // A space that doesn't wrap counts between two things, not at an end of
+    // the line.
+    let mut space = 0.0f32;
     for t in &toks {
+        if !matches!(t, Tok::Space { .. } | Tok::Break) {
+            run += std::mem::take(&mut space);
+        }
         match t {
             Tok::Word { item, text } => run += ctx.measurer.width(text, &fonts[*item]),
             Tok::Space { item } => {
                 if wraps(*item) {
                     best = best.max(run);
                     run = 0.0;
-                } else {
-                    run += ctx.measurer.width(" ", &fonts[*item]);
+                } else if run > 0.0 {
+                    space = ctx.measurer.width(" ", &fonts[*item]);
                 }
             }
             Tok::Hard { item, text } => {
@@ -155,6 +177,7 @@ pub(crate) fn min_content_width(ctx: &Ctx, items: &[InlineItem]) -> f32 {
             Tok::Break => {
                 best = best.max(run);
                 run = 0.0;
+                space = 0.0;
             }
             Tok::Edge { item, .. } => run += edge_width(ctx, &items[*item], 0.0),
             Tok::Replaced { item } => {
@@ -196,6 +219,67 @@ pub(crate) fn min_content_width(ctx: &Ctx, items: &[InlineItem]) -> f32 {
     best.max(run)
 }
 
+/// Where `vertical-align` puts something on its line.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// Its baseline is this far above the line's.
+    Raised(f32),
+    Top,
+    Bottom,
+}
+
+/// Work out `vertical-align` for an item: its own and that of the inline
+/// elements around it, each relative to its parent. `boxed` gives the height
+/// above and below the baseline of an image, control or inline-block.
+///
+/// Also returns how far the inline elements around it reach above and below
+/// the line's baseline: each is at least one line of its own text tall.
+fn placement(
+    ctx: &Ctx,
+    it: &InlineItem,
+    block: NodeId,
+    boxed: Option<(f32, f32)>,
+) -> (Place, (f32, f32)) {
+    use crate::style::VerticalAlign as V;
+    let inside = it.path.iter().copied();
+    // An inline-block isn't in its own path.
+    let own = (boxed.is_some() && it.path.last() != Some(&it.owner)).then_some(it.owner);
+    let mut raised = 0.0;
+    let mut reach = (0.0f32, 0.0f32);
+    let mut parent = block;
+    for n in inside.chain(own) {
+        let st = ctx.style(n);
+        let (pst, pvm) = (ctx.style(parent), ctx.measurer.metrics(&ctx.font(parent)));
+        // Height of the element above and below its own baseline.
+        let (a, d) = match boxed {
+            Some(b) if n == it.owner => b,
+            _ => {
+                let vm = ctx.measurer.metrics(&ctx.font(n));
+                let half = (st.line_height_px() - (vm.ascent + vm.descent)) / 2.0;
+                (vm.ascent + half, vm.descent + half)
+            }
+        };
+        raised += match st.vertical_align {
+            V::Baseline => 0.0,
+            V::Top => return (Place::Top, reach),
+            V::Bottom => return (Place::Bottom, reach),
+            // The middle of the box half an x-height above the baseline.
+            V::Middle => pst.font_size * 0.25 - (a - d) / 2.0,
+            V::Sub => -(pst.font_size / 5.0 + 1.0),
+            V::Super => pst.font_size / 3.0 + 1.0,
+            V::TextTop => pvm.ascent - a,
+            V::TextBottom => d - pvm.descent,
+            V::Raise(px) => px,
+            V::RaisePart(p) => p * st.line_height_px(),
+        };
+        if boxed.is_none() || n != it.owner {
+            reach = (reach.0.max(a + raised), reach.1.max(d - raised));
+        }
+        parent = n;
+    }
+    (Place::Raised(raised), reach)
+}
+
 struct Breaker<'a, 'b> {
     ctx: &'a Ctx<'b>,
     items: &'a [InlineItem],
@@ -215,6 +299,39 @@ struct Breaker<'a, 'b> {
 }
 
 impl Breaker<'_, '_> {
+    /// How much longer the line gets with `text` at its end. Kerning with
+    /// the character before it counts, as it does when the line is drawn.
+    fn added(&self, before: Option<(usize, char)>, item: usize, text: &str) -> f32 {
+        match before {
+            Some((i, c)) if i == item && text != EDGE && self.replaced[item].is_none() => {
+                self.measure(item, &format!("{c}{text}"))
+                    - self.measure(item, c.encode_utf8(&mut [0; 4]))
+            }
+            _ => self.measure(item, text),
+        }
+    }
+
+    /// The item and character at the end of the line.
+    fn last_char(&self) -> Option<(usize, char)> {
+        let p = self.cur.last()?;
+        Some((p.item, p.text.chars().next_back()?))
+    }
+
+    /// How much longer the line gets with a space and `cluster` at its end.
+    fn cluster_width(&self, space: Option<usize>, cluster: &[(usize, String)]) -> f32 {
+        let mut last = self.last_char();
+        let mut w = 0.0;
+        if let Some(s) = space {
+            w += self.added(last, s, " ");
+            last = Some((s, ' '));
+        }
+        for (i, t) in cluster {
+            w += self.added(last, *i, t);
+            last = t.chars().next_back().map(|c| (*i, c));
+        }
+        w
+    }
+
     fn measure(&self, item: usize, text: &str) -> f32 {
         if text == EDGE {
             return self.edges[item];
@@ -226,8 +343,7 @@ impl Breaker<'_, '_> {
     }
 
     fn push_piece(&mut self, item: usize, text: &str) {
-        let w = self.measure(item, text);
-        self.cur_w += w;
+        self.cur_w += self.added(self.last_char(), item, text);
         match self.cur.last_mut() {
             Some(p) if p.item == item => p.text.push_str(text),
             _ => self.cur.push(Piece {
@@ -250,7 +366,7 @@ impl Breaker<'_, '_> {
     /// Place an unbreakable cluster of words, splitting it by characters only
     /// when it cannot fit on an empty line.
     fn place_cluster(&mut self, cluster: &[(usize, String)], wraps: bool) {
-        let total: f32 = cluster.iter().map(|(i, t)| self.measure(*i, t)).sum();
+        let total = self.cluster_width(None, cluster);
         if !wraps || self.cur_w + total <= self.width + 0.01 {
             for (i, t) in cluster {
                 self.push_piece(*i, t);
@@ -261,7 +377,7 @@ impl Breaker<'_, '_> {
         for (i, t) in cluster {
             for c in t.chars() {
                 let s = c.to_string();
-                let w = self.measure(*i, &s);
+                let w = self.added(self.last_char(), *i, &s);
                 if !self.cur.is_empty() && self.cur_w + w > self.width + 0.01 {
                     self.finish_line(LineEnd::MidWord);
                 }
@@ -282,6 +398,7 @@ pub(crate) fn layout_lines(
     y: f32,
     width: f32,
 ) -> (Vec<LineBox>, f32) {
+    let measuring = width >= MEASURING;
     let toks = tokenize(ctx, items);
     let fonts: Vec<FontSpec> = items.iter().map(|it| ctx.font(it.owner)).collect();
     // Inline-blocks are laid out on their own first (shrink-to-fit unless
@@ -292,8 +409,11 @@ pub(crate) fn layout_lines(
             let ItemKind::InlineBlock(b) = &it.kind else {
                 return None;
             };
+            if measuring {
+                return None;
+            }
             let st = ctx.style(it.owner);
-            let avail = if width >= 1.0e6 { 1.0e6 } else { width };
+            let avail = width;
             let forced = if ctx.is_image(b.node)
                 || st.display == crate::style::Display::Table
                 || st.width.resolve(avail).is_some()
@@ -340,10 +460,30 @@ pub(crate) fn layout_lines(
                     content_h: d.content.height,
                 });
             }
+            if let (ItemKind::InlineBlock(b), true) = (&it.kind, measuring) {
+                // Only its width matters.
+                let st = ctx.style(it.owner);
+                let (extras, margins) = super::horizontal_extras(st, 0.0);
+                return Some(ReplacedBox {
+                    below: 0.0,
+                    outer_w: super::shrink_to_fit(ctx, b, 1.0e6, 1) + extras + margins,
+                    outer_h: 0.0,
+                    margin: [0.0; 4],
+                    inset: [0.0; 4],
+                    content_w: 0.0,
+                    content_h: 0.0,
+                });
+            }
             if !matches!(it.kind, ItemKind::Replaced) {
                 return None;
             }
-            let info = ctx.size_image(it.owner, Some(width), None);
+            // Percentages don't count towards the content's own width.
+            let (around, width) = if measuring {
+                (None, 0.0)
+            } else {
+                (Some(width), width)
+            };
+            let info = ctx.size_image(it.owner, around, None);
             let st = ctx.style(it.owner);
             let pad: [f32; 4] =
                 std::array::from_fn(|i| st.padding[i].resolve(width).unwrap_or(0.0));
@@ -385,7 +525,6 @@ pub(crate) fn layout_lines(
     // it will have if every line is one strut tall. Intrinsic-size
     // measurements (huge widths) ignore floats.
     let line_est = (strut_a + strut_d).max(1.0);
-    let measuring = width >= 1.0e6;
     let band_fn = |i: usize| -> (f32, f32) {
         if measuring {
             return (0.0, width);
@@ -400,7 +539,7 @@ pub(crate) fn layout_lines(
         replaced,
         edges: items
             .iter()
-            .map(|it| edge_width(ctx, it, width.min(1.0e6)))
+            .map(|it| edge_width(ctx, it, if measuring { 0.0 } else { width }))
             .collect(),
         width: first.1,
         bands: vec![first],
@@ -524,11 +663,10 @@ pub(crate) fn layout_lines(
                     unreachable!()
                 };
                 let wraps = ctx.style(br.items[*word_item].owner).white_space.wraps();
-                let cluster_w: f32 = cluster.iter().map(|(it, t)| br.measure(*it, t)).sum();
-                let space_w = pending_space.map(|s| br.measure(s, " ")).unwrap_or(0.0);
+                let cluster_w = br.cluster_width(pending_space, &cluster);
                 if br.cur.is_empty() {
                     br.place_cluster(&cluster, wraps);
-                } else if !wraps || br.cur_w + space_w + cluster_w <= br.width + 0.01 {
+                } else if !wraps || br.cur_w + cluster_w <= br.width + 0.01 {
                     if let Some(s) = pending_space {
                         br.push_piece(s, " ");
                     }
@@ -554,6 +692,7 @@ pub(crate) fn layout_lines(
     let replaced = br.replaced;
     let br_edges = br.edges;
 
+    let quirks = ctx.quirks;
     let mut deco_cache: HashMap<NodeId, TextDecoration> = HashMap::new();
     let mut out = Vec::new();
     let mut top = y;
@@ -572,54 +711,77 @@ pub(crate) fn layout_lines(
 
         let mut max_a = strut_a;
         let mut max_d = strut_d;
+        // Each piece's width, glyph area and place, and its height above and
+        // below its own baseline.
         let mut measured = Vec::new();
+        // Heights of the pieces aligned to the line's top or bottom.
+        let (mut top_h, mut bottom_h) = (0.0f32, 0.0f32);
         for p in &pieces {
             let font = fonts[p.item];
             let st = ctx.style(items[p.item].owner);
-            if p.text == EDGE {
-                measured.push((
-                    br_edges[p.item],
-                    crate::text::VMetrics {
-                        ascent: 0.0,
-                        descent: 0.0,
-                    },
-                ));
-                continue;
-            }
-            if let (Some(r), true) = (&replaced[p.item], p.text == OBJ) {
+            let is_box = p.text == OBJ && replaced[p.item].is_some();
+            let (w, vm, a, d) = if p.text == EDGE {
+                let none = crate::text::VMetrics {
+                    ascent: 0.0,
+                    descent: 0.0,
+                };
+                (br_edges[p.item], none, 0.0, 0.0)
+            } else if let (Some(r), true) = (&replaced[p.item], is_box) {
                 // The image's bottom margin edge sits on the baseline (a
                 // control's text baseline does).
-                max_a = max_a.max(r.outer_h - r.below);
-                max_d = max_d.max(r.below);
-                measured.push((
-                    r.outer_w,
-                    crate::text::VMetrics {
-                        ascent: r.outer_h - r.below,
-                        descent: r.below,
-                    },
-                ));
-                continue;
+                let (a, d) = (r.outer_h - r.below, r.below);
+                let vm = crate::text::VMetrics {
+                    ascent: a,
+                    descent: d,
+                };
+                (r.outer_w, vm, a, d)
+            } else {
+                let vm = ctx.measurer.metrics(&font);
+                let half = (st.line_height_px() - (vm.ascent + vm.descent)) / 2.0;
+                let w = ctx.measurer.width(&p.text, &font);
+                (w, vm, vm.ascent + half, vm.descent + half)
+            };
+            let (place, reach) = placement(ctx, &items[p.item], block, is_box.then_some((a, d)));
+            // In quirks mode only text counts.
+            if p.text != EDGE && !(is_box && quirks) {
+                max_a = max_a.max(reach.0);
+                max_d = max_d.max(reach.1);
             }
-            let vm = ctx.measurer.metrics(&font);
-            let half = (st.line_height_px() - (vm.ascent + vm.descent)) / 2.0;
-            max_a = max_a.max(vm.ascent + half);
-            max_d = max_d.max(vm.descent + half);
-            let w = ctx.measurer.width(&p.text, &font);
-            measured.push((w, vm));
+            match place {
+                Place::Raised(r) if p.text != EDGE => {
+                    max_a = max_a.max(a + r);
+                    max_d = max_d.max(d - r);
+                }
+                Place::Raised(_) => {}
+                Place::Top => top_h = top_h.max(a + d),
+                Place::Bottom => bottom_h = bottom_h.max(a + d),
+            }
+            measured.push((w, vm, place, a, d));
         }
+        max_d = max_d.max(top_h - max_a);
+        max_a = max_a.max(bottom_h - max_d);
         let line_h = max_a + max_d;
-        let baseline = top + max_a;
-        let line_w: f32 = measured.iter().map(|(w, _)| *w).sum();
+        let line_baseline = top + max_a;
+        let line_w: f32 = measured.iter().map(|m| m.0).sum();
         let offset = match bst.text_align {
+            // At the far end of a line millions of pixels wide, positions are
+            // rounded to whole pixels and the width measured is wrong.
+            _ if measuring => 0.0,
             TextAlign::Left | TextAlign::Justify => 0.0,
             TextAlign::Center => ((width - line_w) / 2.0).max(0.0),
             TextAlign::Right => (width - line_w).max(0.0),
         };
         let mut pen = x + offset;
         let mut fragments = Vec::new();
-        for (p, (w, vm)) in pieces.iter().zip(measured) {
+        for (p, (w, vm, place, a, d)) in pieces.iter().zip(measured) {
             let it = &items[p.item];
             let owner = it.owner;
+            // This piece's own baseline.
+            let baseline = match place {
+                Place::Raised(r) => line_baseline - r,
+                Place::Top => top + a,
+                Place::Bottom => top + line_h - d,
+            };
             if p.text == EDGE {
                 // Room for the element's margin or padding: an empty
                 // fragment as tall as its text, so the inline box covers it.
@@ -654,12 +816,10 @@ pub(crate) fn layout_lines(
                 );
                 let is_block = blocks[p.item].is_some();
                 if let Some(lb) = &blocks[p.item] {
-                    if !measuring {
-                        let mut placed = lb.clone();
-                        let old = placed.dims.border_box();
-                        placed.translate(border_box.x - old.x, border_box.y - old.y);
-                        ctx.inline_blocks.borrow_mut().push(placed);
-                    }
+                    let mut placed = lb.clone();
+                    let old = placed.dims.border_box();
+                    placed.translate(border_box.x - old.x, border_box.y - old.y);
+                    ctx.inline_blocks.borrow_mut().push(placed);
                 }
                 fragments.push(Fragment {
                     source: it.source,
@@ -715,8 +875,8 @@ pub(crate) fn layout_lines(
             }
         }
         out.push(LineBox {
-            rect: Rect::new(x, top, width, line_h),
-            baseline,
+            rect: Rect::new(x, top, if measuring { line_w } else { width }, line_h),
+            baseline: line_baseline,
             fragments,
             inline_boxes,
             end,

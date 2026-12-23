@@ -11,7 +11,7 @@
 //! declarations it beat, and where an inherited value came from.
 
 use crate::css::selector::Specificity;
-use crate::css::values::{parse_color, parse_length, split_components, Color, Length};
+use crate::css::values::{is_color, parse_color, parse_length, split_components, Color, Length};
 use crate::css::{
     is_border_style, parse_declaration_block, parse_stylesheet, Declaration, Origin, Stylesheet,
 };
@@ -64,6 +64,7 @@ properties! {
     TextDecoration => "text-decoration", inherited: false, initial: "none";
     WhiteSpace => "white-space", inherited: true, initial: "normal";
     ListStyleType => "list-style-type", inherited: true, initial: "disc";
+    ListStylePosition => "list-style-position", inherited: true, initial: "outside";
     Width => "width", inherited: false, initial: "auto";
     MaxWidth => "max-width", inherited: false, initial: "none";
     Height => "height", inherited: false, initial: "auto";
@@ -501,16 +502,22 @@ pub enum FontStyle {
     Oblique,
 }
 
-/// `vertical-align`, as far as table cells and inline content need it.
+/// `vertical-align`. Table cells know the first four; the others act as
+/// `baseline` there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VerticalAlign {
     Baseline,
     Top,
     Middle,
     Bottom,
-    /// sub, super, text-top, text-bottom, lengths, percentages: accepted;
-    /// cells treat them as baseline.
-    Other,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+    /// Raised by this many pixels.
+    Raise(f32),
+    /// Raised by this part of the line height (1 is 100%).
+    RaisePart(f32),
 }
 
 /// `position`. Cognet lays every element out in normal flow; the value is
@@ -683,6 +690,24 @@ impl WhiteSpace {
     }
 }
 
+/// A `width` that follows the content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentWidth {
+    Min,
+    Max,
+    Fit,
+}
+
+impl ContentWidth {
+    pub fn css(self) -> &'static str {
+        match self {
+            ContentWidth::Min => "min-content",
+            ContentWidth::Max => "max-content",
+            ContentWidth::Fit => "fit-content",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListStyle {
     Disc,
@@ -693,6 +718,9 @@ pub enum ListStyle {
     UpperAlpha,
     LowerRoman,
     UpperRoman,
+    /// The triangle of a `<summary>`.
+    DisclosureOpen,
+    DisclosureClosed,
     None,
 }
 
@@ -753,6 +781,10 @@ pub struct ComputedStyle {
     pub text_decoration: TextDecoration,
     pub white_space: WhiteSpace,
     pub list_style_type: ListStyle,
+    /// `width: min-content` and the like; `width` is then `auto`.
+    pub width_keyword: Option<ContentWidth>,
+    /// `list-style-position: inside`: the marker is part of the first line.
+    pub list_style_inside: bool,
     pub width: Size,
     /// `Size::Auto` means `none`.
     pub max_width: Size,
@@ -866,6 +898,8 @@ impl ComputedStyle {
             text_decoration: TextDecoration::default(),
             white_space: WhiteSpace::Normal,
             list_style_type: ListStyle::Disc,
+            width_keyword: None,
+            list_style_inside: false,
             width: Size::Auto,
             max_width: Size::Auto,
             height: Size::Auto,
@@ -1294,16 +1328,28 @@ pub enum SheetSource {
     /// Contents of the n-th `<style>` element (1-based), and its `media`
     /// attribute if any.
     StyleElement {
+        node: NodeId,
         index: usize,
         text: String,
         media: Option<String>,
     },
     /// `href` of a `<link rel="stylesheet">`, unresolved, and its `media`
     /// attribute if any.
-    Link { href: String, media: Option<String> },
+    Link {
+        node: NodeId,
+        href: String,
+        media: Option<String>,
+    },
 }
 
 impl SheetSource {
+    /// The element the sheet comes from.
+    pub fn node(&self) -> NodeId {
+        match self {
+            SheetSource::StyleElement { node, .. } | SheetSource::Link { node, .. } => *node,
+        }
+    }
+
     /// The `media` attribute (2.0.1): the sheet applies only where it
     /// matches, so a `media="print"` sheet never changes the screen.
     pub fn media(&self) -> Option<&str> {
@@ -1315,13 +1361,61 @@ impl SheetSource {
     }
 }
 
+/// `text` with its `em` and `rem` lengths in px, but for what is inside
+/// `[line names]`.
+fn in_px(text: &str, em: f32, rem: f32) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut names) = (0, 0);
+    while i < b.len() {
+        let c = b[i];
+        let starts =
+            c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit));
+        let inside = i > 0 && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'-' | b'_'));
+        // A sign belongs to the number, not to a name.
+        let inside =
+            inside && !(i > 0 && b[i - 1] == b'-' && !(i > 1 && b[i - 2].is_ascii_alphanumeric()));
+        if names > 0 || !starts || inside {
+            names += (c == b'[') as usize;
+            names -= (c == b']' && names > 0) as usize;
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let digits = b[i..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit() || **c == b'.')
+            .count();
+        let unit_at = i + digits;
+        let letters = b[unit_at..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .count();
+        let (number, unit) = (&text[i..unit_at], &text[unit_at..unit_at + letters]);
+        let of = if unit.eq_ignore_ascii_case("em") {
+            Some(em)
+        } else if unit.eq_ignore_ascii_case("rem") {
+            Some(rem)
+        } else {
+            None
+        };
+        match (of, number.parse::<f32>()) {
+            (Some(of), Ok(n)) => out.push_str(&format!("{}px", n * of)),
+            _ => out.push_str(&text[i..unit_at + letters]),
+        }
+        i = unit_at + letters;
+    }
+    out
+}
+
 /// List the page's style sheets in document order. Alternate style sheets
 /// (`rel="alternate stylesheet"`), which a page offers but doesn't apply,
 /// and disabled ones are left out.
 pub fn sheet_sources(doc: &Document) -> Vec<SheetSource> {
     let mut out = Vec::new();
     let mut style_index = 0;
-    for n in doc.descendants(doc.root()) {
+    for n in doc.live_nodes() {
         let Some(el) = doc.element(n) else { continue };
         let media = el
             .attr("media")
@@ -1332,6 +1426,7 @@ pub fn sheet_sources(doc: &Document) -> Vec<SheetSource> {
             "style" => {
                 style_index += 1;
                 out.push(SheetSource::StyleElement {
+                    node: n,
                     index: style_index,
                     text: doc.text_content(n),
                     media,
@@ -1346,6 +1441,7 @@ pub fn sheet_sources(doc: &Document) -> Vec<SheetSource> {
                     if let Some(href) = el.attr("href") {
                         if !href.trim().is_empty() {
                             out.push(SheetSource::Link {
+                                node: n,
                                 href: href.trim().to_string(),
                                 media,
                             });
@@ -1394,6 +1490,8 @@ pub fn quirks_sheet() -> Stylesheet {
 
 /// Width used for media queries when no viewport is known yet.
 pub const DEFAULT_VIEWPORT_WIDTH: f32 = 1024.0;
+/// Height `vh` is measured against when no viewport is known yet.
+pub const DEFAULT_VIEWPORT_HEIGHT: f32 = 800.0;
 
 /// For each `@media` block of each sheet, whether it matches at
 /// `viewport_width`. Two widths with the same signature produce identical
@@ -1411,10 +1509,19 @@ pub fn compute_styles(
     doc: &Document,
     author_sheets: Vec<Stylesheet>,
     viewport_width: f32,
+    viewport_height: f32,
 ) -> Styles {
     let mut sheets = vec![ua_sheet()];
     if doc.quirks_mode() {
         sheets.push(quirks_sheet());
+    }
+    if doc.scripting {
+        sheets.push(parse_stylesheet(
+            "noscript { display: none !important; }",
+            Origin::UserAgent,
+            "user-agent stylesheet (scripts are on)",
+            None,
+        ));
     }
     sheets.extend(author_sheets);
     rank_layers(&mut sheets);
@@ -1436,6 +1543,8 @@ pub fn compute_styles(
             let decls = parse_declaration_block(style, 1);
             if !decls.is_empty() {
                 inline_sheet = Some(Stylesheet {
+                    owner: None,
+                    media_attr: None,
                     origin: Origin::Inline,
                     label: format!("style attribute on <{}>", doc.label(id)),
                     url: None,
@@ -1513,6 +1622,8 @@ pub fn compute_styles(
                 });
             }
             sheets.push(Stylesheet {
+                owner: None,
+                media_attr: None,
                 origin: Origin::Hint,
                 label: format!("HTML attribute {}", hint.label),
                 url: None,
@@ -1668,7 +1779,7 @@ pub fn compute_styles(
                         em,
                         rem: root_font_size.get(),
                         vw: viewport_width,
-                        vh: vars::ASSUMED_VIEWPORT_HEIGHT,
+                        vh: viewport_height,
                     },
                 );
                 let mut scratch = cs.clone();
@@ -2065,6 +2176,7 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::TextDecoration,
     Property::WhiteSpace,
     Property::ListStyleType,
+    Property::ListStylePosition,
     Property::Width,
     Property::MaxWidth,
     Property::Height,
@@ -2191,7 +2303,11 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         TextDecoration => cs.text_decoration = from.text_decoration,
         WhiteSpace => cs.white_space = from.white_space,
         ListStyleType => cs.list_style_type = from.list_style_type,
-        Width => cs.width = from.width,
+        ListStylePosition => cs.list_style_inside = from.list_style_inside,
+        Width => {
+            cs.width = from.width;
+            cs.width_keyword = from.width_keyword;
+        }
         MaxWidth => cs.max_width = from.max_width,
         Height => cs.height = from.height,
         MarginTop | MarginRight | MarginBottom | MarginLeft => cs.margin[i] = from.margin[i],
@@ -2326,7 +2442,24 @@ fn apply_value(
     notes: &mut Vec<String>,
 ) -> bool {
     use Property::*;
-    let v = value.trim().to_ascii_lowercase();
+    let mut v = value.trim().to_ascii_lowercase();
+    // `currentcolor` inside something larger, such as a gradient's stop or
+    // `color-mix()`.
+    let filled;
+    let mut value = value;
+    if prop != Content && v != "currentcolor" && v.contains("currentcolor") {
+        let c = if prop == Color {
+            ctx.parent.color
+        } else {
+            cs.color
+        };
+        filled = v.replace(
+            "currentcolor",
+            &format!("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a),
+        );
+        v.clone_from(&filled);
+        value = &filled;
+    }
     match v.as_str() {
         "inherit" => {
             copy_property(prop, cs, ctx.parent);
@@ -2563,7 +2696,7 @@ fn apply_value(
                     }
                     // Styles, colors and thickness are accepted and ignored.
                     "solid" | "double" | "dotted" | "dashed" | "wavy" => {}
-                    p if parse_color(p).is_some() || parse_length(p).is_some() => {}
+                    p if is_color(p) || parse_length(p).is_some() => {}
                     _ => return false,
                 }
             }
@@ -2582,8 +2715,15 @@ fn apply_value(
                 _ => return false,
             };
         }
+        ListStylePosition => match v.as_str() {
+            "inside" => cs.list_style_inside = true,
+            "outside" => cs.list_style_inside = false,
+            _ => return false,
+        },
         ListStyleType => {
             cs.list_style_type = match v.as_str() {
+                "disclosure-open" => ListStyle::DisclosureOpen,
+                "disclosure-closed" => ListStyle::DisclosureClosed,
                 "disc" => ListStyle::Disc,
                 "circle" => ListStyle::Circle,
                 "square" => ListStyle::Square,
@@ -2597,7 +2737,16 @@ fn apply_value(
             };
         }
         Width | Height => {
-            let s = if v == "auto" {
+            let keyword = match v.as_str() {
+                "min-content" | "-webkit-min-content" => Some(ContentWidth::Min),
+                "max-content" | "-webkit-max-content" => Some(ContentWidth::Max),
+                "fit-content" | "-webkit-fit-content" | "-moz-fit-content" => {
+                    Some(ContentWidth::Fit)
+                }
+                _ => None,
+            };
+            // As heights, they all mean the content's height, like `auto`.
+            let s = if v == "auto" || keyword.is_some() {
                 Size::Auto
             } else {
                 match parse_length(&v) {
@@ -2610,6 +2759,7 @@ fn apply_value(
             }
             if prop == Width {
                 cs.width = s;
+                cs.width_keyword = keyword;
             } else {
                 cs.height = s;
             }
@@ -2928,11 +3078,11 @@ fn apply_value(
             }
             let g = std::sync::Arc::make_mut(&mut cs.grid);
             match prop {
-                GridTemplateColumns => g.template_columns = v.clone(),
-                GridTemplateRows => g.template_rows = v.clone(),
+                GridTemplateColumns => g.template_columns = in_px(&v, fs, ctx.root_font_size),
+                GridTemplateRows => g.template_rows = in_px(&v, fs, ctx.root_font_size),
                 GridTemplateAreas => g.template_areas = v.clone(),
-                GridAutoColumns => g.auto_columns = v.clone(),
-                GridAutoRows => g.auto_rows = v.clone(),
+                GridAutoColumns => g.auto_columns = in_px(&v, fs, ctx.root_font_size),
+                GridAutoRows => g.auto_rows = in_px(&v, fs, ctx.root_font_size),
                 GridAutoFlow => {
                     g.flow_column = v.split_whitespace().any(|t| t == "column");
                     g.dense = v.split_whitespace().any(|t| t == "dense");
@@ -3106,9 +3256,18 @@ fn apply_value(
                 "top" => self::VerticalAlign::Top,
                 "middle" => self::VerticalAlign::Middle,
                 "bottom" => self::VerticalAlign::Bottom,
-                "sub" | "super" | "text-top" | "text-bottom" => self::VerticalAlign::Other,
-                _ if parse_length(&v).is_some() => self::VerticalAlign::Other,
-                _ => return false,
+                "sub" => self::VerticalAlign::Sub,
+                "super" => self::VerticalAlign::Super,
+                "text-top" => self::VerticalAlign::TextTop,
+                "text-bottom" => self::VerticalAlign::TextBottom,
+                _ => match parse_length(&v) {
+                    Some(Length::Percent(p)) => self::VerticalAlign::RaisePart(p / 100.0),
+                    Some(l) => match resolve_len(l, fs, ctx.root_font_size) {
+                        Size::Px(px) => self::VerticalAlign::Raise(px),
+                        _ => return false,
+                    },
+                    None => return false,
+                },
             };
         }
         TableLayout => {
@@ -3307,6 +3466,15 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         }
         .into(),
         ListStyleType => format!("{:?}", cs.list_style_type).to_ascii_lowercase(),
+        ListStylePosition => if cs.list_style_inside {
+            "inside"
+        } else {
+            "outside"
+        }
+        .into(),
+        Width if cs.width_keyword.is_some() => {
+            cs.width_keyword.map_or("auto", |k| k.css()).to_string()
+        }
         Width | Height => fmt_size(if prop == Width { cs.width } else { cs.height }, "auto"),
         MaxWidth => fmt_size(cs.max_width, "none"),
         MarginTop | MarginRight | MarginBottom | MarginLeft => fmt_size(cs.margin[i], "auto"),
@@ -3404,13 +3572,17 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         }
         CaptionSide => if cs.caption_bottom { "bottom" } else { "top" }.into(),
         VerticalAlign => match cs.vertical_align {
-            self::VerticalAlign::Baseline => "baseline",
-            self::VerticalAlign::Top => "top",
-            self::VerticalAlign::Middle => "middle",
-            self::VerticalAlign::Bottom => "bottom",
-            self::VerticalAlign::Other => "baseline (other value)",
-        }
-        .into(),
+            self::VerticalAlign::Baseline => "baseline".into(),
+            self::VerticalAlign::Top => "top".into(),
+            self::VerticalAlign::Middle => "middle".into(),
+            self::VerticalAlign::Bottom => "bottom".into(),
+            self::VerticalAlign::Sub => "sub".into(),
+            self::VerticalAlign::Super => "super".into(),
+            self::VerticalAlign::TextTop => "text-top".into(),
+            self::VerticalAlign::TextBottom => "text-bottom".into(),
+            self::VerticalAlign::Raise(px) => format_px(px),
+            self::VerticalAlign::RaisePart(p) => format!("{}%", p * 100.0),
+        },
         TableLayout => if cs.table_layout_fixed {
             "fixed"
         } else {

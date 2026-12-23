@@ -146,8 +146,9 @@ pub struct Outcome {
     pub default_prevented: bool,
     /// Cookies the page set through `document.cookie`.
     pub set_cookies: Vec<String>,
-    /// External scripts the page added (`<script src>` inserted by script).
-    pub load_scripts: Vec<String>,
+    /// External scripts the page added (`<script src>` inserted by script):
+    /// the element and its `src`.
+    pub load_scripts: Vec<(NodeId, String)>,
     /// `window.scrollTo` / `scrollIntoView`: document y to scroll to.
     pub scroll_to: Option<f32>,
     /// `element.focus()`.
@@ -313,7 +314,7 @@ fn note_inserted_scripts(h: &mut Host, id: NodeId) {
         let src = el.attr("src").map(str::to_string);
         h.doc.set_attr(n, "data-cognet-ran", "");
         match src {
-            Some(src) => h.out.load_scripts.push(src),
+            Some(src) => h.out.load_scripts.push((n, src)),
             None => {
                 let text = h.doc.text_content(n);
                 h.pending_inline.push(text);
@@ -1126,6 +1127,37 @@ impl PageScript {
         let v = v.ok()?;
         let n = v.as_number()?;
         (n >= 0.0).then_some(n)
+    }
+
+    /// Whether the page wants to know when the window scrolls (`scroll`)
+    /// or changes size (`resize`).
+    pub fn window_listens(&mut self, kind: &str) -> bool {
+        if self.stopped {
+            return false;
+        }
+        deadline::set(Some(Instant::now() + self.event_limit));
+        let v = call_global(&mut self.ctx, "__cognet_windowListens", &[s(kind)]);
+        self.stopped |= deadline::was_hit();
+        deadline::set(None);
+        v.is_ok_and(|v| v.to_boolean())
+    }
+
+    /// Dispatch `scroll` or `resize` to the window.
+    pub fn window_event(&mut self, doc: &mut Document, env: Env, kind: &str) -> Outcome {
+        self.enter(doc, env, |ctx| {
+            call_global(ctx, "__cognet_windowEvent", &[s(kind)])
+        })
+        .1
+    }
+
+    /// Whether `node` itself has a listener or handler for `kind`.
+    pub fn listens(&mut self, doc: &mut Document, env: Env, node: NodeId, kind: &str) -> bool {
+        if self.stopped {
+            return false;
+        }
+        let args = [JsValue::from(node.0 as f64), s(kind)];
+        let (v, _) = self.enter(doc, env, |ctx| call_global(ctx, "__cognet_listens", &args));
+        v.is_some_and(|v| v.to_boolean())
     }
 
     /// Whether the page registered any listener or inline handler for

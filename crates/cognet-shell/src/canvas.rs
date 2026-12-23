@@ -466,14 +466,62 @@ impl Canvas {
             .stroke_path(&path, &p, &stroke, Transform::identity(), Some(&mask));
     }
 
+    /// The closed path through `points` (logical px). Corners go to whole
+    /// pixels, as the edges of rectangles do.
+    fn polygon(&self, points: &[(f32, f32)]) -> Option<tiny_skia::Path> {
+        let s = self.scale;
+        let mut pb = PathBuilder::new();
+        for (i, &(x, y)) in points.iter().enumerate() {
+            let (x, y) = ((x * s).round(), (y * s).round());
+            if i == 0 {
+                pb.move_to(x, y);
+            } else {
+                pb.line_to(x, y);
+            }
+        }
+        pb.close();
+        pb.finish()
+    }
+
+    /// Fill a shape with straight sides, clipped.
+    pub fn fill_polygon(&mut self, points: &[(f32, f32)], c: Color, clip: Rect) {
+        if c.a == 0 {
+            return;
+        }
+        let Some(path) = self.polygon(points) else {
+            return;
+        };
+        let b = path.bounds();
+        let s = self.scale;
+        let inside = b.left() >= clip.x * s
+            && b.top() >= clip.y * s
+            && b.right() <= clip.right() * s
+            && b.bottom() <= clip.bottom() * s;
+        let mask = if inside { None } else { self.clip_mask(clip) };
+        if !inside && mask.is_none() {
+            return;
+        }
+        let mut p = Self::paint(c);
+        p.anti_alias = true;
+        self.pixmap.fill_path(
+            &path,
+            &p,
+            FillRule::Winding,
+            Transform::identity(),
+            mask.as_ref(),
+        );
+    }
+
     /// Fill the ring of a rounded border: `r` minus `r` shrunk by `widths`
     /// (top, right, bottom, left), with inner radii reduced by the widths.
+    /// Only the part inside the polygon `part` is filled, if it has points.
     pub fn fill_rounded_ring(
         &mut self,
         r: Rect,
         radii: [f32; 4],
         widths: [f32; 4],
         c: Color,
+        part: &[(f32, f32)],
         clip: Rect,
     ) {
         if c.a == 0 || intersect(r, clip).is_none() {
@@ -513,9 +561,15 @@ impl Canvas {
             );
         }
         let Some(path) = pb.finish() else { return };
-        let Some(mask) = self.clip_mask(clip) else {
+        let Some(mut mask) = self.clip_mask(clip) else {
             return;
         };
+        if !part.is_empty() {
+            let Some(cut) = self.polygon(part) else {
+                return;
+            };
+            mask.intersect_path(&cut, FillRule::Winding, true, Transform::identity());
+        }
         let mut p = Self::paint(c);
         p.anti_alias = true;
         self.pixmap.fill_path(

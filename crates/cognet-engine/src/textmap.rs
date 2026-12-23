@@ -83,6 +83,10 @@ struct Walk {
 }
 
 fn collect(b: &LayoutBox, out: &mut Vec<Run>, w: &mut Walk) {
+    // A button's label is not part of the page's text, as in other browsers.
+    if b.kind == BoxKind::Button {
+        return;
+    }
     let saved = w.cell;
     match b.kind {
         BoxKind::TableRow => {

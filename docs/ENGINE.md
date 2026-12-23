@@ -152,9 +152,42 @@ start page as "Images (v0.3)").
   `transform: translate()`.
 - **Images load six at a time**, so one slow server no longer holds up the
   rest.
-- Not yet: SVG inside `<button>` controls and SVG text, `subgrid`, rotation
+- Not yet: SVG text, `subgrid`, rotation
   and scaling, gradient masks.
 - Try it at **`cognet://demo/icons.html`**.
+
+**New in 2.2: everyday layouts.**
+- **Heights.** A percentage height counts when the box around it has a height
+  of its own, is stretched by a flex row, a grid or a table row, or fills the
+  window; `min-height` and `max-height` hold for every kind of box. `vw`, `vh`
+  and their relatives follow the window, and so do `position: fixed` boxes
+  placed from the bottom.
+- **Colours.** All of CSS Color 4 and `color-mix()`, `light-dark()` (light),
+  and `in oklab` and the like in gradients. Colours outside sRGB are clipped.
+- **Lines.** `vertical-align` with all its values; kerning counts when text is
+  measured; an inline element makes its line at least as tall as its own
+  `line-height`.
+- **Borders** are drawn side by side and meet at their corners, so a box
+  without a size and with one coloured border is a triangle.
+- **`<button>`** is a box like others: icons, bold text and flex rows inside
+  it. **`<details>`** opens and closes with its marker, and one of several with
+  the same `name` closes the others.
+- **Sizes from the content:** `width: max-content`, `min-content`,
+  `fit-content` and the same as grid columns, with `fit-content(…)`. Floats
+  next to each other count side by side.
+- **`inset`** and the properties named after the text's direction
+  (`margin-inline`, `padding-block`, `border-inline-start`, `inline-size`, …).
+- **Tables:** children of a table that aren't rows or cells share one cell.
+- **Pictures:** `min-width`, `min-height` and `max-height` keep the ratio.
+- **Text encodings** of the Encoding standard, from the byte order mark, the
+  server or `<meta charset>`.
+- **`<noscript>`** is content when scripts are off and only text when they are
+  on; what is in a `<template>` is never loaded or styled.
+- **Scripts:** `load` and `error` events of scripts, style sheets and
+  pictures; `scroll` and `resize`; style sheets that scripts add, point to
+  another file, or switch with `disabled` or `media`; custom elements with
+  their callbacks (no shadow trees, no `is=`); elements by their `id` as
+  names; `<meta http-equiv="refresh">`.
 
 **Fixed in 2.0.1.**
 - **Pages built with modern CSS hold together.** Rules inside `@layer` and
@@ -882,12 +915,12 @@ inspector names the source and line of every declaration.
 
 | Property | Values | Inherited |
 | --- | --- | --- |
-| `display` | `block`, `inline`, `list-item`, `flex`, `table`, `table-row-group`, `table-header-group`, `table-footer-group`, `table-row`, `table-cell`, `table-caption`, `table-column`, `table-column-group`, `none` (`inline-flex` → block-level flex; `inline-table` → block-level table; `grid` → block; `inline-block` → inline; each fallback is noted in the inspector) | no |
+| `display` | `block`, `inline`, `list-item`, `flex`, `table`, `table-row-group`, `table-header-group`, `table-footer-group`, `table-row`, `table-cell`, `table-caption`, `table-column`, `table-column-group`, `none` `grid`, `contents`, `inline-block`, `inline-flex`, `inline-grid`, `inline-table` | no |
 | `font-style` | `normal`, `italic`, `oblique` (drawn as synthesized oblique) | yes |
 | `border-collapse` | `separate`, `collapse` | yes |
 | `border-spacing` | one or two lengths | yes |
 | `caption-side` | `top`, `bottom` | yes |
-| `vertical-align` | `baseline`, `top`, `middle`, `bottom` in table cells (other values are accepted and act as `baseline`) | no |
+| `vertical-align` | `baseline`, `top`, `middle`, `bottom`, `sub`, `super`, `text-top`, `text-bottom`, length, %; in table cells `baseline`, `top`, `middle`, `bottom` | no |
 | `table-layout` | `auto`, `fixed` | no |
 | `flex-direction` | `row`, `column`, `row-reverse`, `column-reverse` | no |
 | `flex-wrap` | `nowrap`, `wrap`, `wrap-reverse` | no |
@@ -901,7 +934,7 @@ inspector names the source and line of every declaration.
 | `align-content` | as `justify-content`, plus `stretch` (the default) | no |
 | `place-content`, `place-items`, `place-self` | shorthands (the `justify-*` half of `place-items`/`place-self` applies in grids) | no |
 | `gap`, `row-gap`, `column-gap` | fixed lengths (px, em, rem) and `normal`; percentages are invalid | no |
-| `color` | named colors, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`, `currentcolor` | yes |
+| `color` | named colors, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`, `color-mix()`, `light-dark()`, `transparent`, `currentcolor` | yes |
 | `background-color`, `background` (color, first image, repeat, position, size) | colors | no |
 | `font-size` | px, em, rem, %, pt, keywords, `smaller`, `larger` | yes |
 | `font-weight` | `normal`, `bold`, `bolder`, `lighter`, 1–1000 (≥ 600 renders bold) | yes |
@@ -912,8 +945,8 @@ inspector names the source and line of every declaration.
 | `text-decoration` | `none`, `underline`, `line-through`, `overline` (drawn on descendants' text) | no |
 | `white-space` | `normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line` | yes |
 | `list-style-type`, `list-style` | disc, circle, square, decimal, alpha, roman, none | yes |
-| `width`, `height`, `max-width` | length, %, `auto` / `none` | no |
-| `min-width`, `min-height`, `max-height` | length, %, `auto` / `none` (percentage heights need a fixed-height container) | no |
+| `width`, `height` | length, %, `auto`; `width` also `min-content`, `max-content`, `fit-content` | no |
+| `min-width`, `max-width`, `min-height`, `max-height` | length, %, `auto` / `none` (percentage heights need a container whose height is known) | no |
 | `position`, `left`, `top`, `right`, `bottom` | `static`, `relative`, `absolute`, `fixed` (placed like absolute, scrolls with the page), `sticky` (laid out as relative without offsets); lengths, %, `auto`. An `absolute`/`fixed` element with a box of 1px or less, or with `left`/`top` at −999px or less, is treated as visually hidden (screen-reader text) and not drawn; the inspector says so | no |
 | `z-index` | integer, `auto` | no |
 | `float` | `none`, `left`, `right` | no |
@@ -929,7 +962,7 @@ inspector names the source and line of every declaration.
 | `border`, `border-{side}`, `border-{width,style,color}` and longhands | widths, styles (all visible styles paint solid), colors | no |
 
 Every property accepts `inherit`, `initial` and `unset`. Lengths: px, em, rem,
-%, pt, pc, in, cm, mm. Invalid declarations are ignored and the next valid
+%, pt, pc, in, cm, mm, vw, vh, vmin, vmax. Invalid declarations are ignored and the next valid
 one wins (the inspector lists them as "invalid value, ignored").
 
 **Layout.** Block formatting with auto widths, explicit and percentage widths,
@@ -962,11 +995,9 @@ container, for one line in a fixed-size container) and are spread by
 `align-items`, with `stretch` growing items whose cross size is `auto`.
 The inside of each item is laid out by the normal block and inline code.
 
-Not supported in flex layout: `display: inline-flex` as an inline box (it
-is laid out as a block-level flex container), percentage gaps, `last
-baseline`, `safe`/`unsafe` overflow alignment (both are accepted and treated
-as the plain keyword), and percentage heights inside items of an
-auto-height container.
+Not supported in flex layout: percentage gaps, `last baseline`, and
+`safe`/`unsafe` overflow alignment (both are accepted and treated as the
+plain keyword).
 
 ## Tables (v0.6)
 
@@ -1048,14 +1079,13 @@ decoded pixels. An image over a limit fails with a message naming it.
 
 **Sizing.** For each dimension, in order: a width imposed by a flex
 container; the CSS `width`/`height` (px, or % of the containing block for
-width; a percentage height counts as auto, because Cognet's blocks have no
-definite height); the HTML `width`/`height` attributes (`120`, `120px`,
+width, and of its height when that is known); the HTML `width`/`height` attributes (`120`, `120px`,
 `50%`), which are presentational hints, so any author CSS value, including
 `auto`, overrides them. If one dimension is still missing, it follows the
 image's aspect ratio; before an image has loaded, the ratio of the two
 attributes reserves space. With neither, the intrinsic size is used. Then
-`max-width` clamps the width and an automatic height follows the ratio; a
-fixed height stays fixed. When both dimensions are set the image is
+`max-width`, `max-height`, `min-width` and `min-height` clamp the size, and a
+side that isn't set follows the ratio; one that is set stays. When both dimensions are set the image is
 stretched to them. Images default to `display: inline`: they sit in the line
 with their bottom margin edge on the baseline, can wrap like a word, and can
 carry margins, borders and padding. With `display: block` they are block
@@ -1078,9 +1108,7 @@ the rendered content size, where the width and height came from, each
 sizing step (overrides, ratio, clamps) and the alt-text fallback.
 
 **Not supported:** `srcset`, `sizes`, `<picture>`, `<source>`, `loading`,
-`decoding`, `crossorigin`, `usemap`, image maps, CSS `background-image`,
-`object-fit`, `object-position`, `aspect-ratio`, `min-width`, `max-height`,
-`vertical-align`, EXIF orientation, colour profiles and gamma, animation,
+`decoding`, `crossorigin`, `usemap`, image maps, EXIF orientation, colour profiles and gamma, animation,
 progressive display while downloading, and caching images across pages or
 restarts.
 

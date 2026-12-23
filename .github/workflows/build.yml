@@ -215,9 +215,18 @@ jobs:
                 THIRD-PARTY-LICENSES.txt "dist/$name/"
               (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
               file="$name.zip"
-              # Inno Setup comes with the runner; install it if that changes.
-              iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
-              [ -x "$iscc" ] || choco install innosetup -y --no-progress
+              # Inno Setup makes the installer. The Windows Server 2025 runner
+              # comes without it, and versions 6 and 7 use different folders.
+              find_iscc() {
+                ls "/c/Program Files (x86)/Inno Setup "*/ISCC.exe \
+                  "/c/Program Files/Inno Setup "*/ISCC.exe 2>/dev/null | head -1
+              }
+              iscc=$(find_iscc || true)
+              if [ -z "$iscc" ]; then
+                choco install innosetup -y --no-progress
+                iscc=$(find_iscc || true)
+              fi
+              [ -n "$iscc" ] || { echo "Inno Setup's ISCC.exe was not found" >&2; exit 1; }
               MSYS2_ARG_CONV_EXCL='*' "$iscc" /Q "/DVersion=$VERSION" 'packaging\windows\cognet.iss'
               extra="cognet-$VERSION-windows-x64-setup.exe"
               ;;

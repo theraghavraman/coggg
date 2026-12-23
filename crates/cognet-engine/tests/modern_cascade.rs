@@ -200,7 +200,7 @@ fn alternate_and_disabled_link_sheets_are_not_listed() {
     let links: Vec<(String, Option<String>)> = sheet_sources(&doc)
         .into_iter()
         .filter_map(|s| match s {
-            SheetSource::Link { href, media } => Some((href, media)),
+            SheetSource::Link { href, media, .. } => Some((href, media)),
             _ => None,
         })
         .collect();

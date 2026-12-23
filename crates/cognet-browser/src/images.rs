@@ -60,7 +60,8 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
     let doc = &page.styled.doc;
     let mut set = ImageSet::default();
     let mut requests = Vec::new();
-    for node in doc.find_all("img") {
+    let images = doc.live_nodes().into_iter();
+    for node in images.filter(|&n| doc.tag(n) == Some("img")) {
         let src = doc
             .element(node)
             .and_then(|e| e.attr("src"))

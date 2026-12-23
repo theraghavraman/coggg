@@ -8,7 +8,6 @@
 use super::{edit_field, BrowserApp, Edit, Key, Mods};
 use crate::canvas::{rgb, rgba, Canvas};
 use crate::textfield::TextField;
-use cognet_browser::{NavRequest, PostData};
 use cognet_engine::dom::NodeId;
 use cognet_engine::forms::{self, ControlType, Method, SelectOption};
 use cognet_engine::{Rect, Rendering, TextMeasurer};
@@ -59,7 +58,7 @@ impl BrowserApp {
 
     /// The document changed: lay the page out again; `restyle` runs the
     /// cascade too (for selectors such as `:checked`).
-    fn page_changed(&mut self, restyle: bool) {
+    pub(crate) fn page_changed(&mut self, restyle: bool) {
         if restyle {
             if let Some(p) = self.page.as_mut() {
                 p.styled.restyle();
@@ -710,35 +709,25 @@ impl BrowserApp {
             self.status_message = Some(e.to_string());
             return;
         }
-        let (body, content_type) = if sub.enctype == "text/plain" {
-            (forms::plain_encode(&sub.pairs), "text/plain".to_string())
-        } else {
-            (
-                forms::urlencode(&sub.pairs),
-                "application/x-www-form-urlencoded".to_string(),
-            )
-        };
-        if sub.enctype == "multipart/form-data" {
-            self.status_message = Some(
-                "This form asks for multipart encoding; Cognet sent it url-encoded, without files"
-                    .into(),
-            );
-        }
+        let encoding = page.encoding;
         match sub.method {
             Method::Get => {
-                url.set_query(if body.is_empty() { None } else { Some(&body) });
+                let query = cognet_browser::submit::query(&sub, encoding);
+                url.set_query(Some(&query).filter(|q| !q.is_empty()).map(String::as_str));
                 if sub.new_tab {
                     self.open_in_background(url);
                 } else {
-                    self.request_with(NavRequest::Go(url), None);
+                    self.navigate_from_page(url, None);
                 }
             }
             Method::Post => {
-                let post = PostData {
-                    content_type,
-                    body: body.into_bytes(),
-                };
-                self.request_with(NavRequest::Go(url), Some(post));
+                let post = cognet_browser::submit::body(&sub, encoding);
+                if sub.new_tab {
+                    let from = self.initiator();
+                    self.open_behind(url, Some(post), from);
+                } else {
+                    self.navigate_from_page(url, Some(post));
+                }
             }
         }
     }
@@ -765,7 +754,7 @@ impl BrowserApp {
                     bb.width + 4.0,
                     bb.height + 4.0,
                 );
-                canvas.fill_rounded_ring(ring, [4.0; 4], [2.0; 4], rgba(0x2563eb, 200), pr);
+                canvas.fill_rounded_ring(ring, [4.0; 4], [2.0; 4], rgba(0x2563eb, 200), &[], pr);
                 if f.kind.is_text_entry() {
                     self.draw_caret(canvas, r, f, bb, ox, oy, pr);
                 }

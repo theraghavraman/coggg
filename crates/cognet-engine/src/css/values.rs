@@ -134,82 +134,84 @@ const NAMED: &[(&str, (u8, u8, u8))] = &[
     ("wheat", (245, 222, 179)),
     ("whitesmoke", (245, 245, 245)),
     ("yellowgreen", (154, 205, 50)),
+    ("antiquewhite", (250, 235, 215)),
+    ("aquamarine", (127, 255, 212)),
+    ("azure", (240, 255, 255)),
+    ("bisque", (255, 228, 196)),
+    ("blanchedalmond", (255, 235, 205)),
+    ("blueviolet", (138, 43, 226)),
+    ("burlywood", (222, 184, 135)),
+    ("cadetblue", (95, 158, 160)),
+    ("chartreuse", (127, 255, 0)),
+    ("chocolate", (210, 105, 30)),
+    ("cornflowerblue", (100, 149, 237)),
+    ("cornsilk", (255, 248, 220)),
+    ("darkcyan", (0, 139, 139)),
+    ("darkgoldenrod", (184, 134, 11)),
+    ("darkkhaki", (189, 183, 107)),
+    ("darkmagenta", (139, 0, 139)),
+    ("darkolivegreen", (85, 107, 47)),
+    ("darkorchid", (153, 50, 204)),
+    ("darksalmon", (233, 150, 122)),
+    ("darkseagreen", (143, 188, 143)),
+    ("darkslateblue", (72, 61, 139)),
+    ("darkslategrey", (47, 79, 79)),
+    ("darkturquoise", (0, 206, 209)),
+    ("darkviolet", (148, 0, 211)),
+    ("deeppink", (255, 20, 147)),
+    ("deepskyblue", (0, 191, 255)),
+    ("dimgrey", (105, 105, 105)),
+    ("floralwhite", (255, 250, 240)),
+    ("ghostwhite", (248, 248, 255)),
+    ("greenyellow", (173, 255, 47)),
+    ("indianred", (205, 92, 92)),
+    ("lavenderblush", (255, 240, 245)),
+    ("lawngreen", (124, 252, 0)),
+    ("lemonchiffon", (255, 250, 205)),
+    ("lightgoldenrodyellow", (250, 250, 210)),
+    ("lightsalmon", (255, 160, 122)),
+    ("lightseagreen", (32, 178, 170)),
+    ("lightskyblue", (135, 206, 250)),
+    ("lightslategray", (119, 136, 153)),
+    ("lightslategrey", (119, 136, 153)),
+    ("lightsteelblue", (176, 196, 222)),
+    ("limegreen", (50, 205, 50)),
+    ("mediumaquamarine", (102, 205, 170)),
+    ("mediumblue", (0, 0, 205)),
+    ("mediumorchid", (186, 85, 211)),
+    ("mediumpurple", (147, 112, 219)),
+    ("mediumseagreen", (60, 179, 113)),
+    ("mediumslateblue", (123, 104, 238)),
+    ("mediumspringgreen", (0, 250, 154)),
+    ("mediumturquoise", (72, 209, 204)),
+    ("mediumvioletred", (199, 21, 133)),
+    ("midnightblue", (25, 25, 112)),
+    ("moccasin", (255, 228, 181)),
+    ("olivedrab", (107, 142, 35)),
+    ("palegoldenrod", (238, 232, 170)),
+    ("paleturquoise", (175, 238, 238)),
+    ("palevioletred", (219, 112, 147)),
+    ("peru", (205, 133, 63)),
+    ("rosybrown", (188, 143, 143)),
+    ("saddlebrown", (139, 69, 19)),
+    ("sandybrown", (244, 164, 96)),
+    ("slategrey", (112, 128, 144)),
+    ("springgreen", (0, 255, 127)),
 ];
 
-fn hex_digit(c: u8) -> Option<u8> {
-    (c as char).to_digit(16).map(|d| d as u8)
+/// Parse a color (see [`super::color`]). `currentcolor` is handled by the
+/// caller.
+pub fn parse_color(input: &str) -> Option<Color> {
+    super::color::parse(input)
 }
 
-/// Parse a color. `currentcolor` is handled by the caller.
-pub fn parse_color(input: &str) -> Option<Color> {
-    let s = input.trim().to_ascii_lowercase();
-    if s == "transparent" {
-        return Some(Color::TRANSPARENT);
-    }
-    if let Some(hex) = s.strip_prefix('#') {
-        let b = hex.as_bytes();
-        let d: Option<Vec<u8>> = b.iter().map(|&c| hex_digit(c)).collect();
-        let d = d?;
-        return match d.len() {
-            3 => Some(Color::rgb(d[0] * 17, d[1] * 17, d[2] * 17)),
-            4 => Some(Color {
-                r: d[0] * 17,
-                g: d[1] * 17,
-                b: d[2] * 17,
-                a: d[3] * 17,
-            }),
-            6 => Some(Color::rgb(
-                d[0] * 16 + d[1],
-                d[2] * 16 + d[3],
-                d[4] * 16 + d[5],
-            )),
-            8 => Some(Color {
-                r: d[0] * 16 + d[1],
-                g: d[2] * 16 + d[3],
-                b: d[4] * 16 + d[5],
-                a: d[6] * 16 + d[7],
-            }),
-            _ => None,
-        };
-    }
-    if let Some(args) = s
-        .strip_prefix("rgba(")
-        .or_else(|| s.strip_prefix("rgb("))
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = args
-            .split([',', '/', ' '])
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.len() != 3 && parts.len() != 4 {
-            return None;
-        }
-        let channel = |p: &str| -> Option<u8> {
-            if let Some(pct) = p.strip_suffix('%') {
-                let v: f32 = pct.parse().ok()?;
-                Some((v.clamp(0.0, 100.0) * 2.55).round() as u8)
-            } else {
-                let v: f32 = p.parse().ok()?;
-                Some(v.clamp(0.0, 255.0).round() as u8)
-            }
-        };
-        let r = channel(parts[0])?;
-        let g = channel(parts[1])?;
-        let b = channel(parts[2])?;
-        let a = if parts.len() == 4 {
-            let p = parts[3];
-            let v: f32 = if let Some(pct) = p.strip_suffix('%') {
-                pct.parse::<f32>().ok()? / 100.0
-            } else {
-                p.parse().ok()?
-            };
-            (v.clamp(0.0, 1.0) * 255.0).round() as u8
-        } else {
-            255
-        };
-        return Some(Color { r, g, b, a });
-    }
+/// Whether this is a colour, `currentcolor` included (alone or inside
+/// `color-mix()`).
+pub fn is_color(input: &str) -> bool {
+    parse_color(&input.to_ascii_lowercase().replace("currentcolor", "black")).is_some()
+}
+
+pub(super) fn named_color(s: &str) -> Option<Color> {
     NAMED
         .iter()
         .find(|(n, _)| *n == s)
