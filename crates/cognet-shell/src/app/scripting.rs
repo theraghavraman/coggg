@@ -177,7 +177,7 @@ impl BrowserApp {
     }
 
     /// Lend the page to its scripts for `f`.
-    fn with_scripts<R>(
+    pub(crate) fn with_scripts<R>(
         &mut self,
         f: impl FnOnce(&mut PageScript, &mut Document, Env) -> R,
     ) -> Option<R> {
@@ -232,6 +232,7 @@ impl BrowserApp {
         self.script_navigations = 0;
         self.told_images.clear();
         self.images_news = false;
+        self.beside.clear();
         let view = self.view_rect();
         self.told = (self.scroll_y, view.width, view.height);
         if !self.javascript {
@@ -738,7 +739,7 @@ impl BrowserApp {
         self.plan_fonts();
     }
 
-    fn apply_script_outcome(&mut self, out: Outcome) {
+    pub(crate) fn apply_script_outcome(&mut self, mut out: Outcome) {
         let stopped = self.script.as_ref().is_some_and(|s| s.stopped());
         let Some(page) = self.page.as_mut() else {
             return;
@@ -847,6 +848,11 @@ impl BrowserApp {
                     include_credentials: f.include_credentials,
                 },
             });
+        }
+        if stopped {
+            self.beside.clear();
+        } else if !out.asks.is_empty() {
+            self.take_asks(std::mem::take(&mut out.asks));
         }
         let encoding = self.page.as_ref().map(|p| p.encoding);
         let links = match self.page.as_mut() {

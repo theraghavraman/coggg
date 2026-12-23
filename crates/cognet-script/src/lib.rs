@@ -230,6 +230,9 @@ const MAX_STORAGE: usize = 5_000_000;
 /// Most requests a page can make in one go.
 const MAX_FETCHES: usize = 1000;
 
+/// Most things for the background in one go.
+const MAX_ASKS: usize = 100_000;
+
 /// A network request a page script made (`fetch`, `XMLHttpRequest`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FetchCall {
@@ -263,6 +266,65 @@ pub enum FetchPart {
     Failed(String),
 }
 
+/// Something handed to or taken from a script.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Datum {
+    None,
+    Flag(bool),
+    Number(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl From<&str> for Datum {
+    fn from(t: &str) -> Datum {
+        Datum::Text(t.into())
+    }
+}
+
+impl From<String> for Datum {
+    fn from(t: String) -> Datum {
+        Datum::Text(t)
+    }
+}
+
+impl From<f64> for Datum {
+    fn from(v: f64) -> Datum {
+        Datum::Number(v)
+    }
+}
+
+impl From<Vec<u8>> for Datum {
+    fn from(v: Vec<u8>) -> Datum {
+        Datum::Bytes(v)
+    }
+}
+
+impl Datum {
+    pub fn text(&self) -> &str {
+        match self {
+            Datum::Text(t) => t,
+            _ => "",
+        }
+    }
+
+    pub fn number(&self) -> f64 {
+        match self {
+            Datum::Number(n) => *n,
+            _ => 0.0,
+        }
+    }
+}
+
+/// Something a script wants done in the background: a WebSocket, a worker.
+/// What comes of it goes to [`PageScript::news`] with the same number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    pub id: u64,
+    pub kind: String,
+    pub values: Vec<Datum>,
+}
+
 /// `history.pushState`, `replaceState` or a new `#…`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageMove {
@@ -283,6 +345,8 @@ pub struct Outcome {
     pub fetches: Vec<FetchCall>,
     /// Those whose answers it no longer wants.
     pub aborted: Vec<u64>,
+    /// Things to do in the background, in order.
+    pub asks: Vec<Ask>,
     /// The document tree or attributes changed: restyle and lay out again.
     pub mutated: bool,
     /// Its style sheets changed too.
@@ -338,6 +402,7 @@ impl Outcome {
         self.images.extend(o.images);
         self.fetches.extend(o.fetches);
         self.aborted.extend(o.aborted);
+        self.asks.extend(o.asks);
         if o.navigate.is_some() {
             self.navigate = o.navigate;
         }
@@ -1493,6 +1558,29 @@ fn register_natives(vm: &mut Vm) {
             Ok(Value::Undefined)
         })
     });
+    native!(vm, "__c_ask", 2, |vm, a| {
+        let kind = arg_str(vm, a, 0)?;
+        let id = vm.arg(a, 1).num().unwrap_or(0.0) as u64;
+        let mut values = Vec::new();
+        for v in vm.args_from(a, 2) {
+            values.push(match &v {
+                Value::Undefined | Value::Null => Datum::None,
+                Value::Bool(b) => Datum::Flag(*b),
+                Value::Num(n) => Datum::Number(*n),
+                _ => match vm.source_bytes(&v) {
+                    Some(b) => Datum::Bytes(b),
+                    None => Datum::Text(vm.to_str(&v)?.to_rust()),
+                },
+            });
+        }
+        host(vm, |h| {
+            if h.out.asks.len() >= MAX_ASKS {
+                return Err(type_err("too much at once"));
+            }
+            h.out.asks.push(Ask { id, kind, values });
+            Ok(Value::Undefined)
+        })
+    });
     native!(vm, "__c_abort", 1, |vm, a| {
         let id = vm.arg(a, 0).num().unwrap_or(0.0) as u64;
         host(vm, |h| {
@@ -2174,6 +2262,33 @@ impl PageScript {
                 call_global(vm, "__cognet_fetchPart", &args)?;
             }
             Ok(Value::Undefined)
+        })
+        .1
+    }
+
+    /// Something happened in the background: see [`Ask`].
+    pub fn news(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        id: u64,
+        kind: &str,
+        values: &[Datum],
+    ) -> Outcome {
+        self.enter(doc, env, |vm| {
+            let mut args = vec![Value::from(id as f64), s(kind)];
+            for v in values {
+                let v = match v {
+                    Datum::None => Value::Null,
+                    Datum::Flag(b) => Value::from(*b),
+                    Datum::Number(n) => Value::from(*n),
+                    Datum::Text(t) => s(t),
+                    Datum::Bytes(b) => vm.bytes_value(b)?,
+                };
+                vm.keep(&v);
+                args.push(v);
+            }
+            call_global(vm, "__cognet_news", &args)
         })
         .1
     }

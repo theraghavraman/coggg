@@ -26,3 +26,4 @@ winresource = "0.1"
 
 [dev-dependencies]
 cognet-canvas = { path = "../cognet-canvas" }
+ring = "0.17"

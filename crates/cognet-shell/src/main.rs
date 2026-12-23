@@ -617,6 +617,8 @@ enum UserEvent {
         Arc<Mutex<Vec<cognet_browser::scriptnet::ScriptPart>>>,
     ),
     Image(u64, Url, cognet_engine::image::ImageStatus),
+    /// Something that runs beside a page has left word for it.
+    Mail,
     Font(
         Box<cognet_shell::app::FontJob>,
         Result<Arc<cognet_engine::webfont::FontData>, String>,
@@ -901,6 +903,11 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
         }
         self.app.enable_animations();
+        let proxy = Mutex::new(self.proxy.clone());
+        self.app.mail().set_wake(Box::new(move || {
+            let proxy = proxy.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = proxy.send_event(UserEvent::Mail);
+        }));
         self.after_input();
     }
 
@@ -995,6 +1002,10 @@ impl Shell {
         match event {
             UserEvent::Loaded(generation, page) => {
                 self.app.finish_load(generation, *page);
+                self.after_input();
+            }
+            UserEvent::Mail => {
+                self.app.read_mail();
                 self.after_input();
             }
             UserEvent::Image(generation, url, status) => {

@@ -20,6 +20,7 @@ pub mod profile;
 pub mod scriptnet;
 pub mod settings;
 pub mod sitedata;
+pub mod socket;
 pub mod submit;
 pub mod updates;
 

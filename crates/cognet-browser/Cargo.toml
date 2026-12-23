@@ -13,6 +13,9 @@ encoding_rs = "0.8"
 wuff = "0.2"
 psl = "2"
 jiff = "0.2"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.7"
 ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip", "proxy-from-env"] }
 png = "0.17"
 jpeg-decoder = { version = "0.3", default-features = false }

@@ -10,7 +10,7 @@
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -2195,15 +2195,64 @@
 
   // Real sockets are still to come: it fails the way an unreachable server
   // does, so that pages fall back to something else.
+  // Things that go on in the background, by number, and who hears of them.
+  const background = new Map();
+  let lastAsk = 0;
+  const begin = (kind, hear, ...values) => { const id = ++lastAsk; background.set(id, hear); nat.ask(kind, id, ...values); return id; };
   class WebSocket extends EventTarget {
-    constructor(url) {
+    #id; #url; #state = 0; #waiting = 0; #protocol = ""; #kind = "blob";
+    constructor(url, protocols = []) {
       super();
-      this.url = resolve(url).replace(/^http/, "ws"); this.readyState = 0; this.bufferedAmount = 0; this.protocol = ""; this.extensions = ""; this.binaryType = "blob";
-      out("log", "warning: Cognet doesn't open WebSocket connections yet: " + this.url);
-      addTimer(() => { if (this.readyState === 3) return; this.readyState = 3; dispatchEvent(this, new Event("error")); dispatchEvent(this, new CloseEvent("close", { code: 1006 })); }, 0, [], false);
+      let u;
+      try { u = new URL(String(url), baseURL()); } catch (e) { throw new DOMException(`"${url}" is not a valid address`, "SyntaxError"); }
+      if (u.protocol === "http:") u.protocol = "ws:"; else if (u.protocol === "https:") u.protocol = "wss:";
+      if (!/^wss?:$/.test(u.protocol) || u.hash || String(url).includes("#")) throw new DOMException(`"${url}" is no address for a WebSocket`, "SyntaxError");
+      protocols = typeof protocols === "string" ? [protocols] : [...protocols].map(String);
+      if (new Set(protocols).size !== protocols.length || !protocols.every((p) => /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p))) throw new DOMException("The protocols are not valid", "SyntaxError");
+      this.#url = u.href;
+      const origin = u.origin;
+      this.#id = begin("socket", (kind, a, b, clean, why) => {
+        if (kind === "open") {
+          if (this.#state) return;
+          this.#state = 1; this.#protocol = a;
+          dispatchEvent(this, new Event("open"));
+        } else if (kind === "text" || kind === "bytes") {
+          if (this.#state !== 1) return;
+          const data = kind === "text" ? a : this.#kind === "blob" ? new Blob([a]) : a.buffer;
+          dispatchEvent(this, new MessageEvent("message", { data, origin }));
+        } else if (kind === "sent") this.#waiting = Math.max(0, this.#waiting - a);
+        else if (kind === "closed") {
+          background.delete(this.#id);
+          const early = !this.#state;
+          this.#state = 3;
+          if (!clean) { if (why) out("log", `warning: WebSocket ${early ? "connection to" : "to"} ${this.#url} ${early ? "failed" : "broke"}: ${why}`); dispatchEvent(this, new Event("error")); }
+          dispatchEvent(this, new CloseEvent("close", { code: a, reason: b, wasClean: !!clean }));
+        }
+      }, this.#url, protocols.join("\n"));
     }
-    send() { if (this.readyState === 0) throw new DOMException("The socket is not open yet", "InvalidStateError"); }
-    close() { if (this.readyState < 2) { this.readyState = 3; addTimer(() => dispatchEvent(this, new CloseEvent("close", { code: 1006 })), 0, [], false); } }
+    get url() { return this.#url; }
+    get readyState() { return this.#state; }
+    get bufferedAmount() { return this.#waiting; }
+    get protocol() { return this.#protocol; }
+    get extensions() { return ""; }
+    get binaryType() { return this.#kind; }
+    set binaryType(v) { if (v === "blob" || v === "arraybuffer") this.#kind = v; }
+    send(v) {
+      if (this.#state === 0) throw new DOMException("The socket is not open yet", "InvalidStateError");
+      let b = v;
+      if (v instanceof Blob) b = net.bytesOf(v); else if (!ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer)) b = String(v);
+      this.#waiting += typeof b === "string" ? nat.encode(b).length : b.byteLength;
+      if (this.#state === 1) nat.ask("socket-send", this.#id, b);
+    }
+    close(code, reason = "") {
+      if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) throw new DOMException("The code has to be 1000 or from 3000 to 4999", "InvalidAccessError");
+      reason = String(reason);
+      if (nat.encode(reason).length > 123) throw new DOMException("The reason is too long", "SyntaxError");
+      if (this.#state > 1) return;
+      this.#state = 2;
+      nat.ask("socket-close", this.#id, code ?? (reason ? 1000 : null), reason);
+    }
+    get [Symbol.toStringTag]() { return "WebSocket"; }
   }
   net.handlersOf(WebSocket, ["open", "message", "error", "close"]);
   for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) { WebSocket[k] = v; WebSocket.prototype[k] = v; }
@@ -2458,4 +2507,5 @@
   });
   hidden("__cognet_hasListeners", () => listenerCount > 0);
   hidden("__cognet_fetchPart", net.arrived);
+  hidden("__cognet_news", (id, kind, ...values) => { const f = background.get(id); if (f) f(kind, ...values); });
 })();

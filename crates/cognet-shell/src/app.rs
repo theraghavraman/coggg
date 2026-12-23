@@ -1,6 +1,7 @@
 //! Browser window state, input handling and drawing, independent of the
 //! windowing library so it can be driven headlessly in tests.
 
+mod background;
 mod forms;
 pub mod menu;
 pub mod omnibox;
@@ -308,6 +309,8 @@ struct TabState {
     /// whether there may be more to tell.
     told_images: HashMap<NodeId, String>,
     images_news: bool,
+    /// What the page's scripts have running beside them.
+    beside: background::AllBeside,
     script_navigations: u32,
     refresh: Option<(Instant, Url)>,
     shown_at: Instant,
@@ -351,6 +354,7 @@ impl TabState {
             script_clock_offset: 0.0,
             told_images: HashMap::new(),
             images_news: false,
+            beside: HashMap::new(),
             script_navigations: 0,
             refresh: None,
             shown_at: Instant::now(),
@@ -380,6 +384,7 @@ fn next_tab_id() -> u64 {
 }
 
 pub struct BrowserApp {
+    mail: Arc<crate::mail::Mailbox>,
     pub fonts: Rc<FontSet>,
     /// Pixels of the screen to one of the window.
     pub scale: f32,
@@ -485,6 +490,8 @@ pub struct BrowserApp {
     /// whether there may be more to tell.
     told_images: HashMap<NodeId, String>,
     images_news: bool,
+    /// What the page's scripts have running beside them.
+    beside: background::AllBeside,
     script_navigations: u32,
     refresh: Option<(Instant, Url)>,
     shown_at: Instant,
@@ -644,6 +651,7 @@ impl BrowserApp {
         let javascript = settings.javascript && !no_js_forced;
         fetcher.set_scripts_enabled(javascript);
         BrowserApp {
+            mail: Default::default(),
             fonts: Rc::new(FontSet::new()),
             scale: 1.0,
             keys_released: false,
@@ -713,6 +721,7 @@ impl BrowserApp {
             script_clock_offset: 0.0,
             told_images: HashMap::new(),
             images_news: false,
+            beside: HashMap::new(),
             script_navigations: 0,
             refresh: None,
             shown_at: Instant::now(),
@@ -1566,6 +1575,7 @@ impl BrowserApp {
             script_clock_offset: self.script_clock_offset,
             told_images: std::mem::take(&mut self.told_images),
             images_news: self.images_news,
+            beside: std::mem::take(&mut self.beside),
             script_navigations: self.script_navigations,
             refresh: self.refresh.take(),
             shown_at: self.shown_at,
@@ -1611,6 +1621,7 @@ impl BrowserApp {
         self.script_clock_offset = t.script_clock_offset;
         self.told_images = t.told_images;
         self.images_news = t.images_news;
+        self.beside = t.beside;
         self.script_navigations = t.script_navigations;
         self.refresh = t.refresh;
         self.shown_at = t.shown_at;

@@ -6,6 +6,7 @@
 pub mod app;
 pub mod canvas;
 pub mod clipboard;
+pub mod mail;
 pub mod panel;
 pub mod textfield;
 
@@ -13,12 +14,17 @@ pub mod headless {
     use crate::app::{BrowserApp, Key, Mods};
     use crate::canvas::Canvas;
     use cognet_browser::{load_page_for, Fetcher, ImageLimits, ImageLoader};
+    use std::time::{Duration, Instant};
 
     const MAX_STEPS: usize = 1000;
-    /// Rounds of timers that are due at once: some pages never stop.
     /// Most timers one wait runs one by one.
     const MAX_WAITS: usize = 5000;
+    /// Rounds of timers that are due at once: some pages never stop.
     const MAX_ROUNDS: usize = 50;
+    /// How long to wait for what runs beside the page (sockets, workers):
+    /// while it is at work, and once it is quiet.
+    const PATIENCE: Duration = Duration::from_secs(15);
+    const QUIET: Duration = Duration::from_millis(40);
 
     /// Let `ms` milliseconds of the page's time go by, one timer after the
     /// other, without waiting for them.
@@ -43,6 +49,7 @@ pub mod headless {
     /// itself again): that ends here after [`MAX_STEPS`] of them.
     pub fn settle(app: &mut BrowserApp, fetcher: &Fetcher) {
         let mut rounds = 0;
+        let begun = Instant::now();
         for _ in 0..MAX_STEPS {
             if let Some(job) = app.take_fetch_job() {
                 let page = load_page_for(fetcher, &job.url, &job.options());
@@ -69,6 +76,10 @@ pub mod headless {
                 rounds += 1;
                 continue;
             }
+            if !app.mail().is_empty() {
+                app.read_mail();
+                continue;
+            }
             // Only now, once for all that the scripts have done.
             app.catch_up();
             if let Some(job) = app.take_font_job() {
@@ -84,6 +95,16 @@ pub mod headless {
                     app.finish_image(batch.generation, url, status)
                 });
                 continue;
+            }
+            // Threads beside the page: an answer may be on its way.
+            if app.has_beside() && begun.elapsed() < PATIENCE {
+                if app.mail().is_expected() {
+                    app.mail().wait(PATIENCE);
+                    continue;
+                }
+                if app.mail().wait(QUIET) {
+                    continue;
+                }
             }
             break;
         }
