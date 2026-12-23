@@ -35,6 +35,12 @@ fn endless_programs_end() {
         "new Proxy({}, { get: () => { for (;;); } }).x;",
         "let n = 3n; for (;;) n = n * n;",
         "Array.from({ length: 2 ** 31 }, () => 1);",
+        "let s = 0; for (let i = 0; ; i = i + 1 | 0) s += i;",
+        "const f = x => x & 1 ? g(x + 1) : g(x), g = x => x; for (let i = 0; ; i = f(i));",
+        "const o = { get x() { return 1; } }; for (; o.x; );",
+        "const a = [1, 2, 3]; for (;;) a.forEach(x => a[0] = x);",
+        "const m = { valueOf() { return 1; } }; for (let i = 0; i < 2; ) i = m * 1;",
+        "function A() { this.a = arguments.length; } for (;;) new A(1, 2);",
     ] {
         stopped(code);
     }
@@ -47,9 +53,25 @@ fn hungry_programs_end() {
         "const a = []; for (;;) a.push('x'.repeat(1000) + a.length);",
         "const m = new Map(); for (let i = 0; ; i++) m.set(i, [i]);",
         "let f = () => 1; for (;;) { const g = f; f = () => g; }",
+        "let l = null; for (;;) l = { l, a: 1, b: [l] };",
+        "let s = ['']; for (let i = 0; ; i++) s[i] = s[i >> 1] + i + '................................';",
+        "class A { constructor(b) { this.b = b; } } let a; for (;;) a = new A(a);",
     ] {
         stopped(code);
     }
+}
+
+/// Each round of the loop stops in the middle and goes on later.
+#[test]
+fn endless_waiting_ends() {
+    let mut vm = Vm::new();
+    vm.limits.until = Some(Instant::now() + Duration::from_millis(300));
+    let code = "(async () => { for (;;) await null; })(); 1";
+    let mut r = vm.run_script(code, "test.js").map(|_| ());
+    while r.is_ok() && vm.has_jobs() {
+        r = vm.run_jobs();
+    }
+    assert!(matches!(r, Err(Halt::Stop)));
 }
 
 #[test]

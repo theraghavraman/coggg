@@ -226,11 +226,18 @@ impl Vm {
             // Whether to go on in machine code, and where if that is known.
             let mut hot = false;
             let mut to = 0;
+            // Between two rounds of a loop or after a call: look after memory
+            // and time now and then, and see whether machine code is due.
             macro_rules! pause {
-                () => {{
+                () => {
+                    pause!(false)
+                };
+                ($hot:expr) => {{
                     self.fuel -= 1;
                     if self.fuel == 0 || self.heap.bytes > self.heap.collect_at {
                         safe = true;
+                    } else if $hot {
+                        hot = true;
                     } else {
                         continue;
                     }
@@ -241,11 +248,7 @@ impl Vm {
                     let t = $t as usize;
                     if t < pc {
                         pc = t;
-                        if code.jit.round() {
-                            hot = true;
-                        } else {
-                            pause!();
-                        }
+                        pause!(code.jit.round());
                     } else {
                         pc = t;
                         continue;
@@ -581,11 +584,7 @@ impl Vm {
                                     (base, pc, env) = (at, 0, new);
                                     ops = &code.ops;
                                     regs = window!();
-                                    if code.jit.called() {
-                                        hot = true;
-                                    } else {
-                                        pause!();
-                                    }
+                                    pause!(code.jit.called());
                                 }
                             }
                             Kind::Native(f) => {
@@ -662,11 +661,7 @@ impl Vm {
                                 (base, pc, env) = (at, 0, new);
                                 ops = &code.ops;
                                 regs = window!();
-                                if code.jit.called() {
-                                    hot = true;
-                                } else {
-                                    pause!();
-                                }
+                                pause!(code.jit.called());
                             }
                         }
                     }
