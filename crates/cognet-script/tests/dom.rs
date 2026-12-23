@@ -172,8 +172,10 @@ fn timers_run_when_due() {
         "let n = 0; const id = setInterval(() => { n++; document.getElementById('p').textContent = n; if (n === 3) clearInterval(id); }, 100);
          setTimeout(() => document.body.dataset.done = 'yes', 250);",
     );
-    assert_eq!(ps.next_timer(), Some(100.0));
-    for t in [100.0, 200.0, 300.0, 400.0] {
+    // Counted from when they were set, a moment after the script began.
+    let first = ps.next_timer().unwrap();
+    assert!((100.0..140.0).contains(&first), "{first}");
+    for t in [150.0, 250.0, 350.0, 450.0] {
         let mut e = env();
         e.now_ms = t;
         ps.run_timers(&mut doc, e);

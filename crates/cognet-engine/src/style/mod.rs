@@ -1163,7 +1163,9 @@ pub struct Styles {
     viewport: (f32, f32),
     /// How many of `sheets` come before the first element's own.
     page_sheets: usize,
-    nodes: Vec<Option<NodeStyle>>,
+    /// One for each node, also for the many that scripts make and that are
+    /// nowhere on the page, so without a style they take little room.
+    nodes: Vec<Option<Box<NodeStyle>>>,
 }
 
 impl Styles {
@@ -1179,7 +1181,7 @@ impl Styles {
     }
 
     pub fn node(&self, id: NodeId) -> Option<&NodeStyle> {
-        self.nodes.get(id.0)?.as_ref()
+        self.nodes.get(id.0)?.as_deref()
     }
 
     pub fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
@@ -1595,10 +1597,10 @@ pub fn compute_styles(
     let page_sheet_count = sheets.len();
 
     let mut cascade = Cascade::new(&sheets, (viewport_width, viewport_height));
-    let mut nodes: Vec<Option<NodeStyle>> = vec![None; doc.nodes.len()];
+    let mut nodes: Vec<Option<Box<NodeStyle>>> = vec![None; doc.nodes.len()];
     for id in doc.descendants(doc.root()) {
-        let parent = doc.parent_element(id).and_then(|p| nodes[p.0].as_ref());
-        nodes[id.0] = cascade.style(doc, id, &mut sheets, parent);
+        let parent = doc.parent_element(id).and_then(|p| nodes[p.0].as_deref());
+        nodes[id.0] = cascade.style(doc, id, &mut sheets, parent).map(Box::new);
     }
     Styles {
         sheets,

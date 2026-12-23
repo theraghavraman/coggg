@@ -64,7 +64,7 @@ pub const LOAD_TIME_LIMIT: Duration = Duration::from_secs(10);
 pub const EVENT_TIME_LIMIT: Duration = Duration::from_secs(4);
 /// How much longer a page's WebAssembly may go on: a program in another
 /// language, such as a whole Python, can need a while to begin.
-const WASM_TIME: Duration = Duration::from_secs(30);
+const WASM_TIME: Duration = Duration::from_secs(20);
 
 /// Most memory one run of a page's scripts may add, when the program uses
 /// [`CountingAllocator`].
@@ -395,10 +395,21 @@ enum Wrong {
 type Does<T> = Result<T, Wrong>;
 
 fn host<R>(vm: &mut Vm, f: impl FnOnce(&mut Host) -> Does<R>) -> Res<R> {
+    let mut made = 0;
     let r = HOST.with(|h| match h.borrow_mut().as_mut() {
-        Some(host) => f(host),
+        Some(host) => {
+            let before = host.doc.nodes.len();
+            let r = f(host);
+            made = host.doc.nodes.len().saturating_sub(before);
+            r
+        }
         None => Err(type_err("the page is not available")),
     });
+    // One call can make a great many nodes: that is work, and memory, and
+    // the script has to be stopped when it is too much.
+    if made > 0 {
+        vm.tick((made as u32).saturating_mul(16))?;
+    }
     match r {
         Ok(v) => Ok(v),
         Err(Wrong::Type(m)) => vm.type_error(&m),
