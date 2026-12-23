@@ -33,14 +33,15 @@ doesn't know the developer, that release was not signed:
 ## What it's good at, and what it isn't
 
 Cognet suits articles, documentation, blogs, forums and other pages made of
-text and pictures, and anyone learning or debugging CSS.
+text and pictures, small web apps, and anyone learning or debugging CSS.
 
 It isn't a replacement for your main browser yet. These don't work:
 
-- video and audio, web apps built on JavaScript modules, `<canvas>`, WebGL,
-  WebSockets or workers, and pages inside pages (`<iframe>`), which many
-  sign-in and payment forms need
-- web fonts (pages use the bundled fonts), uploading files, printing
+- video and audio, `<canvas>`, WebGL, WebSockets, workers, and pages inside
+  pages (`<iframe>`), which many sign-in and payment forms need
+- the largest web apps (mail, maps, editors), and components with styles of
+  their own (shadow trees)
+- uploading files, printing
 - extensions, and sync between computers
 - screen readers: Cognet doesn't describe its window to them yet
 

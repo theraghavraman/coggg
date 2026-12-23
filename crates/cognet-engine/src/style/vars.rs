@@ -72,29 +72,88 @@ pub fn substitute(value: &str, vars: &HashMap<String, String>) -> Option<String>
     substitute_depth(value, vars, 0)
 }
 
+/// Longest value `var()` may lead to: variables made of variables can double
+/// at each step.
+const MAX_VALUE: usize = 200_000;
+
 fn substitute_depth(value: &str, vars: &HashMap<String, String>, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
     }
     let lower = value.to_ascii_lowercase();
-    let Some(pos) = lower.find("var(") else {
-        return Some(value.to_string());
-    };
-    let inner_start = pos + 4;
-    let end = closing(value, inner_start)?;
-    let inner = &value[inner_start..end];
-    let args = split_args(inner);
-    let name = args[0].trim();
-    let replacement = match vars.get(name) {
-        Some(v) => substitute_depth(v, vars, depth + 1)?,
-        None if args.len() > 1 => {
-            let fallback = inner[args[0].len() + 1..].trim();
-            substitute_depth(fallback, vars, depth + 1)?
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(pos) = lower[at..].find("var(").map(|p| at + p) {
+        let inner_start = pos + 4;
+        let end = closing(value, inner_start)?;
+        let inner = &value[inner_start..end];
+        let args = split_args(inner);
+        let name = args[0].trim();
+        out.push_str(&value[at..pos]);
+        match vars.get(name) {
+            Some(v) => out.push_str(&substitute_depth(v, vars, depth + 1)?),
+            None if args.len() > 1 => {
+                let fallback = inner[args[0].len() + 1..].trim();
+                out.push_str(&substitute_depth(fallback, vars, depth + 1)?);
+            }
+            None => return None,
         }
-        None => return None,
-    };
-    let rest = substitute_depth(&value[end + 1..], vars, depth)?;
-    Some(format!("{}{}{}", &value[..pos], replacement, rest))
+        if out.len() > MAX_VALUE {
+            return None;
+        }
+        at = end + 1;
+    }
+    out.push_str(&value[at..]);
+    Some(out)
+}
+
+/// Names after `var(` in a value.
+fn mentions(value: &str) -> Vec<&str> {
+    let lower = value.to_ascii_lowercase();
+    lower
+        .match_indices("var(")
+        .map(|(i, m)| {
+            let rest = &value[i + m.len()..];
+            rest[..rest.find([',', ')']).unwrap_or(rest.len())].trim()
+        })
+        .collect()
+}
+
+/// An element's custom properties: its parent's, and its own `declared`
+/// ones, the one that wins last. They may use each other in any order;
+/// those that go round in circles are not set.
+pub fn resolve_custom(parent: &CustomProps, declared: &[(&str, &str)]) -> CustomProps {
+    let mut map = (**parent).clone();
+    let mut waiting: HashMap<&str, &str> = HashMap::new();
+    for (name, value) in declared {
+        waiting.insert(name, value.trim());
+    }
+    waiting.retain(|name, value| {
+        let word = |w: &str| value.eq_ignore_ascii_case(w);
+        if word("inherit") || word("unset") {
+            return false;
+        }
+        map.remove(*name);
+        !word("initial")
+    });
+    // Chains are short; each round settles at least one link of each.
+    for _ in 0..100 {
+        let ready: Vec<&str> = waiting
+            .iter()
+            .filter(|(_, v)| !mentions(v).iter().any(|m| waiting.contains_key(m)))
+            .map(|(n, _)| *n)
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        for name in ready {
+            let value = waiting.remove(name).unwrap_or_default();
+            if let Some(v) = substitute(value, &map) {
+                map.insert(name.to_string(), v);
+            }
+        }
+    }
+    std::sync::Arc::new(map)
 }
 
 /// Lengths for the unit conversions: the font size `em` refers to, the
@@ -394,10 +453,35 @@ fn render(v: Val) -> String {
     }
 }
 
+/// `light-dark(a, b)` is `a`: Cognet shows pages in their light colours.
+fn light_of(value: &str) -> Option<String> {
+    const NAME: &str = "light-dark(";
+    let mut out: Option<String> = None;
+    // Each round takes one away.
+    for _ in 0..100 {
+        let text = out.as_deref().unwrap_or(value);
+        let Some(at) = text.to_ascii_lowercase().find(NAME) else {
+            break;
+        };
+        let open = at + NAME.len();
+        let close = closing(text, open)?;
+        let mut depth = 0;
+        let comma = text[open..close].char_indices().find(|(_, c)| {
+            depth += (*c == '(') as i32 - (*c == ')') as i32;
+            depth == 0 && *c == ','
+        });
+        let first = text[open..open + comma?.0].trim();
+        out = Some([&text[..at], first, &text[close + 1..]].concat());
+    }
+    out
+}
+
 /// Replace math functions and viewport units in `value` with plain
 /// lengths. Leaves the value alone when there's nothing to do (the common
 /// case), and leaves a function it can't evaluate as written.
 pub fn resolve_units(value: &str, u: &UnitCtx) -> String {
+    let light = light_of(value);
+    let value = light.as_deref().unwrap_or(value);
     let lower = value.to_ascii_lowercase();
     let has_fn = ["calc(", "min(", "max(", "clamp("]
         .iter()

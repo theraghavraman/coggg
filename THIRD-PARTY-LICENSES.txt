@@ -11,6 +11,7 @@ Packages:
   adler2 2.0.1 (0BSD OR MIT OR Apache-2.0)
   ahash 0.8.17 (MIT OR Apache-2.0)
   aligned-vec 0.6.4 (MIT)
+  alloc-no-stdlib 3.0.0 (BSD-3-Clause)
   allocator-api2 0.2.22 (MIT OR Apache-2.0)
   android-activity 0.6.2 (MIT OR Apache-2.0)
   android_system_properties 0.1.7 (MIT OR Apache-2.0)
@@ -31,10 +32,12 @@ Packages:
   boa_macros 0.22.0 (Unlicense OR MIT)
   boa_parser 0.22.0 (Unlicense OR MIT)
   boa_string 0.22.0 (Unlicense OR MIT)
+  brotli-decompressor 6.4.2 (BSD-3-Clause/MIT)
   bumpalo 3.20.4 (MIT OR Apache-2.0)
   bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT)
   bytemuck_derive 1.12.1 (Zlib OR Apache-2.0 OR MIT)
   byteorder-lite 0.1.0 (Unlicense OR MIT)
+  bytes 1.12.2 (MIT)
   calloop 0.13.0 (MIT)
   calloop-wayland-source 0.3.0 (MIT)
   cfg-if 1.0.5 (MIT OR Apache-2.0)
@@ -327,6 +330,7 @@ Packages:
   winnow 1.0.5 (MIT)
   write16 1.0.0 (Apache-2.0 OR MIT)
   writeable 0.6.4 (Unicode-3.0)
+  wuff 0.2.10 (MIT)
   x11-dl 2.21.0 (MIT)
   x11rb 0.13.2 (MIT OR Apache-2.0)
   x11rb-protocol 0.13.2 (MIT OR Apache-2.0)
@@ -1045,6 +1049,23 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+alloc-no-stdlib 3.0.0, brotli-decompressor 6.4.2
+==============================================================================
+
+Copyright (c) 2016 Dropbox, Inc.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
 allocator-api2 0.2.22, itoa 1.0.19, libc 0.2.192, num_enum 0.7.6, num_enum_derive 0.7.6, oneshot 0.2.1, pastey 0.2.3, proc-macro2 1.0.107, quote 1.0.47, rustc-hash 2.1.5, rustversion 1.0.23, ryu-js 1.0.4, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, syn 2.0.119, syn 3.0.10, thin-vec 0.2.21, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, unicode-ident 1.0.27
 ==============================================================================
 
@@ -1757,10 +1778,11 @@ block2 0.5.1, objc2 0.5.3
 No licence file is included in the package. Licence: MIT. By Steven Sheldon, Mads Marquart <mads@marquart.dk>.
 
 ==============================================================================
-boa_ast 0.22.0, boa_gc 0.22.0, boa_interner 0.22.0, boa_macros 0.22.0, boa_string 0.22.0, small_btree 0.1.0, tag_ptr 0.1.0
+boa_ast 0.22.0, boa_parser 0.22.0
 ==============================================================================
 
-No licence file is included in the package. Licence: Unlicense OR MIT. By boa-dev.
+boa_parser is dual-licensed under the MIT license or the Unlicense, by the Boa
+contributors (https://github.com/boa-dev/boa). Used here under the MIT license.
 
 ==============================================================================
 boa_engine 0.22.0
@@ -1770,11 +1792,10 @@ boa_engine is dual-licensed under the MIT license or the Unlicense, by the Boa
 contributors (https://github.com/boa-dev/boa). Used here under the MIT license.
 
 ==============================================================================
-boa_parser 0.22.0
+boa_gc 0.22.0, boa_interner 0.22.0, boa_macros 0.22.0, boa_string 0.22.0, small_btree 0.1.0, tag_ptr 0.1.0
 ==============================================================================
 
-boa_parser is dual-licensed under the MIT license or the Unlicense, by the Boa
-contributors (https://github.com/boa-dev/boa). Used here under the MIT license.
+No licence file is included in the package. Licence: Unlicense OR MIT. By boa-dev.
 
 ==============================================================================
 bumpalo 3.20.4
@@ -1956,6 +1977,36 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
 For more information, please refer to <http://unlicense.org/>
+
+==============================================================================
+bytes 1.12.2
+==============================================================================
+
+Copyright (c) 2018 Carl Lerche
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 calloop 0.13.0, smithay-client-toolkit 0.19.2
@@ -10720,6 +10771,12 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+wuff 0.2.10
+==============================================================================
+
+No licence file is included in the package. Licence: MIT. By Nico Burns <nico@nicoburns.com>.
 
 ==============================================================================
 x11rb 0.13.2, x11rb-protocol 0.13.2

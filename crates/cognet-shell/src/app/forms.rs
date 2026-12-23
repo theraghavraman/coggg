@@ -18,6 +18,8 @@ pub(crate) struct ControlFocus {
     pub kind: ControlType,
     /// The value being edited, for text fields and text areas.
     pub field: TextField,
+    /// The value scripts last heard of (`change`).
+    pub known: String,
 }
 
 /// An open drop-down list of a `<select>`.
@@ -61,7 +63,7 @@ impl BrowserApp {
     pub(crate) fn page_changed(&mut self, restyle: bool) {
         if restyle {
             if let Some(p) = self.page.as_mut() {
-                p.styled.restyle();
+                p.restyle_due = p.restyle_due.or(Some(false));
             }
         }
         self.rendering = None;
@@ -89,9 +91,18 @@ impl BrowserApp {
         if forms::is_disabled(doc, node) || kind == ControlType::Hidden {
             return;
         }
+        let moved = self.focused_control() != Some(node);
+        let known = match self.control_focus.as_mut() {
+            Some(f) if !moved => std::mem::take(&mut f.known),
+            _ => forms::value(doc, node),
+        };
+        if moved {
+            self.blur_control();
+        }
+        let Some(page) = &self.page else { return };
         let mut field = TextField::default();
         if kind.is_text_entry() {
-            field.set_text(&forms::value(doc, node));
+            field.set_text(&forms::value(&page.styled.doc, node));
             field.focused = true;
             field.end(false);
         }
@@ -100,13 +111,120 @@ impl BrowserApp {
             b.field.blur();
         }
         self.dropdown = None;
-        self.control_focus = Some(ControlFocus { node, kind, field });
+        self.control_focus = Some(ControlFocus {
+            node,
+            kind,
+            field,
+            known,
+        });
         self.scroll_control_into_view(node);
+        if moved {
+            self.focus_event(node, "focus", "focusin");
+        }
     }
 
+    /// Take the keyboard from the control (or other element) that has it.
     pub fn blur_control(&mut self) {
-        self.control_focus = None;
         self.dropdown = None;
+        self.tell_change();
+        let control = self.control_focus.take().map(|f| f.node);
+        let other = self.script_focus.take();
+        if let Some(node) = control.or(other) {
+            self.focus_event(node, "blur", "focusout");
+        }
+    }
+
+    fn focus_event(&mut self, node: NodeId, own: &str, bubbling: &str) {
+        self.script_event(node, own, Default::default());
+        self.script_event(node, bubbling, Default::default());
+    }
+
+    /// `change`, once the user is done with a text: on Enter, or on leaving
+    /// the field.
+    fn tell_change(&mut self) {
+        let Some(f) = self.control_focus.as_mut() else {
+            return;
+        };
+        if f.kind.is_text_entry() && f.known != f.field.text {
+            f.known = f.field.text.clone();
+            let node = f.node;
+            self.script_event(node, "change", Default::default());
+        }
+    }
+
+    /// `element.focus()`. The address bar and the find field keep the
+    /// keyboard while the user types there.
+    pub(crate) fn focus_from_script(&mut self, node: NodeId) {
+        if self.focused_field().is_some() || self.focused_control() == Some(node) {
+            return;
+        }
+        let Some(page) = &self.page else { return };
+        if forms::control_type(&page.styled.doc, node).is_some() {
+            self.focus_control(node);
+        } else if self.script_focus != Some(node) {
+            self.blur_control();
+            self.script_focus = Some(node);
+            self.focus_event(node, "focus", "focusin");
+        }
+    }
+
+    /// What is selected in the field with the keyboard, in UTF-16 units.
+    pub(crate) fn field_selection(&self) -> (usize, usize) {
+        let Some(f) = self.control_focus.as_ref() else {
+            return (0, 0);
+        };
+        let units = |byte: usize| f.field.text[..byte].encode_utf16().count();
+        let (a, b) = f
+            .field
+            .selection()
+            .unwrap_or((f.field.cursor, f.field.cursor));
+        (units(a), units(b))
+    }
+
+    /// `setSelectionRange`, for the field with the keyboard.
+    pub(crate) fn select_in_field(&mut self, node: NodeId, start: usize, end: usize) {
+        let Some(f) = self.control_focus.as_mut().filter(|f| f.node == node) else {
+            return;
+        };
+        let byte = |units: usize| {
+            let mut left = units;
+            let mut at = f.field.text.char_indices();
+            let found = at.find(|(_, c)| {
+                let done = left == 0;
+                left = left.saturating_sub(c.len_utf16());
+                done
+            });
+            found.map_or(f.field.text.len(), |(i, _)| i)
+        };
+        let (a, b) = (byte(start), byte(end));
+        f.field.set_cursor(a, false);
+        if a != b {
+            f.field.set_cursor(b, true);
+        }
+    }
+
+    /// A script changed the page: the field being edited may be gone, or
+    /// have another value.
+    pub(crate) fn follow_field(&mut self) {
+        let Some(page) = &self.page else { return };
+        let doc = &page.styled.doc;
+        let there = |n: NodeId| doc.contains(doc.root(), n);
+        self.script_focus = self.script_focus.filter(|n| there(*n));
+        let Some(f) = self.control_focus.as_mut() else {
+            return;
+        };
+        if !there(f.node) {
+            self.control_focus = None;
+            self.dropdown = None;
+        } else if f.kind.is_text_entry() {
+            let value = forms::value(doc, f.node);
+            if value != f.field.text {
+                f.field.set_text(&value);
+                f.field.end(false);
+                f.field.focused = true;
+                f.known = value;
+            }
+        }
     }
 
     fn scroll_control_into_view(&mut self, node: NodeId) {
@@ -181,9 +299,38 @@ impl BrowserApp {
             return true;
         }
         self.clear_page_selection();
+        let init = self.mouse_init(self.mouse);
+        if via_label {
+            // The label first; the control's own click comes from it.
+            self.script_event(node, "mouseup", init.clone());
+            if self.script_event(node, "click", init.clone()) {
+                return true;
+            }
+        }
         self.focus_control(target);
+        if !via_label {
+            self.script_event(target, "mouseup", init.clone());
+        }
         let at = (!via_label).then_some((doc_x, doc_y));
-        let init = cognet_script::EventInit::default();
+        self.click_control(target, kind, at, init);
+        true
+    }
+
+    /// A click on a control, or the key that does the same: scripts hear of
+    /// it, and unless they cancel it the control does its work.
+    fn click_control(
+        &mut self,
+        target: NodeId,
+        kind: ControlType,
+        at: Option<(f32, f32)>,
+        init: cognet_script::EventInit,
+    ) {
+        let Some(page) = &self.page else { return };
+        // The scripts told so far may have changed the page.
+        let doc = &page.styled.doc;
+        if forms::control_type(doc, target) != Some(kind) || forms::is_disabled(doc, target) {
+            return;
+        }
         if matches!(kind, ControlType::Checkbox | ControlType::Radio) {
             // A box changes first and changes back if a script cancels the
             // click, as in other browsers.
@@ -199,12 +346,11 @@ impl BrowserApp {
                 self.script_event(target, "change", init);
             }
         } else {
-            if self.script_event(target, "click", init) {
-                return true;
+            if self.script_event(target, "click", init) || self.page.is_none() {
+                return;
             }
             self.activate(target, kind, at);
         }
-        true
     }
 
     /// What a click (or Space) does to a control. `at` is the click point
@@ -536,7 +682,10 @@ impl BrowserApp {
             }
             match edit_field(&mut f.field, clip, key, mods) {
                 Edit::Changed => self.commit_text(),
-                Edit::Enter => self.implicit_submit(node),
+                Edit::Enter => {
+                    self.tell_change();
+                    self.implicit_submit(node)
+                }
                 Edit::Escape => self.blur_control(),
                 Edit::Moved => {}
                 Edit::Ignored => return false,
@@ -548,7 +697,7 @@ impl BrowserApp {
         }
         match (kind, key) {
             (ControlType::Checkbox | ControlType::Radio, Key::Space) => {
-                self.activate(node, kind, None)
+                self.click_control(node, kind, None, Default::default())
             }
             (ControlType::Radio, Key::Up | Key::Left | Key::Down | Key::Right) => {
                 let group = forms::radio_group(&self.page.as_ref().unwrap().styled.doc, node);
@@ -559,7 +708,7 @@ impl BrowserApp {
                         (i + 1) % group.len()
                     };
                     self.focus_control(group[next]);
-                    self.activate(group[next], kind, None);
+                    self.click_control(group[next], kind, None, Default::default());
                 }
             }
             (
@@ -568,7 +717,7 @@ impl BrowserApp {
                 | ControlType::ImageButton
                 | ControlType::Button,
                 Key::Space | Key::Enter,
-            ) => self.activate(node, kind, None),
+            ) => self.click_control(node, kind, None, Default::default()),
             (ControlType::Select, Key::Space | Key::Enter) => self.open_dropdown(node),
             (ControlType::Select, Key::Up | Key::Down) => {
                 let opts = forms::select_options(&self.page.as_ref().unwrap().styled.doc, node);
@@ -603,7 +752,8 @@ impl BrowserApp {
     /// the form's first submit button, or without one when the form has a
     /// single text field.
     fn implicit_submit(&mut self, node: NodeId) {
-        let doc = &self.page.as_ref().unwrap().styled.doc;
+        let Some(page) = &self.page else { return };
+        let doc = &page.styled.doc;
         let Some(form) = forms::form_owner(doc, node) else {
             return;
         };
@@ -702,7 +852,7 @@ impl BrowserApp {
         url.set_fragment(None);
         if url.scheme() == "javascript" {
             self.status_message =
-                Some("This form needs JavaScript, which Cognet doesn't run".into());
+                Some("This form's address is a script, which Cognet doesn't run".into());
             return;
         }
         if let Err(e) = cognet_browser::net::check_reach(&page.url, &url) {

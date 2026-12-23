@@ -538,7 +538,7 @@ impl Painter<'_> {
         // the boxes that really contain it.
         let mut positioned: Vec<(i32, &LayoutBox, Option<Rect>)> = Vec::new();
         self.paint_flow(b, clip, true, &mut normal, &mut floats, &mut positioned);
-        positioned.sort_by_key(|(z, ..)| *z);
+        positioned.sort_by_key(|(z, b, _)| (*z, b.order));
         for (_, pb, pclip) in positioned.iter().filter(|(z, ..)| *z < 0) {
             self.paint_stack(pb, *pclip, out);
         }

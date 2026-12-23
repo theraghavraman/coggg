@@ -268,3 +268,77 @@ fn background_image_tiles_over_the_box() {
         .count();
     assert_eq!(tiles, 8);
 }
+
+/// `margin: auto` between two given sides puts the box in the middle.
+#[test]
+fn auto_margins_centre_an_absolute_box() {
+    let (s, r) = render(
+        &format!(
+            "{RESET}<style>.c{{position:relative;width:300px;height:60px}} \
+             .c div{{position:absolute;width:40px;height:20px}}</style>\
+             <div class=c><div id=a style='top:0;bottom:0;margin:auto 0'></div>\
+             <div id=b style='inset:0;margin:auto'></div>\
+             <div id=d style='inset:0;margin:auto 0 5px auto'></div>\
+             <div id=e style='inset:0;margin:auto;width:400px;height:80px'></div></div>"
+        ),
+        400.0,
+    );
+    let at = |i: &str| {
+        let b = boxed(&r, &s, i).dims.border_box();
+        (b.x, b.y)
+    };
+    assert_eq!(at("a"), (0.0, 20.0));
+    assert_eq!(at("b"), (130.0, 20.0));
+    assert_eq!(at("d"), (260.0, 35.0));
+    // Too large: it starts at the left, but is centred up and down.
+    assert_eq!(at("e"), (0.0, -10.0));
+}
+
+/// A form field with both sides given fills the space; a picture keeps its
+/// own size.
+#[test]
+fn absolute_form_fields_fill_the_space() {
+    let (s, r) = render(
+        &format!(
+            "{RESET}<div style='position:relative;width:300px;height:60px'>\
+             <input id=a type=checkbox style='position:absolute;top:0;bottom:0;margin:auto 0;\
+             width:40px;height:auto;border:0;padding:0;appearance:none'>\
+             <input id=b style='position:absolute;inset:0;margin:0'></div>"
+        ),
+        400.0,
+    );
+    let size = |i: &str| {
+        let b = boxed(&r, &s, i).dims.border_box();
+        (b.width.round(), b.height.round())
+    };
+    assert_eq!(size("a"), (40.0, 60.0));
+    assert_eq!(size("b"), (300.0, 60.0));
+}
+
+/// Without sides, an absolute box goes where it would have been: after the
+/// text before it, on the line it would have been on.
+#[test]
+fn absolute_boxes_stay_at_their_place_in_the_line() {
+    let abs = "position:absolute;width:10px;height:10px";
+    let (s, r) = render(
+        &format!(
+            "{RESET}<div>abcde<i id=a style='{abs}'></i></div>\
+             <div>abc<br>de<i id=b style='{abs}'></i></div>\
+             <div style='text-align:center'><i id=c style='{abs}'></i></div>\
+             <div>abc<div id=d style='{abs}'></div></div><p id=p>x</p>"
+        ),
+        400.0,
+    );
+    let at = |i: &str| {
+        let b = boxed(&r, &s, i).dims.border_box();
+        (b.x, b.y)
+    };
+    let line = boxed(&r, &s, "p").lines[0].rect.height;
+    let char_w = boxed(&r, &s, "p").lines[0].fragments[0].rect.width;
+    assert_eq!(at("a"), (5.0 * char_w, 0.0));
+    assert_eq!(at("b"), (2.0 * char_w, 2.0 * line));
+    assert_eq!(at("c"), (200.0, 3.0 * line));
+    // A block goes below the line, and the marks take no room.
+    assert_eq!(at("d"), (0.0, 4.0 * line));
+    assert_eq!(boxed(&r, &s, "p").dims.border_box().y, 4.0 * line);
+}

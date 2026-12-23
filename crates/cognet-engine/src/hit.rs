@@ -68,7 +68,7 @@ impl<'a> Hit<'a> {
     fn stack(&self, b: &'a LayoutBox) -> Option<NodeId> {
         let (mut floats, mut positioned) = (Vec::new(), Vec::new());
         self.collect(b, &mut floats, &mut positioned);
-        positioned.sort_by_key(|(z, _)| *z);
+        positioned.sort_by_key(|(z, b)| (*z, b.order));
         let below = positioned.partition_point(|(z, _)| *z < 0);
         let (below, above) = positioned.split_at(below);
         let boxes =

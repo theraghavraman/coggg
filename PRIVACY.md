@@ -17,6 +17,9 @@ The folder is `~/Library/Application Support/Cognet` on macOS,
 `%APPDATA%\Cognet` on Windows and `~/.local/share/cognet` on Linux. On macOS
 and Linux only your user account can read it. The files are not encrypted.
 
+What sites keep with `localStorage` is held in memory only and is gone when
+Cognet closes.
+
 **Settings > Clear browsing data** removes all of it except bookmarks,
 settings and the files you downloaded. Deleting the folder removes everything.
 
@@ -25,8 +28,9 @@ Your network and the sites you visit can still see your visits.
 
 ## What goes over the network
 
-- **Pages you open**, and the pictures, styles and scripts they use, are asked
-  for from their own servers, which see your internet address as with any
+- **Pages you open**, and the pictures, styles, scripts and fonts they use, are
+  asked for from their own servers (Google's, for the many sites that use
+  Google Fonts), which see your internet address as with any
   browser. Cognet names itself and its version, says it prefers English, and
   sends no `Referer`. (When a page's script asks another site for data, or its
   form is sent to one, that site is told the first site's name, as the web's

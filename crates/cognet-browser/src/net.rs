@@ -281,6 +281,7 @@ pub struct NetState {
     /// Downloads still arriving.
     active: Mutex<Vec<crate::downloads::Active>>,
     settings: Mutex<Settings>,
+    storage: Mutex<crate::sitedata::SiteStorage>,
     /// Whether page scripts run, so loading a page fetches them (2.0.1:
     /// with scripts off they aren't downloaded at all).
     scripts: std::sync::atomic::AtomicBool,
@@ -317,6 +318,7 @@ impl Fetcher {
             downloads: Mutex::new(Vec::new()),
             active: Mutex::new(Vec::new()),
             settings: Mutex::new(Settings::default()),
+            storage: Default::default(),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -340,6 +342,7 @@ impl Fetcher {
             downloads: Mutex::new(crate::downloads::load_list(dir)),
             active: Mutex::new(Vec::new()),
             settings: Mutex::new(Settings::load(dir)),
+            storage: Default::default(),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -491,11 +494,17 @@ impl Fetcher {
         self.state.cookie_file.is_some()
     }
 
+    /// What sites keep with `localStorage` and `sessionStorage`.
+    pub fn storage(&self) -> MutexGuard<'_, crate::sitedata::SiteStorage> {
+        self.state.storage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Forget history, cookies and the cache (bookmarks are kept).
     pub fn clear_browsing_data(&self) {
         self.profile().clear_history();
         self.cookies().clear();
         self.cache().clear();
+        self.storage().clear();
         self.save_cookies();
         self.clear_download_list();
         if let Some(dir) = &self.state.profile_dir {

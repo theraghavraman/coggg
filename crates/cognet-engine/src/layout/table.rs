@@ -1238,6 +1238,7 @@ fn layout_table_boxes(
                     border_colors: None,
                     layer: Layer::Normal,
                     stuck: 0.0,
+                    order: 0,
                     area: None,
                     fit: Default::default(),
                 }
@@ -1268,6 +1269,7 @@ fn layout_table_boxes(
                     border_colors: None,
                     layer: Layer::Normal,
                     stuck: 0.0,
+                    order: 0,
                     area: None,
                     fit: Default::default(),
                 }
@@ -1500,6 +1502,7 @@ fn layout_table_boxes(
             border_colors: None,
             layer: Layer::Normal,
             stuck: 0.0,
+            order: 0,
             area: None,
             fit: Default::default(),
         }));
@@ -1538,6 +1541,7 @@ fn layout_table_boxes(
                     border_colors: None,
                     layer: Layer::Normal,
                     stuck: 0.0,
+                    order: 0,
                     area: None,
                     fit: Default::default(),
                 });
@@ -1586,6 +1590,7 @@ fn layout_table_boxes(
         },
         layer: Layer::Normal,
         stuck: 0.0,
+        order: 0,
         area: None,
         fit: Default::default(),
     };
@@ -1635,6 +1640,7 @@ fn layout_table_boxes(
         border_colors: None,
         layer: Layer::Normal,
         stuck: 0.0,
+        order: 0,
         area: None,
         fit: Default::default(),
     }

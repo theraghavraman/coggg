@@ -797,7 +797,156 @@ pub(super) fn parse_date(date: &JsString, hooks: &dyn HostHooks) -> Option<i64> 
         return Some(t.unix_timestamp() * 1000 + i64::from(t.millisecond()));
     }
 
-    None
+    // Cognet patch: the other ways to write a date that browsers read.
+    parse_written_date(&date, hooks)
+}
+
+/// Cognet patch: `Jan 5, 2021 10:00`, `25 Dec 2020`, `12/25/2020 3:30 PM`,
+/// `2021/02/03`, `Tue Mar 01 2022 00:00:00 GMT+0100 (CET)` and the like.
+fn parse_written_date(date: &str, hooks: &dyn HostHooks) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+    const ZONES: [(&str, i64); 11] = [
+        ("z", 0),
+        ("ut", 0),
+        ("utc", 0),
+        ("gmt", 0),
+        ("est", -300),
+        ("edt", -240),
+        ("cst", -360),
+        ("cdt", -300),
+        ("mst", -420),
+        ("pst", -480),
+        ("pdt", -420),
+    ];
+    let bytes = date.as_bytes();
+    if bytes.len() > 200 {
+        return None;
+    }
+    let (mut i, mut numbers, mut month) = (0, Vec::new(), None);
+    let mut time: Option<[f64; 4]> = None;
+    let mut zone: Option<i64> = None;
+    let mut afternoon = None;
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        let text = &date[start..*i];
+        (text.len(), text.parse::<u32>().ok())
+    };
+    while let Some(&c) = bytes.get(i) {
+        match c {
+            b'(' => {
+                let mut depth = 0;
+                while let Some(&c) = bytes.get(i) {
+                    depth += i32::from(c == b'(') - i32::from(c == b')');
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            b'0'..=b'9' => {
+                let (len, n) = digits(&mut i);
+                let n = n?;
+                if bytes.get(i) == Some(&b':') && time.is_none() {
+                    let mut t = [f64::from(n), 0.0, 0.0, 0.0];
+                    for part in t.iter_mut().take(3).skip(1) {
+                        if bytes.get(i) != Some(&b':') {
+                            break;
+                        }
+                        i += 1;
+                        *part = f64::from(digits(&mut i).1?);
+                    }
+                    if bytes.get(i) == Some(&b'.') {
+                        i += 1;
+                        let (len, n) = digits(&mut i);
+                        t[3] = (f64::from(n?) * 1000.0 / 10f64.powi(len.min(9) as i32)).trunc();
+                    }
+                    if t[0] > 24.0 || t[1] > 59.0 || t[2] > 59.0 {
+                        return None;
+                    }
+                    time = Some(t);
+                } else {
+                    numbers.push((len, n));
+                }
+            }
+            b'+' | b'-' if time.is_some() || zone.is_some() => {
+                i += 1;
+                let (len, n) = digits(&mut i);
+                let n = i64::from(n?);
+                let minutes = if bytes.get(i) == Some(&b':') {
+                    i += 1;
+                    n * 60 + i64::from(digits(&mut i).1?)
+                } else if len <= 2 {
+                    n * 60
+                } else {
+                    n / 100 * 60 + n % 100
+                };
+                zone = Some(if c == b'-' { -minutes } else { minutes });
+            }
+            c if c.is_ascii_alphabetic() => {
+                let start = i;
+                while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+                    i += 1;
+                }
+                let word = date[start..i].to_ascii_lowercase();
+                let named = |names: &[&str]| {
+                    let short = word.get(..3)?;
+                    names.iter().position(|n| *n == short)
+                };
+                if word == "am" || word == "pm" {
+                    afternoon = Some(word == "pm");
+                } else if let Some(z) = ZONES.iter().find(|z| z.0 == word) {
+                    zone = Some(z.1);
+                } else if let Some(m) = named(&MONTHS) {
+                    month = Some(m as u32 + 1);
+                } else if named(&DAYS).is_none() && !(word == "t" && !numbers.is_empty()) {
+                    return None;
+                }
+            }
+            b' ' | b',' | b'/' | b'-' | b'.' | b'\t' | b'\n' => i += 1,
+            _ => return None,
+        }
+    }
+    let year_like = |n: &(usize, u32)| n.0 > 2 || n.1 > 31;
+    let (year, month, day) = match (month, numbers.as_slice()) {
+        (Some(m), [y]) if year_like(y) => (*y, m, 1),
+        (Some(m), [d]) => ((4, 2001), m, d.1),
+        (Some(m), [y, d]) if year_like(y) => (*y, m, d.1),
+        (Some(m), [d, y]) => (*y, m, d.1),
+        (None, [y, m, d]) if year_like(y) => (*y, m.1, d.1),
+        (None, [m, d, y]) => (*y, m.1, d.1),
+        (None, [m, d]) if !year_like(d) => ((4, 2001), m.1, d.1),
+        _ => return None,
+    };
+    let year = match year {
+        (1..=2, y @ 0..=49) => y + 2000,
+        (1..=2, y) => y + 1900,
+        (_, y) => y,
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year > 275_760 {
+        return None;
+    }
+    let [mut hour, minute, second, ms] = time.unwrap_or_default();
+    if let Some(pm) = afternoon {
+        if !(1.0..=12.0).contains(&hour) {
+            return None;
+        }
+        hour = hour % 12.0 + if pm { 12.0 } else { 0.0 };
+    }
+    let t = make_date(
+        make_day(year.into(), f64::from(month - 1), day.into()),
+        make_time(hour, minute, second, ms),
+    );
+    let t = time_clip(match zone {
+        Some(z) => t - z as f64 * MS_PER_MINUTE,
+        None => utc_t(t, hooks),
+    });
+    t.is_finite().then_some(t as i64)
 }
 
 /// Parses a date string according to the [`Date Time String Format`][spec].

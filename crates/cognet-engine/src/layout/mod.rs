@@ -225,6 +225,9 @@ pub struct LayoutBox {
     /// How far `position: sticky` has moved the box from where it was laid
     /// out.
     pub stuck: f32,
+    /// Its element's place in the document. Boxes on the same layer are
+    /// painted in this order, wherever layout has put them.
+    pub order: u32,
     /// The top and bottom of its grid area, for a grid item.
     pub(crate) area: Option<(f32, f32)>,
     /// For giving the box another height later.
@@ -313,6 +316,13 @@ impl LayoutBox {
         }
         for c in &mut self.children {
             c.translate(dx, dy);
+        }
+    }
+
+    fn number(&mut self, order: &[u32]) {
+        self.order = self.node.map_or(0, |n| order[n.0]);
+        for c in &mut self.children {
+            c.number(order);
         }
     }
 
@@ -481,6 +491,11 @@ pub(crate) enum ItemKind {
     },
     /// Room for a list item's marker with `list-style-position: inside`.
     MarkerSpace,
+    /// Where an absolutely positioned element (the item's source) would have
+    /// been: takes no room. `block`: it would have been below the line.
+    Mark {
+        block: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -619,6 +634,7 @@ fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineIte
     let only_collapsible_space = run.iter().all(|it| match &it.kind {
         ItemKind::Break | ItemKind::Replaced | ItemKind::InlineBlock(_) => false,
         ItemKind::Edge { .. } | ItemKind::MarkerSpace => false,
+        ItemKind::Mark { .. } => true,
         ItemKind::Text(t) => {
             let collapses = styles
                 .get(it.owner)
@@ -629,8 +645,20 @@ fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineIte
                     .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
         }
     });
-    let items = std::mem::take(run);
-    if !only_collapsible_space {
+    let mut items = std::mem::take(run);
+    if only_collapsible_space {
+        // Only the marks of boxes that would be in the middle or at the end
+        // of the empty line say something new.
+        items.retain(|it| {
+            let align = styles.get(it.owner).map(|s| s.text_align);
+            matches!(it.kind, ItemKind::Mark { block: false })
+                && matches!(
+                    align,
+                    Some(crate::style::TextAlign::Center | crate::style::TextAlign::Right)
+                )
+        });
+    }
+    if !items.is_empty() {
         out.push(BuildChild::Inline(items));
     }
 }
@@ -721,6 +749,15 @@ fn collect(
                             out.push(BuildChild::Block(build_block(doc, styles, child)));
                         } else {
                             flush_run_keep(styles, out, run, build_block(doc, styles, child));
+                        }
+                        if st.is_out_of_flow() && !blockify {
+                            let block = is_block_level(st.display) && !st.inline_level;
+                            run.push(InlineItem {
+                                source: child,
+                                owner: parent,
+                                path: path.to_vec(),
+                                kind: ItemKind::Mark { block },
+                            });
                         }
                     }
                     _ if st.inline_level && !blockify => {
@@ -873,6 +910,7 @@ impl WidthKey {
             ItemKind::InlineBlock(_) => 3,
             ItemKind::MarkerSpace => 4,
             ItemKind::Edge { start, pad } => 5 + start as u8 + 2 * pad as u8,
+            ItemKind::Mark { .. } => 9,
         };
         Some(WidthKey::Run(first.source, kind, items.len(), max))
     }
@@ -936,6 +974,17 @@ impl Ctx<'_> {
 
     /// A replaced element: an `<img>`, an inline `<svg>` or a form control
     /// Cognet draws.
+    /// Where an absolutely positioned element would have been, now that the
+    /// line it is in is known.
+    pub fn mark(&self, n: NodeId, x: f32, y: f32) {
+        for list in self.abs.borrow_mut().iter_mut().rev() {
+            if let Some(p) = list.iter_mut().rev().find(|p| p.block.node == n) {
+                (p.static_x, p.static_y) = (x, y);
+                return;
+            }
+        }
+    }
+
     pub fn is_image(&self, n: NodeId) -> bool {
         matches!(self.doc.tag(n), Some("img" | "svg"))
             || crate::forms::is_rendered_control(self.doc, n)
@@ -1042,6 +1091,11 @@ pub fn layout_document(
         ),
     );
     apply_translate(styles, &mut root);
+    let mut order = vec![0; doc.nodes.len()];
+    for (i, n) in doc.descendants(doc.root()).into_iter().enumerate() {
+        order[n.0] = i as u32;
+    }
+    root.number(&order);
     let mut scrollers = Vec::new();
     apply_box_scroll(doc, styles, &mut root, &mut scrollers);
     let mut clips = std::collections::HashMap::new();
@@ -1534,6 +1588,7 @@ pub(crate) fn layout_block(
                             border_colors: None,
                             layer: Layer::Normal,
                             stuck: 0.0,
+                            order: 0,
                             area: None,
                             fit: Fit::default(),
                         });
@@ -1666,6 +1721,7 @@ pub(crate) fn layout_block(
         border_colors: None,
         layer: Layer::Normal,
         stuck: 0.0,
+        order: 0,
         area: None,
         fit: Fit::default(),
     };
@@ -2056,6 +2112,42 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
     }
     let mut lb = layout_block(ctx, b, 0.0, cb.width, 0.0, depth, forced);
     ctx.heights.borrow_mut().pop();
+    // A form field with both sides given is as large as the space between
+    // them, unlike a picture.
+    if crate::forms::is_rendered_control(ctx.doc, b.node) {
+        let bb = lb.dims.border_box();
+        let part = |s: Size| s.resolve(cb.width).unwrap_or(0.0);
+        if let (Some(l), Some(r), Size::Auto) = (left, right, st.width) {
+            let w = cb.width - l - r - part(st.margin[1]) - part(st.margin[3]);
+            lb.dims.content.width = (lb.dims.content.width + w - bb.width).max(0.0);
+        }
+        if let (Some(t), Some(bo), Size::Auto) = (top, bottom, st.height) {
+            let h = cb.height - t - bo - part(st.margin[0]) - part(st.margin[2]);
+            lb.dims.content.height = (lb.dims.content.height + h - bb.height).max(0.0);
+        }
+    }
+    // `margin: auto` between two given sides takes the room that is left.
+    let share = |before: Size, after: Size, free: f32, below_zero: bool| {
+        let free = if below_zero { free } else { free.max(0.0) };
+        let part = |s: Size| s.resolve(cb.width);
+        match (part(before), part(after)) {
+            (None, None) => (free / 2.0, free / 2.0),
+            (None, Some(a)) => (free - a, a),
+            (Some(b), None) => (b, free - b),
+            (Some(b), Some(a)) => (b, a),
+        }
+    };
+    let bb = lb.dims.border_box();
+    if let (Some(l), Some(r)) = (left, right) {
+        let free = cb.width - l - r - bb.width;
+        let (before, after) = share(st.margin[3], st.margin[1], free, false);
+        (lb.dims.margin.left, lb.dims.margin.right) = (before, after);
+    }
+    if let (Some(t), Some(bo)) = (top, bottom) {
+        let free = cb.height - t - bo - bb.height;
+        let (before, after) = share(st.margin[0], st.margin[2], free, true);
+        (lb.dims.margin.top, lb.dims.margin.bottom) = (before, after);
+    }
     let mb = lb.dims.margin_box();
     let x = match (left, right) {
         (Some(l), _) => cb.x + l,

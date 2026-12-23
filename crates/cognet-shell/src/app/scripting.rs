@@ -3,11 +3,18 @@
 //! they ask for (a changed tree, a navigation, an alert, a cookie).
 
 use super::*;
-use cognet_script::{Env, EventInit, Outcome, PageScript, ScriptSource};
+use cognet_engine::dom::Document;
+use cognet_script::{Env, EventInit, Geometry, Measure, Outcome, PageScript, ScriptSource};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Most navigations scripts may start for one page load (stops redirect
 /// loops written in script).
 const MAX_SCRIPT_NAVIGATIONS: u32 = 5;
+
+/// Most events told to scripts while they still handle another: two fields
+/// that send the focus to each other would go on forever.
+const MOST_AT_ONCE: u32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptJobKind {
@@ -76,31 +83,79 @@ impl BrowserApp {
     }
 
     fn script_env(&mut self) -> Env {
-        let pr = self.view_rect();
-        let mut rects = HashMap::new();
+        let view = self.view_rect();
+        let laid_out = self.rendering.is_some();
         if let Some((_, r)) = &self.rendering {
-            if let Some(root) = &r.layout.root {
-                root.walk(&mut |b| {
-                    if let Some(n) = b.node {
-                        let bb = b.dims.border_box();
-                        rects.insert(n, [bb.x, bb.y, bb.width, bb.height]);
-                    }
-                });
+            if self.geometry.as_ref().map(|g| g.0) != Some(self.layout_serial) {
+                self.geometry = Some((self.layout_serial, Rc::new(Geometry::of(r))));
             }
         }
-        let (url, cookie) = match &self.page {
-            Some(p) => (p.url.to_string(), self.fetcher.script_cookies(&p.url)),
-            None => (String::new(), String::new()),
-        };
+        let geometry = self.geometry.as_ref().map(|g| g.1.clone());
+        let page = self.page.as_ref();
         Env {
-            url,
-            viewport: (pr.width, pr.height),
+            url: page.map(|p| p.url.to_string()).unwrap_or_default(),
+            viewport: (view.width, view.height),
             scroll_y: self.scroll_y,
-            rects,
-            cookie,
+            styles: match &geometry {
+                Some(g) if laid_out => Some(g.styles.clone()),
+                _ => page.map(|p| p.styled.styles.clone()),
+            },
+            geometry,
+            laid_out,
+            new_rules: page.is_some_and(|p| p.restyle_due == Some(true)),
+            restyle_due: page.is_some_and(|p| p.restyle_due.is_some()),
+            measure: None,
+            cookie: page.map_or(String::new(), |p| self.fetcher.script_cookies(&p.url)),
             now_ms: self.script_now_ms(),
             focus: self.control_focus.as_ref().map(|f| f.node),
+            caret: self.field_selection(),
+            history_state: self.nav.history.state().map(str::to_string),
+            history_length: self.nav.history.entries().len(),
         }
+    }
+
+    /// Lend the page to its scripts for `f`.
+    fn with_scripts<R>(
+        &mut self,
+        f: impl FnOnce(&mut PageScript, &mut Document, Env) -> R,
+    ) -> Option<R> {
+        self.script.as_ref()?;
+        self.page.as_ref()?;
+        // For `matches(":hover")` and the styles that go with it.
+        self.sync_dynamic_state();
+        let mut env = self.script_env();
+        let mut page = self.page.take()?;
+        let mut doc = std::mem::take(&mut page.styled.doc);
+        let url = page.url.clone();
+        let (view, fonts) = (env.viewport, self.fonts.clone());
+        // The rest of the page waits here, in case a script measures.
+        let bench = Rc::new(RefCell::new((page, None)));
+        let rest = bench.clone();
+        self.measured = None;
+        env.measure = Some(Measure(Rc::new(move |doc: &mut Document| {
+            let mut bench = rest.borrow_mut();
+            let (page, last) = &mut *bench;
+            std::mem::swap(&mut page.styled.doc, doc);
+            page.styled.viewport_height = view.1;
+            let laid = cognet_browser::crash::guard("measuring for a script", Some(&url), || {
+                page.styled.restyle();
+                page.render(view.0, &*fonts)
+            });
+            std::mem::swap(&mut page.styled.doc, doc);
+            let laid = laid.ok()?;
+            let geometry = Geometry::of(&laid);
+            *last = Some((view.0, laid));
+            Some(geometry)
+        })));
+        let mut script = self.script.take()?;
+        let r = f(&mut script, &mut doc, env);
+        self.script = Some(script);
+        // The script's side of it is gone by now.
+        let (mut page, last) = Rc::into_inner(bench)?.into_inner();
+        page.styled.doc = doc;
+        self.page = Some(page);
+        self.measured = last;
+        Some(r)
     }
 
     /// The page was just shown: run its scripts, then `DOMContentLoaded`
@@ -132,6 +187,7 @@ impl BrowserApp {
             .scripts
             .iter()
             .map(|s| ScriptSource {
+                node: Some(s.node),
                 url: s.url.clone(),
                 text: s.text.clone(),
             })
@@ -151,11 +207,11 @@ impl BrowserApp {
         };
         self.script_clock = Instant::now();
         self.script_clock_offset = 0.0;
-        let env = self.script_env();
         let mut ps = PageScript::new();
-        let page = self.page.as_mut().unwrap();
-        let mut out = ps.run_page(&mut page.styled.doc, env, &sources, &modules);
+        ps.set_storage(self.fetcher.storage().of(&page.url, self.tab_id));
         self.script = Some(ps);
+        let out = self.with_scripts(|ps, doc, env| ps.run_page(doc, env, &sources, &modules));
+        let Some(mut out) = out else { return };
         // A page that goes elsewhere while it loads was only on the way.
         if let Some((_, replace)) = &mut out.navigate {
             *replace = true;
@@ -192,17 +248,32 @@ impl BrowserApp {
     /// Dispatch a DOM event to the page's scripts. Returns true when the
     /// page called `preventDefault()`.
     pub(crate) fn script_event(&mut self, node: NodeId, kind: &str, init: EventInit) -> bool {
-        if self.script.is_none() || self.page.is_none() {
+        if self.script.is_none() || self.telling >= MOST_AT_ONCE {
             return false;
         }
-        let env = self.script_env();
-        let mut ps = self.script.take().unwrap();
-        let page = self.page.as_mut().unwrap();
-        let out = ps.dispatch(&mut page.styled.doc, env, node, kind, &init);
-        self.script = Some(ps);
+        let out = self.with_scripts(|ps, doc, env| {
+            (node.0 < doc.nodes.len()).then(|| ps.dispatch(doc, env, node, kind, &init))
+        });
+        let Some(out) = out.flatten() else {
+            return false;
+        };
         let prevented = out.default_prevented;
+        self.telling += 1;
         self.apply_script_outcome(out);
+        self.telling -= 1;
         prevented
+    }
+
+    /// The page moved within itself: `popstate` and `hashchange`.
+    pub(crate) fn script_moved(&mut self, from: &str) {
+        if self.script.is_none() || self.telling >= MOST_AT_ONCE {
+            return;
+        }
+        let out = self.with_scripts(|ps, doc, env| ps.moved(doc, env, from));
+        let Some(out) = out else { return };
+        self.telling += 1;
+        self.apply_script_outcome(out);
+        self.telling -= 1;
     }
 
     /// What the page's scripts do by themselves: timers that are due, and
@@ -226,11 +297,8 @@ impl BrowserApp {
             }
             // Sizes and places as they are now.
             let _ = self.rendering();
-            let env = self.script_env();
-            let (Some(ps), Some(page)) = (self.script.as_mut(), self.page.as_mut()) else {
-                return;
-            };
-            let out = ps.window_event(&mut page.styled.doc, env, kind);
+            let out = self.with_scripts(|ps, doc, env| ps.window_event(doc, env, kind));
+            let Some(out) = out else { return };
             self.apply_script_outcome(out);
         }
     }
@@ -251,15 +319,12 @@ impl BrowserApp {
             Some(t) => t <= self.script_now_ms(),
             None => false,
         };
-        if !due || self.page.is_none() {
+        if !due {
             return;
         }
-        let env = self.script_env();
-        let mut ps = self.script.take().unwrap();
-        let page = self.page.as_mut().unwrap();
-        let out = ps.run_timers(&mut page.styled.doc, env);
-        self.script = Some(ps);
-        self.apply_script_outcome(out);
+        if let Some(out) = self.with_scripts(|ps, doc, env| ps.run_timers(doc, env)) {
+            self.apply_script_outcome(out);
+        }
     }
 
     /// When the page's next timer is due.
@@ -291,12 +356,9 @@ impl BrowserApp {
         }
         if job.kind == ScriptJobKind::Module {
             let file = file.map(|(u, t)| (u.to_string(), t));
-            let env = self.script_env();
-            let mut ps = self.script.take().unwrap();
-            let page = self.page.as_mut().unwrap();
-            let doc = &mut page.styled.doc;
-            let out = ps.module_arrived(doc, env, job.url.as_str(), file);
-            self.script = Some(ps);
+            let address = job.url.as_str();
+            let out = self.with_scripts(|ps, doc, env| ps.module_arrived(doc, env, address, file));
+            let Some(out) = out else { return };
             self.apply_script_outcome(out);
             self.note_empty_page();
             return;
@@ -330,26 +392,20 @@ impl BrowserApp {
                         Some(url.as_str()),
                     ),
                 );
-                p.styled.restyle();
+                p.restyle_due = Some(true);
                 self.rendering = None;
                 self.text_map = None;
             }
-            self.plan_fonts();
             self.tell(node, "load");
             return;
         }
-        let env = self.script_env();
-        let mut ps = self.script.take().unwrap();
-        let page = self.page.as_mut().unwrap();
-        let out = ps.run_more(
-            &mut page.styled.doc,
-            env,
-            &[ScriptSource {
-                url: Some(job.url.to_string()),
-                text,
-            }],
-        );
-        self.script = Some(ps);
+        let source = ScriptSource {
+            node: job.node,
+            url: Some(job.url.to_string()),
+            text,
+        };
+        let out = self.with_scripts(|ps, doc, env| ps.run_more(doc, env, &[source]));
+        let Some(out) = out else { return };
         self.apply_script_outcome(out);
         if let Some(n) = job.node {
             self.tell(n, "load");
@@ -375,13 +431,8 @@ impl BrowserApp {
     /// Tell the page that `node`'s file arrived (`load`) or didn't
     /// (`error`), if it asked to know.
     pub(crate) fn tell(&mut self, node: NodeId, kind: &str) {
-        if self.script.is_none() || self.page.is_none() {
-            return;
-        }
-        let env = self.script_env();
-        let page = self.page.as_mut().unwrap();
-        let ps = self.script.as_mut().unwrap();
-        if ps.listens(&mut page.styled.doc, env, node, kind) {
+        let listens = self.with_scripts(|ps, doc, env| ps.listens(doc, env, node, kind));
+        if listens == Some(true) {
             self.script_event(node, kind, EventInit::default());
         }
     }
@@ -428,12 +479,10 @@ impl BrowserApp {
             body: r.body,
             headers: r.headers,
         });
-        let env = self.script_env();
-        let mut ps = self.script.take().unwrap();
-        let page = self.page.as_mut().unwrap();
-        let out = ps.fetch_done(&mut page.styled.doc, env, job.id, reply);
-        self.script = Some(ps);
-        self.apply_script_outcome(out);
+        let out = self.with_scripts(|ps, doc, env| ps.fetch_done(doc, env, job.id, reply));
+        if let Some(out) = out {
+            self.apply_script_outcome(out);
+        }
     }
 
     /// Evaluate JavaScript on the current page (headless `--eval`).
@@ -445,13 +494,58 @@ impl BrowserApp {
             self.script_clock = Instant::now();
             self.script = Some(PageScript::new());
         }
-        let env = self.script_env();
-        let mut ps = self.script.take().unwrap();
-        let page = self.page.as_mut().unwrap();
-        let (text, out) = ps.eval(&mut page.styled.doc, env, code);
-        self.script = Some(ps);
+        let done = self.with_scripts(|ps, doc, env| ps.eval(doc, env, code));
+        let Some((text, out)) = done else {
+            return String::new();
+        };
         self.apply_script_outcome(out);
         text
+    }
+
+    /// Bring styles up to date with what scripts did since the last time,
+    /// however many of them it were.
+    pub fn catch_up(&mut self) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        if page.restyle_due.take().is_some() {
+            page.styled.restyle();
+            self.rendering = None;
+            self.text_map = None;
+            self.plan_page();
+        }
+    }
+
+    /// Ask for the pictures and fonts the page has come to need.
+    fn plan_page(&mut self) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let (mut images, requests) = cognet_browser::images::plan_images(page);
+        for e in images.all_mut() {
+            if let Some(old) = page
+                .images
+                .all()
+                .find(|o| o.url.is_some() && o.url == e.url && o.status != ImageStatus::Pending)
+            {
+                e.status = old.status.clone();
+            }
+        }
+        let loaded: std::collections::HashSet<String> =
+            page.images.all().filter_map(|o| o.url.clone()).collect();
+        page.images = images;
+        let new_jobs: Vec<ImageRequest> = requests
+            .into_iter()
+            .filter(|r| !loaded.contains(r.url.as_str()))
+            .collect();
+        if !new_jobs.is_empty() {
+            let generation = self.page_generation;
+            match &mut self.pending_images {
+                Some((g, jobs, _)) if *g == generation => jobs.extend(new_jobs),
+                _ => self.pending_images = Some((generation, new_jobs, false)),
+            }
+        }
+        self.plan_fonts();
     }
 
     fn apply_script_outcome(&mut self, out: Outcome) {
@@ -480,48 +574,43 @@ impl BrowserApp {
             if let Some(t) = page.styled.doc.title() {
                 page.title = t;
             }
-            page.styled.restyle();
-            let (mut images, requests) = cognet_browser::images::plan_images(page);
-            for e in images.all_mut() {
-                if let Some(old) = page
-                    .images
-                    .all()
-                    .find(|o| o.url.is_some() && o.url == e.url && o.status != ImageStatus::Pending)
-                {
-                    e.status = old.status.clone();
-                }
-            }
-            let loaded: std::collections::HashSet<String> =
-                page.images.all().filter_map(|o| o.url.clone()).collect();
-            page.images = images;
-            let new_jobs: Vec<ImageRequest> = requests
-                .into_iter()
-                .filter(|r| !loaded.contains(r.url.as_str()))
-                .collect();
-            if !new_jobs.is_empty() {
-                let generation = self.page_generation;
-                match &mut self.pending_images {
-                    Some((g, jobs, _)) if *g == generation => jobs.extend(new_jobs),
-                    _ => self.pending_images = Some((generation, new_jobs, false)),
-                }
-            }
+            page.restyle_due = Some(out.new_rules || page.restyle_due == Some(true));
             self.rendering = None;
             self.text_map = None;
-            self.plan_fonts();
         }
-        if let Some(u) = &out.url_change {
-            if let Ok(u) = Url::parse(u) {
-                if u.origin() == page_url.origin() {
-                    if let Some(p) = self.page.as_mut() {
-                        p.url = u.clone();
-                    }
-                    self.nav.history.replace_current(u.clone());
-                    if !self.address.focused {
-                        self.address.set_text(u.as_str());
-                    }
-                }
+        // The script measured the page last thing: that layout stands.
+        if let Some(r) = self.measured.take().filter(|_| out.laid_out) {
+            page.restyle_due = None;
+            self.plan_page();
+            self.text_map = Some(TextMap::build(&r.1.layout));
+            self.rendering = Some(r);
+            self.layout_serial += 1;
+        }
+        for m in &out.moves {
+            let Ok(u) = Url::parse(&m.url) else { continue };
+            // Never another site's address, whatever the page says.
+            if u.origin() != page_url.origin()
+                || (u.scheme() == "file" && u.path() != page_url.path())
+            {
+                continue;
+            }
+            self.remember_scroll();
+            if m.push {
+                self.nav.history.push_within(u.clone(), m.state.clone());
+            } else {
+                self.nav.history.replace_within(u.clone(), m.state.clone());
+            }
+            if m.jump {
+                self.pending_fragment = u.fragment().map(str::to_string);
+            }
+            if !self.address.focused {
+                self.address.set_text(u.as_str());
+            }
+            if let Some(p) = self.page.as_mut() {
+                p.url = u;
             }
         }
+        self.apply_fragment();
         if let Some(y) = out.scroll_to {
             self.scroll_y = y;
             self.clamp_scroll();
@@ -576,10 +665,16 @@ impl BrowserApp {
         for (n, ok) in out.modules_done {
             self.tell(n, if ok { "load" } else { "error" });
         }
-        if let Some(n) = out.focus {
-            self.focus_control(n);
+        self.follow_field();
+        match out.focus {
+            Some(Some(n)) => self.focus_from_script(n),
+            Some(None) => self.blur_control(),
+            None => {}
         }
-        if let Some(n) = out.activate {
+        if let Some((node, a, b)) = out.caret {
+            self.select_in_field(node, a, b);
+        }
+        for n in out.activate {
             self.activate_from_script(n);
         }
         // Navigations last: they replace the page.
@@ -639,6 +734,8 @@ impl BrowserApp {
         }
         if let Some(kind) = cognet_engine::forms::control_type(doc, node) {
             self.activate_control(node, kind);
+        } else {
+            self.toggle_details(node);
         }
     }
 }

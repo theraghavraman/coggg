@@ -21,7 +21,11 @@ impl ByteCompiler<'_> {
                     .emit_value_not_null_or_undefined(object.variable());
 
                 let mut excluded_keys_registers = Vec::new();
-                let rest_exits = pattern.has_rest();
+                // Cognet patch: `...o.rest` counts as well.
+                let rest_exits = pattern.has_rest()
+                    || pattern.bindings().iter().any(|b| {
+                        matches!(b, ObjectPatternElement::AssignmentRestPropertyAccess { .. })
+                    });
 
                 for binding in pattern.bindings() {
                     use ObjectPatternElement::{
@@ -205,17 +209,41 @@ impl ByteCompiler<'_> {
                             match name {
                                 PropertyName::Literal(ident) => {
                                     self.emit_get_property_by_name(&dst, None, object, ident.sym());
+                                    // Cognet patch: `...rest` leaves this one out too.
+                                    if rest_exits {
+                                        let key = self.register_allocator.alloc();
+                                        self.emit_store_literal(
+                                            Literal::String(
+                                                self.interner()
+                                                    .resolve_expect(ident.sym())
+                                                    .into_common(false),
+                                            ),
+                                            &key,
+                                        );
+                                        excluded_keys_registers.push(key);
+                                    }
                                 }
                                 PropertyName::Computed(node) => {
                                     let key = self.register_allocator.alloc();
                                     self.compile_expr(node, &key);
-                                    self.bytecode.emit_get_property_by_value(
-                                        dst.variable(),
-                                        key.variable(),
-                                        object.variable(),
-                                        object.variable(),
-                                    );
-                                    self.register_allocator.dealloc(key);
+                                    if rest_exits {
+                                        // Cognet patch: as above.
+                                        self.bytecode.emit_get_property_by_value_push(
+                                            dst.variable(),
+                                            key.variable(),
+                                            object.variable(),
+                                            object.variable(),
+                                        );
+                                        excluded_keys_registers.push(key);
+                                    } else {
+                                        self.bytecode.emit_get_property_by_value(
+                                            dst.variable(),
+                                            key.variable(),
+                                            object.variable(),
+                                            object.variable(),
+                                        );
+                                        self.register_allocator.dealloc(key);
+                                    }
                                 }
                             }
 

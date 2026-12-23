@@ -15,6 +15,8 @@ pub mod headless {
     use cognet_browser::{load_page_for, Fetcher, ImageLimits, ImageLoader};
 
     const MAX_STEPS: usize = 1000;
+    /// Rounds of timers that are due at once: some pages never stop.
+    const MAX_ROUNDS: usize = 50;
 
     /// Run pending page and image loads synchronously until the app is
     /// idle. The window does the same work on background threads.
@@ -22,15 +24,11 @@ pub mod headless {
     /// A page can go on asking for files for ever (a script that loads
     /// itself again): that ends here after [`MAX_STEPS`] of them.
     pub fn settle(app: &mut BrowserApp, fetcher: &Fetcher) {
+        let mut rounds = 0;
         for _ in 0..MAX_STEPS {
             if let Some(job) = app.take_fetch_job() {
                 let page = load_page_for(fetcher, &job.url, &job.options());
                 app.finish_load(job.generation, page);
-                continue;
-            }
-            if let Some(job) = app.take_font_job() {
-                let font = job.load(fetcher);
-                app.finish_font(&job, font);
                 continue;
             }
             if let Some(job) = app.take_script_fetch() {
@@ -44,18 +42,20 @@ pub mod headless {
                 continue;
             }
             // Timers already due (setTimeout 0, a just-finished interval).
-            if app
-                .next_script_timer_in()
-                .is_some_and(|d| d.as_millis() == 0)
-            {
+            let due = |app: &mut BrowserApp| {
+                let next = app.next_script_timer_in();
+                next.is_some_and(|d| d.as_millis() == 0)
+            };
+            if rounds < MAX_ROUNDS && due(app) {
                 app.run_script_timers();
-                if app
-                    .next_script_timer_in()
-                    .is_some_and(|d| d.as_millis() == 0)
-                {
-                    // Something keeps scheduling 0 ms timers: stop here.
-                    break;
-                }
+                rounds += 1;
+                continue;
+            }
+            // Only now, once for all that the scripts have done.
+            app.catch_up();
+            if let Some(job) = app.take_font_job() {
+                let font = job.load(fetcher);
+                app.finish_font(&job, font);
                 continue;
             }
             if let Some(batch) = app.take_image_batch() {

@@ -160,6 +160,10 @@ fn em_rem_range_and_not_media_queries() {
     // Features answered for a desktop window.
     assert!(matches("(prefers-color-scheme: light)", 1.0));
     assert!(!matches("(prefers-color-scheme: dark)", 1.0));
+    assert!(matches("(-webkit-min-device-pixel-ratio: 0)", 1.0));
+    assert!(!matches("(-webkit-min-device-pixel-ratio: 1.5)", 1.0));
+    assert!(!matches("(min-resolution: 192dpi)", 1.0));
+    assert!(matches("(max-resolution: 1dppx)", 1.0));
     assert!(matches("(hover: hover) and (pointer: fine)", 1.0));
     assert!(!matches("(prefers-reduced-motion: reduce)", 1.0));
     // Still unsupported: never matches.

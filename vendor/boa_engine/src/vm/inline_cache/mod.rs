@@ -7,7 +7,10 @@ use boa_macros::{Finalize, Trace};
 
 use crate::{
     JsString,
-    object::shape::{Shape, WeakShape, slot::Slot},
+    object::shape::{
+        Shape, WeakShape,
+        slot::{Slot, SlotAttributes},
+    },
 };
 
 #[cfg(test)]
@@ -22,6 +25,22 @@ pub(crate) struct CacheEntry {
     pub(crate) shape: WeakShape,
     #[unsafe_ignore_trace]
     pub(crate) slot: Slot,
+    /// Cognet patch: the shape of the prototype when the property was found
+    /// there. The object's own shape stays the same when its prototype loses
+    /// or changes a property.
+    #[unsafe_ignore_trace]
+    pub(crate) prototype: Option<usize>,
+}
+
+/// Cognet patch: the address of the shape of `shape`'s prototype, if that is
+/// where `slot` is.
+fn prototype_shape(shape: &Shape, slot: Slot) -> Option<usize> {
+    if !slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+        return None;
+    }
+    let prototype = shape.prototype()?;
+    let address = prototype.borrow().shape().to_addr_usize();
+    Some(address)
 }
 
 /// An inline cache entry for a property access.
@@ -74,6 +93,7 @@ impl InlineCache {
             .try_push(CacheEntry {
                 shape: shape.into(),
                 slot,
+                prototype: prototype_shape(shape, slot),
             })
             .is_err()
         {
@@ -99,6 +119,11 @@ impl InlineCache {
         while i < entries.len() {
             if let Some(upgraded) = entries[i].shape.upgrade() {
                 if upgraded.to_addr_usize() == shape_addr {
+                    // Cognet patch: see `CacheEntry::prototype`.
+                    if prototype_shape(&upgraded, entries[i].slot) != entries[i].prototype {
+                        entries.swap_remove(i);
+                        break;
+                    }
                     result = Some((upgraded, entries[i].slot));
                     break;
                 }

@@ -1156,6 +1156,10 @@ pub struct Styles {
     pub sheets: Vec<Stylesheet>,
     /// Viewport width (CSS px) the media queries were evaluated against.
     pub viewport_width: f32,
+    /// The size viewport units were worked out with.
+    viewport: (f32, f32),
+    /// How many of `sheets` come before the first element's own.
+    page_sheets: usize,
     nodes: Vec<Option<NodeStyle>>,
 }
 
@@ -1163,6 +1167,12 @@ impl Styles {
     /// Every element's style, to be completed.
     pub(crate) fn all_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
         self.nodes.iter_mut().flatten().map(|n| &mut n.computed)
+    }
+
+    /// The same styles for a window of another width.
+    pub(crate) fn set_width(&mut self, width: f32) {
+        self.viewport_width = width;
+        self.viewport.0 = width;
     }
 
     pub fn node(&self, id: NodeId) -> Option<&NodeStyle> {
@@ -1581,14 +1591,84 @@ pub fn compute_styles(
     rank_layers(&mut sheets);
     let page_sheet_count = sheets.len();
 
-    let index = RuleIndex::build(&sheets[..page_sheet_count]);
+    let mut cascade = Cascade::new(&sheets, (viewport_width, viewport_height));
     let mut nodes: Vec<Option<NodeStyle>> = vec![None; doc.nodes.len()];
-    let initial = ComputedStyle::initial();
-    let root_font_size = std::cell::Cell::new(16.0f32);
-
     for id in doc.descendants(doc.root()) {
+        let parent = doc.parent_element(id).and_then(|p| nodes[p.0].as_ref());
+        nodes[id.0] = cascade.style(doc, id, &mut sheets, parent);
+    }
+    Styles {
+        sheets,
+        viewport: (viewport_width, viewport_height),
+        viewport_width,
+        page_sheets: page_sheet_count,
+        nodes,
+    }
+}
+
+/// The styles of single elements as the document is now, for scripts that
+/// ask before the page is laid out again.
+pub struct Probe {
+    cascade: Cascade,
+    sheets: Vec<Stylesheet>,
+}
+
+impl Probe {
+    /// With the style sheets that `styles` were made from.
+    pub fn new(styles: &Styles) -> Probe {
+        let sheets = styles.sheets[..styles.page_sheets].to_vec();
+        Probe {
+            cascade: Cascade::new(&sheets, styles.viewport),
+            sheets,
+        }
+    }
+
+    pub fn style(&mut self, doc: &Document, id: NodeId) -> Option<ComputedStyle> {
+        let mut path = vec![id];
+        while let Some(p) = doc.parent_element(path[path.len() - 1]) {
+            path.push(p);
+        }
+        let known = self.sheets.len();
+        let mut style: Option<NodeStyle> = None;
+        for id in path.into_iter().rev() {
+            style = self
+                .cascade
+                .style(doc, id, &mut self.sheets, style.as_ref());
+        }
+        self.sheets.truncate(known);
+        style.map(|s| s.computed)
+    }
+}
+
+/// What the cascade needs besides the document and the style sheets.
+struct Cascade {
+    index: RuleIndex,
+    initial: ComputedStyle,
+    root_font_size: f32,
+    viewport: (f32, f32),
+}
+
+impl Cascade {
+    fn new(sheets: &[Stylesheet], viewport: (f32, f32)) -> Cascade {
+        Cascade {
+            index: RuleIndex::build(sheets),
+            initial: ComputedStyle::initial(),
+            root_font_size: 16.0,
+            viewport,
+        }
+    }
+
+    /// One element's style, given its parent's. Its `style` attribute and
+    /// the HTML attributes that work like CSS are added to `sheets`.
+    fn style(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        sheets: &mut Vec<Stylesheet>,
+        parent_style: Option<&NodeStyle>,
+    ) -> Option<NodeStyle> {
         let NodeData::Element(el) = &doc.node(id).data else {
-            continue;
+            return None;
         };
 
         // Inline style attribute becomes its own sheet.
@@ -1631,11 +1711,11 @@ pub fn compute_styles(
         } else {
             el
         };
-        for (si, ri) in index.candidates(host_el) {
+        for (si, ri) in self.index.candidates(host_el) {
             let sheet = &sheets[si];
             {
                 let rule = &sheet.rules[ri];
-                let active = sheet.media_matches(rule.media, viewport_width);
+                let active = sheet.media_matches(rule.media, self.viewport.0);
                 let best = rule
                     .selectors
                     .iter()
@@ -1714,10 +1794,8 @@ pub fn compute_styles(
         }
 
         let parent = doc.parent_element(id);
-        let parent_style = parent.and_then(|p| nodes[p.0].as_ref());
-        let parent_computed = parent_style.map(|p| &p.computed).unwrap_or(&initial);
-
-        let styles_view = StylesView { sheets: &sheets };
+        let parent_computed = parent_style.map_or(&self.initial, |p| &p.computed);
+        let styles_view = StylesView { sheets };
         // Custom properties: the parent's, then this element's own in
         // cascade order (later wins). Shared with the parent when the
         // element declares none.
@@ -1734,27 +1812,13 @@ pub fn compute_styles(
                     .key(&matched[a])
                     .cmp(&styles_view.key(&matched[b]))
             });
-            let mut map = (*parent_custom).clone();
-            for i in own {
-                let d = styles_view.decl(&matched[i]);
-                let v = d.value.trim();
-                if v.eq_ignore_ascii_case("initial") {
-                    map.remove(&d.property);
-                } else if v.eq_ignore_ascii_case("inherit") || v.eq_ignore_ascii_case("unset") {
-                    match parent_custom.get(&d.property) {
-                        Some(pv) => map.insert(d.property.clone(), pv.clone()),
-                        None => map.remove(&d.property),
-                    };
-                } else {
-                    match vars::substitute(v, &map) {
-                        Some(sv) => map.insert(d.property.clone(), sv),
-                        None => map.remove(&d.property),
-                    };
-                }
-            }
-            std::sync::Arc::new(map)
+            let declared: Vec<(&str, &str)> = (own.iter())
+                .map(|&i| styles_view.decl(&matched[i]))
+                .map(|d| (d.property.as_str(), d.value.as_str()))
+                .collect();
+            vars::resolve_custom(&parent_custom, &declared)
         };
-        let mut cs = initial.clone();
+        let mut cs = self.initial.clone();
         let mut sources: Vec<(Property, Source)> = Vec::with_capacity(Property::ALL.len());
         let mut notes = Vec::new();
 
@@ -1837,15 +1901,15 @@ pub fn compute_styles(
                     &value,
                     &vars::UnitCtx {
                         em,
-                        rem: root_font_size.get(),
-                        vw: viewport_width,
-                        vh: viewport_height,
+                        rem: self.root_font_size,
+                        vw: self.viewport.0,
+                        vh: self.viewport.1,
                     },
                 );
                 let mut scratch = cs.clone();
                 let ctx = Ctx {
                     parent: parent_computed,
-                    root_font_size: root_font_size.get(),
+                    root_font_size: self.root_font_size,
                 };
                 if apply_value(prop, &value, &mut scratch, &ctx, &mut notes) {
                     cs = scratch;
@@ -1867,7 +1931,7 @@ pub fn compute_styles(
                     }
                 }
                 None => {
-                    set_initial(prop, &mut cs);
+                    set_initial_from(prop, &mut cs, &self.initial);
                     Source::Initial
                 }
             };
@@ -1941,24 +2005,19 @@ pub fn compute_styles(
             }
         }
         // `sources` in Property::ALL order for stable reporting.
-        sources.sort_by_key(|(p, _)| Property::ALL.iter().position(|q| q == p));
+        sources.sort_unstable_by_key(|(p, _)| *p as usize);
 
         if doc.parent_element(id).is_none() {
-            root_font_size.set(cs.font_size);
+            self.root_font_size = cs.font_size;
         }
-        nodes[id.0] = Some(NodeStyle {
+        Some(NodeStyle {
             custom,
             computed: cs,
             matched,
             sources,
             notes,
             inactive,
-        });
-    }
-    Styles {
-        sheets,
-        viewport_width,
-        nodes,
+        })
     }
 }
 
@@ -2183,8 +2242,12 @@ fn shorthand_longhands(name: &str) -> Option<Vec<String>> {
         return None;
     }
     let list = LONGS.with(|c| {
-        c.borrow_mut()
-            .entry(name.to_string())
+        let mut c = c.borrow_mut();
+        // Pages can ask about any number of names.
+        if c.len() > 2000 {
+            c.clear();
+        }
+        c.entry(name.to_string())
             .or_insert_with(|| {
                 crate::css::expand_shorthand(Declaration {
                     property: name.to_string(),
@@ -2481,8 +2544,11 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
 }
 
 fn set_initial(p: Property, cs: &mut ComputedStyle) {
-    let init = ComputedStyle::initial();
-    copy_property(p, cs, &init);
+    set_initial_from(p, cs, &ComputedStyle::initial());
+}
+
+fn set_initial_from(p: Property, cs: &mut ComputedStyle, initial: &ComputedStyle) {
+    copy_property(p, cs, initial);
     // currentcolor
     if matches!(
         p,
@@ -3496,6 +3562,89 @@ fn fmt_color(c: Color) -> String {
     } else {
         c.to_string()
     }
+}
+
+/// Whether Cognet knows a property, shorthands included.
+pub fn knows_property(name: &str) -> bool {
+    Property::from_name(name).is_some() || shorthand_longhands(name).is_some()
+}
+
+/// `#rrggbb` as `rgb(r, g, b)`, which is how scripts expect colours.
+fn rgb_colors(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('#') {
+        let hex = rest.get(i + 1..i + 7).and_then(|h| {
+            let n = u32::from_str_radix(h, 16).ok()?;
+            let more = rest[i + 7..].starts_with(|c: char| c.is_ascii_alphanumeric());
+            (!more).then_some(n)
+        });
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        match hex {
+            Some(n) => {
+                let part = |s: u32| n >> s & 255;
+                out += &format!("rgb({}, {}, {})", part(16), part(8), part(0));
+                rest = &rest[6..];
+            }
+            None => out.push('#'),
+        }
+    }
+    out + rest
+}
+
+/// Whether `value` is one Cognet understands for a property it knows.
+pub fn accepts(name: &str, value: &str) -> bool {
+    if value.trim().is_empty() || value.contains("var(") {
+        return knows_property(name);
+    }
+    let parts = crate::css::expand_shorthand(Declaration {
+        property: name.to_string(),
+        value: value.to_string(),
+        important: false,
+        line: 0,
+        shorthand: None,
+    });
+    let initial = ComputedStyle::initial();
+    let ctx = Ctx {
+        parent: &initial,
+        root_font_size: 16.0,
+    };
+    let units = vars::UnitCtx {
+        em: 16.0,
+        rem: 16.0,
+        vw: DEFAULT_VIEWPORT_WIDTH,
+        vh: DEFAULT_VIEWPORT_HEIGHT,
+    };
+    !parts.is_empty()
+        && parts.iter().all(|d| {
+            Property::from_name(&d.property).is_some_and(|p| {
+                let value = vars::resolve_units(&d.value, &units);
+                apply_value(p, &value, &mut initial.clone(), &ctx, &mut Vec::new())
+            })
+        })
+}
+
+/// The computed value of a property by name, as scripts read it. Shorthands
+/// are put together from their parts; `None` for what Cognet doesn't know.
+pub fn computed_by_name(name: &str, cs: &ComputedStyle) -> Option<String> {
+    let text = |p| rgb_colors(&computed_text(p, cs));
+    if let Some(p) = Property::from_name(name) {
+        return Some(text(p));
+    }
+    let parts: Vec<String> = shorthand_longhands(name)?
+        .iter()
+        .filter_map(|l| Property::from_name(l))
+        .map(text)
+        .collect();
+    let same = |a: usize, b: usize| parts[a] == parts[b];
+    let shown = match parts.len() {
+        4 if same(1, 3) && same(0, 2) && same(0, 1) => 1,
+        4 if same(1, 3) && same(0, 2) => 2,
+        4 if same(1, 3) => 3,
+        n => n,
+    };
+    Some(parts[..shown].join(" "))
 }
 
 /// The computed value of `prop` as CSS-like text, for the inspector.

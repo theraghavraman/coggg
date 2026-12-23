@@ -29,14 +29,11 @@ For each screenshot, compare with the same page in your usual browser:
 
 ## What is expected not to work yet
 
-- **Web apps**: JavaScript runs, but without modules, `<canvas>`, workers,
-  WebSockets or `<iframe>`; pages built entirely by a large script may stay
-  empty or be stopped after ten seconds. A page that is empty because it needs
-  modules says so in the status bar.
-- **Web fonts** are not downloaded; pages use the bundled fonts, and
-  characters of icon fonts are left out.
-- `position: sticky` scrolls with the page.
-- `subgrid`, transitions, animations, and transforms other than
+- **Web apps**: JavaScript and its modules run, but without `<canvas>`,
+  workers, WebSockets, shadow trees or `<iframe>`; pages built entirely by a
+  very large script may be stopped after ten seconds. A page that is empty
+  because its script failed says so in the status bar.
+- Container queries, `subgrid`, transitions, animations, and transforms other than
   `translate()`.
 - Video and audio.
 
@@ -44,23 +41,36 @@ When a page looks wrong, `cognet --explain ELEMENT_ID ADDRESS` (or Inspect
 in the window) shows which rule won each property and how the box was
 sized, which is usually enough to see which missing feature is to blame.
 
-## Checked for 2.2
+## Checked for 2.3
 
-The list above has not been run for 2.2 yet: the machine it was built on
+The list above has not been run for 2.3 yet: the machine it was built on
 can't reach most websites. Instead, copies of these sites were opened in
 Cognet and in Chrome side by side: the Rust Blog, Jekyll, PostCSS, Vue 2,
 Bevy, Normalize.css, PyPI (one project page), mdBook, Python's list of PEPs,
-Tacit, Underscore, Tufte CSS, and Bootstrap 2.1 and 5.3. Apart from
-typefaces, layout, colours and spacing agree closely. Differences seen:
+Tacit, Underscore, Tufte CSS, water.css, al-folio, and Bootstrap 2.1, 5.3 and
+6.0. Layout, colours, spacing and, with web fonts, line breaks agree closely.
+Differences seen:
 
-- Vue's header buttons: letters are not spaced apart (`letter-spacing`).
+- Bootstrap 6: the coloured background at the top is missing, and the bar with
+  the links takes two lines.
 - Bootstrap's dashboard: the empty chart area takes no room (`<canvas>`).
-- PEPs: the search box is missing (a JavaScript module makes it).
 - Jekyll: the title bar of the quick-start box has no gradient (one drawn as
-  an SVG picture). Rust Blog: the name in the logo is in a plain typeface (text
-  inside an SVG picture).
-- Underscore: the page's content starts a few pixels lower.
+  an SVG picture). Text inside SVG pictures is in a plain typeface.
 - Pages without any style of their own use a sans-serif typeface.
+
+**Frameworks.** The TodoMVC project has the same to-do app written with many
+frameworks. In each one that comes with all its files, a to-do was added by
+clicking and typing: 30 of 32 work. The two others, GWT and Enyo, load
+themselves in ways Cognet doesn't follow yet. In 23 of
+them a longer list was gone through in Cognet and in Chrome: add three, tick
+one, change one with a double click, show active and completed ones, clear,
+delete with the button that shows under the mouse, tick all, Back, Reload.
+React (three versions), Vue, Svelte, Angular, Preact, jQuery, Backbone,
+Mithril, Knockout, CanJS, Closure and plain JavaScript gave the same at every
+step. Riot and Dojo differed in how a changed text is taken over.
+
+**The language.** About 320 small programs gave the same results as in Node,
+apart from `RegExp.$1` and the text of functions made with `new Function`.
 
 ## Speed
 

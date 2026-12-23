@@ -4,7 +4,7 @@ members = ["crates/cognet-engine", "crates/cognet-browser", "crates/cognet-scrip
 exclude = ["vendor"]
 
 [workspace.package]
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.91"
@@ -21,6 +21,7 @@ strip = "symbols"
 
 # See vendor/README.md.
 [patch.crates-io]
+boa_ast = { path = "vendor/boa_ast" }
 boa_engine = { path = "vendor/boa_engine" }
 boa_parser = { path = "vendor/boa_parser" }
 regress = { path = "vendor/regress" }

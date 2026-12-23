@@ -90,7 +90,7 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
                 item: idx,
                 start: *start,
             }),
-            ItemKind::MarkerSpace => toks.push(Tok::Edge {
+            ItemKind::MarkerSpace | ItemKind::Mark { .. } => toks.push(Tok::Edge {
                 item: idx,
                 start: true,
             }),
@@ -779,10 +779,23 @@ pub(crate) fn layout_lines(
             TextAlign::Right => (width - line_w).max(0.0),
         };
         let mut pen = x + offset;
+        let mark = |p: &Piece| matches!(items[p.item].kind, ItemKind::Mark { .. });
+        // Marks alone don't make a line.
+        let empty = !pieces.is_empty() && end != LineEnd::Hard && pieces.iter().all(mark);
         let mut fragments = Vec::new();
         for (p, (w, vm, place, a, d)) in pieces.iter().zip(measured) {
             let it = &items[p.item];
             let owner = it.owner;
+            if let ItemKind::Mark { block } = it.kind {
+                if measuring {
+                } else if !block {
+                    ctx.mark(it.source, pen, top);
+                } else {
+                    let below = if fragments.is_empty() { 0.0 } else { line_h };
+                    ctx.mark(it.source, x, top + below);
+                }
+                continue;
+            }
             // This piece's own baseline.
             let baseline = match place {
                 Place::Raised(r) => line_baseline - r,
@@ -867,6 +880,9 @@ pub(crate) fn layout_lines(
                 image_content: None,
             });
             pen += w;
+        }
+        if empty {
+            continue;
         }
         if bst.ellipsis && bst.overflow != crate::style::Overflow::Visible && line_w > width + 0.5 {
             cut_with_ellipsis(ctx, &mut fragments, x + width);

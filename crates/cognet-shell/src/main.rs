@@ -45,7 +45,9 @@ const HELP: &str = concat!(
 USAGE:
     cognet [--profile DIR | --private] [--download-dir DIR] [--no-js] [ADDRESS]
     cognet --screenshot OUT.png [--size WxH] [--inspect] [--click X,Y] [--hover X,Y]
-         [--scroll PX] [--back] [--forward] [--address TEXT] [--select ID]
+         [--click-on SELECTOR] [--double-click-on SELECTOR]
+         [--hover-on SELECTOR]
+         [--scroll PX] [--back] [--forward] [--reload] [--address TEXT] [--select ID]
          [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
          [--drag X1,Y1,X2,Y2] [--select-all] [--new-tab ADDRESS] [--bookmark]
          [--zoom PERCENT] [--menu] [--right-click X,Y] [--type-address TEXT]
@@ -83,13 +85,21 @@ Check now to ask GitHub Releases once whether a newer version is out.
 "
 );
 
+fn no_match(selector: &str) -> String {
+    format!("nothing shown on the page matches \"{selector}\"")
+}
+
 enum Action {
     Inspect,
     Click(f32, f32),
+    /// Once, or twice, on the first element a selector finds.
+    ClickOn(String, bool),
+    HoverOn(String),
     Hover(f32, f32),
     Scroll(f32),
     Back,
     Forward,
+    Reload,
     Address(String),
     Select(String),
     Resize(u32, u32),
@@ -239,6 +249,10 @@ fn run() -> Result<(), String> {
                 let (x, y) = parse_xy(&next(&mut i)?)?;
                 actions.push(Action::Click(x, y));
             }
+            "--click-on" => actions.push(Action::ClickOn(next(&mut i)?, false)),
+            "--double-click-on" => actions.push(Action::ClickOn(next(&mut i)?, true)),
+            "--hover-on" => actions.push(Action::HoverOn(next(&mut i)?)),
+            "--reload" => actions.push(Action::Reload),
             "--hover" => {
                 let (x, y) = parse_xy(&next(&mut i)?)?;
                 actions.push(Action::Hover(x, y));
@@ -371,10 +385,22 @@ fn run() -> Result<(), String> {
             match a {
                 Action::Inspect => app.press(cognet_shell::app::Button::Inspect),
                 Action::Click(x, y) => headless::click(&mut app, &fetcher, x, y),
+                Action::ClickOn(selector, twice) => {
+                    let (x, y) = app.point_of(&selector).ok_or(no_match(&selector))?;
+                    headless::click(&mut app, &fetcher, x, y);
+                    if twice {
+                        headless::click(&mut app, &fetcher, x, y);
+                    }
+                }
                 Action::Hover(x, y) => app.mouse_move(x, y),
+                Action::HoverOn(selector) => {
+                    let (x, y) = app.point_of(&selector).ok_or(no_match(&selector))?;
+                    app.mouse_move(x, y);
+                }
                 Action::Scroll(px) => app.scroll_by(px),
                 Action::Back => app.press(cognet_shell::app::Button::Back),
                 Action::Forward => app.press(cognet_shell::app::Button::Forward),
+                Action::Reload => app.press(cognet_shell::app::Button::Reload),
                 Action::Address(t) => headless::type_address(&mut app, &fetcher, &t),
                 Action::Select(id) => {
                     if !app.select_by_id(&id) {

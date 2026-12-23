@@ -885,6 +885,16 @@ impl BuiltInFunctionObject {
             return Ok(JsString::from(code_points).into());
         }
 
+        // Cognet patch: pages tell classes by the first word.
+        if code.is_class_constructor() {
+            return Ok(js_string!(
+                js_str!("class "),
+                code.name(),
+                js_str!(" { [native code] }")
+            )
+            .into());
+        }
+
         Ok(js_string!(
             js_str!("function "),
             code.name(),

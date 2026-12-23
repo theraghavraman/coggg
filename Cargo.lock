@@ -185,8 +185,6 @@ dependencies = [
 [[package]]
 name = "boa_ast"
 version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9221b0a090572b4a118b46c5874c0781fe4bc9546b85f0a615b8bfb609ca4ed7"
 dependencies = [
  "bitflags 2.13.2",
  "boa_interner",
@@ -439,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-browser"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "cognet-engine",
  "encoding_rs",
@@ -457,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-engine"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "fontdue",
  "ttf-parser",
@@ -465,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-script"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "boa_engine",
  "cognet-engine",
@@ -475,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-shell"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "arboard",
  "cognet-browser",

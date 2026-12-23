@@ -78,6 +78,16 @@ pub enum PseudoClass {
     FocusWithin,
     /// `:target`: the element whose id is the URL fragment.
     Target,
+    /// `:has(> img)`: what is looked for, and how it is related.
+    Has(Vec<(Combinator, Selector)>),
+    /// `:lang(en, fr)`, in lower case.
+    Lang(Vec<String>),
+    /// `:dir(rtl)`
+    Dir(String),
+    /// `:scope`: where a script is looking, else the root.
+    Scope,
+    /// `:defined`: not an element still waiting for its script.
+    Defined,
     /// A state Cognet doesn't track (`:hover`, `:focus`, `:visited`, …):
     /// never matches.
     Dynamic(String),
@@ -176,6 +186,10 @@ impl Selector {
             for p in &c.pseudos {
                 match p {
                     PseudoClass::Not(l) | PseudoClass::Is(l) => s = add(s, max_of(l)),
+                    PseudoClass::Has(l) => {
+                        let most = l.iter().map(|(_, s)| s.specificity()).max();
+                        s = add(s, most.unwrap_or_default());
+                    }
                     PseudoClass::Where(_) => {}
                     _ => s.classes += 1,
                 }
@@ -202,7 +216,7 @@ impl Selector {
             let Some(host) = doc.parent_element(node) else {
                 return false;
             };
-            return self.match_at(doc, host, last, true);
+            return self.match_at(doc, host, last, true, None);
         }
         self.match_from(doc, node, last)
     }
@@ -226,31 +240,42 @@ impl Selector {
                 | PseudoClass::FocusWithin
                 | PseudoClass::Target => true,
                 PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l) => dyn_list(l),
+                PseudoClass::Has(l) => l.iter().any(|(_, s)| s.is_dynamic()),
                 _ => false,
             })
         })
     }
 
     fn match_from(&self, doc: &Document, node: NodeId, idx: usize) -> bool {
-        self.match_at(doc, node, idx, false)
+        self.match_at(doc, node, idx, false, None)
     }
 
-    fn match_at(&self, doc: &Document, node: NodeId, idx: usize, host: bool) -> bool {
+    /// `anchor`: the element the selector must start from, and how, inside
+    /// `:has()`.
+    fn match_at(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        idx: usize,
+        host: bool,
+        anchor: Option<(Combinator, NodeId)>,
+    ) -> bool {
         if !compound_matches_ex(&self.compounds[idx], doc, node, host) {
             return false;
         }
         if idx == 0 {
-            return true;
+            return anchor.is_none_or(|(how, from)| related(doc, from, how, node));
         }
+        let next = |n: NodeId| self.match_at(doc, n, idx - 1, false, anchor);
         match self.combinators[idx - 1] {
             Combinator::Child => match doc.parent_element(node) {
-                Some(p) => self.match_from(doc, p, idx - 1),
+                Some(p) => next(p),
                 None => false,
             },
             Combinator::Descendant => {
                 let mut cur = doc.parent_element(node);
                 while let Some(p) = cur {
-                    if self.match_from(doc, p, idx - 1) {
+                    if next(p) {
                         return true;
                     }
                     cur = doc.parent_element(p);
@@ -258,19 +283,49 @@ impl Selector {
                 false
             }
             Combinator::NextSibling => match prev_element_sibling(doc, node) {
-                Some(p) => self.match_from(doc, p, idx - 1),
+                Some(p) => next(p),
                 None => false,
             },
             Combinator::SubsequentSibling => {
                 let mut cur = prev_element_sibling(doc, node);
                 while let Some(p) = cur {
-                    if self.match_from(doc, p, idx - 1) {
+                    if next(p) {
                         return true;
                     }
                     cur = prev_element_sibling(doc, p);
                 }
                 false
             }
+        }
+    }
+}
+
+/// Whether `node` is where `how` leads to from `from`.
+fn related(doc: &Document, from: NodeId, how: Combinator, node: NodeId) -> bool {
+    match how {
+        Combinator::Child => doc.parent_element(node) == Some(from),
+        Combinator::Descendant => node != from && is_self_or_ancestor(doc, from, Some(node)),
+        Combinator::NextSibling => prev_element_sibling(doc, node) == Some(from),
+        Combinator::SubsequentSibling => {
+            let (all, at) = element_siblings(doc, node);
+            all[..at].contains(&from)
+        }
+    }
+}
+
+/// `:has()`: whether an element that `s` matches is related to `node` so.
+fn has(doc: &Document, node: NodeId, how: Combinator, s: &Selector) -> bool {
+    let last = s.compounds.len() - 1;
+    let fits =
+        |n: NodeId| doc.element(n).is_some() && s.match_at(doc, n, last, false, Some((how, node)));
+    let below = |top: NodeId| doc.descendants(top).into_iter().skip(1).any(fits);
+    match how {
+        Combinator::Child if last == 0 => doc.node(node).children.iter().copied().any(fits),
+        Combinator::Child | Combinator::Descendant => below(node),
+        Combinator::NextSibling | Combinator::SubsequentSibling => {
+            let (all, at) = element_siblings(doc, node);
+            let mut after = all[at + 1..].iter().copied();
+            after.any(|n| fits(n) || (last > 0 && below(n)))
         }
     }
 }
@@ -460,6 +515,32 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
             .target
             .as_deref()
             .is_some_and(|t| !t.is_empty() && el.id() == Some(t)),
+        PseudoClass::Has(list) => list.iter().any(|(how, s)| has(doc, node, *how, s)),
+        PseudoClass::Lang(wanted) => {
+            let mut cur = Some(node);
+            let mut found = None;
+            while let (Some(n), None) = (cur, &found) {
+                found = doc.element(n).and_then(|e| e.attr("lang"));
+                cur = doc.parent_element(n);
+            }
+            let lang = found.unwrap_or("").to_ascii_lowercase();
+            wanted.iter().any(|w| {
+                let rest = lang.strip_prefix(w.as_str());
+                rest.is_some_and(|r| r.is_empty() || r.starts_with('-'))
+            })
+        }
+        PseudoClass::Dir(wanted) => {
+            let mut cur = Some(node);
+            let mut found = None;
+            while let (Some(n), None) = (cur, &found) {
+                let dir = doc.element(n).and_then(|e| e.attr("dir"));
+                found = dir.filter(|d| ["ltr", "rtl"].iter().any(|w| d.eq_ignore_ascii_case(w)));
+                cur = doc.parent_element(n);
+            }
+            found.unwrap_or("ltr").eq_ignore_ascii_case(wanted)
+        }
+        PseudoClass::Scope => doc.scope.or_else(|| doc.document_element()) == Some(node),
+        PseudoClass::Defined => !tag.contains('-') || doc.custom_elements.contains(tag),
         PseudoClass::Dynamic(_) => false,
     }
 }
@@ -685,7 +766,15 @@ impl Parser<'_> {
                         _ => PseudoClass::NthLastOfType(a, b),
                     }
                 }
-                "has" | "lang" | "dir" | "host" | "host-context" | "state" => {
+                "has" => PseudoClass::Has(relative_list(&arg)?),
+                "lang" => PseudoClass::Lang(
+                    arg.split(',')
+                        .map(|l| l.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+                        .filter(|l| !l.is_empty())
+                        .collect(),
+                ),
+                "dir" => PseudoClass::Dir(arg.trim().to_ascii_lowercase()),
+                "host" | "host-context" | "state" | "active-view-transition-type" => {
                     PseudoClass::Dynamic(name)
                 }
                 _ => return None,
@@ -722,12 +811,41 @@ impl Parser<'_> {
             "focus-visible" => PseudoClass::FocusVisible,
             "focus-within" => PseudoClass::FocusWithin,
             "target" => PseudoClass::Target,
-            "visited" | "target-within" | "scope" | "default" | "indeterminate" | "valid"
-            | "invalid" | "in-range" | "out-of-range" | "user-invalid" | "user-valid"
-            | "autofill" | "-webkit-autofill" | "playing" | "paused" | "fullscreen" | "modal"
-            | "popover-open" | "defined" | "open" | "closed" | "local-link" => {
-                PseudoClass::Dynamic(name)
-            }
+            "scope" => PseudoClass::Scope,
+            "defined" => PseudoClass::Defined,
+            // What Cognet has none of: shadow trees, films playing and so on.
+            "host"
+            | "visited"
+            | "target-within"
+            | "default"
+            | "indeterminate"
+            | "valid"
+            | "invalid"
+            | "in-range"
+            | "out-of-range"
+            | "user-invalid"
+            | "user-valid"
+            | "autofill"
+            | "-webkit-autofill"
+            | "playing"
+            | "paused"
+            | "fullscreen"
+            | "modal"
+            | "popover-open"
+            | "open"
+            | "closed"
+            | "local-link"
+            | "past"
+            | "current"
+            | "future"
+            | "muted"
+            | "seeking"
+            | "buffering"
+            | "stalled"
+            | "picture-in-picture"
+            | "active-view-transition"
+            | "blank"
+            | "target-current" => PseudoClass::Dynamic(name),
             _ => return None,
         };
         comp.pseudos.push(p);
@@ -865,6 +983,24 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
     let s = p.complex()?;
     p.skip_ws();
     (p.i == chars.len()).then_some(s)
+}
+
+/// What `:has()` takes: selectors that may start with a combinator.
+fn relative_list(input: &str) -> Option<Vec<(Combinator, Selector)>> {
+    let one = |s: &String| {
+        let s = s.trim();
+        let (how, rest) = match s.chars().next()? {
+            '>' => (Combinator::Child, &s[1..]),
+            '+' => (Combinator::NextSibling, &s[1..]),
+            '~' => (Combinator::SubsequentSibling, &s[1..]),
+            _ => (Combinator::Descendant, s),
+        };
+        let selector = parse_selector(rest)?;
+        // `:has()` can't be inside another.
+        let nested = |c: &Compound| c.pseudos.iter().any(|p| matches!(p, PseudoClass::Has(_)));
+        (!selector.compounds.iter().any(nested)).then_some((how, selector))
+    };
+    split_list(input).iter().map(one).collect()
 }
 
 /// Split a selector list at top-level commas (not inside parentheses,

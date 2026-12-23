@@ -24,6 +24,7 @@ use cognet_engine::textmap::{TextMap, TextPos};
 use cognet_engine::webfont::FontData;
 use cognet_engine::{FontSet, FontSpec, NodeId, Paint, Rect, Rendering, TextMeasurer};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -135,6 +136,8 @@ struct PagePress {
     new_tab: bool,
     /// The element pressed (the target of the `click` event).
     node: Option<NodeId>,
+    /// The second press of a double click: it follows no link.
+    double: bool,
 }
 
 /// Mouse movement, in window pixels, before a press counts as a drag.
@@ -239,6 +242,8 @@ const MAX_QUICK_MOVES: u32 = 20;
 /// [`BrowserApp`]'s own fields; the other tabs' state is kept here and
 /// swapped in when they are selected.
 struct TabState {
+    /// Tells `sessionStorage` of one tab from another's.
+    tab_id: u64,
     nav: Navigation,
     page: Option<Page>,
     rendering: Option<(f32, Rendering)>,
@@ -270,6 +275,9 @@ struct TabState {
     quick_moves: u32,
     /// Scroll position and view size the page's scripts last heard of.
     told: (f32, f32, f32),
+    control_focus: Option<forms::ControlFocus>,
+    script_focus: Option<NodeId>,
+    dropdown: Option<forms::Dropdown>,
     zoom: f32,
 }
 
@@ -277,6 +285,7 @@ impl TabState {
     fn fresh(zoom: f32) -> TabState {
         TabState {
             zoom,
+            tab_id: next_tab_id(),
             nav: Navigation::default(),
             page: None,
             rendering: None,
@@ -305,6 +314,9 @@ impl TabState {
             shown_at: Instant::now(),
             quick_moves: 0,
             told: (0.0, 0.0, 0.0),
+            control_focus: None,
+            script_focus: None,
+            dropdown: None,
             status_message: None,
             pending_fragment: None,
         }
@@ -319,8 +331,20 @@ pub enum TabHit {
     NewTab,
 }
 
+/// A number no other tab has.
+fn next_tab_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct BrowserApp {
-    pub fonts: FontSet,
+    pub fonts: Rc<FontSet>,
+    tab_id: u64,
+    /// Counts layouts, and where things were in the last one, for scripts.
+    layout_serial: u64,
+    geometry: Option<(u64, Rc<cognet_script::Geometry>)>,
+    /// The last layout a script asked for while it ran.
+    measured: Option<(f32, Rendering)>,
     pub nav: Navigation,
     pub page: Option<Page>,
     rendering: Option<(f32, Rendering)>,
@@ -392,6 +416,10 @@ pub struct BrowserApp {
     next_frame_ms: Option<u64>,
     /// The form control with keyboard focus.
     control_focus: Option<forms::ControlFocus>,
+    /// An element of another kind that a page script gave the focus.
+    script_focus: Option<NodeId>,
+    /// How many events are being told to scripts, one because of another.
+    telling: u32,
     script: Option<cognet_script::PageScript>,
     script_jobs: Vec<ScriptJob>,
     script_fetches: Vec<ScriptFetchJob>,
@@ -556,7 +584,10 @@ impl BrowserApp {
         let javascript = settings.javascript && !no_js_forced;
         fetcher.set_scripts_enabled(javascript);
         BrowserApp {
-            fonts: FontSet::new(),
+            fonts: Rc::new(FontSet::new()),
+            layout_serial: 0,
+            geometry: None,
+            measured: None,
             nav: Navigation::default(),
             page: None,
             rendering: None,
@@ -597,6 +628,7 @@ impl BrowserApp {
             quit_requested: false,
             status_message: None,
             pending_fragment: None,
+            tab_id: next_tab_id(),
             tabs: vec![None],
             active: 0,
             closed_tabs: Vec::new(),
@@ -606,6 +638,8 @@ impl BrowserApp {
             anim_clock: None,
             next_frame_ms: None,
             control_focus: None,
+            script_focus: None,
+            telling: 0,
             script: None,
             script_jobs: Vec::new(),
             script_fetches: Vec::new(),
@@ -753,6 +787,7 @@ impl BrowserApp {
 
     /// Layout and display list for the current viewport width (cached).
     pub fn rendering(&mut self) -> Option<&Rendering> {
+        self.catch_up();
         let (w, h) = (self.view_rect().width, self.view_rect().height);
         let stale = match (&self.rendering, &self.page) {
             (Some((rw, _)), Some(p)) => {
@@ -765,7 +800,7 @@ impl BrowserApp {
             page.styled.viewport_height = h;
             let page = &*page;
             let url = page.url.clone();
-            let fonts = &self.fonts;
+            let fonts = &*self.fonts;
             // A bug in the engine on this page shows Cognet's crash page in
             // its place instead of closing the browser.
             let built = cognet_browser::crash::guard("laying out the page", Some(&url), || {
@@ -791,6 +826,7 @@ impl BrowserApp {
             // the same words in the new layout.
             self.text_map = Some(map);
             self.rendering = Some((w, r));
+            self.layout_serial += 1;
             if let Some(sel) = self.selected {
                 self.select(Some(sel));
             }
@@ -801,6 +837,7 @@ impl BrowserApp {
         if let (Some((_, r)), Some(p)) = (&mut self.rendering, &self.page) {
             if p.styled.scroll_to(r, self.scroll_y) {
                 self.text_map = Some(TextMap::build(&r.layout));
+                self.layout_serial += 1;
             }
         }
         self.rendering.as_ref().map(|(_, r)| r)
@@ -1201,6 +1238,10 @@ impl BrowserApp {
             self.status_message = Some(note.clone());
         }
         self.page = Some(page);
+        self.control_focus = None;
+        self.script_focus = None;
+        self.dropdown = None;
+        self.geometry = None;
         self.rendering = None;
         self.selected = None;
         self.explanation = None;
@@ -1275,12 +1316,13 @@ impl BrowserApp {
             u.set_fragment(None);
             u
         };
-        if strip(&page.url) != strip(url) {
-            return false;
-        }
         match req {
-            NavRequest::Go(_) | NavRequest::Replace(_) => url.fragment().is_some(),
-            _ => true,
+            NavRequest::Go(_) | NavRequest::Replace(_) => {
+                strip(&page.url) == strip(url) && url.fragment().is_some()
+            }
+            // Entries the page itself made.
+            NavRequest::Back => self.nav.history.same_page(-1),
+            _ => self.nav.history.same_page(1),
         }
     }
 
@@ -1290,10 +1332,11 @@ impl BrowserApp {
         self.pending_fetch = None;
         self.status_message = None;
         let restore = matches!(req, NavRequest::Back | NavRequest::Forward);
-        if let Some(page) = self.page.as_mut() {
-            page.url = url.clone();
-            self.nav.commit(&req, page);
-        }
+        let from = match self.page.as_mut() {
+            Some(page) => std::mem::replace(&mut page.url, url.clone()),
+            None => return,
+        };
+        self.nav.commit_within(&req, url.clone());
         if !self.address.focused {
             self.address.set_text(url.as_str());
         }
@@ -1308,6 +1351,7 @@ impl BrowserApp {
             }
         }
         self.clamp_scroll();
+        self.script_moved(from.as_str());
     }
 
     fn history_key(&self) -> (usize, String) {
@@ -1426,8 +1470,8 @@ impl BrowserApp {
 
     /// Move the active tab's state out of the app's fields.
     fn stash(&mut self) -> TabState {
-        self.blur_control();
         TabState {
+            tab_id: self.tab_id,
             nav: std::mem::take(&mut self.nav),
             page: self.page.take(),
             rendering: self.rendering.take(),
@@ -1465,12 +1509,18 @@ impl BrowserApp {
             shown_at: self.shown_at,
             quick_moves: self.quick_moves,
             told: self.told,
+            control_focus: self.control_focus.take(),
+            script_focus: self.script_focus.take(),
+            dropdown: self.dropdown.take(),
             zoom: self.zoom,
         }
     }
 
     /// Make `t` the state shown in the app's fields.
     fn unstash(&mut self, t: TabState) {
+        self.tab_id = t.tab_id;
+        self.layout_serial += 1;
+        self.geometry = None;
         self.nav = t.nav;
         self.page = t.page;
         self.rendering = t.rendering;
@@ -1501,6 +1551,9 @@ impl BrowserApp {
         self.shown_at = t.shown_at;
         self.quick_moves = t.quick_moves;
         self.told = t.told;
+        self.control_focus = t.control_focus;
+        self.script_focus = t.script_focus;
+        self.dropdown = t.dropdown;
         self.zoom = t.zoom;
         self.scroll_grab = None;
         self.page_press = None;
@@ -1522,6 +1575,7 @@ impl BrowserApp {
         self.unstash(other);
         self.address.focused = false;
         let r = f(self);
+        self.catch_up();
         let other = self.stash();
         self.tabs[i] = Some(other);
         self.unstash(current);
@@ -1741,6 +1795,34 @@ impl BrowserApp {
 
     /// Turn on Inspect mode and select the element with this id (headless
     /// `--select`). Returns false if there is no such element.
+    /// The middle, in the window, of the first element shown that `selector`
+    /// matches; the page is scrolled to it.
+    pub fn point_of(&mut self, selector: &str) -> Option<(f32, f32)> {
+        let wanted = cognet_engine::css::selector::parse_selector_list(selector)?;
+        self.sync_dynamic_state();
+        let doc = &self.page.as_ref()?.styled.doc;
+        let found: Vec<NodeId> = (doc.live_nodes().into_iter())
+            .filter(|n| doc.element(*n).is_some() && wanted.iter().any(|s| s.matches(doc, *n)))
+            .collect();
+        let layout = &self.rendering()?.layout;
+        let shown = found.into_iter().find_map(|n| {
+            let part = || layout.inline_rects(n).first().copied();
+            let r = layout.find(n).map(|b| b.dims.border_box()).or_else(part);
+            r.filter(|r| r.width > 0.0 && r.height > 0.0)
+        })?;
+        let (x, y) = (shown.x + shown.width / 2.0, shown.y + shown.height / 2.0);
+        let view = self.view_rect();
+        if y < self.scroll_y || y > self.scroll_y + view.height {
+            self.scroll_y = y - view.height / 2.0;
+            self.clamp_scroll();
+        }
+        let page = self.page_rect();
+        Some((
+            page.x + x * self.zoom,
+            page.y + (y - self.scroll_y) * self.zoom,
+        ))
+    }
+
     pub fn select_by_id(&mut self, id: &str) -> bool {
         if !self.inspect {
             self.set_inspect(true);
@@ -1884,7 +1966,7 @@ impl BrowserApp {
             }
             Some(Field::Find) => {
                 let (fr, ..) = self.find_bar_parts();
-                let fonts = &self.fonts;
+                let fonts = &*self.fonts;
                 if let Some(b) = self.find.as_mut() {
                     let idx = field_index_at(fonts, &b.field, fr, x);
                     b.field.set_cursor(idx, true);
@@ -1915,7 +1997,7 @@ impl BrowserApp {
                 let focus = self
                     .text_map
                     .as_ref()
-                    .and_then(|m| m.position_at(doc.0, doc.1, &self.fonts));
+                    .and_then(|m| m.position_at(doc.0, doc.1, &*self.fonts));
                 if let (Some(a), Some(f)) = (anchor, focus) {
                     self.page_selection = Some((a, f));
                 }
@@ -2056,7 +2138,7 @@ impl BrowserApp {
                 self.find_step(true);
             } else {
                 let shift = self.shift_held;
-                let fonts = &self.fonts;
+                let fonts = &*self.fonts;
                 let b = self.find.as_mut().unwrap();
                 if !b.field.focused {
                     b.field.focus_select_all();
@@ -2103,6 +2185,20 @@ impl BrowserApp {
         let new_tab = self.primary_held;
         let node = self.hit((x, y));
         if let Some(n) = node {
+            let init = self.mouse_init((x, y));
+            // A script may keep the press for itself: no focus, no selection.
+            if self.script_event(n, "mousedown", init) {
+                self.page_press = Some(PagePress {
+                    start: (x, y),
+                    anchor: None,
+                    link: self.page.as_ref().and_then(|p| p.link_target(n)),
+                    dragged: false,
+                    new_tab,
+                    node: Some(n),
+                    double,
+                });
+                return;
+            }
             if self.click_on_control(n, dx, dy) {
                 return;
             }
@@ -2113,12 +2209,20 @@ impl BrowserApp {
         let pos = self
             .text_map
             .as_ref()
-            .and_then(|m| m.position_at(dx, dy, &self.fonts));
+            .and_then(|m| m.position_at(dx, dy, &*self.fonts));
         if double {
             // Double-click selects a word (and never follows a link).
             let word = pos.and_then(|p| self.text_map.as_ref().and_then(|m| m.word_at(p)));
             self.page_selection = word;
-            self.page_press = None;
+            self.page_press = Some(PagePress {
+                start: (x, y),
+                anchor: None,
+                link: None,
+                dragged: false,
+                new_tab: false,
+                node,
+                double: true,
+            });
             return;
         }
         if self.shift_held {
@@ -2134,6 +2238,7 @@ impl BrowserApp {
                     dragged: true,
                     new_tab: false,
                     node: None,
+                    double: false,
                 });
                 return;
             }
@@ -2149,7 +2254,20 @@ impl BrowserApp {
             dragged: false,
             new_tab,
             node,
+            double: false,
         });
+    }
+
+    /// What scripts are told about a press at `at` in the window.
+    pub(crate) fn mouse_init(&self, at: (f32, f32)) -> cognet_script::EventInit {
+        let pr = self.page_rect();
+        cognet_script::EventInit {
+            client_x: (at.0 - pr.x) / self.zoom,
+            client_y: (at.1 - pr.y) / self.zoom,
+            ctrl: self.primary_held,
+            shift: self.shift_held,
+            ..Default::default()
+        }
     }
 
     /// Release the mouse button: ends a text-selection drag, or completes a
@@ -2165,14 +2283,13 @@ impl BrowserApp {
         }
         // The page's scripts see the click first and may cancel the link.
         if let Some(n) = press.node {
-            let pr = self.page_rect();
-            let init = cognet_script::EventInit {
-                client_x: (press.start.0 - pr.x) / self.zoom,
-                client_y: (press.start.1 - pr.y) / self.zoom,
-                ctrl: self.primary_held,
-                ..Default::default()
-            };
-            if self.script_event(n, "click", init) {
+            let init = self.mouse_init(press.start);
+            self.script_event(n, "mouseup", init.clone());
+            let kept = self.script_event(n, "click", init.clone());
+            if press.double {
+                self.script_event(n, "dblclick", init);
+            }
+            if kept || press.double {
                 return;
             }
         }
@@ -2191,7 +2308,7 @@ impl BrowserApp {
 
     /// A click on `node` opens or closes the `<details>` it is the summary
     /// of, if it is one.
-    fn toggle_details(&mut self, node: NodeId) {
+    pub(crate) fn toggle_details(&mut self, node: NodeId) {
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -2255,7 +2372,7 @@ impl BrowserApp {
     /// Highlight rectangles of the page selection, in document coordinates.
     pub fn page_selection_rects(&self) -> Vec<Rect> {
         match (self.page_selection, &self.text_map) {
-            (Some((a, b)), Some(m)) => m.rects(a, b, &self.fonts),
+            (Some((a, b)), Some(m)) => m.rects(a, b, &*self.fonts),
             _ => Vec::new(),
         }
     }
@@ -2466,12 +2583,7 @@ impl BrowserApp {
         // Keys on the page (not the address or find field) go to its
         // scripts first; a script can cancel the key's default action.
         if editing.is_none() && self.script.is_some() {
-            let target = self
-                .control_focus
-                .as_ref()
-                .map(|f| f.node)
-                .or_else(|| self.page.as_ref().and_then(|p| p.styled.doc.body()));
-            if let Some(t) = target {
+            {
                 let name = match &key {
                     Key::Char(c) => c.clone(),
                     Key::Enter => "Enter".into(),
@@ -2499,13 +2611,34 @@ impl BrowserApp {
                         meta: mods.meta,
                         ..Default::default()
                     };
-                    if self.script_event(t, "keydown", init.clone()) {
-                        return;
+                    let types = matches!(key, Key::Char(_) | Key::Space | Key::Enter);
+                    let mut kept = self.key_event("keydown", &init);
+                    if !kept && types && !mods.ctrl && !mods.meta {
+                        kept = self.key_event("keypress", &init);
                     }
-                    self.script_event(t, "keyup", init);
+                    if !kept {
+                        self.key_default(key, mods, None);
+                    }
+                    self.key_event("keyup", &init);
+                    return;
                 }
             }
         }
+        self.key_default(key, mods, editing);
+    }
+
+    /// Tell the page's scripts about a key, wherever the focus is now.
+    fn key_event(&mut self, kind: &str, init: &cognet_script::EventInit) -> bool {
+        let focus = self.control_focus.as_ref().map(|f| f.node);
+        let body = || self.page.as_ref().and_then(|p| p.styled.doc.body());
+        match focus.or(self.script_focus).or_else(body) {
+            Some(t) => self.script_event(t, kind, init.clone()),
+            None => false,
+        }
+    }
+
+    /// What a key does by itself.
+    fn key_default(&mut self, key: Key, mods: Mods, editing: Option<Field>) {
         if editing.is_none() && self.control_key(&key, mods) {
             return;
         }
@@ -2594,7 +2727,7 @@ impl BrowserApp {
             return;
         };
         let new_doc = bar.page_serial != self.page_serial;
-        let matches = find_text(&r.layout, &self.fonts, &bar.field.text);
+        let matches = find_text(&r.layout, &*self.fonts, &bar.field.text);
         let current = if matches.is_empty() {
             None
         } else if query_changed || new_doc || bar.current.is_none() {
@@ -3011,7 +3144,7 @@ impl BrowserApp {
 
         // Page text selection.
         if let (Some((a, b)), Some(m)) = (self.page_selection, &self.text_map) {
-            for rr in m.rects(a, b, &self.fonts) {
+            for rr in m.rects(a, b, &*self.fonts) {
                 let rr = Rect::new(rr.x + ox, rr.y + oy, rr.width, rr.height);
                 if rr.intersects(&pr) {
                     canvas.fill_rect(rr, rgba(0x3b82f6, 80), pr);

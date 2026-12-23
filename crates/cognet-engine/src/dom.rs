@@ -89,6 +89,12 @@ pub struct Document {
     pub scroll: std::collections::HashMap<NodeId, f32>,
     /// The page's scripts run, so `<noscript>` isn't shown.
     pub scripting: bool,
+    /// `<script>` elements that have run, or never will.
+    pub scripts_run: std::collections::HashSet<NodeId>,
+    /// Names of elements that scripts have defined.
+    pub custom_elements: std::collections::HashSet<String>,
+    /// What `:scope` means while a script looks for elements.
+    pub scope: Option<NodeId>,
 }
 
 impl Default for Document {
@@ -106,6 +112,9 @@ impl Document {
                 data: NodeData::Document,
             }],
             state: DynamicState::default(),
+            scripts_run: Default::default(),
+            custom_elements: Default::default(),
+            scope: None,
             scroll: Default::default(),
             scripting: false,
         }
@@ -486,6 +495,32 @@ impl Document {
             cur = self.parent(n);
         }
         false
+    }
+
+    /// A copy of a node, with all it contains if `deep`, not yet in the tree.
+    pub fn duplicate(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let copy = |doc: &mut Document, id: NodeId| {
+            let data = doc.node(id).data.clone();
+            let new = doc.create(data);
+            if doc.scripts_run.contains(&id) {
+                doc.scripts_run.insert(new);
+            }
+            new
+        };
+        let top = copy(self, id);
+        let mut todo = if deep { vec![(id, top)] } else { Vec::new() };
+        while let Some((from, to)) = todo.pop() {
+            for child in self.node(from).children.clone() {
+                // `::before` and `::after` are made anew where needed.
+                if self.is_generated(child) {
+                    continue;
+                }
+                let new = copy(self, child);
+                self.append(to, new);
+                todo.push((child, new));
+            }
+        }
+        top
     }
 
     /// Copy `node` and its subtree from `src` into this document (detached);

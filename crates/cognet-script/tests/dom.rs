@@ -81,7 +81,7 @@ fn inner_html_style_dataset_and_attributes() {
     let el = doc.element(a).unwrap();
     assert_eq!(
         el.attr("style"),
-        Some("background-color: red; margin-top: 4px")
+        Some("background-color: red; margin-top: 4px;")
     );
     assert_eq!(el.attr("data-state"), Some("open"));
     assert!(el.attr("hidden").is_some());
@@ -149,7 +149,11 @@ fn page_scripts_run_in_order_and_fire_load_events() {
     );
     let scripts: Vec<ScriptSource> = collect_scripts(&mut doc)
         .into_iter()
-        .map(|(_, url, text)| ScriptSource { url, text })
+        .map(|(n, url, text)| ScriptSource {
+            node: Some(n),
+            url,
+            text,
+        })
         .collect();
     assert_eq!(scripts.len(), 2, "modules are skipped");
     let mut ps = PageScript::new();
@@ -289,6 +293,7 @@ fn hostile_scripts_are_contained() {
             &mut doc,
             cognet_script::Env::default(),
             &[cognet_script::ScriptSource {
+                node: None,
                 url: None,
                 text: code.into(),
             }],
@@ -310,6 +315,7 @@ fn scripts_cant_nest_elements_without_end() {
         &mut doc,
         cognet_script::Env::default(),
         &[cognet_script::ScriptSource {
+            node: None,
             url: None,
             text: "let p=document.body;for(let i=0;i<3000;i++){let d=document.createElement('div');p.appendChild(d);p=d}".into(),
         }],
@@ -412,7 +418,7 @@ fn elements_are_reachable_by_their_id() {
              let e = ''; try { nothing } catch (x) { e = x.name }
              [mine, total, e, typeof nothing, 'total' in window, String(window)].join(' ')"
         ),
-        "7 8 ReferenceError undefined true [object Object]"
+        "7 8 ReferenceError undefined true [object Window]"
     );
 }
 

@@ -288,6 +288,7 @@ pub(crate) fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> Layou
         border_colors: None,
         layer: Layer::Normal,
         stuck: 0.0,
+        order: 0,
         area: None,
         fit: super::Fit {
             own: h,

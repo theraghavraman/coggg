@@ -37,9 +37,13 @@ impl Page {
             } else if is_module(el.attr("type")) {
                 list.push(ModuleSource { node: n, src, text });
             } else if el.attr("type").is_none() {
-                scripts.push(ScriptSource { url: None, text });
+                scripts.push(ScriptSource {
+                    node: Some(n),
+                    url: None,
+                    text,
+                });
             }
-            doc.set_attr(n, "data-cognet-ran", "");
+            doc.scripts_run.insert(n);
         }
         let modules = PageModules {
             base: "https://example.com/app/index.html".into(),
@@ -266,4 +270,25 @@ fn a_module_without_end_is_stopped() {
     ps.run_page(&mut doc, env(), &[], &modules);
     assert!(ps.stopped());
     assert!(t.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn every_way_to_write_an_export() {
+    let p = Page::open(
+        "<p id=p></p><script type=module>
+            import f, {one, renamed} from './a.js'; import * as all from './b.js';
+            (async () => { document.getElementById('p').textContent = [await f(), one, renamed, all.default, all.x].join(); })();
+         </script>",
+        &[
+            // No space, no semicolon, the file ends there.
+            ("https://example.com/app/a.js", "const one=1,two=2;export default async()=>'f';export{one,two as renamed}"),
+            ("https://example.com/app/b.js", "export default 5;export var x=6"),
+        ],
+    );
+    let mut p = p.settle();
+    assert!(p.errors().is_empty(), "{:?}", p.errors());
+    assert_eq!(
+        p.eval("document.getElementById('p').textContent"),
+        "f,1,2,5,6"
+    );
 }

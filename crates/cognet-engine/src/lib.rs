@@ -37,6 +37,7 @@ pub use layout::{LayoutTree, Rect};
 pub use style::Styles;
 pub use text::{FixedMeasurer, FontSet, FontSpec, TextMeasurer};
 
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// A parsed document and its page style sheets, ready to be styled and
@@ -48,10 +49,13 @@ pub struct StyledDocument {
     /// Page style sheets in document order (excluding the UA sheet and
     /// `style` attributes, which the cascade adds itself).
     pub sheets: Vec<css::Stylesheet>,
-    /// Cascade result at [`style::DEFAULT_VIEWPORT_WIDTH`]. A rendering
+    /// Cascade result at the width last rendered, at first
+    /// [`style::DEFAULT_VIEWPORT_WIDTH`]. A rendering
     /// carries the styles for its own width in [`Rendering::styles`].
     pub styles: Arc<Styles>,
     cache: Mutex<Option<(Signature, Arc<Styles>)>>,
+    /// The width last rendered, as bits.
+    width: AtomicU32,
     /// Whether any sheet has a `:hover`/`:focus`/`:active`/`:target` rule.
     dynamic: bool,
     /// Height of the window's page area in CSS px: `vh`, percentage heights
@@ -80,6 +84,7 @@ impl Clone for StyledDocument {
             sheets: self.sheets.clone(),
             styles: self.styles.clone(),
             cache: Mutex::new(self.cache.lock().map(|c| c.clone()).unwrap_or(None)),
+            width: AtomicU32::new(self.width.load(Relaxed)),
             dynamic: self.dynamic,
             viewport_height: self.viewport_height,
             viewport_units: self.viewport_units,
@@ -123,6 +128,7 @@ impl StyledDocument {
             doc,
             sheets: author_sheets,
             cache: Mutex::new(None),
+            width: AtomicU32::new(style::DEFAULT_VIEWPORT_WIDTH.to_bits()),
             styles: styles.clone(),
             dynamic: false,
             viewport_height: style::DEFAULT_VIEWPORT_HEIGHT,
@@ -431,6 +437,7 @@ impl StyledDocument {
     /// of matching `@media` blocks differs from the cached result, or the
     /// window's size does and the page has viewport units.
     pub fn styles_at(&self, viewport_width: f32) -> Arc<Styles> {
+        self.width.store(viewport_width.to_bits(), Relaxed);
         let sig = self.signature(viewport_width);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_sig, styles)) = cache.as_ref() {
@@ -441,7 +448,7 @@ impl StyledDocument {
                 // Same matching media blocks: identical cascade, only the
                 // recorded viewport width differs.
                 let mut s = (**styles).clone();
-                s.viewport_width = viewport_width;
+                s.set_width(viewport_width);
                 let s = Arc::new(s);
                 *cache = Some((sig, s.clone()));
                 return s;
@@ -458,8 +465,9 @@ impl StyledDocument {
     pub fn restyle(&mut self) {
         self.update_sheets();
         style::generate_pseudo_elements(&mut self.doc, &self.sheets);
-        let fresh = self.cascade(style::DEFAULT_VIEWPORT_WIDTH, self.viewport_height);
-        self.remember(style::DEFAULT_VIEWPORT_WIDTH, fresh.clone());
+        let width = f32::from_bits(self.width.load(Relaxed));
+        let fresh = self.cascade(width, self.viewport_height);
+        self.remember(width, fresh.clone());
         self.styles = fresh;
     }
 

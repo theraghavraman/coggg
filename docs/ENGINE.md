@@ -189,6 +189,41 @@ start page as "Images (v0.3)").
   their callbacks (no shadow trees, no `is=`); elements by their `id` as
   names; `<meta http-equiv="refresh">`.
 
+**New in 2.3: fonts, modules and frameworks.**
+- **Web fonts.** `@font-face` with `src` lists, `format()`, `unicode-range`,
+  weights (also a range, for variable fonts) and italics; TrueType and CFF
+  outlines, WOFF and WOFF2. Kerning comes from the
+  font. Bold and slanted cuts a family lacks are made from the nearest one. A
+  font is fetched only when text on the page uses it. `@import` with layers,
+  media queries and `supports()`.
+- **`position: sticky`** against the window or the nearest box that scrolls,
+  from any side, kept inside its parent; also table headings.
+- **Text:** `letter-spacing`, `word-spacing`, `text-indent`,
+  `text-overflow: ellipsis`; `pointer-events: none`.
+- **Selectors:** `:has()`, `:lang()`, `:dir()`, `:scope`, `:defined`. `:host`
+  and `::slotted()` are understood and match nothing.
+- **Custom properties** are worked out after the cascade, in the order they
+  depend on each other. Those in a circle are not set; a value longer than
+  200,000 characters is not used.
+- **Painting order** on one layer is the document's.
+- **Modules:** `<script type="module">`, import maps with scopes, `import()`,
+  `import.meta.url`, top-level `await`, `nomodule`. Files are fetched like
+  other scripts, from other sites only with their permission (CORS).
+- **Measuring.** A script that changes the page and asks for a size gets a new
+  layout. After a fifth of its time limit has gone into layouts it gets the
+  last known sizes instead.
+- **History.** Entries a page adds with `pushState` or `#…` belong to the
+  page; Back and Forward between them tell it (`popstate`, `hashchange`)
+  instead of loading it again. A page can add up to 1,000.
+- **Storage** is per site, in memory, 5 MB each and 50 MB together;
+  `sessionStorage` is per tab.
+- **The page's API** covers what React, Preact, Vue, Svelte, Angular, Lit,
+  jQuery, Backbone, Mithril, Knockout, Riot and others use. Known gaps: shadow
+  trees (what a component puts in its shadow tree is shown as its ordinary
+  content, without slots or styles of its own), `mousemove` and the other
+  events of a moving mouse, `IntersectionObserver` that follows scrolling,
+  selections in text, `RegExp.$1`, and `Intl` in languages other than English.
+
 **Fixed in 2.0.1.**
 - **Pages built with modern CSS hold together.** Rules inside `@layer` and
   `@supports` blocks were dropped, `em`-based and range media queries
@@ -947,7 +982,7 @@ inspector names the source and line of every declaration.
 | `list-style-type`, `list-style` | disc, circle, square, decimal, alpha, roman, none | yes |
 | `width`, `height` | length, %, `auto`; `width` also `min-content`, `max-content`, `fit-content` | no |
 | `min-width`, `max-width`, `min-height`, `max-height` | length, %, `auto` / `none` (percentage heights need a container whose height is known) | no |
-| `position`, `left`, `top`, `right`, `bottom` | `static`, `relative`, `absolute`, `fixed` (placed like absolute, scrolls with the page), `sticky` (laid out as relative without offsets); lengths, %, `auto`. An `absolute`/`fixed` element with a box of 1px or less, or with `left`/`top` at −999px or less, is treated as visually hidden (screen-reader text) and not drawn; the inspector says so | no |
+| `position`, `left`, `top`, `right`, `bottom` | `static`, `relative`, `absolute`, `fixed` (placed like absolute, scrolls with the page), `sticky` (stays in view while the page or its box scrolls); lengths, %, `auto`. An `absolute`/`fixed` element with a box of 1px or less, or with `left`/`top` at −999px or less, is treated as visually hidden (screen-reader text) and not drawn; the inspector says so | no |
 | `z-index` | integer, `auto` | no |
 | `float` | `none`, `left`, `right` | no |
 | `clear` | `none`, `left`, `right`, `both` | no |
@@ -1115,12 +1150,11 @@ restarts.
 ## Not in this release
 
 Parts of JavaScript that need more than the document tree (`<canvas>`,
-WebGL, Web Workers, WebSockets, service workers, `<iframe>` pages, layout
-reads that reflow mid-script) and JavaScript modules (`type="module"`
-scripts are skipped), sync between devices, importing from other browsers,
+WebGL, Web Workers, WebSockets, service workers, `<iframe>` pages, shadow
+trees), container queries, CSS nesting inside unusual rules, sync between devices, importing from other browsers,
 extensions, media playback, uploading files from forms, AVIF and other image formats beyond
-PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, web fonts, `subgrid`,
-`position: sticky` staying put while scrolling, multiple background layers, rounded clipping of images and children,
+PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, `subgrid`,
+multiple background layers, rounded clipping of images and children,
 the few flexbox details listed above as unsupported, table column
 backgrounds, `empty-cells`, `counter()` in generated content,
 parent–child

@@ -14,6 +14,7 @@
 //! and handed back with an [`Outcome`] saying what happened (whether the tree
 //! changed, a navigation, alerts, console output, errors).
 
+mod geometry;
 mod modules;
 
 use boa_engine::builtins::promise::PromiseState;
@@ -22,13 +23,18 @@ use boa_engine::{
     NativeFunction, Source,
 };
 use cognet_engine::css::selector::{parse_selector_list, Selector};
+use cognet_engine::css::supports_condition;
 use cognet_engine::dom::{Document, ElementData, NodeData, NodeId};
+use cognet_engine::style::{accepts, computed_by_name, format_px, knows_property, Probe, Styles};
 use modules::{Modules, Progress};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub use geometry::{Geometry, Measure};
 
 /// The JavaScript side of the web API.
 pub const PRELUDE: &str = include_str!("prelude.js");
@@ -85,6 +91,8 @@ pub const MAX_SCRIPT_TREE_DEPTH: usize = cognet_engine::html::MAX_DEPTH + 40;
 /// A script to run: inline text, or text fetched from `url`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScriptSource {
+    /// Its element, `document.currentScript` while it runs.
+    pub node: Option<NodeId>,
     pub url: Option<String>,
     pub text: String,
 }
@@ -115,15 +123,38 @@ pub struct Env {
     /// Window size in CSS px.
     pub viewport: (f32, f32),
     pub scroll_y: f32,
-    /// Border boxes in document coordinates, from the last layout.
-    pub rects: HashMap<NodeId, [f32; 4]>,
+    /// Where everything was in the last layout.
+    pub geometry: Option<Rc<Geometry>>,
+    /// Whether the page is still as it was then.
+    pub laid_out: bool,
+    /// The page changed since `styles`, and maybe its style sheets.
+    pub restyle_due: bool,
+    pub new_rules: bool,
+    /// Lays the page out as it is now, for scripts that ask how large
+    /// something is after changing it.
+    pub measure: Option<Measure>,
     /// `document.cookie` as the page may read it.
     pub cookie: String,
     /// Milliseconds since the page's scripts started.
     pub now_ms: f64,
     /// The element with focus, if any.
     pub focus: Option<NodeId>,
+    /// What is selected in the field with the focus, in UTF-16 units; twice
+    /// the caret's place if nothing is.
+    pub caret: (usize, usize),
+    /// Every element's style, from the last layout or, before the first one,
+    /// the cascade.
+    pub styles: Option<Arc<Styles>>,
+    /// `history.state` of the entry shown, as JSON, and `history.length`.
+    pub history_state: Option<String>,
+    pub history_length: usize,
 }
+
+/// Names and values a site keeps, as `localStorage` has them.
+pub type StorageArea = Arc<Mutex<BTreeMap<String, String>>>;
+
+/// Most characters (UTF-8 bytes) one storage area holds.
+const MAX_STORAGE: usize = 5_000_000;
 
 /// A network request a page script made (`fetch`, `XMLHttpRequest`).
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +179,18 @@ pub struct FetchReply {
     pub headers: Vec<(String, String)>,
 }
 
+/// `history.pushState`, `replaceState` or a new `#…`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageMove {
+    pub url: String,
+    /// A new entry in the history, not a change of the one shown.
+    pub push: bool,
+    /// Go to the part of the page the address names.
+    pub jump: bool,
+    /// `history.state` for the entry, as JSON.
+    pub state: Option<String>,
+}
+
 /// What an entry point did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
@@ -156,13 +199,17 @@ pub struct Outcome {
     pub fetches: Vec<FetchCall>,
     /// The document tree or attributes changed: restyle and lay out again.
     pub mutated: bool,
+    /// Its style sheets changed too.
+    pub new_rules: bool,
+    /// It is as it was when [`Env::measure`] was last used.
+    pub laid_out: bool,
     /// `location` was set: (address as written, replace).
     pub navigate: Option<(String, bool)>,
     pub reload: bool,
     /// `history.back()` (-1) / `forward()` (+1).
     pub history: Option<i32>,
-    /// `history.pushState`/`replaceState` changed the address shown.
-    pub url_change: Option<String>,
+    /// The page changed its address without being left, in order.
+    pub moves: Vec<PageMove>,
     pub alerts: Vec<String>,
     pub console: Vec<String>,
     pub errors: Vec<String>,
@@ -179,15 +226,23 @@ pub struct Outcome {
     pub modules_done: Vec<(NodeId, bool)>,
     /// `window.scrollTo` / `scrollIntoView`: document y to scroll to.
     pub scroll_to: Option<f32>,
-    /// `element.focus()`.
-    pub focus: Option<NodeId>,
+    /// `element.focus()`; `Some(None)` for `blur()`.
+    pub focus: Option<Option<NodeId>>,
     /// `element.click()` on a link or submit button: run its default action.
-    pub activate: Option<NodeId>,
+    pub activate: Vec<NodeId>,
+    /// Where a script put the caret of a field, or what it selected there,
+    /// in UTF-16 units.
+    pub caret: Option<(NodeId, usize, usize)>,
 }
 
 impl Outcome {
     fn merge(&mut self, o: Outcome) {
+        // The last to change the page says whether it is laid out.
+        if o.mutated {
+            self.laid_out = o.laid_out;
+        }
         self.mutated |= o.mutated;
+        self.new_rules |= o.new_rules;
         self.fetches.extend(o.fetches);
         if o.navigate.is_some() {
             self.navigate = o.navigate;
@@ -196,9 +251,7 @@ impl Outcome {
         if o.history.is_some() {
             self.history = o.history;
         }
-        if o.url_change.is_some() {
-            self.url_change = o.url_change;
-        }
+        self.moves.extend(o.moves);
         self.alerts.extend(o.alerts);
         self.console.extend(o.console);
         self.errors.extend(o.errors);
@@ -213,8 +266,9 @@ impl Outcome {
         if o.focus.is_some() {
             self.focus = o.focus;
         }
-        if o.activate.is_some() {
-            self.activate = o.activate;
+        self.activate.extend(o.activate);
+        if o.caret.is_some() {
+            self.caret = o.caret;
         }
     }
 }
@@ -236,9 +290,54 @@ struct Host {
     env: Env,
     out: Outcome,
     /// Inline `<script>` elements inserted by script, to run next.
-    pending_inline: Vec<String>,
+    pending_inline: VecDeque<(NodeId, String)>,
+    /// The script running, for `document.currentScript`.
+    current: Option<NodeId>,
     /// Modules inserted by script.
     pending_modules: Vec<ModuleSource>,
+    /// A style sheet came or changed, so `env.styles` lacks its rules.
+    new_rules: bool,
+    /// `env.styles` are of before the page changed.
+    stale: bool,
+    /// Works out styles once the page has changed.
+    probe: Option<Probe>,
+    storage: [StorageArea; 2],
+    /// How long scripts have waited for layouts, and may.
+    measuring: (Duration, Duration),
+}
+
+impl Host {
+    /// The document changed.
+    fn changed(&mut self) {
+        self.out.mutated = true;
+        self.stale = true;
+        self.env.laid_out = false;
+    }
+
+    /// Where things are now. Once this has taken too long (a script that
+    /// changes and measures in a loop), where they were.
+    fn geometry(&mut self) -> Option<&Rc<Geometry>> {
+        let (spent, most) = self.measuring;
+        if !self.env.laid_out && spent < most {
+            if let Some(measure) = self.env.measure.clone() {
+                let begun = Instant::now();
+                match measure.0(&mut self.doc) {
+                    Some(g) => {
+                        self.env.styles = Some(g.styles.clone());
+                        self.probe = None;
+                        self.out.new_rules |= self.new_rules;
+                        self.new_rules = false;
+                        self.stale = false;
+                        self.env.geometry = Some(Rc::new(g));
+                        self.env.laid_out = true;
+                    }
+                    None => self.env.measure = None,
+                }
+                self.measuring.0 += begun.elapsed();
+            }
+        }
+        self.env.geometry.as_ref()
+    }
 }
 
 thread_local! {
@@ -309,8 +408,10 @@ fn visible_children(doc: &Document, id: NodeId) -> Vec<NodeId> {
         .collect()
 }
 
-fn matching(doc: &Document, root: NodeId, sels: &[Selector], first: bool) -> Vec<NodeId> {
+fn matching(doc: &mut Document, root: NodeId, sels: &[Selector], first: bool) -> Vec<NodeId> {
     let mut out = Vec::new();
+    // From the document itself, `:scope` is the root element.
+    doc.scope = Some(root).filter(|r| doc.element(*r).is_some());
     for n in doc.descendants(root).into_iter().skip(1) {
         if doc.element(n).is_none() || doc.is_generated(n) {
             continue;
@@ -322,6 +423,7 @@ fn matching(doc: &Document, root: NodeId, sels: &[Selector], first: bool) -> Vec
             }
         }
     }
+    doc.scope = None;
     out
 }
 
@@ -336,19 +438,28 @@ fn note_inserted_scripts(h: &mut Host, id: NodeId) {
         return;
     }
     for n in h.doc.descendants(id) {
-        if h.doc.tag(n) != Some("script") {
-            continue;
+        match h.doc.tag(n) {
+            Some("script") => {}
+            Some("style" | "link") => {
+                h.new_rules = true;
+                continue;
+            }
+            _ => continue,
         }
         let el = h.doc.element(n).unwrap();
         let module = is_module(el.attr("type"));
-        if el.attr("data-cognet-ran").is_some() || !(module || runnable_type(el.attr("type"))) {
+        if h.doc.scripts_run.contains(&n) || !(module || runnable_type(el.attr("type"))) {
             continue;
         }
         if !module && el.attr("nomodule").is_some() {
             continue;
         }
         let src = el.attr("src").map(str::to_string);
-        h.doc.set_attr(n, "data-cognet-ran", "");
+        // An empty one waits for its text.
+        if src.is_none() && h.doc.text_content(n).trim().is_empty() {
+            continue;
+        }
+        h.doc.scripts_run.insert(n);
         if module {
             let text = h.doc.text_content(n);
             h.pending_modules.push(ModuleSource { node: n, src, text });
@@ -358,7 +469,7 @@ fn note_inserted_scripts(h: &mut Host, id: NodeId) {
             Some(src) => h.out.load_scripts.push((n, src)),
             None => {
                 let text = h.doc.text_content(n);
-                h.pending_inline.push(text);
+                h.pending_inline.push_back((n, text));
             }
         }
     }
@@ -425,6 +536,30 @@ fn register_natives(ctx: &mut Context) {
         })?;
         Ok(ids_array(&ids, ctx))
     });
+    native!(ctx, "__c_near", 2, |_, a, _| {
+        // near(node, which): 0 its first child, 1 the last, 2 the next
+        // sibling, 3 the previous one; 4 more for elements only.
+        let which = a.get_or_undefined(1).as_number().unwrap_or(0.0) as usize;
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            let doc = &h.doc;
+            let fits =
+                |c: &NodeId| (which < 4 || doc.element(*c).is_some()) && !doc.is_generated(*c);
+            let all = |n: NodeId| doc.node(n).children.iter().copied();
+            let found = match which % 4 {
+                0 => all(id).find(fits),
+                1 => all(id).rev().find(fits),
+                way => doc.parent(id).and_then(|p| {
+                    if way == 2 {
+                        all(p).skip_while(|c| *c != id).skip(1).find(fits)
+                    } else {
+                        all(p).rev().skip_while(|c| *c != id).skip(1).find(fits)
+                    }
+                }),
+            };
+            Ok(JsValue::from(found.map_or(-1.0, |n| n.0 as f64)))
+        })
+    });
     native!(ctx, "__c_text", 1, |_, a, _| host(|h| {
         let id = arg_id(h, a, 0)?;
         Ok(match &h.doc.node(id).data {
@@ -442,7 +577,11 @@ fn register_natives(ctx: &mut Context) {
                 NodeData::Element(_) => h.doc.set_text_children(id, &text),
                 _ => {}
             }
-            h.out.mutated = true;
+            let up = h.doc.parent(id).filter(|_| h.doc.element(id).is_none());
+            if h.doc.tag(up.unwrap_or(id)) == Some("style") {
+                h.new_rules = true;
+            }
+            h.changed();
             Ok(JsValue::undefined())
         })
     });
@@ -473,7 +612,7 @@ fn register_natives(ctx: &mut Context) {
                 .map(str::to_string);
             if old.as_deref() != Some(value.as_str()) {
                 h.doc.set_attr(id, &name, &value);
-                h.out.mutated = true;
+                h.changed();
             }
             Ok(JsValue::undefined())
         })
@@ -484,7 +623,7 @@ fn register_natives(ctx: &mut Context) {
             let id = arg_id(h, a, 0)?;
             if h.doc.element(id).and_then(|e| e.attr(&name)).is_some() {
                 h.doc.remove_attr(id, &name);
-                h.out.mutated = true;
+                h.changed();
             }
             Ok(JsValue::undefined())
         })
@@ -565,15 +704,37 @@ fn register_natives(ctx: &mut Context) {
                 None => h.doc.append(parent, child),
             }
         }
-        h.out.mutated = true;
+        h.changed();
         note_inserted_scripts(h, child);
-        Ok(JsValue::undefined())
+        // Scripts in it run before the call returns (see `runInserted`).
+        Ok(JsValue::from(!h.pending_inline.is_empty()))
     }));
+    native!(ctx, "__c_runNext", 0, |_, _, ctx| {
+        // Run the next inserted script; null once there are none.
+        let next = host(|h| {
+            let next = h.pending_inline.pop_front();
+            Ok(next.map(|(n, text)| (h.current.replace(n), text)))
+        })?;
+        let Some((before, text)) = next else {
+            return Ok(JsValue::null());
+        };
+        let r = ctx.eval(Source::from_bytes(&text));
+        host(|h| {
+            h.current = before;
+            Ok(())
+        })?;
+        r.map(|_| JsValue::from(true))
+    });
     native!(ctx, "__c_scrollTop", 1, |_, a, _| host(|h| {
         let id = arg_id(h, a, 0)?;
         Ok(JsValue::from(
             h.doc.scroll.get(&id).copied().unwrap_or(0.0) as f64
         ))
+    }));
+    native!(ctx, "__c_scrollMax", 1, |_, a, _| host(|h| {
+        let id = arg_id(h, a, 0)?;
+        let max = h.geometry().and_then(|g| g.scroll_max.get(&id).copied());
+        Ok(JsValue::from(max.unwrap_or(0.0) as f64))
     }));
     native!(ctx, "__c_setScrollTop", 2, |_, a, ctx| {
         let v = a.get_or_undefined(1).to_number(ctx)?;
@@ -589,7 +750,7 @@ fn register_natives(ctx: &mut Context) {
                     0.0
                 },
             );
-            h.out.mutated = true;
+            h.changed();
             Ok(JsValue::undefined())
         })
     });
@@ -597,32 +758,22 @@ fn register_natives(ctx: &mut Context) {
         let id = arg_id(h, a, 0)?;
         if h.doc.parent(id).is_some() {
             h.doc.detach(id);
-            h.out.mutated = true;
+            h.changed();
         }
         Ok(JsValue::undefined())
     }));
     native!(ctx, "__c_clone", 2, |_, a, _| host(|h| {
         let id = arg_id(h, a, 0)?;
         let deep = a.get_or_undefined(1).to_boolean();
-        let copy = if deep {
-            let src = h.doc.clone();
-            h.doc.import(&src, id)
-        } else {
-            let data = h.doc.node(id).data.clone();
-            h.doc.create(data)
-        };
-        Ok(JsValue::from(copy.0 as f64))
+        Ok(JsValue::from(h.doc.duplicate(id, deep).0 as f64))
     }));
     native!(ctx, "__c_qs", 2, |_, a, ctx| {
         let sel = arg_str(a, 1, ctx)?;
         let sels = parse_sel(&sel)?;
         host(|h| {
             let root = arg_id(h, a, 0)?;
-            Ok(JsValue::from(
-                matching(&h.doc, root, &sels, true)
-                    .first()
-                    .map_or(-1.0, |n| n.0 as f64),
-            ))
+            let found = matching(&mut h.doc, root, &sels, true);
+            Ok(JsValue::from(found.first().map_or(-1.0, |n| n.0 as f64)))
         })
     });
     native!(ctx, "__c_qsa", 2, |_, a, ctx| {
@@ -630,7 +781,7 @@ fn register_natives(ctx: &mut Context) {
         let sels = parse_sel(&sel)?;
         let ids = host(|h| {
             let root = arg_id(h, a, 0)?;
-            Ok(matching(&h.doc, root, &sels, false))
+            Ok(matching(&mut h.doc, root, &sels, false))
         })?;
         Ok(ids_array(&ids, ctx))
     });
@@ -639,9 +790,10 @@ fn register_natives(ctx: &mut Context) {
         let sels = parse_sel(&sel)?;
         host(|h| {
             let id = arg_id(h, a, 0)?;
-            Ok(JsValue::from(
-                h.doc.element(id).is_some() && sels.iter().any(|s| s.matches(&h.doc, id)),
-            ))
+            h.doc.scope = Some(id);
+            let fits = h.doc.element(id).is_some() && sels.iter().any(|s| s.matches(&h.doc, id));
+            h.doc.scope = None;
+            Ok(JsValue::from(fits))
         })
     });
     native!(ctx, "__c_byId", 1, |_, a, ctx| {
@@ -679,11 +831,11 @@ fn register_natives(ctx: &mut Context) {
                 // browsers); mark them so appendChild doesn't run them later.
                 for n in h.doc.descendants(copy) {
                     if h.doc.tag(n) == Some("script") {
-                        h.doc.set_attr(n, "data-cognet-ran", "");
+                        h.doc.scripts_run.insert(n);
                     }
                 }
             }
-            h.out.mutated = true;
+            h.changed();
             Ok(JsValue::undefined())
         })
     });
@@ -719,7 +871,7 @@ fn register_natives(ctx: &mut Context) {
                     None => h.doc.append(parent, copy),
                 }
             }
-            h.out.mutated = true;
+            h.changed();
             Ok(JsValue::undefined())
         })
     });
@@ -744,15 +896,22 @@ fn register_natives(ctx: &mut Context) {
     native!(ctx, "__c_rect", 1, |_, a, ctx| {
         let r = host(|h| {
             let id = arg_id(h, a, 0)?;
-            Ok(h.env.rects.get(&id).copied().map(|r| (r, h.env.scroll_y)))
+            let sy = h.env.scroll_y;
+            let Some(g) = h.geometry() else {
+                return Ok(None);
+            };
+            // What is fixed to the window is at home there, the rest on the
+            // page.
+            let (up, down) = match g.fixed.contains(&id) {
+                true => (0.0, sy),
+                false => (sy, 0.0),
+            };
+            Ok(g.rects
+                .get(&id)
+                .map(|r| [r[0], r[1] - up, r[2], r[3], r[1] + down]))
         })?;
         Ok(match r {
-            Some((r, sy)) => array(
-                [r[0], r[1] - sy, r[2], r[3], r[1]]
-                    .into_iter()
-                    .map(|v| JsValue::from(v as f64)),
-                ctx,
-            ),
+            Some(r) => array(r.into_iter().map(|v| JsValue::from(v as f64)), ctx),
             None => JsValue::null(),
         })
     });
@@ -761,14 +920,118 @@ fn register_natives(ctx: &mut Context) {
         host(|h| {
             Ok(match key.as_str() {
                 "url" => s(&h.env.url),
+                "script" => JsValue::from(h.current.map_or(-1.0, |n| n.0 as f64)),
                 "width" => JsValue::from(h.env.viewport.0 as f64),
                 "height" => JsValue::from(h.env.viewport.1 as f64),
                 "scrollY" => JsValue::from(h.env.scroll_y as f64),
                 "cookie" => s(&h.env.cookie),
                 "now" => JsValue::from(h.env.now_ms),
+                "pageHeight" => JsValue::from(h.geometry().map_or(0.0, |g| g.height as f64)),
                 "focus" => JsValue::from(h.env.focus.map_or(-1.0, |n| n.0 as f64)),
+                "caretStart" => JsValue::from(h.env.caret.0 as f64),
+                "caretEnd" => JsValue::from(h.env.caret.1 as f64),
+                "state" => s(h.env.history_state.as_deref().unwrap_or("null")),
+                "historyLength" => JsValue::from(h.env.history_length.max(1) as f64),
                 _ => JsValue::undefined(),
             })
+        })
+    });
+    native!(ctx, "__c_supports", 2, |_, a, ctx| {
+        // supports(property, ""): is it a property at all?
+        // supports(property, value), supports("", condition): `@supports`.
+        let name = arg_str(a, 0, ctx)?.to_ascii_lowercase();
+        let value = arg_str(a, 1, ctx)?;
+        Ok(JsValue::from(if name.is_empty() {
+            supports_condition(&value) == Some(true)
+        } else if name.starts_with("--") || name.len() > 60 {
+            name.starts_with("--")
+        } else {
+            // `accepts` takes it that `display` falls back to something.
+            let shown = |v: &str| supports_condition(&format!("(display: {v})")) == Some(true);
+            match name.as_str() {
+                _ if value.is_empty() => knows_property(&name),
+                "display" => shown(&value),
+                _ => accepts(&name, value.trim_end_matches("!important").trim()),
+            }
+        }))
+    });
+    native!(ctx, "__c_computed", 2, |_, a, ctx| {
+        let name = arg_str(a, 1, ctx)?;
+        host(|h| {
+            let id = arg_id(h, a, 0)?;
+            // The size in pixels, for what is on the page.
+            let rect = match name.as_str() {
+                "width" | "height" => h.geometry().and_then(|g| g.rects.get(&id).copied()),
+                _ if h.new_rules => {
+                    h.geometry();
+                    None
+                }
+                _ => None,
+            };
+            let Some(styles) = h.env.styles.clone() else {
+                return Ok(JsValue::null());
+            };
+            let old = styles.get(id).filter(|_| !h.stale);
+            if let (Some(vars), true) = (styles.node(id), name.starts_with("--")) {
+                return Ok(s(vars.custom.get(&name).map_or("", |v| v.trim())));
+            }
+            let fresh;
+            let style = match old {
+                Some(style) => style,
+                None => {
+                    let probe = h.probe.get_or_insert_with(|| Probe::new(&styles));
+                    fresh = probe.style(&h.doc, id);
+                    match &fresh {
+                        Some(style) => style,
+                        None => return Ok(JsValue::null()),
+                    }
+                }
+            };
+            if let Some(r) = rect {
+                let wide = name == "width";
+                let border = style.used_border();
+                let pad = |i: usize| style.padding[i].resolve(r[2]).unwrap_or(0.0);
+                let (a, b) = if wide { (1, 3) } else { (0, 2) };
+                let all = if wide { r[2] } else { r[3] };
+                let edges = border[a] + border[b] + pad(a) + pad(b);
+                let used = if style.border_box { all } else { all - edges };
+                return Ok(s(&format_px(used.max(0.0))));
+            }
+            Ok(computed_by_name(&name, style).map_or(JsValue::null(), |v| s(&v)))
+        })
+    });
+    native!(ctx, "__c_store", 4, |_, a, ctx| {
+        // store(what, area, name, value)
+        let what = arg_str(a, 0, ctx)?;
+        let session = arg_str(a, 1, ctx)? == "session";
+        let area = host(|h| Ok(h.storage[session as usize].clone()))?;
+        let mut area = area.lock().unwrap_or_else(|e| e.into_inner());
+        if what == "keys" {
+            let keys: Vec<String> = area.keys().cloned().collect();
+            drop(area);
+            return Ok(strings_array(&keys, ctx));
+        }
+        let name = arg_str(a, 2, ctx)?;
+        Ok(match what.as_str() {
+            "get" => area.get(&name).map_or(JsValue::null(), |v| s(v)),
+            "set" => {
+                let value = arg_str(a, 3, ctx)?;
+                let others = area.iter().filter(|(k, _)| **k != name);
+                let used: usize = others.map(|(k, v)| k.len() + v.len()).sum();
+                let fits = used + name.len() + value.len() <= MAX_STORAGE;
+                if fits {
+                    area.insert(name, value);
+                }
+                JsValue::from(fits)
+            }
+            "remove" => {
+                area.remove(&name);
+                JsValue::undefined()
+            }
+            _ => {
+                area.clear();
+                JsValue::undefined()
+            }
         })
     });
     native!(ctx, "__c_fetch", 6, |_, a, ctx| {
@@ -831,9 +1094,19 @@ fn register_natives(ctx: &mut Context) {
                 "navigate" => h.out.navigate = Some((v, flag)),
                 "reload" => h.out.reload = true,
                 "history" => h.out.history = num.map(|n| n as i32),
-                "url" => {
-                    h.out.url_change = Some(v.clone());
-                    h.env.url = v;
+                // The address, then the state as JSON.
+                "replace" | "push" | "hash" | "hash-replace" if h.out.moves.len() < 1000 => {
+                    let (url, state) = v.split_once('\n').unwrap_or((&v, "null"));
+                    let push = matches!(kind.as_str(), "push" | "hash");
+                    h.out.moves.push(PageMove {
+                        url: url.to_string(),
+                        push,
+                        jump: kind.starts_with("hash"),
+                        state: Some(state.to_string()).filter(|s| s != "null"),
+                    });
+                    h.env.url = url.to_string();
+                    h.env.history_state = Some(state.to_string());
+                    h.env.history_length += push as usize;
                 }
                 "cookie" => {
                     h.out.set_cookies.push(v.clone());
@@ -851,16 +1124,36 @@ fn register_natives(ctx: &mut Context) {
                         h.env.cookie = parts.join("; ");
                     }
                 }
-                "scroll" => h.out.scroll_to = num.map(|n| n as f32),
+                "scroll" => {
+                    let Some(y) = num.filter(|n| n.is_finite()) else {
+                        return Ok(JsValue::undefined());
+                    };
+                    h.out.scroll_to = Some(y as f32);
+                    let most = h.env.geometry.as_ref().map_or(f32::MAX, |g| g.height);
+                    let most = (most - h.env.viewport.1).max(0.0);
+                    h.env.scroll_y = (y as f32).clamp(0.0, most);
+                }
                 "focus" => {
-                    if let Some(n) = num.filter(|n| *n >= 0.0) {
-                        h.out.focus = Some(NodeId(n as usize));
-                        h.env.focus = Some(NodeId(n as usize));
+                    let node = num.filter(|n| *n >= 0.0).map(|n| NodeId(n as usize));
+                    h.out.focus = Some(node);
+                    h.env.focus = node;
+                }
+                "caret" => {
+                    let mut n = v.split(' ').filter_map(|n| n.parse::<usize>().ok());
+                    if let (Some(node), Some(a), Some(b)) = (n.next(), n.next(), n.next()) {
+                        h.out.caret = Some((NodeId(node), a, b));
+                        h.env.caret = (a, b);
                     }
+                }
+                "define" if h.doc.custom_elements.len() < 10_000 => {
+                    h.doc.custom_elements.insert(v.to_ascii_lowercase());
+                    h.changed();
                 }
                 "activate" => {
                     if let Some(n) = num.filter(|n| *n >= 0.0) {
-                        h.out.activate = Some(NodeId(n as usize));
+                        if h.out.activate.len() < 1000 {
+                            h.out.activate.push(NodeId(n as usize));
+                        }
                     }
                 }
                 _ => {}
@@ -891,6 +1184,7 @@ pub struct PageScript {
     inline: usize,
     /// `DOMContentLoaded` and `load` wait for the page's modules.
     loading: bool,
+    storage: [StorageArea; 2],
 }
 
 impl Default for PageScript {
@@ -927,7 +1221,13 @@ impl PageScript {
             loose: Vec::new(),
             inline: 0,
             loading: false,
+            storage: Default::default(),
         }
+    }
+
+    /// The site's `localStorage` and `sessionStorage`.
+    pub fn set_storage(&mut self, areas: [StorageArea; 2]) {
+        self.storage = areas;
     }
 
     /// Use other time limits (tests).
@@ -976,13 +1276,20 @@ impl PageScript {
         deadline::set(Some(until));
         deadline::set_memory_room(Some(SCRIPT_MEMORY));
         let lent = std::mem::take(doc);
+        let (new_rules, stale) = (env.new_rules, env.restyle_due);
         HOST.with(|h| {
             *h.borrow_mut() = Some(Host {
                 doc: lent,
                 env,
                 out: Outcome::default(),
-                pending_inline: Vec::new(),
+                pending_inline: VecDeque::new(),
+                current: None,
                 pending_modules: Vec::new(),
+                new_rules,
+                stale,
+                probe: None,
+                storage: self.storage.clone(),
+                measuring: (Duration::ZERO, (until - Instant::now()) / 5),
             })
         });
         let mut errors = Vec::new();
@@ -995,24 +1302,6 @@ impl PageScript {
         };
         if let Err(e) = self.ctx.run_jobs() {
             errors.push(describe(&e, &mut self.ctx));
-        }
-        // Inline scripts the page inserted run now, in order (bounded).
-        for _ in 0..50 {
-            let next = HOST.with(|h| {
-                h.borrow_mut()
-                    .as_mut()
-                    .map(|h| std::mem::take(&mut h.pending_inline))
-                    .unwrap_or_default()
-            });
-            if next.is_empty() || deadline::was_hit() {
-                break;
-            }
-            for text in next {
-                if let Err(e) = self.ctx.eval(Source::from_bytes(&text)) {
-                    errors.push(describe(&e, &mut self.ctx));
-                }
-                let _ = self.ctx.run_jobs();
-            }
         }
         if deadline::was_hit() {
             self.stopped = true;
@@ -1034,6 +1323,8 @@ impl PageScript {
             );
         }
         host.out.errors.extend(errors);
+        host.out.new_rules |= host.new_rules;
+        host.out.laid_out = host.env.laid_out;
         for m in std::mem::take(&mut host.pending_modules) {
             match self.add_module(&m) {
                 Ok(a) => self.loose.push((a, m.node)),
@@ -1223,6 +1514,23 @@ impl PageScript {
         total
     }
 
+    fn run_script(&mut self, doc: &mut Document, env: Env, sc: &ScriptSource) -> Outcome {
+        let current = |node| {
+            host(|h| {
+                h.current = node;
+                Ok(())
+            })
+        };
+        let run = |ctx: &mut Context| {
+            current(sc.node)?;
+            let r = eval_script(ctx, sc);
+            call_global(ctx, "__cognet_scriptDone", &[])?;
+            current(None)?;
+            r
+        };
+        self.enter(doc, env, run).1
+    }
+
     /// Whether the page's modules are still arriving.
     pub fn waits_for_modules(&self) -> bool {
         self.loading && !self.stopped
@@ -1232,9 +1540,10 @@ impl PageScript {
         let mut total = Outcome::default();
         let mut env = env;
         for sc in scripts {
-            let (_, out) = self.enter(doc, env.clone(), |ctx| eval_script(ctx, sc));
-            if let Some(u) = &out.url_change {
-                env.url = u.clone();
+            let out = self.run_script(doc, env.clone(), sc);
+            if let Some(m) = out.moves.last() {
+                env.url = m.url.clone();
+                env.history_state = m.state.clone();
             }
             let mut out = out;
             if let Some(u) = &sc.url {
@@ -1254,7 +1563,7 @@ impl PageScript {
     pub fn run_more(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
         let mut total = Outcome::default();
         for sc in scripts {
-            let (_, out) = self.enter(doc, env.clone(), |ctx| eval_script(ctx, sc));
+            let out = self.run_script(doc, env.clone(), sc);
             total.merge(out);
         }
         total
@@ -1381,6 +1690,15 @@ impl PageScript {
         .1
     }
 
+    /// The address changed within the page: a link to `#…`, Back or Forward.
+    /// `env` has the new address and state.
+    pub fn moved(&mut self, doc: &mut Document, env: Env, from: &str) -> Outcome {
+        self.enter(doc, env, |ctx| {
+            call_global(ctx, "__cognet_moved", &[s(from)])
+        })
+        .1
+    }
+
     /// Whether `node` itself has a listener or handler for `kind`.
     pub fn listens(&mut self, doc: &mut Document, env: Env, node: NodeId, kind: &str) -> bool {
         if self.stopped {
@@ -1443,7 +1761,7 @@ pub fn collect_scripts(doc: &mut Document) -> Vec<(NodeId, Option<String>, Strin
     let mut out = Vec::new();
     for n in doc.descendants(doc.root()) {
         let Some(el) = doc.element(n) else { continue };
-        if el.tag != "script" || el.attr("data-cognet-ran").is_some() {
+        if el.tag != "script" || doc.scripts_run.contains(&n) {
             continue;
         }
         if !runnable_type(el.attr("type")) || el.attr("nomodule").is_some() {
@@ -1462,7 +1780,7 @@ pub fn collect_scripts(doc: &mut Document) -> Vec<(NodeId, Option<String>, Strin
         out.push((n, src, text));
     }
     for (n, _, _) in &out {
-        doc.set_attr(*n, "data-cognet-ran", "");
+        doc.scripts_run.insert(*n);
     }
     out
 }

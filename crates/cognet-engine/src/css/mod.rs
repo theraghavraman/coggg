@@ -689,8 +689,27 @@ fn fixed_media_feature(name: &str, value: Option<&str>) -> Option<bool> {
         },
         ("hover" | "any-hover" | "pointer" | "any-pointer" | "color", None) => true,
         ("display-mode", Some(v)) => v == "browser",
+        // One dot of a picture to a CSS pixel.
+        ("-webkit-min-device-pixel-ratio" | "min-resolution", Some(v)) => dots(v)? <= 1.0,
+        ("-webkit-max-device-pixel-ratio" | "max-resolution", Some(v)) => dots(v)? >= 1.0,
+        ("-webkit-device-pixel-ratio" | "resolution", Some(v)) => dots(v)? == 1.0,
         _ => return None,
     })
+}
+
+/// A resolution in dots per CSS pixel: `2dppx`, `1.5x`, `192dpi`, or the plain
+/// number of `-webkit-device-pixel-ratio`.
+fn dots(value: &str) -> Option<f32> {
+    let part = |unit: &str, per: f32| {
+        let n = value.strip_suffix(unit)?.trim().parse::<f32>().ok()?;
+        Some(n / per)
+    };
+    part("dppx", 1.0)
+        .or_else(|| part("dpi", 96.0))
+        .or_else(|| part("dpcm", 96.0 / 2.54))
+        .or_else(|| part("x", 1.0))
+        .or_else(|| part("", 1.0))
+        .filter(|n| n.is_finite())
 }
 
 /// Record a layer named `name` inside `parent` (if any) and return its

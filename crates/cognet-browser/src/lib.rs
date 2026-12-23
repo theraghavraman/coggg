@@ -19,6 +19,7 @@ pub mod net;
 pub mod profile;
 pub mod scriptnet;
 pub mod settings;
+pub mod sitedata;
 pub mod submit;
 pub mod updates;
 
@@ -33,6 +34,9 @@ use url::Url;
 /// A loaded page: the final URL after redirects, and the styled document.
 #[derive(Clone, Debug)]
 pub struct Page {
+    /// The document changed since `styled`'s styles were worked out; true if
+    /// its style sheets may have too.
+    pub restyle_due: Option<bool>,
     /// Final URL (after redirects). For an error page, the URL that failed.
     pub url: Url,
     pub requested: Url,
@@ -153,6 +157,8 @@ pub fn redact(url: &Url) -> String {
 /// One `<script>` of a page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageScriptSource {
+    /// Its `<script>` element.
+    pub node: NodeId,
     pub url: Option<String>,
     pub text: String,
 }
@@ -273,15 +279,19 @@ fn plan_modules(
     }
     out.truncate(MAX_PAGE_SCRIPTS);
     for m in &out {
-        doc.set_attr(m.node, "data-cognet-ran", "");
+        doc.scripts_run.insert(m.node);
     }
     (out, map)
 }
 
 /// A page's script before its file is fetched.
-enum PlannedScript {
-    Inline(String),
-    External(Url),
+struct PlannedScript {
+    node: NodeId,
+    /// The file to fetch; without one, `text` is the script.
+    src: Option<Url>,
+    text: String,
+    /// `defer`: runs after the others.
+    last: bool,
 }
 
 /// Collect a document's scripts in order, marking each as taken. Nothing
@@ -321,19 +331,33 @@ fn plan_scripts(
     }
     let mut out = Vec::new();
     for (n, src) in found {
-        doc.set_attr(n, "data-cognet-ran", "");
+        doc.scripts_run.insert(n);
         if out.len() >= MAX_PAGE_SCRIPTS {
             log.push("Skipped the rest of the page's scripts (too many)".into());
             break;
         }
         match src {
-            None => out.push(PlannedScript::Inline(doc.text_content(n))),
+            None => out.push(PlannedScript {
+                node: n,
+                src: None,
+                text: doc.text_content(n),
+                last: false,
+            }),
             Some(src) => match base.join(&src) {
-                Ok(u) => out.push(PlannedScript::External(u)),
+                Ok(u) => {
+                    let has = |a: &str| doc.element(n).is_some_and(|e| e.attr(a).is_some());
+                    out.push(PlannedScript {
+                        node: n,
+                        src: Some(u),
+                        text: String::new(),
+                        last: has("defer") && !has("async"),
+                    })
+                }
                 Err(_) => log.push(format!("Skipped script with invalid address \"{src}\"")),
             },
         }
     }
+    out.sort_by_key(|s| s.last);
     out
 }
 
@@ -537,6 +561,7 @@ fn page_from_text(
     };
     let parse_time = t.elapsed();
     let mut base_page = Page {
+        restyle_due: None,
         url: url.clone(),
         requested: url.clone(),
         redirects: Vec::new(),
@@ -626,7 +651,7 @@ fn page_from_text(
         }
     }
     for p in &planned {
-        if let PlannedScript::External(u) = p {
+        if let Some(u) = &p.src {
             subs.push(Sub::Script(u.clone()));
         }
     }
@@ -719,16 +744,19 @@ fn page_from_text(
             log.push("Skipped the rest of the page's scripts (too many)".into());
             break;
         }
-        match p {
-            PlannedScript::Inline(text) => {
+        let (node, text) = (p.node, p.text);
+        match p.src {
+            None => {
                 script_bytes += text.len();
-                scripts.push(PageScriptSource { url: None, text });
+                let url = None;
+                scripts.push(PageScriptSource { node, url, text });
             }
-            PlannedScript::External(u) => match (results.next().and_then(Option::take), fetcher) {
+            Some(u) => match (results.next().and_then(Option::take), fetcher) {
                 (Some((Ok(text), _)), _) => {
                     log.push(format!("Loaded script {u}"));
                     script_bytes += text.len();
                     scripts.push(PageScriptSource {
+                        node,
                         url: Some(u.to_string()),
                         text,
                     });
@@ -773,6 +801,7 @@ fn page_from_text(
     let styled = StyledDocument::new(doc, sheets);
     timing.style = t.elapsed();
     let mut page = Page {
+        restyle_due: None,
         title,
         form_defaults,
         styled,
@@ -947,8 +976,17 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct History {
     entries: Vec<Url>,
+    /// For each entry, the page it belongs to (entries a script or a link
+    /// to `#…` made belong to the page they were made in) and what the
+    /// script keeps with it (`history.state`, as JSON).
+    marks: Vec<(u64, Option<String>)>,
+    /// How many pages there have been.
+    pages: u64,
     index: usize,
 }
+
+/// Most entries scripts can fill the history with.
+const MAX_ENTRIES: usize = 1000;
 
 impl History {
     pub fn new() -> History {
@@ -969,11 +1007,45 @@ impl History {
     }
     /// Add an entry after the current one, discarding forward entries.
     pub fn push(&mut self, url: Url) {
+        self.pages += 1;
+        self.add(url, self.pages, None);
+    }
+    fn add(&mut self, url: Url, page: u64, state: Option<String>) {
         if !self.entries.is_empty() {
             self.entries.truncate(self.index + 1);
+            self.marks.truncate(self.index + 1);
         }
         self.entries.push(url);
+        self.marks.push((page, state));
         self.index = self.entries.len() - 1;
+    }
+    /// Another entry of the page shown.
+    pub fn push_within(&mut self, url: Url, state: Option<String>) {
+        match self.marks.get(self.index) {
+            Some((page, _)) if self.entries.len() < MAX_ENTRIES => {
+                let page = *page;
+                self.add(url, page, state);
+            }
+            _ => self.replace_within(url, state),
+        }
+    }
+    /// Change the entry shown; the page stays.
+    pub fn replace_within(&mut self, url: Url, state: Option<String>) {
+        if self.entries.is_empty() {
+            return self.push(url);
+        }
+        self.entries[self.index] = url;
+        self.marks[self.index].1 = state;
+    }
+    /// `history.state` of the entry shown.
+    pub fn state(&self) -> Option<&str> {
+        self.marks.get(self.index)?.1.as_deref()
+    }
+    /// Whether the entry `step` from here (-1 is Back) is of the page shown.
+    pub fn same_page(&self, step: isize) -> bool {
+        let page = |i: Option<usize>| i.and_then(|i| self.marks.get(i)).map(|m| m.0);
+        let here = page(Some(self.index));
+        here.is_some() && page(self.index.checked_add_signed(step)) == here
     }
     pub fn can_go_back(&self) -> bool {
         !self.entries.is_empty() && self.index > 0
@@ -1018,6 +1090,12 @@ impl History {
             self.entries[self.index] = url;
         }
     }
+    /// Another page in place of the one shown.
+    pub fn replace_page(&mut self, url: Url) {
+        self.replace_current(url);
+        self.pages += 1;
+        self.marks[self.index] = (self.pages, None);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1061,7 +1139,23 @@ impl Navigation {
                 self.history.go_forward();
                 self.history.replace_current(url);
             }
-            NavRequest::Reload | NavRequest::Replace(_) => self.history.replace_current(url),
+            NavRequest::Reload => self.history.replace_current(url),
+            NavRequest::Replace(_) => self.history.replace_page(url),
+        }
+    }
+
+    /// Like [`Navigation::commit`], for a move within the page shown.
+    pub fn commit_within(&mut self, req: &NavRequest, url: Url) {
+        match req {
+            NavRequest::Go(_) => self.history.push_within(url, None),
+            NavRequest::Replace(_) => self.history.replace_within(url, None),
+            NavRequest::Back => {
+                self.history.go_back();
+            }
+            NavRequest::Forward => {
+                self.history.go_forward();
+            }
+            NavRequest::Reload => {}
         }
     }
 }

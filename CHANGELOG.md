@@ -1,5 +1,67 @@
 # Changelog
 
+## 2.3.0
+
+Pages that are programs work, and pages look like themselves: their own fonts,
+headers that stay in view, and most of what frameworks need. Includes
+everything in 2.2.0.
+
+Pages:
+- **Web fonts**: `@font-face` with TrueType, OpenType, WOFF and WOFF2 files,
+  variable weights, `unicode-range`, and `@import`ed style sheets such as
+  Google Fonts'. Text shows at once and changes when the font is there.
+- **`position: sticky`**: headers, side bars and table headings stay in view.
+- `letter-spacing`, `word-spacing`, `text-indent`, `text-overflow: ellipsis`
+  and `pointer-events`.
+- **`:has()`**, `:lang()`, `:dir()`, `:scope` and `:defined`. A rule for
+  `:root, :host` is no longer dropped as a whole.
+- **CSS variables may use others declared after them.** They were lost, which
+  took the colours and sizes from many design systems. Variables that double
+  in length at each step can no longer use up the memory.
+- Boxes on the same layer are above one another in the order of the page, and
+  a click goes to the one on top.
+- **Absolutely positioned boxes** are centred by `margin: auto`, stay at their
+  place in the line when no side is given, and form fields fill the space
+  between two given sides.
+- Media queries about pixel density (`min-resolution` and the older
+  `-webkit-min-device-pixel-ratio`).
+
+Page scripts:
+- **JavaScript modules**: `import` and `export`, import maps, `import()`,
+  `import.meta.url`.
+- **Frameworks**: React, Preact, Vue, Svelte, Angular, Lit, jQuery, Backbone,
+  Mithril, Knockout and others run the same to-do app as in Chrome, step for
+  step (see `docs/site-checks.md`).
+- **The language itself had holes**, which broke scripts in ways that were hard
+  to see. `this` was lost in an arrow function inside another; shortening an
+  array left its elements in place from the second time on; `{a: {b}, ...rest}`
+  left `a` in `rest`; changing a class after it was used could end in a crash
+  page; `substr`, `escape` and other old functions were missing; dates such
+  as "Jan 5, 2021" couldn't be read.
+- **Sizes and styles are right at any time**: a script that changes something
+  and then asks how large it is gets the new answer (`offsetWidth`,
+  `getBoundingClientRect`, `getComputedStyle`).
+- Keys, clicks, double clicks, `focus`, `blur` and `change` come when and in
+  the order other browsers send them; `click()` does what a click does; a
+  script can set the caret and the selection of a field.
+- **Back and Forward work inside a page** that keeps its own addresses
+  (`pushState`, `#…`), with `popstate`, `hashchange` and `history.state`.
+- `localStorage` lasts from page to page while Cognet is open. It is never
+  written to disk, and Clear browsing data empties it.
+- `<template>`, `MutationObserver`, `document.write`, `currentScript`, lists
+  that follow the page, `TreeWalker`, `Range`, `DOMParser`, `Blob`,
+  `TextEncoder`, a small `Intl` (American English), and more.
+- A page that stays empty because its script failed says so.
+
+Window:
+- Each tab remembers which field you were typing in. A page that finished
+  loading in another tab used to take the keyboard away.
+
+Tools:
+- `--click-on`, `--double-click-on` and `--hover-on` take a CSS selector;
+  `--reload` loads the page again.
+- Pages with style-heavy scripts are laid out once for several script steps.
+
 ## 2.2.0
 
 The release meant for everyone: safe against hostile pages, usable without
