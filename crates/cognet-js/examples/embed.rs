@@ -13,11 +13,7 @@ fn main() {
         Ok(Value::from(x * 2.0))
     });
     vm.limits.until = Some(Instant::now() + Duration::from_secs(2));
-    for text in [
-        "[1, 2, 3].map(double).join(' + ')",
-        "null.x",
-        "for (;;);",
-    ] {
+    for text in ["[1, 2, 3].map(double).join(' + ')", "null.x", "for (;;);"] {
         match vm.run_script(text, "example.js") {
             Ok(v) => println!("{text}  =>  {}", vm.inspect(&v)),
             Err(Halt::Throw(e)) => println!("{text}  threw  {}", vm.inspect(&e)),
