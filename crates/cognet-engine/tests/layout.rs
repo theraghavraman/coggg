@@ -259,7 +259,7 @@ fn boxes(html: &str, width: f32) -> Vec<(String, f32, f32)> {
     ));
     let r = s.render(width, &FixedMeasurer);
     let mut out = Vec::new();
-    let mut todo = vec![&r.layout.root];
+    let mut todo: Vec<&LayoutBox> = r.layout.root.iter().collect();
     while let Some(b) = todo.pop() {
         let id = b.node.and_then(|n| s.doc.element(n)?.id());
         if let Some(id) = id {
