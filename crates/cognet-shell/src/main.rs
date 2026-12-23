@@ -604,7 +604,10 @@ const PAGE_STACK: usize = 8 * 1024 * 1024;
 
 enum UserEvent {
     Loaded(u64, Box<Page>),
-    Script(Box<cognet_shell::app::ScriptJob>, cognet_shell::app::ScriptFile),
+    Script(
+        Box<cognet_shell::app::ScriptJob>,
+        cognet_shell::app::ScriptFile,
+    ),
     /// Parts of an answer to a page script's request have arrived.
     ScriptFetch(
         Arc<cognet_shell::app::ScriptFetchJob>,
