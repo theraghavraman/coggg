@@ -1193,6 +1193,20 @@ impl Margins {
     }
 }
 
+/// Whether `overflow` makes a box keep its floats and margins to itself.
+/// `clip` doesn't, and what `<body>` says is meant for the window, unless
+/// `<html>` says something too.
+fn holds_flow(ctx: &Ctx, node: NodeId, st: &ComputedStyle) -> bool {
+    if !matches!(st.overflow, Overflow::Hidden | Overflow::Scroll) {
+        return false;
+    }
+    let html = match ctx.doc.tag(node) {
+        Some("body") => ctx.doc.parent(node),
+        _ => None,
+    };
+    html.is_none_or(|h| ctx.style(h).overflow != Overflow::Visible)
+}
+
 /// Whether the margins of what is in this block of the normal flow can't
 /// come out of it: it is laid out as a page of its own.
 fn keeps_margins(ctx: &Ctx, b: &BuildBlock, st: &ComputedStyle) -> bool {
@@ -1200,7 +1214,7 @@ fn keeps_margins(ctx: &Ctx, b: &BuildBlock, st: &ComputedStyle) -> bool {
         || is_button(ctx, b.node)
         || st.inline_level
         || st.flow_root
-        || st.overflow != Overflow::Visible
+        || holds_flow(ctx, b.node, st)
         || !matches!(st.display, Display::Block | Display::ListItem)
         || ctx.is_image(b.node)
 }
@@ -1209,6 +1223,11 @@ fn keeps_margins(ctx: &Ctx, b: &BuildBlock, st: &ComputedStyle) -> bool {
 /// side (0 the top, 2 the bottom) and what is in it.
 fn is_open(st: &ComputedStyle, side: usize, cb_w: f32) -> bool {
     st.used_border()[side] == 0.0 && st.padding[side].resolve(cb_w).unwrap_or(0.0) == 0.0
+}
+
+fn only_marks(items: &[InlineItem]) -> bool {
+    let mark = |i: &InlineItem| matches!(i.kind, ItemKind::Mark { .. });
+    items.iter().all(mark)
 }
 
 /// The margin above a block, with those of its first blocks that come out
@@ -1226,8 +1245,11 @@ fn margin_above(ctx: &Ctx, b: &BuildBlock, cb_w: f32, depth: usize) -> (Margins,
     }
     let mut floats = false;
     for c in &b.children {
-        let BuildChild::Block(c) = c else {
-            return (all, None);
+        let c = match c {
+            BuildChild::Block(c) => c,
+            // Only the places of positioned boxes: no line.
+            BuildChild::Inline(items) if only_marks(items) => continue,
+            BuildChild::Inline(_) => return (all, None),
         };
         if !c.anon_table {
             let cst = ctx.style(c.node);
@@ -1480,7 +1502,7 @@ pub(crate) fn layout_block(
         || forced_width.is_some()
         || st.is_floated()
         || st.is_out_of_flow()
-        || st.overflow != Overflow::Visible
+        || holds_flow(ctx, b.node, st)
         || st.display == Display::Flex
         || st.display == Display::Grid
         || replaced.is_some();
@@ -1619,7 +1641,7 @@ pub(crate) fn layout_block(
                     // beside floats rather than under them.
                     let child_bfc = cb.anon_table
                         || cst.flow_root
-                        || cst.overflow != Overflow::Visible
+                        || holds_flow(ctx, cb.node, cst)
                         || matches!(cst.display, Display::Flex | Display::Grid | Display::Table);
                     let (cx, cw) = if child_bfc {
                         let (off, w) = ctx.float_band(top, 1.0, x, content_w);
@@ -1720,9 +1742,11 @@ pub(crate) fn layout_block(
                             fit: Fit::default(),
                         });
                     }
-                    cursor += h;
-                    prev_mb = None;
-                    at_top = false;
+                    if !only_marks(items) {
+                        cursor += h;
+                        prev_mb = None;
+                        at_top = false;
+                    }
                 })();
             }
         }

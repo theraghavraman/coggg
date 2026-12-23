@@ -3877,7 +3877,7 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             self::Overflow::Visible => "visible",
             self::Overflow::Hidden => "hidden",
             self::Overflow::Clip => "clip",
-            self::Overflow::Scroll => "auto (the content scrolls inside the box)",
+            self::Overflow::Scroll => "auto",
         }
         .into(),
         BorderTopLeftRadius => fmt_size(cs.border_radius[0], "0px"),

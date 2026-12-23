@@ -799,7 +799,22 @@
     set scrollTop(v) { if (isRoot(this)) out("scroll", Number(v) || 0); else nat.setScrollTop(this[ID], Number(v) || 0); }
     get scrollLeft() { return 0; }
     set scrollLeft(v) {}
-    scrollIntoView() { const r = nat.rect(this[ID]); if (r) out("scroll", r[4]); }
+    scrollIntoView(o) {
+      if (nat.rect(this[ID]) === null) return;
+      const how = o === false ? "end" : (o && typeof o === "object" && o.block) || "start";
+      const by = (top, bottom, from, to) => how === "start" ? top - from : how === "end" ? bottom - to : how === "center" ? (top + bottom - from - to) / 2 : top < from ? top - from : bottom > to ? Math.min(bottom - to, top - from) : 0;
+      // First within the boxes around it that scroll, then on the page.
+      for (let e = this; e && !isRoot(e); e = e.parentElement) {
+        if (e !== this && e.localName !== "body" && /^(auto|scroll|hidden)$/.test(nat.computed(e[ID], "overflow-y")) && nat.scrollMax(e[ID]) > 0) {
+          const r = rectOf(this), from = rectOf(e).top + e.clientTop;
+          e.scrollTop += by(r.top, r.bottom, from, from + e.clientHeight);
+        }
+        // What stays in its place in the window isn't reached by scrolling.
+        if (nat.computed(e[ID], "position") === "fixed") return;
+      }
+      const r = rectOf(this), d = by(r.top, r.bottom, 0, nat.env("height"));
+      if (d) out("scroll", nat.env("scrollY") + d);
+    }
     scrollTo(x, y) { this.scrollTop = typeof x === "object" ? (x.top || 0) : Number(y) || 0; }
     scroll(x, y) { this.scrollTo(x, y); }
     scrollBy(x, y) { this.scrollTop += typeof x === "object" ? (x.top || 0) : Number(y) || 0; }
