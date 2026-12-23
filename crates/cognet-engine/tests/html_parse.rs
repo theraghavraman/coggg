@@ -109,10 +109,27 @@ fn comments_doctype_and_whitespace() {
         .iter()
         .any(|&n| matches!(doc.node(n).data, NodeData::Comment(ref c) if c == " hi ")));
     let head = doc.find_first("head").unwrap();
-    assert!(
-        doc.node(head).children.is_empty(),
-        "whitespace in head dropped"
+    assert_eq!(doc.node(head).children.len(), 1, "space stays where it is");
+}
+
+#[test]
+fn head_and_what_follows_the_page() {
+    let doc = parse(
+        "<html><head><script>1</script><template><div><p>in</p></div></template></head>\n\
+         <script>2</script><!-- a --><body>x</body><!-- b --></html><!-- c -->",
     );
+    let kids = |n| doc.node(n).children.iter().map(|&c| doc.start_tag(c));
+    let head = doc.find_first("head").unwrap();
+    let names: Vec<String> = kids(head).collect();
+    assert_eq!(names, ["<script>", "<template>", "<script>"]);
+    let html = doc.document_element().unwrap();
+    assert_eq!(kids(html).count(), 5, "head, space, comment, body, comment");
+    assert_eq!(kids(doc.root()).count(), 2, "html and the last comment");
+    // What a template has isn't on the page, but it is written with it.
+    let t = doc.find_first("template").unwrap();
+    assert!(doc.node(t).children.is_empty());
+    assert_eq!(doc.inner_html(t), "<div><p>in</p></div>");
+    assert!(doc.find_first("div").is_none());
 }
 
 #[test]

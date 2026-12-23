@@ -95,7 +95,14 @@ pub struct Document {
     pub custom_elements: std::collections::HashSet<String>,
     /// What `:scope` means while a script looks for elements.
     pub scope: Option<NodeId>,
+    /// What is in each `<template>`: a stock of content for scripts, in a
+    /// tree of its own under a [`FRAGMENT_TAG`] element.
+    pub contents: std::collections::HashMap<NodeId, NodeId>,
 }
+
+/// The element that stands for a document fragment. It can't occur in
+/// parsed HTML.
+pub const FRAGMENT_TAG: &str = "cognet-fragment";
 
 impl Default for Document {
     fn default() -> Self {
@@ -115,6 +122,7 @@ impl Document {
             scripts_run: Default::default(),
             custom_elements: Default::default(),
             scope: None,
+            contents: Default::default(),
             scroll: Default::default(),
             scripting: false,
         }
@@ -498,6 +506,34 @@ impl Document {
     }
 
     /// A copy of a node, with all it contains if `deep`, not yet in the tree.
+    /// The tree of what is in `template`, made if it has none yet.
+    pub fn content_of(&mut self, template: NodeId) -> NodeId {
+        if let Some(&f) = self.contents.get(&template) {
+            return f;
+        }
+        let f = self.create(NodeData::Element(ElementData {
+            tag: FRAGMENT_TAG.into(),
+            attrs: Vec::new(),
+        }));
+        self.contents.insert(template, f);
+        f
+    }
+
+    /// Take what a parsed page has in its `<template>`s out of the page.
+    pub fn stock_templates(&mut self) {
+        for t in 0..self.nodes.len() {
+            let t = NodeId(t);
+            if self.tag(t) == Some("template") && !self.node(t).children.is_empty() {
+                let inside = self.node(t).children.clone();
+                let f = self.content_of(t);
+                for c in inside {
+                    self.detach(c);
+                    self.append(f, c);
+                }
+            }
+        }
+    }
+
     pub fn duplicate(&mut self, id: NodeId, deep: bool) -> NodeId {
         let copy = |doc: &mut Document, id: NodeId| {
             let data = doc.node(id).data.clone();
@@ -510,6 +546,10 @@ impl Document {
         let top = copy(self, id);
         let mut todo = if deep { vec![(id, top)] } else { Vec::new() };
         while let Some((from, to)) = todo.pop() {
+            if let Some(&f) = self.contents.get(&from) {
+                let new = self.content_of(to);
+                todo.push((f, new));
+            }
             for child in self.node(from).children.clone() {
                 // `::before` and `::after` are made anew where needed.
                 if self.is_generated(child) {
@@ -530,6 +570,10 @@ impl Document {
         // Not recursive: a script can build a tree of any depth.
         let mut todo = vec![(node, root)];
         while let Some((from, to)) = todo.pop() {
+            if let Some(&f) = src.contents.get(&from) {
+                let new = self.content_of(to);
+                todo.push((f, new));
+            }
             for &c in &src.node(from).children {
                 if src.is_generated(c) {
                     continue;
@@ -545,7 +589,8 @@ impl Document {
     /// Serialize the children of `id` as HTML (`innerHTML`).
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut out = String::new();
-        for &c in &self.nodes[id.0].children {
+        let from = self.contents.get(&id).unwrap_or(&id);
+        for &c in &self.nodes[from.0].children {
             self.serialize_into(c, &mut out, 0);
         }
         out
@@ -603,7 +648,8 @@ impl Document {
                 if crate::html::is_void(&e.tag) {
                     return;
                 }
-                for &c in &self.nodes[id.0].children {
+                let from = self.contents.get(&id).unwrap_or(&id);
+                for &c in &self.nodes[from.0].children {
                     self.serialize_into(c, out, depth + 1);
                 }
                 let _ = write!(out, "</{}>", e.tag);

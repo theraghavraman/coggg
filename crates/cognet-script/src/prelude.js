@@ -6,7 +6,7 @@
   const G = globalThis;
   const nat = {};
   for (const k of ["nodeType", "tag", "parent", "children", "text", "setText", "getAttr",
-    "setAttr", "removeAttr", "attrNames", "create", "createText", "insert", "detach", "clone",
+    "setAttr", "removeAttr", "attrNames", "create", "createText", "insert", "detach", "clone", "content",
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
@@ -14,8 +14,8 @@
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
-  const makeStreams = G.__c_streams, makeNet = G.__c_net;
-  delete G.__c_streams; delete G.__c_net;
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath } = G;
+  for (const k of ["streams", "net", "xpath"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0;
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
@@ -54,7 +54,7 @@
       wrappers.set(id, w);
       if (registry.size && registry.has(tag)) upgrade(w);
     } else if (t === 3 || t === 8) { wrapping = true; w = t === 3 ? new Text(id) : new Comment(id); wrapping = false; }
-    else w = new Node(id);
+    else w = t === 10 ? new DocumentType(id) : new Node(id);
     wrappers.set(id, w);
     return w;
   }
@@ -101,7 +101,7 @@
       name = String(name);
       if (!/^[a-z][^A-Z\s]*-[^A-Z\s]*$/.test(name)) throw new SyntaxError(`"${name}" is not a valid custom element name`);
       if (typeof C !== "function") throw new TypeError("The second argument is not a constructor");
-      if (registry.has(name) || names.has(C)) throw new Error(`NotSupportedError: "${name}" or its class is already defined`);
+      if (registry.has(name) || names.has(C)) throw new DOMException(`"${name}" or its class is already defined`, "NotSupportedError");
       registry.set(name, C);
       out("define", name);
       names.set(C, name);
@@ -419,13 +419,12 @@
       for (const k of this._adopt(n)) { nat.insert(this[ID], k, r); moved(k, true); }
       return n;
     }
-    removeChild(n) { if (nat.parent(idOf(n)) !== this[ID]) throw new Error("NotFoundError: not a child"); nat.detach(n[ID]); moved(n[ID], false); return n; }
+    removeChild(n) { if (nat.parent(idOf(n)) !== this[ID]) throw new DOMException("The node to be removed is not a child of this node", "NotFoundError"); nat.detach(n[ID]); moved(n[ID], false); return n; }
     replaceChild(n, old) { this.insertBefore(n, old); return this.removeChild(old); }
     remove() { nat.detach(this[ID]); moved(this[ID], false); }
     cloneNode(deep) {
       const copy = nat.clone(this[ID], !!deep);
       if (namespaces.has(this[ID])) namespaces.set(copy, namespaces.get(this[ID]));
-      if (deep) cloneContents(this[ID], copy);
       return this.nodeType === 11 ? fragmentOf(copy) : wrap(copy);
     }
     isEqualNode(o) { return o && o.outerHTML === this.outerHTML; }
@@ -1028,32 +1027,22 @@
     checkValidity() { return this.elements.every((e) => !e.checkValidity || e.checkValidity()); }
     reportValidity() { return this.checkValidity(); }
   }
-  // What is in a <template> lives in a fragment of its own, made when a
-  // script first asks for it.
-  const contents = new Map();
+  // What is in a <template> lives in a fragment of its own.
   const fragmentOf = (id) => {
     let f = wrappers.get(id);
     if (!(f instanceof DocumentFragment)) { wrapping = true; f = new DocumentFragment(id); wrapping = false; wrappers.set(id, f); }
     return f;
   };
-  function cloneContents(from, to) {
-    if (!contents.size) return;
-    const inside = (id) => (nat.tag(id) === "template" ? [id] : []).concat(nat.qsa(id, "template"));
-    const a = inside(from), b = inside(to);
-    a.forEach((t, i) => { const f = contents.get(t); if (f && b[i] !== undefined) contents.set(b[i], f.cloneNode(true)); });
-  }
   class HTMLTemplateElement extends HTMLElement {
-    get content() {
-      let f = contents.get(this[ID]);
-      if (!f) {
-        f = document.createDocumentFragment();
-        for (const c of nat.children(this[ID])) nat.insert(f[ID], c, -1);
-        contents.set(this[ID], f);
-      }
-      return f;
-    }
-    get innerHTML() { return nat.innerHTML(this.content[ID], false); }
-    set innerHTML(v) { nat.setInnerHTML(this.content[ID], v === null ? "" : String(v)); }
+    get content() { return fragmentOf(nat.content(this[ID])); }
+    get innerHTML() { return nat.innerHTML(this[ID], false); }
+    set innerHTML(v) { nat.setInnerHTML(nat.content(this[ID]), v === null ? "" : String(v)); }
+  }
+  class DocumentType extends Node {
+    get name() { return "html"; }
+    get nodeName() { return "html"; }
+    get publicId() { return ""; }
+    get systemId() { return ""; }
   }
   class DocumentFragment extends Node {
     constructor(id) { super(wrapping ? id : nat.create("cognet-fragment")); if (!wrapping) wrappers.set(this[ID], this); }
@@ -1227,7 +1216,7 @@
     get styleSheets() { return this.querySelectorAll("style, link[rel~=stylesheet]").map(sheetOf).filter(Boolean); }
     get adoptedStyleSheets() { return adopted; }
     set adoptedStyleSheets(v) { adopt([...v]); }
-    get doctype() { const d = nat.children(0).find((c) => nat.nodeType(c) === 10); return d === undefined ? null : { name: "html", nodeType: 10, nodeName: "html", publicId: "", systemId: "", ownerDocument: this }; }
+get doctype() { return wrap(nat.children(0).find((c) => nat.nodeType(c) === 10)); }
     get fonts() { return { ready: Promise.resolve(), status: "loaded", check: () => true, load: () => Promise.resolve([]), addEventListener() {}, removeEventListener() {}, forEach() {}, add() {}, size: 0 }; }
     get lastModified() { return "01/01/1970 00:00:00"; }
     get contentType() { return "text/html"; }
@@ -1379,7 +1368,7 @@
     insertNode(n) { const c = this.startContainer; if (c.nodeType === 3) c.parentNode.insertBefore(n, c.splitText(this.startOffset)); else c.insertBefore(n, c.childNodes[this.startOffset] || null); }
     surroundContents(n) { n.appendChild(this.extractContents()); this.insertNode(n); }
     cloneRange() { const r = new Range(); r.setStart(this.startContainer, this.startOffset); r.setEnd(this.endContainer, this.endOffset); return r; }
-    createContextualFragment(html) { const t = document.createElement("template"); t.innerHTML = html; return t.content; }
+    createContextualFragment(html) { const f = document.createDocumentFragment(); nat.setInnerHTML(f[ID], String(html), true); return f; }
     getBoundingClientRect() { const n = this.startContainer.nodeType === 1 ? this.startContainer : this.startContainer.parentElement; return n ? rectOf(n) : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; }
     getClientRects() { return [this.getBoundingClientRect()]; }
     toString() { return this._nodes().map((n) => n.textContent).join(""); }
@@ -1405,7 +1394,7 @@
   }
   const implementation = {
     createHTMLDocument: (t) => { const d = apart(); d.title = t || ""; return d; },
-    createDocument: () => apart(), createDocumentType: () => ({ nodeType: 10 }), hasFeature: () => true,
+    createDocument: () => apart(), createDocumentType: (name) => ({ nodeType: 10, name, nodeName: name, publicId: "", systemId: "" }), hasFeature: () => true,
   };
   class DOMParser {
     parseFromString(text, type) {
@@ -1465,11 +1454,11 @@
       raw.detach(c);
       if (was >= 0) tell(was, { type: "childList", removedNodes: list([c]) });
     };
-    for (const k of ["setInnerHTML", "setText"]) nat[k] = (id, v) => {
-      if (!watchers.size) return raw[k](id, v);
-      if (raw.nodeType(id) !== 1) { const oldValue = raw.text(id); raw[k](id, v); return tell(id, { type: "characterData", oldValue }); }
+    for (const k of ["setInnerHTML", "setText"]) nat[k] = (id, v, w) => {
+      if (!watchers.size) return raw[k](id, v, w);
+      if (raw.nodeType(id) !== 1) { const oldValue = raw.text(id); raw[k](id, v, w); return tell(id, { type: "characterData", oldValue }); }
       const old = raw.children(id);
-      raw[k](id, v);
+      raw[k](id, v, w);
       const now = raw.children(id);
       if (old.length || now.length) tell(id, { type: "childList", removedNodes: list(old), addedNodes: list(now) });
     };
@@ -2042,6 +2031,9 @@
   net.handlersOf(WebSocket, ["open", "message", "error", "close"]);
   for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) { WebSocket[k] = v; WebSocket.prototype[k] = v; }
 
+  const xpath = makeXPath(Node, DOMException);
+  for (const k of ["evaluate", "createExpression", "createNSResolver"]) Object.defineProperty(Document.prototype, k, { value: xpath.XPathEvaluator.prototype[k], writable: true, configurable: true });
+
   const selection = { rangeCount: 0, toString() { return ""; }, removeAllRanges() {}, addRange() {}, getRangeAt() { return new Range(); }, collapse() {}, empty() {}, selectAllChildren() {}, setBaseAndExtent() {}, extend() {}, isCollapsed: true, type: "None", anchorNode: null, focusNode: null, anchorOffset: 0, focusOffset: 0 };
 
   const api = {
@@ -2058,12 +2050,12 @@
     Window: class Window extends EventTarget { static [Symbol.hasInstance](w) { return w === G; } },
     Node, Element, HTMLElement, HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLAnchorElement, HTMLImageElement,
     HTMLFormElement, HTMLTemplateElement, HTMLScriptElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLCanvasElement, ...plainClasses,
-    SVGElement, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentFragment, ShadowRoot: class ShadowRoot extends DocumentFragment {}, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
+    SVGElement, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentType, DocumentFragment, ShadowRoot: class ShadowRoot extends DocumentFragment {}, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, HashChangeEvent, PopStateEvent, MessageEvent, StorageEvent,
     WheelEvent: MouseEvent, DragEvent: MouseEvent, CompositionEvent: UIEvent, ErrorEvent, CloseEvent, PromiseRejectionEvent, AnimationEvent: Event, TransitionEvent: Event,
     CSSStyleSheet, StyleSheet: CSSStyleSheet, CSSRule, CSSStyleRule: CSSRule, CSSStyleDeclaration: class CSSStyleDeclaration {}, DOMException, DOMParser, XMLSerializer, Range, TreeWalker, NodeIterator, NodeFilter,
     CSS: { escape: cssIdent, supports: (p, v) => v === undefined ? nat.supports("", String(p)) : nat.supports(String(p), String(v)) },
-    DOMTokenList, Storage, URL, URLSearchParams, AbortController, AbortSignal, ...streams.api, ...net.api, WebSocket,
+    DOMTokenList, Storage, URL, URLSearchParams, AbortController, AbortSignal, ...streams.api, ...net.api, ...xpath, WebSocket,
     MutationObserver, WebKitMutationObserver: MutationObserver, ResizeObserver: SizeObserver,  PerformanceObserver: Observer, IntersectionObserver,
     setTimeout: (f, ms, ...a) => addTimer(f, ms, a, false),
     setInterval: (f, ms, ...a) => addTimer(f, ms, a, true),

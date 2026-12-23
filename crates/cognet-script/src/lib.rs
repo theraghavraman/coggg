@@ -45,9 +45,13 @@ pub use geometry::{Geometry, Measure};
 
 /// The JavaScript side of the web API.
 pub const PRELUDE: &str = include_str!("prelude.js");
-/// Streams, and what talks to servers: each makes a function that the
-/// prelude calls and takes away.
-const PARTS: [&str; 2] = [include_str!("streams.js"), include_str!("net.js")];
+/// Streams, what talks to servers, and XPath: each makes a function that
+/// the prelude calls and takes away.
+const PARTS: [&str; 3] = [
+    include_str!("streams.js"),
+    include_str!("net.js"),
+    include_str!("xpath.js"),
+];
 const PRELUDE_NAME: &str = "internal:prelude";
 
 const STOPPED: &str = "The page's scripts took too long or too much memory and were stopped";
@@ -408,6 +412,16 @@ fn arg_str(vm: &mut Vm, a: Args, i: usize) -> Res<String> {
 /// The first three arguments as numbers; -1 for what is none.
 fn numbers(vm: &Vm, a: Args) -> [f64; 3] {
     [0, 1, 2].map(|i| vm.arg(a, i).num().unwrap_or(-1.0))
+}
+
+/// Scripts among the nodes made since there were `before` of them came with
+/// `innerHTML` and the like: they never run, as in other browsers.
+fn never_run(doc: &mut Document, before: usize) {
+    for n in (before..doc.nodes.len()).map(NodeId) {
+        if doc.tag(n) == Some("script") {
+            doc.scripts_run.insert(n);
+        }
+    }
 }
 
 fn arg_id(h: &Host, n: [f64; 3], i: usize) -> Does<NodeId> {
@@ -872,6 +886,14 @@ fn register_natives(vm: &mut Vm) {
             Ok(Value::from(found.map_or(-1.0, |n| n.0 as f64)))
         })
     });
+    native!(vm, "__c_content", 1, |vm, a| {
+        // The fragment with what is in a <template>.
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            Ok(Value::from(h.doc.content_of(id).0 as f64))
+        })
+    });
     native!(vm, "__c_innerHTML", 2, |vm, a| {
         let n = numbers(vm, a);
         let outer = vm.arg(a, 1).truthy();
@@ -884,25 +906,23 @@ fn register_natives(vm: &mut Vm) {
         }))
         })
     });
-    native!(vm, "__c_setInnerHTML", 2, |vm, a| {
+    native!(vm, "__c_setInnerHTML", 3, |vm, a| {
         let n = numbers(vm, a);
         let html = arg_str(vm, a, 1)?;
+        let may_run = vm.arg(a, 2).truthy();
         host(vm, |h| {
             let id = arg_id(h, n, 0)?;
             for c in visible_children(&h.doc, id) {
                 h.doc.detach(c);
             }
             let (frag, kids) = cognet_engine::html::parse_fragment(&html);
+            let before = h.doc.nodes.len();
             for k in kids {
                 let copy = h.doc.import(&frag, k);
                 h.doc.append(id, copy);
-                // Scripts inserted with innerHTML never run (as in other
-                // browsers); mark them so appendChild doesn't run them later.
-                for n in h.doc.descendants(copy) {
-                    if h.doc.tag(n) == Some("script") {
-                        h.doc.scripts_run.insert(n);
-                    }
-                }
+            }
+            if !may_run {
+                never_run(&mut h.doc, before);
             }
             h.changed();
             Ok(Value::Undefined)
@@ -934,6 +954,7 @@ fn register_natives(vm: &mut Vm) {
                 }
                 _ => None,
             };
+            let before = h.doc.nodes.len();
             for k in kids {
                 let copy = h.doc.import(&frag, k);
                 match reference {
@@ -941,6 +962,7 @@ fn register_natives(vm: &mut Vm) {
                     None => h.doc.append(parent, copy),
                 }
             }
+            never_run(&mut h.doc, before);
             h.changed();
             Ok(Value::Undefined)
         })

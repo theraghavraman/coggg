@@ -38,6 +38,7 @@ fn parse_as(html: &str, scripting: bool) -> Document {
     }
     let mut doc = b.finish();
     doc.scripting = scripting;
+    doc.stock_templates();
     doc
 }
 
@@ -64,7 +65,9 @@ const VOID: &[&str] = &[
     "track", "wbr", "keygen",
 ];
 
-const HEAD_ONLY: &[&str] = &["base", "link", "meta", "title", "style", "noscript"];
+const HEAD_ONLY: &[&str] = &[
+    "base", "link", "meta", "title", "style", "noscript", "script", "template",
+];
 
 /// HTML start tags that end an unclosed `<svg>` (with [`CLOSES_P`]).
 const ENDS_SVG: &[&str] = &[
@@ -123,6 +126,15 @@ fn is_heading(tag: &str) -> bool {
     matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
+/// Which end tag of the page itself was read last, with nothing but space
+/// and comments since.
+#[derive(Clone, Copy, PartialEq)]
+enum Ended {
+    No,
+    Body,
+    Html,
+}
+
 struct TreeBuilder {
     doc: Document,
     /// Stack of open elements; `stack[0]` is `html` once it exists.
@@ -130,6 +142,8 @@ struct TreeBuilder {
     html: Option<NodeId>,
     head: Option<NodeId>,
     body: Option<NodeId>,
+    head_ended: bool,
+    ended: Ended,
 }
 
 impl TreeBuilder {
@@ -140,6 +154,8 @@ impl TreeBuilder {
             html: None,
             head: None,
             body: None,
+            head_ended: false,
+            ended: Ended::No,
         }
     }
 
@@ -194,6 +210,19 @@ impl TreeBuilder {
         self.body = Some(body);
         self.stack.push(body);
         body
+    }
+
+    /// Whether a `<template>` in the head is open: what it has is read the
+    /// way the body is.
+    fn template_in_head(&self) -> bool {
+        self.stack.iter().any(|&n| self.tag_of(n) == "template")
+    }
+
+    /// Something for the head came after `</head>`: go back after it.
+    fn leave_ended_head(&mut self) {
+        if self.head_ended && self.head == Some(self.current()) {
+            self.stack.truncate(1);
+        }
     }
 
     fn merge_attrs(&mut self, target: NodeId, attrs: Vec<(String, String)>) {
@@ -270,23 +299,33 @@ impl TreeBuilder {
             }
             Token::Comment(c) => {
                 let n = self.doc.create(NodeData::Comment(c));
-                let parent = self.current();
+                let parent = match (self.ended, self.html) {
+                    (Ended::Html, _) => self.doc.root(),
+                    (Ended::Body, Some(html)) => html,
+                    _ => self.current(),
+                };
                 self.doc.append(parent, n);
             }
             Token::Text(t) => {
+                const SPACE: [char; 5] = [' ', '\t', '\n', '\x0c', '\r'];
+                if !t.trim_start_matches(SPACE).is_empty() {
+                    self.ended = Ended::No;
+                }
                 if self.body.is_none() {
-                    // In head mode: whitespace is dropped; text inside
-                    // <title>/<style> belongs to that element.
+                    // In head mode: text inside <title>, <style> and so on
+                    // belongs to that element; space stays where it is.
                     let cur = self.current();
                     let in_head_element = self.head.is_some()
-                        && cur != self.head.unwrap()
-                        && Some(cur) != self.html
-                        && self.doc.parent(cur) == self.head;
+                        && Some(cur) != self.head
+                        && Some(cur) != self.html;
                     if in_head_element {
                         self.insert_text(&t);
                         return;
                     }
-                    let trimmed = t.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+                    let trimmed = t.trim_start_matches(SPACE);
+                    if self.head.is_some() && trimmed.len() < t.len() {
+                        self.insert_text(&t[..t.len() - trimmed.len()]);
+                    }
                     if trimmed.is_empty() {
                         return;
                     }
@@ -376,9 +415,13 @@ impl TreeBuilder {
                 return;
             }
             "head" => {
-                if self.body.is_none() {
+                if self.body.is_none() && !self.head_ended {
                     let h = self.ensure_head();
                     self.merge_attrs(h, attrs);
+                    if self.current() != h {
+                        self.stack.truncate(1);
+                        self.stack.push(h);
+                    }
                 }
                 return;
             }
@@ -390,17 +433,22 @@ impl TreeBuilder {
             _ => {}
         }
 
-        if self.body.is_none() && HEAD_ONLY.contains(&name) {
+        self.ended = Ended::No;
+        let in_template = self.body.is_none() && self.template_in_head();
+        if self.body.is_none() && !in_template && HEAD_ONLY.contains(&name) {
             let head = self.ensure_head();
             if self.current() != head {
                 self.stack.truncate(1);
                 self.stack.push(head);
             }
             self.insert_element(name, attrs);
+            self.leave_ended_head();
             return;
         }
 
-        self.ensure_body();
+        if !in_template {
+            self.ensure_body();
+        }
 
         if self.table_start_tag(name, &attrs) {
             return;
@@ -463,18 +511,28 @@ impl TreeBuilder {
                 if self.body.is_none() {
                     self.ensure_body();
                 }
+                self.ended = match name {
+                    "body" => Ended::Body,
+                    _ => Ended::Html,
+                };
             }
             "head" => {
-                if self.body.is_none() {
+                if self.body.is_none() && !self.template_in_head() {
+                    self.ensure_head();
                     self.stack.truncate(1);
+                    self.head_ended = true;
                 }
             }
             "br" => {
-                self.ensure_body();
+                if !self.template_in_head() {
+                    self.ensure_body();
+                }
                 self.insert_element("br", Vec::new());
             }
             "p" => {
-                self.ensure_body();
+                if !self.template_in_head() {
+                    self.ensure_body();
+                }
                 if let Some(i) = self.find_in_scope("p", &[]) {
                     self.pop_to(i);
                 } else {
@@ -493,12 +551,19 @@ impl TreeBuilder {
             }
             _ => {
                 if self.body.is_none() {
-                    // End tag of a head element (e.g. </title>).
-                    if let Some(i) = self.stack.iter().rposition(|&n| self.tag_of(n) == name) {
-                        if i >= 1 {
+                    // End tag of a head element (e.g. </title>), or of
+                    // something in a <template>.
+                    for i in (1..self.stack.len()).rev() {
+                        let t = self.tag_of(self.stack[i]);
+                        if t == name && Some(self.stack[i]) != self.head {
                             self.stack.truncate(i);
+                            break;
+                        }
+                        if t == "template" {
+                            break;
                         }
                     }
+                    self.leave_ended_head();
                     return;
                 }
                 let floor = self.body_index().unwrap_or(0);
