@@ -23,3 +23,6 @@ softbuffer = "0.4"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[dev-dependencies]
+cognet-canvas = { path = "../cognet-canvas" }

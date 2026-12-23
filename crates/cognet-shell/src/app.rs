@@ -89,6 +89,38 @@ pub enum Key {
     Other,
 }
 
+/// A key as `KeyboardEvent.key` names it; `place` helps with those Cognet
+/// itself doesn't use. Empty for what pages aren't told about.
+fn key_name(key: &Key, place: &str) -> String {
+    match key {
+        Key::Char(c) => return c.clone(),
+        Key::Enter => "Enter",
+        Key::Escape => "Escape",
+        Key::Backspace => "Backspace",
+        Key::Delete => "Delete",
+        Key::Left => "ArrowLeft",
+        Key::Right => "ArrowRight",
+        Key::Up => "ArrowUp",
+        Key::Down => "ArrowDown",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::Space => " ",
+        Key::Tab => "Tab",
+        Key::Other => match place {
+            "ShiftLeft" | "ShiftRight" => "Shift",
+            "ControlLeft" | "ControlRight" => "Control",
+            "AltLeft" | "AltRight" => "Alt",
+            "MetaLeft" | "MetaRight" => "Meta",
+            "Insert" | "F1" | "F2" | "F3" | "F4" | "F6" | "F7" | "F8" | "F9" | "F10" => place,
+            _ => "",
+        },
+        _ => "",
+    }
+    .into()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
     pub ctrl: bool,
@@ -349,6 +381,18 @@ fn next_tab_id() -> u64 {
 
 pub struct BrowserApp {
     pub fonts: Rc<FontSet>,
+    /// Pixels of the screen to one of the window.
+    pub scale: f32,
+    /// The host says when keys are let go (a window does; the headless tools
+    /// press them for a moment).
+    pub keys_released: bool,
+    /// Where the key being handled is on the keyboard, as `KeyboardEvent.code`
+    /// names it, and whether it is only held.
+    pub key_place: (String, bool),
+    /// Mouse buttons that are down over the page: 1 left, 2 right, 4 middle.
+    buttons: u8,
+    /// Where the page's scripts were last told the mouse is.
+    told_mouse: Option<(f32, f32)>,
     tab_id: u64,
     /// Counts layouts, and where things were in the last one, for scripts.
     layout_serial: u64,
@@ -601,6 +645,11 @@ impl BrowserApp {
         fetcher.set_scripts_enabled(javascript);
         BrowserApp {
             fonts: Rc::new(FontSet::new()),
+            scale: 1.0,
+            keys_released: false,
+            key_place: (String::new(), false),
+            buttons: 0,
+            told_mouse: None,
             layout_serial: 0,
             geometry: None,
             measured: None,
@@ -1755,11 +1804,33 @@ impl BrowserApp {
             return;
         }
         let Some(node) = self.hit((x, y)) else { return };
+        if self.other_button(node, 1, "auxclick") {
+            return;
+        }
         match self.page.as_ref().and_then(|p| p.link_target(node)) {
             Some(Ok(url)) => self.open_in_background(url),
             Some(Err(msg)) => self.status_message = Some(msg),
             None => {}
         }
+    }
+
+    /// A press of the middle (1) or right (2) button on the page, for its
+    /// scripts: whether they cancel what it does.
+    pub(crate) fn other_button(&mut self, node: NodeId, button: u8, last: &str) -> bool {
+        if self.script.is_none() {
+            return false;
+        }
+        let mut init = self.mouse_init(self.mouse);
+        init.button = button;
+        let bit = if button == 2 { 2 } else { 4 };
+        let held = init.buttons;
+        init.buttons = held | bit;
+        self.script_event(node, "mousedown", init.clone());
+        // The menu opens at the press, except on Windows.
+        let kept = self.script_event(node, last, init.clone());
+        init.buttons = held;
+        self.script_event(node, "mouseup", init);
+        kept
     }
 
     // ---------------------------------------------------------------- profile
@@ -1991,6 +2062,7 @@ impl BrowserApp {
             }
             None => {}
         }
+        self.tell_move();
         if let Some(press) = self.page_press.as_mut() {
             let moved = (x - press.start.0).abs().max((y - press.start.1).abs());
             if press.dragged || moved >= DRAG_THRESHOLD {
@@ -2044,6 +2116,38 @@ impl BrowserApp {
                 None => {}
             }
         }
+    }
+
+    /// The element the page's scripts are told the mouse is over.
+    fn pointed_at(&mut self) -> Option<NodeId> {
+        let (x, y) = self.mouse;
+        if self.inspect || !self.page_rect().contains(x, y) {
+            return None;
+        }
+        if self.find.is_some() && self.find_bar_rect().contains(x, y) {
+            return None;
+        }
+        let hit = self.hit((x, y));
+        let doc = &self.page.as_ref()?.styled.doc;
+        // What is behind a modal dialog can't be reached.
+        hit.map(|n| doc.reachable(n)).or(doc.document_element())
+    }
+
+    /// Tell the page's scripts where the mouse is, if any of them listens.
+    fn tell_move(&mut self) {
+        const KINDS: &str = "pointermove mousemove pointerover mouseover pointerout mouseout pointerenter mouseenter pointerleave mouseleave";
+        if self.script.is_none() || !self.script_wants(KINDS) {
+            return;
+        }
+        let node = self.pointed_at();
+        if node.is_none() && self.told_mouse.is_none() {
+            return;
+        }
+        let mut init = self.mouse_init(self.mouse);
+        let was = self.told_mouse.unwrap_or(self.mouse);
+        init.delta = (self.mouse.0 - was.0, self.mouse.1 - was.1);
+        self.told_mouse = node.map(|_| self.mouse);
+        self.script_pointer(node, init);
     }
 
     /// A mouse button holds something: the scroll bar, a selection.
@@ -2200,12 +2304,11 @@ impl BrowserApp {
         self.rendering();
         let new_tab = self.primary_held;
         // What is behind a modal dialog can't be reached.
-        let node = self.hit((x, y)).and_then(|n| {
-            let doc = &self.page.as_ref()?.styled.doc;
-            Some(doc.reachable(n))
-        });
+        let node = self.pointed_at();
+        self.buttons |= 1;
         if let Some(n) = node {
-            let init = self.mouse_init((x, y));
+            let mut init = self.mouse_init((x, y));
+            init.detail = 1 + double as u8;
             // A script may keep the press for itself: no focus, no selection.
             if self.script_event(n, "mousedown", init) {
                 self.page_press = Some(PagePress {
@@ -2288,6 +2391,8 @@ impl BrowserApp {
             client_y: (at.1 - pr.y) / self.zoom,
             ctrl: self.primary_held,
             shift: self.shift_held,
+            buttons: self.buttons,
+            detail: 1,
             ..Default::default()
         }
     }
@@ -2297,23 +2402,57 @@ impl BrowserApp {
     pub fn mouse_up(&mut self) {
         self.drag = None;
         self.scroll_grab = None;
+        let was_down = std::mem::take(&mut self.buttons) & 1 != 0;
         let Some(press) = self.page_press.take() else {
+            // A control took the press: only those who follow the mouse
+            // are told.
+            if was_down && self.script.is_some() && self.script_wants("pointerup mouseup") {
+                if let Some(n) = self.pointed_at() {
+                    let init = self.mouse_init(self.mouse);
+                    self.script_event(n, "mouseup", init);
+                }
+            }
             return;
         };
-        if press.dragged {
-            return;
-        }
         // The page's scripts see the click first and may cancel the link.
-        if let Some(n) = press.node {
-            let init = self.mouse_init(press.start);
-            self.script_event(n, "mouseup", init.clone());
-            let kept = self.script_event(n, "click", init.clone());
-            if press.double {
-                self.script_event(n, "dblclick", init);
+        if let Some(n) = press.node.filter(|_| self.script.is_some()) {
+            let here = if press.dragged { self.mouse } else { press.start };
+            let mut init = self.mouse_init(here);
+            init.detail = 1 + press.double as u8;
+            let up = if press.dragged {
+                self.pointed_at()
+            } else {
+                Some(n)
+            };
+            if let Some(up) = up {
+                self.script_event(up, "mouseup", init.clone());
+            }
+            // What both the press and the release are in was clicked.
+            let clicked = up.and_then(|up| {
+                let doc = &self.page.as_ref()?.styled.doc;
+                let mut at = Some(n);
+                while let Some(a) = at {
+                    if doc.element(a).is_some() && doc.contains(a, up) {
+                        return Some(a);
+                    }
+                    at = doc.parent(a);
+                }
+                None
+            });
+            let selected = press.dragged && self.page_selection.is_some();
+            let mut kept = false;
+            if let Some(c) = clicked.filter(|_| !selected) {
+                kept = self.script_event(c, "click", init.clone());
+                if press.double {
+                    self.script_event(c, "dblclick", init);
+                }
             }
             if kept || press.double {
                 return;
             }
+        }
+        if press.dragged {
+            return;
         }
         match press.link {
             Some(Ok(url)) if press.new_tab => self.open_in_background(url),
@@ -2414,11 +2553,27 @@ impl BrowserApp {
         if self.inspect && self.panel_rect().contains(self.mouse.0, self.mouse.1) {
             let max = (self.panel_height - self.panel_content_rect().height).max(0.0);
             self.panel_scroll = (self.panel_scroll + dy).clamp(0.0, max);
+        } else if self.script_wheel(page_dy) {
+            return;
         } else if !self.scroll_box(page_dy) {
             self.scroll_by(page_dy);
         }
         let (x, y) = self.mouse;
         self.mouse_move(x, y);
+    }
+
+    /// The wheel turned over the page: whether a script keeps it to itself.
+    fn script_wheel(&mut self, dy: f32) -> bool {
+        if self.script.is_none() || !self.script_wants("wheel mousewheel") {
+            return false;
+        }
+        let Some(n) = self.pointed_at() else {
+            return false;
+        };
+        let mut init = self.mouse_init(self.mouse);
+        init.delta = (0.0, dy);
+        init.detail = 0;
+        self.script_event(n, "wheel", init)
     }
 
     /// Scroll the scrolling box (`overflow: auto` or `scroll`) under the
@@ -2606,27 +2761,12 @@ impl BrowserApp {
         // scripts first; a script can cancel the key's default action.
         if editing.is_none() && self.script.is_some() {
             {
-                let name = match &key {
-                    Key::Char(c) => c.clone(),
-                    Key::Enter => "Enter".into(),
-                    Key::Escape => "Escape".into(),
-                    Key::Backspace => "Backspace".into(),
-                    Key::Delete => "Delete".into(),
-                    Key::Left => "ArrowLeft".into(),
-                    Key::Right => "ArrowRight".into(),
-                    Key::Up => "ArrowUp".into(),
-                    Key::Down => "ArrowDown".into(),
-                    Key::Home => "Home".into(),
-                    Key::End => "End".into(),
-                    Key::PageUp => "PageUp".into(),
-                    Key::PageDown => "PageDown".into(),
-                    Key::Space => " ".into(),
-                    Key::Tab => "Tab".into(),
-                    _ => String::new(),
-                };
+                let name = key_name(&key, &self.key_place.0);
                 if !name.is_empty() {
                     let init = cognet_script::EventInit {
                         key: name,
+                        code: self.key_place.0.clone(),
+                        repeat: self.key_place.1,
                         shift: mods.shift,
                         ctrl: mods.ctrl,
                         alt: mods.alt,
@@ -2641,12 +2781,40 @@ impl BrowserApp {
                     if !kept {
                         self.key_default(key, mods, None);
                     }
-                    self.key_event("keyup", &init);
+                    if !self.keys_released {
+                        self.key_event("keyup", &init);
+                    }
                     return;
                 }
             }
         }
         self.key_default(key, mods, editing);
+    }
+
+    /// A key was let go. Only for hosts that set [`BrowserApp::keys_released`].
+    pub fn key_up(&mut self, key: Key, mods: Mods) {
+        if self.script.is_none() || self.focused_field().is_some() || self.menu.is_some() {
+            return;
+        }
+        let name = key_name(&key, &self.key_place.0);
+        if !name.is_empty() {
+            let init = cognet_script::EventInit {
+                key: name,
+                code: self.key_place.0.clone(),
+                shift: mods.shift,
+                ctrl: mods.ctrl,
+                alt: mods.alt,
+                meta: mods.meta,
+                ..Default::default()
+            };
+            self.key_event("keyup", &init);
+        }
+    }
+
+    /// The window has the keyboard now, or has it no longer.
+    pub fn window_focus(&mut self, on: bool) {
+        let kind = if on { "focus" } else { "blur" };
+        self.window_event(kind);
     }
 
     /// Tell the page's scripts about a key, wherever the focus is now.
@@ -2952,6 +3120,7 @@ impl BrowserApp {
         }
         canvas.clear(rgb(0xffffff));
         let scale = canvas.scale;
+        self.scale = scale;
         canvas.scale = scale * self.zoom;
         self.draw_page(canvas);
         canvas.scale = scale;

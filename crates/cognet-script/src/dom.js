@@ -565,14 +565,13 @@ globalThis.__c_dom = function (nat, page) {
   const codes = {};
   names("INDEX_SIZE DOMSTRING_SIZE HIERARCHY_REQUEST WRONG_DOCUMENT INVALID_CHARACTER NO_DATA_ALLOWED NO_MODIFICATION_ALLOWED NOT_FOUND NOT_SUPPORTED INUSE_ATTRIBUTE INVALID_STATE SYNTAX INVALID_MODIFICATION NAMESPACE INVALID_ACCESS VALIDATION TYPE_MISMATCH SECURITY NETWORK ABORT URL_MISMATCH QUOTA_EXCEEDED TIMEOUT INVALID_NODE_TYPE DATA_CLONE").forEach((k, i) => { codes[k + "_ERR"] = i + 1; });
   constants(DOMException, codes);
-  const inBox = (e, x) => { const t = e.target instanceof Element ? nat.rect(e.target[ID]) : null; return t ? (x ? e.clientX - t[0] : e.clientY - t[1]) : x ? e.pageX : e.pageY; };
+  const inBox = (e, x) => { const t = e.target instanceof Element ? nat.rect(e.target[ID]) : null; return t ? (x ? e.clientX - t[0] - (e.target.clientLeft || 0) : e.clientY - t[1] - (e.target.clientTop || 0)) : x ? e.pageX : e.pageY; };
   add(MouseEvent, {
     get x() { return this.clientX; }, get y() { return this.clientY; }, get screenX() { return this.clientX; }, get screenY() { return this.clientY; },
-    get offsetX() { return inBox(this, true); }, get offsetY() { return inBox(this, false); }, get layerX() { return this.pageX; }, get layerY() { return this.pageY; }, get movementX() { return 0; }, get movementY() { return 0; },
-    get which() { return this.button + 1; }, get fromElement() { return this.relatedTarget; }, get toElement() { return this.target; },
+    get offsetX() { return inBox(this, true); }, get offsetY() { return inBox(this, false); }, get layerX() { return this.pageX; }, get layerY() { return this.pageY; }, get movementX() { return this._mx || 0; }, get movementY() { return this._my || 0; },
+    get which() { return this.type.endsWith("move") && !this.buttons ? 0 : this.button + 1; }, get fromElement() { return this.relatedTarget; }, get toElement() { return this.target; },
     getModifierState: KeyboardEvent.prototype.getModifierState,
   });
-  add(PointerEvent, { get width() { return 1; }, get height() { return 1; }, get pressure() { return this.buttons ? 0.5 : 0; }, get tiltX() { return 0; }, get tiltY() { return 0; }, get twist() { return 0; }, get tangentialPressure() { return 0; }, get isPrimary() { return true; }, getCoalescedEvents() { return []; }, getPredictedEvents() { return []; } });
   add(more.api.WheelEvent, { get wheelDelta() { return -this.deltaY; }, get wheelDeltaY() { return -this.deltaY; }, get wheelDeltaX() { return -this.deltaX; } });
   const mark = (el, w) => { const f = document.createDocumentFragment(); nat.setInnerHTML(f[ID], String(w), true); return f; };
   add(Element, { getHTML() { return this.innerHTML; }, setHTMLUnsafe(h) { this.innerHTML = h; }, scrollIntoViewIfNeeded() { this.scrollIntoView(); }, moveBefore: undefined });

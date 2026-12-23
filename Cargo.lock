@@ -338,6 +338,7 @@ version = "3.1.0"
 dependencies = [
  "arboard",
  "cognet-browser",
+ "cognet-canvas",
  "cognet-engine",
  "cognet-script",
  "fontdue",

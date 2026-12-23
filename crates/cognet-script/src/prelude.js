@@ -10,7 +10,7 @@
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -20,7 +20,7 @@
   let version = 0, onChange = null;
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
     const f = nat[k];
-    nat[k] = (a, b, c) => { version++; if (onChange) onChange(); return f(a, b, c); };
+    nat[k] = (a, b, c) => { version++; if (onChange) onChange(); if ((k === "setAttr" && /^on/i.test(b)) || (/HTML/.test(k) && /\son\w+\s*=/i.test(k === "setInnerHTML" ? b : c))) unread = true; return f(a, b, c); };
   }
   // A <script> put into the page runs at once.
   {
@@ -33,6 +33,11 @@
     }
   }
   const ID = Symbol("cognet.node");
+  // The element the mouse is over, the one that keeps it to itself while a
+  // button is down, and whether `pointerdown` wants no mouse events.
+  let under = null, held = null, silent = false;
+  const MOUSE = { pointerId: 1, pointerType: "mouse", isPrimary: true };
+  const release = () => { const el = held; held = null; if (el) dispatchEvent(el, new PointerEvent("lostpointercapture", { bubbles: true, ...MOUSE })); };
   const wrappers = new Map();
   // Canvases that were never put into the page: some pages make one for each
   // picture they draw. They go when nobody holds them any more.
@@ -206,6 +211,10 @@
   // node id (or "w" for window, or another object) -> {type: [{fn, capture, once}]}
   const listeners = { get: (k) => store(k).get(k), set: (k, v) => { store(k).set(k, v); } };
   let listenerCount = 0;
+  // Kinds of events that something in the page waits for. Those written in
+  // the page as attributes are looked for when first asked.
+  const interest = new Set();
+  let unread = true;
   // Listeners of nodes are kept by number, those of other objects by object.
   const keyOf = (t) => {
     if (t === G || t === undefined || t === null) return "w";
@@ -254,16 +263,28 @@
       this.button = i.button || 0; this.buttons = i.buttons || 0;
       this.shiftKey = !!i.shiftKey; this.ctrlKey = !!i.ctrlKey; this.altKey = !!i.altKey; this.metaKey = !!i.metaKey;
       this.relatedTarget = i.relatedTarget || null;
+      if (i.movementX || i.movementY) { Object.defineProperty(this, "_mx", { value: i.movementX }); Object.defineProperty(this, "_my", { value: i.movementY }); }
     }
   }
-  class PointerEvent extends MouseEvent { constructor(t, i) { super(t, i); this.pointerType = "mouse"; this.pointerId = 1; } }
+  class PointerEvent extends MouseEvent {
+    constructor(t, i) {
+      super(t, i); i = i || {};
+      this.pointerId = i.pointerId ?? 0; this.pointerType = i.pointerType || ""; this.isPrimary = !!i.isPrimary;
+      this.width = i.width ?? 1; this.height = i.height ?? 1; this.pressure = i.pressure || 0; this.tangentialPressure = i.tangentialPressure || 0; this.tiltX = i.tiltX || 0; this.tiltY = i.tiltY || 0; this.twist = i.twist || 0;
+    }
+    getCoalescedEvents() { return [this]; }
+    getPredictedEvents() { return []; }
+  }
+  const KEY_CODES = { Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18, Pause: 19, CapsLock: 20, Escape: 27, " ": 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46, Meta: 91,
+    Semicolon: 186, Equal: 187, Comma: 188, Minus: 189, Period: 190, Slash: 191, Backquote: 192, BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222 };
+  // Where a key usually is, when the keyboard doesn't say.
+  const usualPlace = (k) => (/^[a-z]$/i.test(k) ? "Key" + k.toUpperCase() : /^\d$/.test(k) ? "Digit" + k : k === " " ? "Space" : k.length > 1 ? k : "");
   class KeyboardEvent extends UIEvent {
     constructor(t, i) {
       super(t, i); i = i || {};
-      this.key = i.key || ""; this.code = i.code || ""; this.repeat = false;
+      this.key = i.key || ""; this.code = i.code || ""; this.repeat = !!i.repeat;
       this.shiftKey = !!i.shiftKey; this.ctrlKey = !!i.ctrlKey; this.altKey = !!i.altKey; this.metaKey = !!i.metaKey;
-      this.keyCode = this.key.length === 1 ? this.key.toUpperCase().charCodeAt(0)
-        : ({ Enter: 13, Escape: 27, Tab: 9, Backspace: 8, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, " ": 32 })[this.key] || 0;
+      this.keyCode = KEY_CODES[this.key] || (/^F\d+$/.test(this.key) ? 111 + Number(this.key.slice(1)) : /^(Key|Digit).$/.test(this.code) ? this.code.charCodeAt(this.code.length - 1) : KEY_CODES[this.code] || (this.key.length === 1 ? this.key.toUpperCase().charCodeAt(0) : 0));
       if (t === "keypress") { this.charCode = this.key.length === 1 ? this.key.charCodeAt(0) : this.key === "Enter" ? 13 : 0; this.keyCode = this.charCode; }
       else this.charCode = 0;
       for (const k of ["keyCode", "charCode", "which"]) if (i[k] !== undefined) this[k] = i[k];
@@ -368,6 +389,7 @@
       if (arr.some((l) => l.fn === fn && l.capture === capture)) return;
       arr.push({ fn, capture, once });
       listenerCount++;
+      interest.add(type);
     }
     removeEventListener(type, fn, opts) {
       const capture = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
@@ -896,7 +918,9 @@
     get adoptedStyleSheets() { return []; }
     set adoptedStyleSheets(v) {}
     get assignedSlot() { return null; }
-    setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
+    setPointerCapture(id) { if (id !== 1) throw new DOMException("There is no such pointer", "NotFoundError"); if (held !== this) { release(); held = this; dispatchEvent(this, new PointerEvent("gotpointercapture", { bubbles: true, ...MOUSE })); } }
+    releasePointerCapture() { if (held === this) release(); }
+    hasPointerCapture() { return held === this; }
     checkVisibility() { return nat.rect(this[ID]) !== null; }
     requestFullscreen() { return Promise.reject(new Error("not supported")); }
   }
@@ -1099,6 +1123,11 @@
   }
   reflect(HTMLScriptElement, [["noModule", "nomodule", "b"], ["async", "async", "b"], ["defer", "defer", "b"], ["crossOrigin", "crossorigin"], "integrity"]);
   class HTMLImageElement extends HTMLElement {
+    // As large as it is shown or, where it isn't, as it is.
+    get width() { return nat.rect(this[ID]) ? this.offsetWidth : Number(this.getAttribute("width")) || this.naturalWidth; }
+    set width(v) { this.setAttribute("width", String(Math.trunc(v) || 0)); }
+    get height() { return nat.rect(this[ID]) ? this.offsetHeight : Number(this.getAttribute("height")) || this.naturalHeight; }
+    set height(v) { this.setAttribute("height", String(Math.trunc(v) || 0)); }
     get complete() { return art.state(this)[0] !== 1; }
     get naturalWidth() { return art.state(this)[1]; }
     get naturalHeight() { return art.state(this)[2]; }
@@ -2244,7 +2273,7 @@
   Object.defineProperty(G, "outerHeight", { get: () => nat.env("height"), configurable: true });
   for (const k of ["scrollY", "pageYOffset"]) Object.defineProperty(G, k, { get: () => nat.env("scrollY"), configurable: true });
   for (const k of ["scrollX", "pageXOffset"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
-  Object.defineProperty(G, "devicePixelRatio", { get: () => 1, configurable: true });
+  Object.defineProperty(G, "devicePixelRatio", { get: () => nat.env("ratio"), configurable: true });
   Object.defineProperty(G, "isSecureContext", { get: () => /^https:|^cognet:/.test(nat.env("url")), configurable: true });
   Object.defineProperty(G, "origin", { get: () => location.origin, configurable: true });
   Object.defineProperty(G, "event", { get: () => told, set(v) { Object.defineProperty(G, "event", { value: v, writable: true, configurable: true }); }, configurable: true });
@@ -2307,24 +2336,65 @@
     dispatchEvent(G, new Event("load"));
     dispatchEvent(G, new Event("pageshow"));
   });
-  hidden("__cognet_dispatch", (id, type, key, x, y, mods) => {
+  hidden("__cognet_dispatch", (id, type, key, x, y, mods, button, buttons, dx, dy, code, repeat, detail) => {
     version++;
-    const target = wrap(id);
+    let target = wrap(id);
     if (!target) return false;
     if (type === "focus") focused = target; else if (type === "blur" && focused === target) focused = null;
-    const init = { bubbles: !/^(focus|blur|mouseenter|mouseleave|load|error|scroll|toggle)$/.test(type), cancelable: true,
-      key, clientX: x, clientY: y, shiftKey: !!(mods & 1), ctrlKey: !!(mods & 2), altKey: !!(mods & 4), metaKey: !!(mods & 8) };
+    const init = { bubbles: !/^(focus|blur|mouseenter|mouseleave|load|error|scroll|toggle)$/.test(type), cancelable: true, detail,
+      key, clientX: x, clientY: y, shiftKey: !!(mods & 1), ctrlKey: !!(mods & 2), altKey: !!(mods & 4), metaKey: !!(mods & 8), button, buttons };
+    const tell = (ev) => { ev.isTrusted = true; dispatchEvent(target, ev); return ev.defaultPrevented; };
+    if (/^mouse(down|up)$/.test(type)) {
+      if (held) target = held;
+      const down = type === "mousedown";
+      // The other buttons only move it.
+      const first = down ? !(buttons & (buttons - 1)) : !buttons;
+      const kept = tell(new PointerEvent(first ? (down ? "pointerdown" : "pointerup") : "pointermove", { ...init, ...MOUSE, detail: 0, pressure: buttons ? 0.5 : 0 }));
+      if (down && first) silent = kept;
+      const r = silent ? false : tell(new MouseEvent(type, init));
+      if (!down && !buttons) { silent = false; release(); }
+      return r;
+    }
     let ev;
-    if (/^(click|dblclick|mousedown|mouseup|mousemove|mouseover|mouseout|mouseenter|mouseleave|contextmenu)$/.test(type)) ev = new MouseEvent(type, init);
-    else if (/^pointer/.test(type)) ev = new PointerEvent(type, init);
-    else if (/^key/.test(type)) ev = new KeyboardEvent(type, init);
+    if (/^(click|dblclick|contextmenu|auxclick)$/.test(type)) ev = type === "dblclick" ? new MouseEvent(type, init) : new PointerEvent(type, { ...init, ...MOUSE });
+    else if (type === "wheel") ev = new more.api.WheelEvent(type, { ...init, deltaX: dx, deltaY: dy });
+    else if (/^key/.test(type)) ev = new KeyboardEvent(type, { ...init, detail: 0, code: code || usualPlace(key), repeat });
     else if (type === "input" || type === "beforeinput") ev = new InputEvent(type, init);
     else if (/^(focus|blur|focusin|focusout)$/.test(type)) ev = new FocusEvent(type, init);
     else if (type === "submit") ev = new SubmitEvent(type, { ...init, submitter: key === "" ? null : wrap(Number(key)) });
     else ev = new Event(type, init);
-    ev.isTrusted = true;
-    dispatchEvent(target, ev);
-    return ev.defaultPrevented;
+    return tell(ev);
+  });
+  // The mouse is over an element now (or over none): what it left and came
+  // to are told first.
+  hidden("__cognet_pointer", (id, x, y, mods, buttons, dx, dy) => {
+    const now = held || wrap(id);
+    const init = { bubbles: true, cancelable: true, clientX: x, clientY: y, shiftKey: !!(mods & 1), ctrlKey: !!(mods & 2), altKey: !!(mods & 4), metaKey: !!(mods & 8), buttons, movementX: dx, movementY: dy };
+    const both = (el, type, more) => {
+      const tell = (ev) => { ev.isTrusted = true; dispatchEvent(el, ev); };
+      if (interest.has("pointer" + type)) tell(new PointerEvent("pointer" + type, { ...init, ...MOUSE, button: -1, pressure: buttons ? 0.5 : 0, ...more }));
+      if (!silent && interest.has("mouse" + type)) tell(new MouseEvent("mouse" + type, { ...init, ...more }));
+    };
+    const was = under;
+    if (now !== was) {
+      under = now;
+      const ups = (el) => { const l = []; for (let e = el; e instanceof Element; e = e.parentElement) l.push(e); return l; };
+      const [left, come] = [ups(was), ups(now)];
+      if (was) {
+        both(was, "out", { relatedTarget: now });
+        for (const e of left) if (!come.includes(e)) both(e, "leave", { bubbles: false, cancelable: false, relatedTarget: now });
+      }
+      if (now) {
+        both(now, "over", { relatedTarget: was });
+        for (const e of come.reverse()) if (!left.includes(e)) both(e, "enter", { bubbles: false, cancelable: false, relatedTarget: was });
+      }
+    }
+    if (now) both(now, "move");
+  });
+  // Whether anything waits for one of these.
+  hidden("__cognet_wants", (types) => {
+    if (unread) { unread = false; for (const n of nat.handlers()) interest.add(n.slice(2)); }
+    return types.split(" ").some((t) => interest.has(t));
   });
   hidden("__cognet_opened", (l) => { version++; dom.tell(l); });
   hidden("__cognet_runTimers", (now) => {
@@ -2357,7 +2427,7 @@
       let h = handlers.get(on);
       if (!h) handlers.set(on, (h = {}));
       h[type] = typeof f === "function" || (f && typeof f === "object") ? f : null;
-      if (f) listenerCount++;
+      if (f) { listenerCount++; interest.add(type); }
     },
     enumerable: true, configurable: true,
   });

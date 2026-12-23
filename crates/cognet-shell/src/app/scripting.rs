@@ -155,6 +155,7 @@ impl BrowserApp {
         Env {
             url: page.map(|p| p.url.to_string()).unwrap_or_default(),
             viewport: (view.width, view.height),
+            ratio: (self.scale * self.zoom) as f64,
             scroll_y: self.scroll_y,
             styles: match &geometry {
                 Some(g) if laid_out => Some(g.styles.clone()),
@@ -311,6 +312,36 @@ impl BrowserApp {
             .collect();
         for (n, kind) in links {
             self.tell(n, kind);
+        }
+    }
+
+    /// Whether the page's scripts wait for any of these kinds of events.
+    pub(crate) fn script_wants(&mut self, kinds: &str) -> bool {
+        self.with_scripts(|ps, doc, env| ps.wants(doc, env, kinds))
+            .unwrap_or(false)
+    }
+
+    /// Tell them where the mouse is.
+    pub(crate) fn script_pointer(&mut self, node: Option<NodeId>, init: EventInit) {
+        if self.telling >= MOST_AT_ONCE {
+            return;
+        }
+        self.telling += 1;
+        let out = self.with_scripts(|ps, doc, env| ps.pointer(doc, env, node, &init));
+        if let Some(out) = out {
+            self.apply_script_outcome(out);
+        }
+        self.telling -= 1;
+    }
+
+    /// An event of the window itself.
+    pub(crate) fn window_event(&mut self, kind: &str) {
+        if !self.script.as_mut().is_some_and(|s| s.window_listens(kind)) {
+            return;
+        }
+        let out = self.with_scripts(|ps, doc, env| ps.window_event(doc, env, kind));
+        if let Some(out) = out {
+            self.apply_script_outcome(out);
         }
     }
 

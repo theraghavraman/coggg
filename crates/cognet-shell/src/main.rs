@@ -800,6 +800,18 @@ impl Shell {
     }
 }
 
+/// Where a key is, as pages name it.
+fn place(k: &winit::keyboard::PhysicalKey) -> String {
+    let winit::keyboard::PhysicalKey::Code(code) = k else {
+        return String::new();
+    };
+    match format!("{code:?}").as_str() {
+        "SuperLeft" => "MetaLeft".into(),
+        "SuperRight" => "MetaRight".into(),
+        name => name.into(),
+    }
+}
+
 fn map_key(k: &WKey) -> Key {
     match k {
         WKey::Named(n) => match n {
@@ -1085,7 +1097,18 @@ impl Shell {
                 self.app.wheel(dy);
                 self.after_input();
             }
+            WindowEvent::Focused(on) => {
+                self.app.window_focus(on);
+                self.after_input();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
+                self.app.keys_released = true;
+                self.app.key_place = (place(&event.physical_key), event.repeat);
+                if event.state == ElementState::Released {
+                    self.app.key_up(map_key(&event.logical_key), self.mods);
+                    self.after_input();
+                    return false;
+                }
                 if event.state == ElementState::Pressed {
                     if std::env::var_os("COGNET_DEBUG_KEYS").is_some() {
                         eprintln!("key {:?} mods {:?}", event.logical_key, self.mods);

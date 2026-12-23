@@ -179,6 +179,8 @@ pub struct Env {
     pub url: String,
     /// Window size in CSS px.
     pub viewport: (f32, f32),
+    /// Pixels of the screen to one of the page; 0 for not known.
+    pub ratio: f64,
     pub scroll_y: f32,
     /// Where everything was in the last layout.
     pub geometry: Option<Rc<Geometry>>,
@@ -369,12 +371,31 @@ impl Outcome {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EventInit {
     pub key: String,
+    /// Where the key is on the keyboard, as `code` names it, if known; and
+    /// whether it is being held.
+    pub code: String,
+    pub repeat: bool,
+    /// The mouse button it is about, and all that are down (1 left, 2 right,
+    /// 4 middle).
+    pub button: u8,
+    pub buttons: u8,
+    /// How far the wheel turned, or the mouse moved.
+    pub delta: (f32, f32),
+    /// How many clicks in a row.
+    pub detail: u8,
     pub client_x: f32,
     pub client_y: f32,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
     pub meta: bool,
+}
+
+impl EventInit {
+    fn mods(&self) -> f64 {
+        let bit = |on: bool, n: u32| (on as u32) << n;
+        (bit(self.shift, 0) | bit(self.ctrl, 1) | bit(self.alt, 2) | bit(self.meta, 3)) as f64
+    }
 }
 
 struct Host {
@@ -1319,6 +1340,7 @@ fn register_natives(vm: &mut Vm) {
                 "script" => Value::from(h.current.map_or(-1.0, |n| n.0 as f64)),
                 "width" => Value::from(h.env.viewport.0 as f64),
                 "height" => Value::from(h.env.viewport.1 as f64),
+                "ratio" => Value::from(if h.env.ratio > 0.0 { h.env.ratio } else { 1.0 }),
                 "scrollY" => Value::from(h.env.scroll_y as f64),
                 "cookie" => s(&h.env.cookie),
                 "now" => Value::from(h.env.now_ms + h.begun.elapsed().as_secs_f64() * 1e3),
@@ -1478,6 +1500,19 @@ fn register_natives(vm: &mut Vm) {
             h.out.aborted.push(id);
             Ok(Value::Undefined)
         })
+    });
+    native!(vm, "__c_handlers", 0, |vm, _a| {
+        let names = host(vm, |h| {
+            let mut names = std::collections::BTreeSet::new();
+            for n in &h.doc.nodes {
+                if let NodeData::Element(e) = &n.data {
+                    let on = e.attrs.iter().filter(|(k, _)| k.starts_with("on"));
+                    names.extend(on.map(|(k, _)| k.clone()));
+                }
+            }
+            Ok(names.into_iter().collect::<Vec<String>>())
+        })?;
+        Ok(strings_array(vm, &names))
     });
     bytes::install(vm);
     canvas::install(vm);
@@ -2047,18 +2082,52 @@ impl PageScript {
             s(&init.key),
             Value::from(init.client_x as f64),
             Value::from(init.client_y as f64),
-            Value::from(
-                (init.shift as i32)
-                    | (init.ctrl as i32) << 1
-                    | (init.alt as i32) << 2
-                    | (init.meta as i32) << 3,
-            ),
+            Value::from(init.mods()),
+            Value::from(init.button as f64),
+            Value::from(init.buttons as f64),
+            Value::from(init.delta.0 as f64),
+            Value::from(init.delta.1 as f64),
+            s(&init.code),
+            Value::from(init.repeat),
+            Value::from(init.detail as f64),
         ];
         let (v, mut out) = self.enter(doc, env, |vm| call_global(vm, "__cognet_dispatch", &args));
         if v.is_some_and(|v| v.truthy()) {
             out.default_prevented = true;
         }
         out
+    }
+
+    /// The mouse moved, and is over `target` now.
+    pub fn pointer(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        target: Option<NodeId>,
+        init: &EventInit,
+    ) -> Outcome {
+        let args = [
+            Value::from(target.map_or(-1.0, |t| t.0 as f64)),
+            Value::from(init.client_x as f64),
+            Value::from(init.client_y as f64),
+            Value::from(init.mods()),
+            Value::from(init.buttons as f64),
+            Value::from(init.delta.0 as f64),
+            Value::from(init.delta.1 as f64),
+        ];
+        self.enter(doc, env, |vm| call_global(vm, "__cognet_pointer", &args))
+            .1
+    }
+
+    /// Whether anything in the page waits for one of these kinds of events
+    /// (with spaces between them).
+    pub fn wants(&mut self, doc: &mut Document, env: Env, kinds: &str) -> bool {
+        if self.stopped {
+            return false;
+        }
+        let kinds = [s(kinds)];
+        let (v, _) = self.enter(doc, env, |vm| call_global(vm, "__cognet_wants", &kinds));
+        v.is_some_and(|v| v.truthy())
     }
 
     /// Run timers that are due at `env.now_ms`.

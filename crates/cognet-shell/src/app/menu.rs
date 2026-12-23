@@ -322,6 +322,9 @@ impl BrowserApp {
         self.blur_address();
         let node = self.hit((x, y));
         if let Some(n) = node.filter(|_| !self.inspect) {
+            if self.other_button(n, 2, "contextmenu") || self.page.is_none() {
+                return;
+            }
             if let Some(password) = self.focus_text_control_at(n) {
                 return self.show_edit_menu((x, y), password);
             }
