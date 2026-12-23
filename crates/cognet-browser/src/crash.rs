@@ -48,9 +48,12 @@ pub fn install_hook() {
     });
 }
 
+/// Folder in the profile that holds the reports.
+pub const REPORTS_DIR: &str = "crash-reports";
+
 /// Save crash reports under `profile_dir/crash-reports`.
 pub fn set_report_dir(profile_dir: &Path) {
-    let _ = REPORT_DIR.set(profile_dir.join("crash-reports"));
+    let _ = REPORT_DIR.set(profile_dir.join(REPORTS_DIR));
 }
 
 /// What went wrong, for the crash page and the report.

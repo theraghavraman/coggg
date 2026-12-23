@@ -493,8 +493,7 @@ pub struct BgImage {
     pub base: Option<String>,
 }
 
-/// `font-style`. Cognet has no italic faces, so italic and oblique text is
-/// drawn as synthesized oblique (the regular face slanted by 14°).
+/// `font-style`. Italic and oblique text both use the family's italic face.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FontStyle {
     Normal,
@@ -2481,6 +2480,10 @@ fn apply_value(
                     }
                     _ if f.contains("times")
                         || f.contains("georgia")
+                        || f.contains("cambria")
+                        || f.contains("garamond")
+                        || f.contains("palatino")
+                        || f.contains("baskerville")
                         || f.contains("serif") && !f.contains("sans") =>
                     {
                         Some(self::FontFamily::Serif)

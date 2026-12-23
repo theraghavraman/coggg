@@ -1,13 +1,14 @@
 //! The browsing profile: global history, bookmarks, and where cookies and
 //! the HTTP cache are kept on disk. Cognet's own pages
 //! `cognet://history`, `cognet://bookmarks` and `cognet://newtab` are
-//! generated from it.
+//! generated from it. On macOS and Linux the folder and its files can only
+//! be read by their owner (2.2).
 //!
 //! Files in the profile folder are plain text (tab-separated) so they are
 //! easy to read and back up. Nothing is read from or written to any other
 //! browser's data.
 
-use crate::cookies::{civil_from_days, escape_field, unescape_field};
+use crate::cookies::{escape_field, unescape_field};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -68,11 +69,20 @@ pub struct ProfileData {
     dir: Option<PathBuf>,
 }
 
-/// Internal pages that are never recorded in history.
-fn is_internal(url: &str) -> bool {
-    ["cognet://history", "cognet://bookmarks", "cognet://newtab"]
-        .iter()
-        .any(|p| url.starts_with(p))
+/// Cognet's own pages (everything `cognet:` but the demo): never recorded
+/// in history and not bookmarkable.
+pub fn is_internal(url: &str) -> bool {
+    url.starts_with("cognet:") && !url.starts_with("cognet://demo")
+}
+
+/// Create a folder only its owner can look into.
+pub(crate) fn create_private_dir(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
 }
 
 impl ProfileData {
@@ -83,7 +93,7 @@ impl ProfileData {
 
     /// Load history and bookmarks from `dir`, creating it if needed.
     pub fn load(dir: &Path) -> ProfileData {
-        let _ = std::fs::create_dir_all(dir);
+        create_private_dir(dir);
         let mut p = ProfileData {
             dir: Some(dir.to_path_buf()),
             ..Default::default()
@@ -107,21 +117,30 @@ impl ProfileData {
                 p.rewrite_history();
             }
         }
-        if let Ok(text) = std::fs::read_to_string(dir.join(BOOKMARKS_FILE)) {
-            for line in text.lines() {
-                let f: Vec<String> = line.split('\t').map(unescape_field).collect();
-                if let [t, url, title] = &f[..] {
-                    if let Ok(added) = t.parse() {
-                        p.bookmarks.push(Bookmark {
-                            url: url.clone(),
-                            title: title.clone(),
-                            added,
-                        });
-                    }
+        p.reload_bookmarks();
+        p
+    }
+
+    /// Read the bookmarks from disk: another Cognet window may have
+    /// changed them since.
+    fn reload_bookmarks(&mut self) {
+        let Some(dir) = &self.dir else { return };
+        let Ok(text) = std::fs::read_to_string(dir.join(BOOKMARKS_FILE)) else {
+            return;
+        };
+        self.bookmarks.clear();
+        for line in text.lines() {
+            let f: Vec<String> = line.split('\t').map(unescape_field).collect();
+            if let [t, url, title] = &f[..] {
+                if let Ok(added) = t.parse() {
+                    self.bookmarks.push(Bookmark {
+                        url: url.clone(),
+                        title: title.clone(),
+                        added,
+                    });
                 }
             }
         }
-        p
     }
 
     pub fn dir(&self) -> Option<&Path> {
@@ -139,11 +158,7 @@ impl ProfileData {
             time,
         };
         if let Some(dir) = &self.dir {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(HISTORY_FILE))
-            {
+            if let Ok(mut f) = append_private(&dir.join(HISTORY_FILE)) {
                 let _ = writeln!(
                     f,
                     "{}\t{}\t{}",
@@ -175,7 +190,7 @@ impl ProfileData {
                 )
             })
             .collect();
-        write_atomic(&dir.join(HISTORY_FILE), &text);
+        write_private(&dir.join(HISTORY_FILE), &text);
     }
 
     pub fn clear_history(&mut self) {
@@ -192,6 +207,7 @@ impl ProfileData {
     /// Add a bookmark, or remove it if the page is already bookmarked.
     /// Returns whether the page is bookmarked afterwards.
     pub fn toggle_bookmark(&mut self, url: &str, title: &str, time: u64) -> bool {
+        self.reload_bookmarks();
         let now_on = if let Some(i) = self.bookmarks.iter().position(|b| b.url == url) {
             self.bookmarks.remove(i);
             false
@@ -211,6 +227,18 @@ impl ProfileData {
         now_on
     }
 
+    pub fn remove_bookmark(&mut self, url: &str) {
+        self.reload_bookmarks();
+        self.bookmarks.retain(|b| b.url != url);
+        self.save_bookmarks();
+    }
+
+    /// Forget one visit.
+    pub fn remove_visit(&mut self, time: u64, url: &str) {
+        self.visits.retain(|v| v.time != time || v.url != url);
+        self.rewrite_history();
+    }
+
     fn save_bookmarks(&self) {
         let Some(dir) = &self.dir else { return };
         let text: String = self
@@ -225,7 +253,7 @@ impl ProfileData {
                 )
             })
             .collect();
-        write_atomic(&dir.join(BOOKMARKS_FILE), &text);
+        write_private(&dir.join(BOOKMARKS_FILE), &text);
     }
 
     /// Recently visited pages, newest first, one entry per URL.
@@ -242,10 +270,16 @@ impl ProfileData {
     /// The HTML for one of Cognet's own profile pages, by host
     /// (`history`, `bookmarks`, `newtab`).
     pub fn internal_page(&self, host: &str) -> Option<String> {
+        self.internal_page_with(host, "the web")
+    }
+
+    /// Like [`ProfileData::internal_page`], naming the search engine the
+    /// new tab page's box uses.
+    pub fn internal_page_with(&self, host: &str, engine: &str) -> Option<String> {
         match host {
             "history" => Some(self.history_html()),
             "bookmarks" => Some(self.bookmarks_html()),
-            "newtab" => Some(self.newtab_html()),
+            "newtab" => Some(self.newtab_html(engine)),
             _ => None,
         }
     }
@@ -254,122 +288,341 @@ impl ProfileData {
         let mut body = String::new();
         if self.visits.is_empty() {
             body.push_str("<p class=\"empty\">No pages visited yet.</p>");
-        }
-        let mut day = i64::MIN;
-        for v in self.visits.iter().rev().take(1000) {
-            let d = (v.time / 86_400) as i64;
-            if d != day {
-                if day != i64::MIN {
-                    body.push_str("</ul>");
-                }
-                day = d;
-                let (y, m, dd) = civil_from_days(d);
-                body.push_str(&format!("<h2>{y:04}-{m:02}-{dd:02}</h2><ul>"));
-            }
-            let secs = v.time % 86_400;
+        } else {
             body.push_str(&format!(
-                "<li><span class=\"time\">{:02}:{:02}</span> <a href=\"{}\">{}</a> <span class=\"url\">{}</span></li>",
-                secs / 3600,
-                secs % 3600 / 60,
-                esc(&v.url),
-                esc(if v.title.is_empty() { &v.url } else { &v.title }),
-                esc(&v.url)
+                "<form method=\"post\" action=\"cognet://history\" class=\"tools\"><button name=\"action\" value=\"clear\" id=\"clear\">Clear history</button> <span class=\"hint\">{} visit{}, newest first.</span></form>",
+                self.visits.len(),
+                if self.visits.len() == 1 { "" } else { "s" }
             ));
         }
-        if day != i64::MIN {
-            body.push_str("</ul>");
+        let mut day = String::new();
+        for v in self.visits.iter().rev().take(MAX_LISTED) {
+            let (d, clock) = local_time(v.time);
+            if d != day {
+                if !day.is_empty() {
+                    body.push_str("</table>");
+                }
+                body.push_str(&format!("<h2>{d}</h2><table class=\"list\">"));
+                day = d;
+            }
+            body.push_str(&format!(
+                "<tr><td class=\"time\">{clock}</td><td><a href=\"{0}\">{1}</a> <span class=\"url\">{2}</span></td><td class=\"act\"><form method=\"post\" action=\"cognet://history\"><button name=\"forget\" value=\"{3} {0}\" class=\"small\">Remove</button></form></td></tr>",
+                esc(&v.url),
+                esc(&shorten(if v.title.is_empty() { &v.url } else { &v.title }, 90)),
+                esc(&site_label(&v.url)),
+                v.time,
+            ));
         }
-        page(
-            "History",
-            &format!(
-                "<p class=\"hint\">{} visit(s), newest first (times in UTC). Press Ctrl+Shift+Backspace (Cmd+Shift+Backspace on a Mac) to clear history, cookies and the cache.</p>{body}",
-                self.visits.len()
-            ),
-        )
+        if !day.is_empty() {
+            body.push_str("</table>");
+        }
+        if self.visits.len() > MAX_LISTED {
+            body.push_str(&format!(
+                "<p class=\"hint\">Older visits are not listed here, but the address bar still finds them. Showing the last {MAX_LISTED}.</p>"
+            ));
+        }
+        page("History", &body)
     }
 
     fn bookmarks_html(&self) -> String {
         let mut body = String::new();
         if self.bookmarks.is_empty() {
-            body.push_str("<p class=\"empty\">No bookmarks yet. Press Ctrl+D (Cmd+D on a Mac) or the star in the toolbar to bookmark a page.</p>");
+            body.push_str("<p class=\"empty\">No bookmarks yet. Press the star in the toolbar (Ctrl+D, or Cmd+D on a Mac) to keep a page here.</p>");
         } else {
-            body.push_str("<ul>");
+            body.push_str("<table class=\"list\">");
             for b in &self.bookmarks {
                 body.push_str(&format!(
-                    "<li><a href=\"{}\">{}</a> <span class=\"url\">{}</span></li>",
+                    "<tr><td><a href=\"{0}\">{1}</a> <span class=\"url\">{2}</span></td><td class=\"act\"><form method=\"post\" action=\"cognet://bookmarks\"><button name=\"remove\" value=\"{0}\" class=\"small\">Remove</button></form></td></tr>",
                     esc(&b.url),
-                    esc(&b.title),
-                    esc(&b.url)
+                    esc(&shorten(&b.title, 90)),
+                    esc(&site_label(&b.url))
                 ));
             }
-            body.push_str("</ul>");
+            body.push_str("</table>");
         }
         page("Bookmarks", &body)
     }
 
-    fn newtab_html(&self) -> String {
-        let mut body = String::from("<div class=\"tiles\">");
-        let mut n = 0;
-        for b in self.bookmarks.iter().take(12) {
-            body.push_str(&format!(
-                "<a class=\"tile\" href=\"{}\">{}</a>",
-                esc(&b.url),
-                esc(&b.title)
-            ));
-            n += 1;
+    fn newtab_html(&self, engine: &str) -> String {
+        let mut body = format!(
+            r#"<form action="cognet://go" method="get" class="find"><input type="text" name="q" id="q" placeholder="Search {} or type an address"><button type="submit" class="main">Go</button></form>"#,
+            esc(engine)
+        );
+        if self.visits.is_empty() && self.bookmarks.is_empty() {
+            body.push_str(WELCOME);
+            return newtab_page(&body);
         }
-        for v in self.recent(12 - n.min(12)) {
-            if self.is_bookmarked(&v.url) {
-                continue;
+        let mut tiles = |title: &str, items: Vec<(&str, &str)>| {
+            if items.is_empty() {
+                return;
             }
-            body.push_str(&format!(
-                "<a class=\"tile recent\" href=\"{}\">{}</a>",
-                esc(&v.url),
-                esc(if v.title.is_empty() { &v.url } else { &v.title })
-            ));
+            body.push_str(&format!("<h2>{title}</h2><div class=\"tiles\">"));
+            for (url, name) in items {
+                let name = if name.trim().is_empty() { url } else { name };
+                body.push_str(&format!(
+                    "<a class=\"tile\" href=\"{}\"><b>{}</b><br><span class=\"url\">{}</span></a>",
+                    esc(url),
+                    esc(&shorten(name, 44)),
+                    esc(&shorten(&site_label(url), 30))
+                ));
+            }
+            body.push_str("</div>");
+        };
+        tiles(
+            "Bookmarks",
+            self.bookmarks
+                .iter()
+                .take(12)
+                .map(|b| (b.url.as_str(), b.title.as_str()))
+                .collect(),
+        );
+        tiles(
+            "Recent",
+            self.recent(40)
+                .into_iter()
+                .filter(|v| !self.is_bookmarked(&v.url))
+                .take(8)
+                .map(|v| (v.url.as_str(), v.title.as_str()))
+                .collect(),
+        );
+        newtab_page(&body)
+    }
+
+    /// Bookmarks and visited pages matching what is typed in the address
+    /// bar, best first: `(address, title, bookmarked)`.
+    pub fn suggest(&self, typed: &str, max: usize) -> Vec<(String, String, bool)> {
+        let words: Vec<String> = typed
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        if words.is_empty() {
+            return Vec::new();
         }
-        body.push_str("</div>");
-        body.push_str("<p class=\"hint\"><a href=\"cognet://bookmarks\">All bookmarks</a> · <a href=\"cognet://history\">History</a> · <a href=\"cognet://demo/index.html\">The Cognet demo</a></p>");
-        page("New tab", &body)
+        let bare = |u: &str| -> String {
+            let u = u.split_once("://").map_or(u, |x| x.1);
+            u.strip_prefix("www.").unwrap_or(u).to_lowercase()
+        };
+        // Newest title and number of visits per address.
+        let mut seen: std::collections::HashMap<&str, (usize, u32, &str, bool)> =
+            std::collections::HashMap::new();
+        for (i, v) in self.visits.iter().enumerate() {
+            let e = seen.entry(&v.url).or_insert((i, 0, &v.title, false));
+            e.0 = i;
+            e.1 += 1;
+            e.2 = &v.title;
+        }
+        for b in &self.bookmarks {
+            seen.entry(&b.url).or_insert((0, 0, &b.title, true)).3 = true;
+        }
+        let n = self.visits.len().max(1) as f64;
+        let mut hits: Vec<(f64, &str, &str, bool)> = seen
+            .iter()
+            .filter_map(|(url, (last, count, title, marked))| {
+                let address = bare(url);
+                let name = title.to_lowercase();
+                if !words
+                    .iter()
+                    .all(|w| address.contains(w.as_str()) || name.contains(w.as_str()))
+                {
+                    return None;
+                }
+                let score = if address.starts_with(&words[0]) {
+                    8.0
+                } else {
+                    0.0
+                } + if *marked { 4.0 } else { 0.0 }
+                    + (*count as f64).ln_1p()
+                    + 2.0 * *last as f64 / n;
+                Some((score, *url, *title, *marked))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+        hits.into_iter()
+            .take(max)
+            .map(|(_, u, t, m)| (u.to_string(), t.to_string(), m))
+            .collect()
     }
 }
 
-fn esc(s: &str) -> String {
+/// Most visits listed on the history page.
+const MAX_LISTED: usize = 500;
+
+/// What a new user sees first.
+const WELCOME: &str = r##"<section class="card" id="welcome"><h2>Welcome to Cognet</h2>
+<p>A small, independent browser that can show its work. Press <b>Inspect</b> in the toolbar, then click anything on a page to see exactly why it looks the way it does.</p>
+<p><a href="cognet://demo/index.html">Take the tour</a> · <a href="cognet://settings">Settings</a> · <a href="cognet://help">Keyboard shortcuts</a></p>
+<p class="hint">Cognet has its own rendering engine and is best at articles, documentation and other pages made of text and pictures. Video, web apps and some sign-in pages don't work yet: keep your usual browser for those, and for banking.</p></section>"##;
+
+/// Seconds since 1970 as a local date and time.
+fn local_time(secs: u64) -> (String, String) {
+    match jiff::Timestamp::from_second(secs.min(i64::MAX as u64) as i64) {
+        Ok(t) => {
+            let t = t.to_zoned(jiff::tz::TimeZone::system());
+            (
+                t.strftime("%A, %-d %B %Y").to_string(),
+                t.strftime("%H:%M").to_string(),
+            )
+        }
+        Err(_) => ("Unknown date".into(), String::new()),
+    }
+}
+
+/// The site a long address belongs to, for lists.
+fn site_label(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(u) => match (u.scheme(), u.host_str()) {
+            ("http" | "https", Some(h)) => h.strip_prefix("www.").unwrap_or(h).to_string(),
+            _ => shorten(url, 60),
+        },
+        Err(_) => shorten(url, 60),
+    }
+}
+
+fn shorten(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
-fn page(title: &str, body: &str) -> String {
+const STYLE: &str = r#"
+* { box-sizing: border-box; }
+body { margin: 0; background-color: #f5f6f8; color: #1f2937; font-family: sans-serif; font-size: 15px; line-height: 1.5; }
+a { color: #1d4ed8; }
+header { background-color: #ffffff; border-bottom: 1px solid #e2e6ec; }
+nav { max-width: 860px; margin: 0 auto; padding: 12px 32px; font-size: 14px; }
+nav a { color: #4b5563; text-decoration: none; margin-right: 20px; }
+nav a:hover { color: #1d4ed8; }
+nav a.here { color: #111827; font-weight: bold; }
+main { max-width: 860px; margin: 0 auto; padding: 28px 32px 48px 32px; }
+h1 { font-size: 26px; margin: 0 0 16px 0; }
+h2 { font-size: 15px; color: #4b5563; margin: 24px 0 8px 0; }
+.card { background-color: #ffffff; border: 1px solid #e2e6ec; border-radius: 10px; padding: 16px 20px; margin: 0 0 16px 0; }
+.card h2 { margin: 0 0 8px 0; color: #111827; font-size: 17px; }
+.card p { margin: 10px 0; }
+.hint, .empty { color: #6b7280; font-size: 14px; }
+.url { color: #6b7280; font-size: 13px; }
+.list { width: 100%; border-collapse: collapse; background-color: #ffffff; border: 1px solid #e2e6ec; }
+.list td, .list th { padding: 7px 12px; border-bottom: 1px solid #eef0f4; text-align: left; vertical-align: middle; }
+.list form { margin: 0; }
+.time { color: #6b7280; font-size: 13px; width: 60px; }
+.act { width: 90px; }
+input[type=text], select { font-size: 15px; padding: 7px 9px; margin-top: 4px; border: 1px solid #c3cad5; border-radius: 6px; background-color: #ffffff; color: #111827; max-width: 100%; }
+button { font-size: 14px; padding: 7px 14px; border: 1px solid #c3cad5; border-radius: 6px; background-color: #ffffff; color: #1f2937; }
+button:hover { background-color: #eef1f5; }
+button.main { background-color: #1d4ed8; border-color: #1d4ed8; color: #ffffff; }
+button.main:hover { background-color: #1e40af; }
+button.small { font-size: 12px; padding: 3px 8px; color: #6b7280; }
+.tools { margin: 0 0 8px 0; }
+.note { padding: 10px 14px; border-radius: 6px; background-color: #eef2ff; margin: 0 0 16px 0; }
+.note.ok { background-color: #dcfce7; color: #14532d; }
+.note.bad { background-color: #fee2e2; color: #7f1d1d; }
+.key { width: 280px; padding: 4px 0; }
+kbd { font-family: monospace; font-size: 13px; background-color: #f3f4f6; border: 1px solid #d8dde5; border-radius: 4px; padding: 1px 6px; }
+code { font-family: monospace; font-size: 13px; background-color: #f3f4f6; padding: 1px 4px; }
+.licences { white-space: pre-wrap; font-size: 12px; background-color: #ffffff; border: 1px solid #e2e6ec; padding: 16px; }
+.tiles { display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 8px 0; }
+.tile { flex: 0 0 190px; height: 76px; padding: 10px 12px; background-color: #ffffff; border: 1px solid #e2e6ec; border-radius: 10px; color: #111827; overflow: hidden; text-decoration: none; font-size: 14px; line-height: 1.35; }
+.tile:hover { border-color: #1d4ed8; }
+.find { display: flex; gap: 8px; margin: 32px 0 28px 0; }
+.find input { flex: 1 1 300px; font-size: 17px; padding: 11px 14px; margin: 0; }
+.find button { font-size: 16px; padding: 10px 20px; }
+"#;
+
+/// Cognet's own pages, in the order the bar on top shows them.
+const PAGES: &[(&str, &str)] = &[
+    ("New tab", "cognet://newtab"),
+    ("Bookmarks", "cognet://bookmarks"),
+    ("History", "cognet://history"),
+    ("Downloads", "cognet://downloads"),
+    ("Settings", "cognet://settings"),
+];
+
+fn nav_bar(title: &str) -> String {
+    let links: String = PAGES
+        .iter()
+        .map(|(name, url)| {
+            let here = if *name == title {
+                " class=\"here\""
+            } else {
+                ""
+            };
+            format!("<a href=\"{url}\"{here}>{name}</a>")
+        })
+        .collect();
+    format!("<header><nav>{links}</nav></header>")
+}
+
+/// One of Cognet's own pages.
+pub(crate) fn page(title: &str, body: &str) -> String {
     format!(
-        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title><style>
-body {{ margin: 0; background-color: #f8fafc; color: #1e293b; }}
-main {{ max-width: 860px; margin: 0 auto; padding: 24px 32px; }}
-h1 {{ font-size: 26px; margin: 0 0 12px 0; }}
-h2 {{ font-size: 15px; color: #475569; margin: 20px 0 6px 0; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }}
-ul {{ margin: 0; padding: 0; list-style-type: none; }}
-li {{ padding: 4px 0; }}
-.time {{ color: #64748b; font-family: monospace; font-size: 13px; }}
-.url {{ color: #94a3b8; font-size: 12px; }}
-.hint, .empty {{ color: #64748b; font-size: 14px; }}
-.tiles {{ display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0; }}
-.tile {{ flex: 0 0 180px; height: 64px; padding: 10px 12px; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; color: #1e3a8a; overflow: hidden; }}
-.tile.recent {{ color: #334155; }}
-</style></head><body><main><h1>{title}</h1>{body}</main></body></html>"#
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{title}</title><style>{STYLE}</style></head><body>{}<main><h1>{title}</h1>{body}</main></body></html>"#,
+        nav_bar(title)
     )
 }
 
-fn write_atomic(path: &Path, text: &str) {
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_ok() {
+fn newtab_page(body: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>New tab</title><style>{STYLE}</style></head><body>{}<main>{body}</main></body></html>"#,
+        nav_bar("New tab")
+    )
+}
+
+/// Open a file to add to its end, readable only by its owner.
+pub(crate) fn append_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
+/// Replace a file in one step, readable only by its owner.
+pub(crate) fn write_private(path: &Path, text: &str) {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let written = (|| {
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    })();
+    if written.is_ok() {
         let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_are_readable_and_never_panic() {
+        let (day, clock) = local_time(1_797_940_800);
+        assert!(day.ends_with("December 2026"), "{day}");
+        assert_eq!(clock.len(), 5);
+        assert_eq!(local_time(u64::MAX).0, "Unknown date");
+    }
 
     #[test]
     fn history_and_bookmarks_persist() {
@@ -389,7 +642,11 @@ mod tests {
             .internal_page("history")
             .unwrap()
             .contains("Example\tDomain"));
+        assert_eq!(p.suggest("exam", 5).len(), 1);
+        assert!(p.suggest("exam nothing", 5).is_empty());
         assert!(!p.toggle_bookmark("https://example.com/", "Example", 103));
+        p.remove_visit(100, "https://example.com/");
+        assert!(p.visits.is_empty());
         p.clear_history();
         let p = ProfileData::load(&dir);
         assert!(p.visits.is_empty() && p.bookmarks.is_empty());

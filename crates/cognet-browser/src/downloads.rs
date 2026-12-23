@@ -12,12 +12,55 @@
 use crate::net::NavError;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use url::Url;
 
 /// Largest download accepted (4 GiB).
 pub const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// File in the profile folder listing finished downloads.
 pub const DOWNLOADS_FILE: &str = "downloads.txt";
+
+/// A download that is still arriving (2.2).
+#[derive(Clone, Debug)]
+pub struct Active {
+    pub id: u64,
+    pub file_name: String,
+    /// The size the server announced.
+    pub total: Option<u64>,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Active {
+    pub fn new(id: u64, file_name: &str, total: Option<u64>) -> Active {
+        Active {
+            id,
+            file_name: file_name.to_string(),
+            total,
+            done: Arc::default(),
+            cancel: Arc::default(),
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    /// Stop it; the unfinished file is removed.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// "report.pdf: 3.1 MB of 12.0 MB".
+    pub fn label(&self) -> String {
+        let got = format_size(self.bytes());
+        match self.total.filter(|t| *t >= self.bytes()) {
+            Some(t) => format!("{}: {got} of {}", self.file_name, format_size(t)),
+            None => format!("{}: {got}", self.file_name),
+        }
+    }
+}
 
 /// A finished download.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,11 +117,7 @@ pub fn load_list(profile_dir: &Path) -> Vec<DownloadInfo> {
 
 /// Append one entry to the profile's downloads list.
 pub fn append_to_list(profile_dir: &Path, d: &DownloadInfo) {
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(profile_dir.join(DOWNLOADS_FILE))
-    {
+    if let Ok(mut f) = crate::profile::append_private(&profile_dir.join(DOWNLOADS_FILE)) {
         let _ = f.write_all(d.to_line().as_bytes());
     }
 }
@@ -291,6 +330,20 @@ pub fn save(
     content_type: &str,
     time: u64,
 ) -> Result<DownloadInfo, NavError> {
+    let quiet = Active::new(0, name, None);
+    save_with(body, dir, url, name, content_type, time, &quiet)
+}
+
+/// Like [`save`], reporting to `active` and stopping when it is cancelled.
+pub fn save_with(
+    body: &mut dyn Read,
+    dir: &Path,
+    url: &Url,
+    name: &str,
+    content_type: &str,
+    time: u64,
+    active: &Active,
+) -> Result<DownloadInfo, NavError> {
     std::fs::create_dir_all(dir).map_err(|e| {
         NavError::Other(format!(
             "Could not create the downloads folder {}: {e}",
@@ -304,10 +357,14 @@ pub fn save(
     let mut buf = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
     let result = loop {
+        if active.cancel.load(Ordering::Relaxed) {
+            break Err(NavError::Other("The download was stopped.".into()));
+        }
         match body.read(&mut buf) {
             Ok(0) => break Ok(()),
             Ok(n) => {
                 total += n as u64;
+                active.done.store(total, Ordering::Relaxed);
                 if total > MAX_DOWNLOAD_BYTES {
                     break Err(NavError::Other(
                         "The file is larger than 4 GB, Cognet's download limit.".into(),
@@ -332,6 +389,7 @@ pub fn save(
     }
     std::fs::rename(&part, &path)
         .map_err(|e| NavError::Other(format!("Could not finish the file: {e}")))?;
+    mark_from_the_web(&path, url, time);
     Ok(DownloadInfo {
         url: url.to_string(),
         file_name: path
@@ -343,6 +401,55 @@ pub fn save(
         content_type: content_type.to_string(),
         time,
     })
+}
+
+/// Tell the system the file came from the internet, as other browsers do, so
+/// Gatekeeper (macOS) and SmartScreen (Windows) check it before it is
+/// opened (2.2). Failing to is not an error: some disks can't store it.
+#[allow(unused_variables)]
+fn mark_from_the_web(path: &Path, url: &Url, time: u64) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine"])
+            .arg(format!("0081;{time:x};Cognet;"))
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(
+            stream,
+            format!(
+                "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={}\r\n",
+                crate::redact(url)
+            ),
+        );
+    }
+}
+
+/// Show a folder in the system's file manager.
+pub fn open_folder(dir: &Path) -> bool {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    dir.is_dir()
+        && std::process::Command::new(program)
+            .arg(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
 }
 
 /// Human-readable size.
@@ -394,36 +501,45 @@ h1 {{ font-size: 24px; margin: 0 0 12px 0; }}
     )
 }
 
-/// `cognet://downloads`: finished downloads, newest first.
-pub fn list_page_html(list: &[DownloadInfo]) -> String {
-    let mut rows = String::new();
-    for d in list.iter().rev() {
-        rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td class=\"mono\">{}</td></tr>\n",
-            escape(&d.file_name),
-            format_size(d.bytes),
-            escape(
-                &d.path
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default()
-            ),
-        ));
+/// `cognet://downloads`: downloads under way, then finished ones, newest
+/// first.
+pub fn list_page_html(list: &[DownloadInfo], active: &[Active]) -> String {
+    let mut body = String::new();
+    if !active.is_empty() {
+        body.push_str("<section class=\"card\"><h2>Arriving now</h2>");
+        for a in active {
+            body.push_str(&format!("<p>{}</p>", escape(&a.label())));
+        }
+        body.push_str("<p class=\"hint\">Reload to update.</p></section>");
     }
-    if rows.is_empty() {
-        rows = "<tr><td colspan=\"3\">Nothing downloaded yet.</td></tr>".into();
+    if list.is_empty() {
+        if active.is_empty() {
+            body.push_str("<p class=\"empty\">Nothing downloaded yet.</p>");
+        }
+    } else {
+        body.push_str("<form method=\"post\" action=\"cognet://downloads\" class=\"tools\"><button name=\"action\" value=\"folder\" id=\"folder\">Open the downloads folder</button> <button name=\"action\" value=\"clear\" id=\"clear\">Clear this list</button></form>");
+        body.push_str("<table class=\"list\"><tr><th>File</th><th>Size</th><th>From</th></tr>");
+        for d in list.iter().rev() {
+            let from = Url::parse(&d.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            let gone = if d.path.exists() {
+                ""
+            } else {
+                " <span class=\"hint\">(moved or deleted)</span>"
+            };
+            body.push_str(&format!(
+                "<tr><td>{}{gone}</td><td>{}</td><td class=\"url\">{}</td></tr>",
+                escape(&d.file_name),
+                format_size(d.bytes),
+                escape(&from),
+            ));
+        }
+        body.push_str("</table>");
     }
-    format!(
-        r#"<!DOCTYPE html><html><head><title>Downloads</title><style>
-body {{ font-family: sans-serif; margin: 32px; color: #1e293b; }}
-table {{ border-collapse: collapse; width: 100%; }}
-td, th {{ text-align: left; padding: 6px 10px; border-bottom: 1px solid #e2e8f0; }}
-.mono {{ font-family: monospace; font-size: 13px; color: #475569; }}
-</style></head><body><h1>Downloads</h1>
-<table><tr><th>File</th><th>Size</th><th>Folder</th></tr>
-{rows}</table>
-<p style="color:#64748b">Cognet never opens or runs downloaded files.</p></body></html>"#
-    )
+    body.push_str("<p class=\"hint\">Cognet never opens or runs downloaded files. Open one from the folder if you trust where it came from. Clearing the list keeps the files.</p>");
+    crate::profile::page("Downloads", &body)
 }
 
 #[cfg(test)]
@@ -531,6 +647,27 @@ mod tests {
         append_to_list(&dir, &b);
         let list = load_list(&dir);
         assert_eq!(list, vec![a, b]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_download_stops_and_leaves_no_file() {
+        let dir = std::env::temp_dir().join(format!("cognet-dl-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Active::new(1, "big.zip", Some(2048));
+        assert_eq!(a.label(), "big.zip: 0 bytes of 2.0 KB");
+        a.cancel();
+        let r = save_with(
+            &mut std::io::repeat(7),
+            &dir,
+            &u("https://x.org/big.zip"),
+            "big.zip",
+            "",
+            1,
+            &a,
+        );
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

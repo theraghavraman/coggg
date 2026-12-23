@@ -783,6 +783,7 @@ impl Ctx<'_> {
             size: s.font_size,
             bold: s.is_bold(),
             mono: s.font_family == crate::style::FontFamily::Monospace,
+            serif: s.font_family == crate::style::FontFamily::Serif,
             italic: s.is_italic(),
         }
     }

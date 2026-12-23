@@ -1,9 +1,9 @@
 //! Text measurement. Layout only needs advance widths and vertical metrics,
 //! so it talks to fonts through [`TextMeasurer`]. [`FontSet`] measures with
-//! the bundled DejaVu faces via `fontdue` (the same faces the shell
+//! the bundled Liberation faces via `fontdue` (the same faces the shell
 //! rasterizes); [`FixedMeasurer`] is a deterministic stand-in for tests.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -13,20 +13,24 @@ pub struct FontSpec {
     pub size: f32,
     pub bold: bool,
     pub mono: bool,
-    /// Italic or oblique: drawn as the regular face slanted by 14°
-    /// (synthesized oblique). Advances are unchanged.
+    pub serif: bool,
+    /// Italic or oblique: the family's italic face (2.2), or a fallback
+    /// face slanted by 14°.
     pub italic: bool,
 }
 
 impl FontSpec {
+    /// Index into [`BUNDLED`]: four faces per family (regular, bold,
+    /// italic, bold italic).
     pub fn face_index(&self) -> usize {
-        if self.mono {
+        let family = if self.mono {
             2
-        } else if self.bold {
+        } else if self.serif {
             1
         } else {
             0
-        }
+        };
+        family * 4 + self.bold as usize + 2 * self.italic as usize
     }
 }
 
@@ -58,17 +62,40 @@ impl TextMeasurer for FixedMeasurer {
     }
 }
 
-pub const SANS_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSans.ttf");
-pub const SANS_BOLD: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSans-Bold.ttf");
-pub const MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf");
+macro_rules! font {
+    ($name:literal) => {
+        include_bytes!(concat!("../../../assets/fonts/", $name, ".ttf"))
+    };
+}
+
+/// The bundled faces. Liberation has the same letter widths as Arial, Times
+/// New Roman and Courier New, the fonts most pages are laid out for. DejaVu
+/// Sans is last: it has the arrows and symbols the others lack.
+pub const BUNDLED: [&[u8]; BUNDLED_FACES] = [
+    font!("LiberationSans-Regular"),
+    font!("LiberationSans-Bold"),
+    font!("LiberationSans-Italic"),
+    font!("LiberationSans-BoldItalic"),
+    font!("LiberationSerif-Regular"),
+    font!("LiberationSerif-Bold"),
+    font!("LiberationSerif-Italic"),
+    font!("LiberationSerif-BoldItalic"),
+    font!("LiberationMono-Regular"),
+    font!("LiberationMono-Bold"),
+    font!("LiberationMono-Italic"),
+    font!("LiberationMono-BoldItalic"),
+    font!("DejaVuSans"),
+];
 
 const REF_SIZE: f32 = 1000.0;
 
 /// Number of bundled faces; fallback faces get ids from here on.
-pub const BUNDLED_FACES: usize = 3;
+pub const BUNDLED_FACES: usize = 13;
+/// The bundled face with the widest coverage, tried before system fonts.
+pub const SYMBOL_FACE: usize = BUNDLED_FACES - 1;
 
-/// The bundled font faces (sans regular, sans bold and monospace), plus
-/// fallback faces found among the system's fonts for characters the
+/// The bundled font faces (sans, serif and monospace, each in four styles,
+/// parsed the first time they are used), plus fallback faces found among the system's fonts for characters the
 /// bundled faces don't have (Chinese, Japanese, Korean, Devanagari,
 /// Arabic, …).
 ///
@@ -79,7 +106,7 @@ pub const BUNDLED_FACES: usize = 3;
 /// at most once. Set `COGNET_FONT_DIRS` to a list of folders to search
 /// instead, or `COGNET_NO_SYSTEM_FONTS=1` to use only the bundled faces.
 pub struct FontSet {
-    pub faces: Vec<fontdue::Font>,
+    faces: [OnceCell<fontdue::Font>; BUNDLED_FACES],
     advances: RefCell<HashMap<(usize, char), f32>>,
     fallback: RefCell<Fallback>,
 }
@@ -370,19 +397,23 @@ impl Fallback {
 
 impl FontSet {
     pub fn new() -> FontSet {
-        let load = |bytes: &[u8]| {
-            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
-                .expect("bundled font parses")
-        };
         FontSet {
-            faces: vec![load(SANS_REGULAR), load(SANS_BOLD), load(MONO_REGULAR)],
+            faces: Default::default(),
             advances: RefCell::new(HashMap::new()),
             fallback: RefCell::new(Fallback::default()),
         }
     }
 
+    /// A bundled face, parsed on first use.
+    fn bundled(&self, id: usize) -> &fontdue::Font {
+        self.faces[id].get_or_init(|| {
+            fontdue::Font::from_bytes(BUNDLED[id], fontdue::FontSettings::default())
+                .expect("bundled font parses")
+        })
+    }
+
     pub fn face(&self, font: &FontSpec) -> &fontdue::Font {
-        &self.faces[font.face_index()]
+        self.bundled(font.face_index())
     }
 
     /// The face that draws `c` in `font`: the bundled face if it has the
@@ -390,13 +421,14 @@ impl FontSet {
     /// which draws a box, if none does).
     pub fn face_id_for(&self, font: &FontSpec, c: char) -> usize {
         let primary = font.face_index();
-        if c.is_whitespace() || c.is_control() || self.faces[primary].lookup_glyph_index(c) != 0 {
+        if matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..) {
             return primary;
         }
-        // The sans faces cover more than the monospace one: try them
-        // before the system's fonts.
-        if primary == 2 && self.faces[0].lookup_glyph_index(c) != 0 {
-            return 0;
+        if c.is_whitespace() || c.is_control() || self.bundled(primary).lookup_glyph_index(c) != 0 {
+            return primary;
+        }
+        if self.bundled(SYMBOL_FACE).lookup_glyph_index(c) != 0 {
+            return SYMBOL_FACE;
         }
         let mut fb = self.fallback.borrow_mut();
         if let Some(r) = fb.resolved.get(&(primary, c)) {
@@ -410,11 +442,11 @@ impl FontSet {
     /// A face by id (see [`FontSet::face_id_for`]).
     pub fn face_by_id(&self, id: usize) -> FaceRef<'_> {
         if id < BUNDLED_FACES {
-            FaceRef::Bundled(&self.faces[id])
+            FaceRef::Bundled(self.bundled(id))
         } else {
             match self.fallback.borrow().fonts.get(id - BUNDLED_FACES) {
                 Some(f) => FaceRef::Fallback(f.clone()),
-                None => FaceRef::Bundled(&self.faces[0]),
+                None => FaceRef::Bundled(self.bundled(0)),
             }
         }
     }
@@ -424,11 +456,22 @@ impl FontSet {
         self.fallback.borrow().names.clone()
     }
 
+    /// Icon fonts put their pictures in Unicode's private use area. Without
+    /// the font there is nothing to draw, and a row of boxes helps nobody.
+    fn is_blank(&self, face: usize, c: char) -> bool {
+        matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..)
+            && self.face_by_id(face).lookup_glyph_index(c) == 0
+    }
+
     fn advance(&self, face: usize, c: char) -> f32 {
         if let Some(a) = self.advances.borrow().get(&(face, c)) {
             return *a;
         }
-        let a = self.face_by_id(face).metrics(c, REF_SIZE).advance_width;
+        let a = if self.is_blank(face, c) {
+            0.0
+        } else {
+            self.face_by_id(face).metrics(c, REF_SIZE).advance_width
+        };
         self.advances.borrow_mut().insert((face, c), a);
         a
     }
@@ -453,12 +496,14 @@ impl FontSet {
             let face = self.face_id_for(font, c);
             if let Some((p, pf)) = prev {
                 if pf == face && face < BUNDLED_FACES {
-                    if let Some(k) = self.faces[face].horizontal_kern(p, c, font.size) {
+                    if let Some(k) = self.bundled(face).horizontal_kern(p, c, font.size) {
                         x += k;
                     }
                 }
             }
-            out.push((c, x, face));
+            if !self.is_blank(face, c) {
+                out.push((c, x, face));
+            }
             x += self.advance(face, c) * scale;
             prev = Some((c, face));
         }
@@ -475,7 +520,7 @@ impl TextMeasurer for FontSet {
             let face = self.face_id_for(font, c);
             if let Some((p, pf)) = prev {
                 if pf == face && face < BUNDLED_FACES {
-                    if let Some(k) = self.faces[face].horizontal_kern(p, c, font.size) {
+                    if let Some(k) = self.bundled(face).horizontal_kern(p, c, font.size) {
                         w += k;
                     }
                 }

@@ -14,10 +14,9 @@ OUT=${2:-"$SRC/dist"}
 BIN=${COGNET_BIN:-"$SRC/target/release/cognet"}
 APP="$OUT/Cognet.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$SRC/Cargo.toml" | head -1)
-# COGNET_BUNDLE_ID: the app's identifier. Use a reverse-DNS name you own
-# (for example com.yourname.cognet) for a public release; macOS keys
-# permissions and notarization to it.
-BUNDLE_ID=${COGNET_BUNDLE_ID:-local.private.cognet}
+# COGNET_BUNDLE_ID: the app's identifier, a reverse-DNS name you own. macOS
+# keys permissions and notarization to it, so keep it once you have released.
+BUNDLE_ID=${COGNET_BUNDLE_ID:-io.github.theraghavraman.cognet}
 
 [ -x "$BIN" ] || { echo "missing $BIN: run cargo build --release first" >&2; exit 1; }
 case "$(lipo -archs "$BIN")" in
@@ -30,28 +29,22 @@ if [ "${COGNET_REQUIRE_UNIVERSAL:-}" = 1 ]; then
   lipo "$BIN" -verify_arch arm64 x86_64 || {
     echo "$BIN is not universal: $(lipo -archs "$BIN")" >&2; exit 1; }
 fi
-# A Developer ID signature for public release needs an identifier you own;
-# notarization is tied to it (2.0.1).
-if [ -n "${COGNET_SIGN_IDENTITY:-}" ] && [ "$BUNDLE_ID" = local.private.cognet ]; then
-  echo "Set COGNET_BUNDLE_ID (for example com.yourname.cognet) before signing for release" >&2
-  exit 1
-fi
 
 mkdir -p "$OUT"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/cognet"
 
-# Icon: the bundled demo's 64px Cognet icon, scaled into an .icns.
+# Icon: the sizes macOS asks for, from assets/icon.
 ICONSET=$(mktemp -d)/Cognet.iconset
 mkdir -p "$ICONSET"
 for s in 16 32 128 256 512; do
-  sips -z $s $s "$SRC/demo/img/cognet-icon.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
-  d=$((s * 2))
-  sips -z $d $d "$SRC/demo/img/cognet-icon.png" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+  cp "$SRC/assets/icon/cognet-$s.png" "$ICONSET/icon_${s}x${s}.png"
+  cp "$SRC/assets/icon/cognet-$((s * 2)).png" "$ICONSET/icon_${s}x${s}@2x.png"
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Cognet.icns"
 rm -rf "$(dirname "$ICONSET")"
+cp "$SRC/LICENSE-MIT" "$SRC/LICENSE-APACHE" "$SRC/THIRD-PARTY-LICENSES.txt" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,8 +61,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
-  <key>LSArchitecturePriority</key><array><string>arm64</string></array>
-  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>LSArchitecturePriority</key><array><string>arm64</string><string>x86_64</string></array>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>LSFileQuarantineEnabled</key><true/>
+  <key>NSHumanReadableCopyright</key><string>The Cognet authors. MIT OR Apache-2.0.</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>

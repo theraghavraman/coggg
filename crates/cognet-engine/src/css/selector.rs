@@ -901,6 +901,9 @@ fn split_list(input: &str) -> Vec<String> {
 /// Parse a comma-separated selector list. Any invalid member invalidates
 /// the list.
 pub fn parse_selector_list(input: &str) -> Option<Vec<Selector>> {
+    if super::nested_too_deeply(input) {
+        return None;
+    }
     split_list(input)
         .iter()
         .map(|s| parse_selector(s))

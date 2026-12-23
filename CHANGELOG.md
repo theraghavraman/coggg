@@ -1,5 +1,79 @@
 # Changelog
 
+## 2.2.0
+
+The release meant for everyone: safe against hostile pages, usable without
+reading a manual, and installable.
+
+Security (please update from 2.1.0):
+- A web page could run a `.js` file from your disk as its own script and read
+  what it held, with `<script src="file:///…">` or through a server's
+  redirect. Web pages can no longer reach files, Cognet's own pages or (as the
+  2.0 notes promised only for scripts) your local network, by any route.
+- One page could freeze Cognet for good (loops spread over functions,
+  promises, built-in methods or regular expressions) or end it (deeply nested
+  `calc()`, scripts or objects; strings and arrays without end). Scripts now
+  stop after 10 seconds while a page loads and 4 seconds per event, at 1.5 GB
+  of memory, or when nested too deeply; the page stays and the status bar says
+  so.
+- `https` pages load everything over `https`.
+- Requests from scripts to other sites: a preflight is sent when one is
+  needed (JSON bodies and extra headers used to be refused or, for headers,
+  sent without asking), cookies go along only when the page asks and the
+  server agrees, and an `Authorization` header is not passed on by a redirect.
+- Sites are told apart with the Public Suffix List, so two `github.io` pages
+  no longer share cookies.
+- The profile folder and its files can be read only by your account (macOS and
+  Linux). Downloads are marked as coming from the internet, so macOS and
+  Windows check them before they open.
+- The address bar shows a page's address from its start, with the site's name
+  standing out and any `user:password@` left out, and says "Not secure" for
+  `http`.
+
+New:
+- **Search from the address bar.** Words are searched for (DuckDuckGo at
+  first); addresses open. Suggestions come from your bookmarks and history.
+- **A menu**, and menus on a right click: open or copy a link or picture, copy
+  and paste in fields, inspect an element, close other tabs.
+- **Zoom** (Ctrl/Cmd with Plus, Minus, 0 or the wheel), per tab.
+- **A scroll bar you can drag.**
+- **Settings** (`cognet://settings`): search engine, what opens at start,
+  JavaScript, zoom, clearing data. Ctrl/Cmd+Shift+Backspace now opens it
+  instead of clearing at once.
+- **Your last tabs** can come back at start, or from the menu. The window
+  keeps its size.
+- **Private windows** from the menu, clearly marked.
+- **A new tab page** with a search box, bookmarks and recent pages, which is
+  also what Cognet now starts with. The demo is the tour linked from it.
+- History and bookmarks: remove single entries, clear history, local times.
+- Downloads show their progress and stop with Esc; the list can be cleared.
+- Typing with an input method (Hindi, Chinese, Japanese, accents) works in the
+  address bar, find bar and page fields.
+- Full screen (F11), dropping a file on the window, keyboard shortcuts at
+  `cognet://help`, licences at `cognet://licenses`.
+
+Pages:
+- The bundled fonts are Liberation Sans, Serif and Mono, which have the same
+  letter widths as Arial, Times New Roman and Courier New. Pages wrap where
+  their authors meant them to; serif text is serif; italics are real italics.
+- Characters of icon fonts Cognet can't load leave no boxes.
+- `clientX` and `clientY` of clicks count from the page, not the window.
+
+Fixed:
+- Dragging a selection out of the window no longer jumps to the top.
+- Cookies set by a script's request were lost when Cognet closed.
+- Two Cognet windows no longer overwrite each other's bookmarks.
+- `cognet --help` names the right version. AltGr characters can be typed on
+  Windows.
+
+Packaging:
+- Installers: a disk image for macOS, a per-user installer for Windows, a
+  `.deb` for Debian and Ubuntu, beside the archives. A sharp app icon on every
+  system.
+- `THIRD-PARTY-LICENSES.txt` lists everything Cognet includes; it was missing
+  from earlier packages.
+- The program is about a fifth smaller.
+
 ## 2.1.0
 
 What live sites needed beyond 2.0.1, found by loading GitHub, The Guardian,

@@ -1,0 +1,43 @@
+# Security
+
+## Report a problem
+
+Please don't open a public issue. Use
+[Report a vulnerability](https://github.com/theraghavraman/cognet/security/advisories/new)
+on GitHub. Say which version and system you use and how to repeat it; a small
+page that shows it helps most. You'll get an answer as soon as possible, and
+credit in the release notes if you'd like it.
+
+Only the newest release gets fixes.
+
+## What Cognet protects
+
+- A web page can't read files on the computer, open Cognet's own pages (such as
+  settings), or load anything from the local network, whether by a link, a
+  script, a form or a server's redirect.
+- Scripts read other sites' answers only with those sites' permission (CORS),
+  and third-party cookies are blocked, using the Public Suffix List to tell
+  sites apart.
+- On an `https` page, everything is loaded over `https`. A site whose
+  certificate can't be verified is not opened, and there is no button to go on
+  anyway.
+- A page's scripts are stopped when they take too long, use too much memory or
+  nest too deeply. A crash while drawing a page stops that page only.
+- Downloaded files are never opened or run, and are marked as coming from the
+  internet so macOS and Windows check them.
+
+## What it doesn't have
+
+Know these before you rely on it:
+
+- **No sandbox and no separate processes.** All tabs share one process with
+  your user account's rights. The engine is memory-safe Rust apart from small
+  parts of its dependencies, but the big browsers have a second wall and
+  Cognet doesn't.
+- No warnings about known dangerous sites, and no memory of which sites
+  insist on `https` (HSTS).
+- A public name that points at a private address (DNS rebinding) is not
+  detected.
+- Profile files, cookies included, are not encrypted.
+
+For banking and other sensitive accounts, use a mainstream browser.

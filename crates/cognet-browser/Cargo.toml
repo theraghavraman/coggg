@@ -9,6 +9,8 @@ rust-version.workspace = true
 [dependencies]
 cognet-engine = { path = "../cognet-engine" }
 url = "2"
+psl = "2"
+jiff = "0.2"
 ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip", "proxy-from-env"] }
 png = "0.17"
 jpeg-decoder = { version = "0.3", default-features = false }

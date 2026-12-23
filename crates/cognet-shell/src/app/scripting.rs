@@ -59,7 +59,7 @@ impl BrowserApp {
     }
 
     fn script_env(&mut self) -> Env {
-        let pr = self.page_rect();
+        let pr = self.view_rect();
         let mut rects = HashMap::new();
         if let Some((_, r)) = &self.rendering {
             if let Some(root) = &r.layout.root {
@@ -259,10 +259,18 @@ impl BrowserApp {
     }
 
     fn apply_script_outcome(&mut self, out: Outcome) {
+        let stopped = self.script.as_ref().is_some_and(|s| s.stopped());
         let Some(page) = self.page.as_mut() else {
             return;
         };
         let page_url = page.url.clone();
+        if stopped {
+            self.script_jobs.clear();
+            self.script_fetches.clear();
+            self.status_message = Some(
+                "This page's scripts took too long or too much memory and were stopped · Reload to try again".into(),
+            );
+        }
         for c in &out.set_cookies {
             self.fetcher.set_script_cookie(&page_url, c);
         }
@@ -334,6 +342,7 @@ impl BrowserApp {
                     method: f.method.clone(),
                     headers: f.headers.clone(),
                     body: f.body.clone(),
+                    include_credentials: f.include_credentials,
                 },
             });
         }
@@ -377,6 +386,12 @@ impl BrowserApp {
                 return;
             }
             match page_url.join(&target) {
+                Ok(u) if cognet_browser::net::check_reach(&page_url, &u).is_err() => {
+                    self.status_message = Some(format!(
+                        "Blocked: the page tried to open a \"{}:\" address",
+                        u.scheme()
+                    ))
+                }
                 Ok(u) if matches!(u.scheme(), "http" | "https" | "cognet" | "file") => {
                     if u.as_str().split('#').next() == page_url.as_str().split('#').next()
                         && u.fragment().is_some()

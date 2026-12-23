@@ -7,6 +7,7 @@ use crate::bundled;
 use crate::cache::{self, CachedResponse, HttpCache};
 use crate::cookies::{same_site, CookieJar};
 use crate::profile::{self, ProfileData};
+use crate::settings::Settings;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,10 @@ pub const USER_AGENT: &str = concat!(
     " (independent engine)"
 );
 pub const MAX_REDIRECTS: usize = 10;
+/// Put above the welcome on a private window's first page.
+const PRIVATE_NOTE: &str = "<section class=\"card\" id=\"private\"><h2>This is a private window</h2><p>History, cookies and everything else about this visit are forgotten when you close it. Files you download stay, and your network and the sites you visit can still see you.</p></section><section class=\"card\" id=\"welcome\">";
+/// File in the profile folder with the tabs that were open.
+pub const SESSION_FILE: &str = "session.txt";
 pub const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SHEET_BYTES: u64 = 2 * 1024 * 1024;
 /// Largest script Cognet loads (2.0).
@@ -55,6 +60,8 @@ pub enum NavError {
     Http(u16),
     /// The engine hit a bug on this page; the page was stopped.
     EngineCrash(String),
+    /// Refused to protect the user (see [`check_request`]).
+    Blocked(String),
     Other(String),
 }
 
@@ -75,6 +82,7 @@ impl NavError {
             NavError::TooLarge => "The page is too large",
             NavError::Http(_) => "The server returned an error",
             NavError::EngineCrash(_) => "Cognet stopped this page",
+            NavError::Blocked(_) => "Cognet blocked this for your safety",
             NavError::Other(_) => "The page could not be loaded",
         }
     }
@@ -108,9 +116,56 @@ impl fmt::Display for NavError {
             NavError::TooLarge => write!(f, "Cognet stops reading pages larger than 8 MB."),
             NavError::Http(c) => write!(f, "HTTP status {c} with an empty response."),
             NavError::EngineCrash(d) => write!(f, "{d}"),
+            NavError::Blocked(d) => write!(f, "{d}"),
             NavError::Other(d) => write!(f, "{d}"),
         }
     }
+}
+
+/// Whether the page at `from` may open or load `to` at all (2.2).
+///
+/// A web page never reaches files on the computer or Cognet's own pages
+/// (settings, history), whether by a link, a script, a form, an image or a
+/// server's redirect. A local file may use other files and the web. Only
+/// Cognet's own pages may use everything.
+pub fn check_reach(from: &Url, to: &Url) -> Result<(), NavError> {
+    let ok = match (from.scheme(), to.scheme()) {
+        ("cognet", _) => true,
+        ("file", "cognet") => false,
+        ("file", _) => true,
+        (_, "file" | "cognet") => false,
+        _ => true,
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(NavError::Blocked(if to.scheme() == "file" {
+        "A website tried to open a file on this computer. Websites are not allowed to do that."
+            .into()
+    } else {
+        "A page tried to open one of Cognet's own pages. Type the address yourself to open it."
+            .into()
+    }))
+}
+
+/// Check a file a page wants (style sheet, script, image) before asking for
+/// it, and give the address to use: [`check_reach`], no reaching into the
+/// local network from the internet, and `http:` files of an `https:` page
+/// are asked for over `https:` so nobody on the way can change them.
+fn check_subresource(page: &Url, mut to: Url) -> Result<Url, NavError> {
+    check_reach(page, &to)?;
+    if matches!(page.scheme(), "http" | "https") && matches!(to.scheme(), "http" | "https") {
+        let private = crate::scriptnet::is_private_host(&to);
+        if private && !crate::scriptnet::is_private_host(page) {
+            return Err(NavError::Blocked(
+                "A page on the internet can't load files from your own network.".into(),
+            ));
+        }
+        if page.scheme() == "https" && to.scheme() == "http" && !private {
+            let _ = to.set_scheme("https");
+        }
+    }
+    Ok(to)
 }
 
 /// Turn what the user typed into a URL.
@@ -141,11 +196,16 @@ pub fn parse_address(input: &str) -> Result<Url, NavError> {
     }
     let looks_like_host = s.contains('.') || s.starts_with("localhost") || s.contains(':');
     if looks_like_host {
-        let scheme = if s.starts_with("localhost") || s.starts_with("127.") {
-            "http"
-        } else {
-            "https"
-        };
+        // Devices on your own network rarely have certificates.
+        let local = Url::parse(&format!("http://{s}")).is_ok_and(|u| {
+            crate::scriptnet::is_private_host(&u)
+                || u.host_str().is_some_and(|h| {
+                    [".lan", ".home", ".internal"]
+                        .iter()
+                        .any(|t| h.ends_with(t))
+                })
+        });
+        let scheme = if local { "http" } else { "https" };
         return Url::parse(&format!("{scheme}://{s}"))
             .map_err(|_| NavError::InvalidAddress(s.into()));
     }
@@ -212,6 +272,9 @@ pub struct NetState {
     /// error page instead (headless runs, unless asked).
     download_dir: Mutex<Option<PathBuf>>,
     downloads: Mutex<Vec<crate::downloads::DownloadInfo>>,
+    /// Downloads still arriving.
+    active: Mutex<Vec<crate::downloads::Active>>,
+    settings: Mutex<Settings>,
     /// Whether page scripts run, so loading a page fetches them (2.0.1:
     /// with scripts off they aren't downloaded at all).
     scripts: std::sync::atomic::AtomicBool,
@@ -246,6 +309,8 @@ impl Fetcher {
             profile_dir: None,
             download_dir: Mutex::new(None),
             downloads: Mutex::new(Vec::new()),
+            active: Mutex::new(Vec::new()),
+            settings: Mutex::new(Settings::default()),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -254,6 +319,7 @@ impl Fetcher {
     /// and bookmarks in the profile folder `dir`.
     pub fn with_profile(dir: &Path) -> Fetcher {
         let now = profile::now();
+        profile::create_private_dir(dir);
         let cookie_file = dir.join(profile::COOKIES_FILE);
         let jar = std::fs::read_to_string(&cookie_file)
             .map(|t| CookieJar::from_text(&t, now))
@@ -266,6 +332,8 @@ impl Fetcher {
             profile_dir: Some(dir.to_path_buf()),
             download_dir: Mutex::new(None),
             downloads: Mutex::new(crate::downloads::load_list(dir)),
+            active: Mutex::new(Vec::new()),
+            settings: Mutex::new(Settings::load(dir)),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -352,6 +420,18 @@ impl Fetcher {
             .clone()
     }
 
+    fn start_download(&self, name: &str, total: Option<u64>) -> crate::downloads::Active {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let a = crate::downloads::Active::new(id, name, total);
+        self.state
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(a.clone());
+        a
+    }
+
     fn record_download(&self, d: &crate::downloads::DownloadInfo) {
         self.state
             .downloads
@@ -403,15 +483,170 @@ impl Fetcher {
         self.cookies().clear();
         self.cache().clear();
         self.save_cookies();
+        self.clear_download_list();
+        if let Some(dir) = &self.state.profile_dir {
+            let _ = std::fs::remove_dir_all(dir.join(crate::crash::REPORTS_DIR));
+            let _ = std::fs::remove_file(dir.join(SESSION_FILE));
+        }
     }
 
-    fn save_cookies(&self) {
-        if let Some(path) = &self.state.cookie_file {
-            let text = self.cookies().to_text(profile::now());
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
+    /// Forget the list of downloads; the files stay.
+    fn clear_download_list(&self) {
+        self.state
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Some(dir) = &self.state.profile_dir {
+            let _ = std::fs::remove_file(dir.join(crate::downloads::DOWNLOADS_FILE));
+        }
+    }
+
+    /// Downloads still arriving, oldest first.
+    pub fn active_downloads(&self) -> Vec<crate::downloads::Active> {
+        self.state
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The settings now in use.
+    pub fn settings(&self) -> Settings {
+        self.state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Use and keep other settings.
+    pub fn set_settings(&self, s: Settings) {
+        if let Some(dir) = &self.state.profile_dir {
+            s.save(dir);
+        }
+        self.set_scripts_enabled(s.javascript);
+        *self
+            .state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = s;
+    }
+
+    /// The open tabs, kept for the next start: the window's size, then one
+    /// address per line with the active one marked.
+    pub fn save_session(&self, text: &str) {
+        if let Some(dir) = &self.state.profile_dir {
+            profile::write_private(&dir.join(SESSION_FILE), text);
+        }
+    }
+
+    pub fn load_session(&self) -> Option<String> {
+        let dir = self.state.profile_dir.as_ref()?;
+        std::fs::read_to_string(dir.join(SESSION_FILE)).ok()
+    }
+
+    /// One of Cognet's own pages other than the demo; `post` is what a
+    /// button on it sent. Web pages can't get here (see [`check_reach`]).
+    fn own_page(&self, host: &str, url: &Url, post: Option<&PostData>) -> Option<Step> {
+        let sent: Vec<(String, String)> = post
+            .map(|p| {
+                url::form_urlencoded::parse(&p.body)
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let value = |k: &str| sent.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let html = match host {
+            "newtab" | "history" | "bookmarks" => {
+                if host == "history" {
+                    if value("action") == Some("clear") {
+                        self.profile().clear_history();
+                    }
+                    if let Some((time, u)) = value("forget").and_then(|v| v.split_once(' ')) {
+                        self.profile().remove_visit(time.parse().unwrap_or(0), u);
+                    }
+                }
+                if let Some(u) = value("remove").filter(|_| host == "bookmarks") {
+                    self.profile().remove_bookmark(u);
+                }
+                let s = self.settings();
+                let html = self
+                    .profile()
+                    .internal_page_with(host, s.search_engine().0)?;
+                if host == "newtab" && !self.is_persistent() {
+                    html.replacen("<section class=\"card\" id=\"welcome\">", PRIVATE_NOTE, 1)
+                } else {
+                    html
+                }
             }
+            "settings" => {
+                let note = match (post, value("action")) {
+                    (Some(_), Some("clear")) => {
+                        self.clear_browsing_data();
+                        Some(Ok(
+                            "Cleared history, cookies, the cache and the list of downloads.",
+                        ))
+                    }
+                    (Some(_), None) => {
+                        let mut s = self.settings();
+                        match s.apply_form(&sent) {
+                            Ok(()) => {
+                                self.set_settings(s);
+                                Some(Ok("Saved."))
+                            }
+                            Err(e) => {
+                                return Some(Step::ok(
+                                    "text/html",
+                                    self.settings()
+                                        .page_html(Some(Err(&e)), self.is_persistent())
+                                        .as_bytes(),
+                                ))
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                self.settings().page_html(note, self.is_persistent())
+            }
+            "go" => {
+                // The new tab page's box.
+                let q = url
+                    .query_pairs()
+                    .find(|(k, _)| k == "q")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                let to = self
+                    .settings()
+                    .resolve_input(&q)
+                    .map_or_else(|_| "cognet://newtab".to_string(), |u| u.to_string());
+                return Some(Step::Redirect(to, 302));
+            }
+            "downloads" => {
+                match value("action") {
+                    Some("folder") => {
+                        if let Some(d) = self.download_dir() {
+                            crate::downloads::open_folder(&d);
+                        }
+                    }
+                    Some("clear") => self.clear_download_list(),
+                    _ => {}
+                }
+                crate::downloads::list_page_html(&self.downloads(), &self.active_downloads())
+            }
+            "help" => crate::settings::help_html(),
+            "licenses" => crate::settings::licenses_html(),
+            _ => return None,
+        };
+        Some(Step::ok("text/html", html.as_bytes()))
+    }
+
+    pub(crate) fn save_cookies(&self) {
+        if let Some(path) = &self.state.cookie_file {
+            // Held while writing: two pages finishing at once must not
+            // leave the older list on disk.
+            let jar = self.cookies();
+            profile::write_private(path, &jar.to_text(profile::now()));
         }
     }
 
@@ -507,6 +742,9 @@ impl Fetcher {
         // for 307 and 308, which repeat the POST.
         let mut post = opts.post.clone();
         loop {
+            if let Some(page) = &opts.first_party {
+                current = check_subresource(page, current)?;
+            }
             let hop_opts;
             let opts = if post != opts.post {
                 hop_opts = FetchOptions {
@@ -519,10 +757,6 @@ impl Fetcher {
             };
             let step = match current.scheme() {
                 "cognet" => match current.host_str() {
-                    Some(host @ ("history" | "bookmarks" | "newtab")) => {
-                        let html = self.profile().internal_page(host).unwrap_or_default();
-                        Ok(Step::ok("text/html", html.as_bytes()))
-                    }
                     Some("update") => {
                         // Checks only when asked (`?check=1`), never by itself.
                         let asked = current.query_pairs().any(|(k, v)| k == "check" && v == "1");
@@ -539,11 +773,10 @@ impl Fetcher {
                         let html = crate::updates::page_html(&result);
                         Ok(Step::ok("text/html", html.as_bytes()))
                     }
-                    Some("downloads") => {
-                        let html = crate::downloads::list_page_html(&self.downloads());
-                        Ok(Step::ok("text/html", html.as_bytes()))
-                    }
-                    _ => bundled::get(&current, post.as_ref()),
+                    host => match host.and_then(|h| self.own_page(h, &current, post.as_ref())) {
+                        Some(step) => Ok(step),
+                        None => bundled::get(&current, post.as_ref()),
+                    },
                 },
                 "file" => fetch_file(&current, limit),
                 "data" => fetch_data(&current, limit),
@@ -561,6 +794,15 @@ impl Fetcher {
                     let next = current.join(&location).map_err(|_| {
                         NavError::BadRedirect(format!("Redirect to an invalid address: {location}"))
                     })?;
+                    // A server may only send Cognet to another web address.
+                    if matches!(current.scheme(), "http" | "https")
+                        && !matches!(next.scheme(), "http" | "https")
+                    {
+                        return Err(NavError::Blocked(format!(
+                            "The server tried to redirect to a \"{}:\" address.",
+                            next.scheme()
+                        )));
+                    }
                     redirects.push(current);
                     current = next;
                 }
@@ -714,8 +956,26 @@ impl Fetcher {
             if let Some(dir) = self.download_dir() {
                 let name =
                     crate::downloads::file_name_for(url, disposition.as_deref(), &content_type);
+                let total = resp
+                    .header("content-length")
+                    .and_then(|v| v.trim().parse().ok());
+                let active = self.start_download(&name, total);
                 let mut reader = resp.into_reader();
-                let d = crate::downloads::save(&mut reader, &dir, url, &name, &content_type, now)?;
+                let saved = crate::downloads::save_with(
+                    &mut reader,
+                    &dir,
+                    url,
+                    &name,
+                    &content_type,
+                    now,
+                    &active,
+                );
+                self.state
+                    .active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|a| a.id != active.id);
+                let d = saved?;
                 self.record_download(&d);
                 return Ok(Step::Downloaded(d));
             }

@@ -360,7 +360,7 @@ fn bundled_image_demo_loads_and_is_linked_from_the_start_page() {
         .doc
         .find_all("a")
         .into_iter()
-        .find(|&a| page.styled.doc.text_content(a).contains("Images (v0.3)"))
+        .find(|&a| page.styled.doc.text_content(a) == "Images")
         .expect("start page links the image demo");
     assert_eq!(
         page.link_target(link).unwrap().unwrap().as_str(),

@@ -15,13 +15,15 @@
 //! changed, a navigation, alerts, console output, errors).
 
 use boa_engine::{
-    js_string, Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue,
+    deadline, js_string, Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue,
     NativeFunction, Source,
 };
 use cognet_engine::css::selector::{parse_selector_list, Selector};
 use cognet_engine::dom::{Document, ElementData, NodeData, NodeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 /// The JavaScript side of the web API.
 pub const PRELUDE: &str = include_str!("prelude.js");
@@ -30,6 +32,50 @@ pub const PRELUDE: &str = include_str!("prelude.js");
 /// script is stopped.
 pub const LOOP_LIMIT: u64 = 20_000_000;
 pub const RECURSION_LIMIT: usize = 800;
+/// Longest a page's scripts may work while the page loads, all together,
+/// before they are stopped (2.2).
+pub const LOAD_TIME_LIMIT: Duration = Duration::from_secs(10);
+/// Longest one event, timer or network reply may work (2.2).
+pub const EVENT_TIME_LIMIT: Duration = Duration::from_secs(4);
+
+/// Most memory one run of a page's scripts may add, when the program uses
+/// [`CountingAllocator`].
+const SCRIPT_MEMORY: usize = 1536 * 1024 * 1024;
+
+/// The system's allocator, counting what is in use so that a page script
+/// can be stopped before it uses up the computer's memory.
+pub struct CountingAllocator;
+
+// SAFETY: every call goes to the system's allocator unchanged; only a
+// counter is kept beside it.
+unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        deadline::ALLOCATED.fetch_add(l.size(), Ordering::Relaxed);
+        std::alloc::System.alloc(l)
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        deadline::ALLOCATED.fetch_add(l.size(), Ordering::Relaxed);
+        std::alloc::System.alloc_zeroed(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        deadline::ALLOCATED.fetch_sub(l.size(), Ordering::Relaxed);
+        std::alloc::System.dealloc(p, l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new: usize) -> *mut u8 {
+        deadline::ALLOCATED.fetch_add(new, Ordering::Relaxed);
+        deadline::ALLOCATED.fetch_sub(l.size(), Ordering::Relaxed);
+        std::alloc::System.realloc(p, l, new)
+    }
+}
+
+/// Stack page scripts run on (memory is only used as it is needed).
+const SCRIPT_STACK: usize = 64 * 1024 * 1024;
+/// The part of it kept for work that can't check how much is left.
+const STACK_RESERVE: usize = 24 * 1024 * 1024;
+
+/// Deepest element nesting a script may leave behind (the HTML parser's own
+/// limit is a little lower).
+pub const MAX_SCRIPT_TREE_DEPTH: usize = cognet_engine::html::MAX_DEPTH + 40;
 
 /// A script to run: inline text, or text fetched from `url`.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +109,8 @@ pub struct FetchCall {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// `credentials: "include"` or `withCredentials`.
+    pub include_credentials: bool,
 }
 
 /// The answer to a [`FetchCall`].
@@ -676,7 +724,7 @@ fn register_natives(ctx: &mut Context) {
             })
         })
     });
-    native!(ctx, "__c_fetch", 5, |_, a, ctx| {
+    native!(ctx, "__c_fetch", 6, |_, a, ctx| {
         // fetch(id, url, method, [k, v, k, v…], body | null)
         let id = a.get_or_undefined(0).as_number().unwrap_or(0.0) as u64;
         let url = arg_str(a, 1, ctx)?;
@@ -699,6 +747,7 @@ fn register_natives(ctx: &mut Context) {
             v if v.is_null_or_undefined() => None,
             v => Some(v.to_string(ctx)?.to_std_string_escaped()),
         };
+        let include_credentials = a.get_or_undefined(5).to_boolean();
         host(|h| {
             if h.out.fetches.len() < 100 {
                 h.out.fetches.push(FetchCall {
@@ -707,6 +756,7 @@ fn register_natives(ctx: &mut Context) {
                     method,
                     headers,
                     body,
+                    include_credentials,
                 });
             }
             Ok(JsValue::undefined())
@@ -780,6 +830,11 @@ pub struct PageScript {
     pub console: Vec<String>,
     /// Uncaught errors, newest last.
     pub errors: Vec<String>,
+    /// When the page's scripts must be done, while the page loads.
+    deadline: Option<Instant>,
+    load_limit: Duration,
+    event_limit: Duration,
+    stopped: bool,
 }
 
 impl Default for PageScript {
@@ -803,17 +858,58 @@ impl PageScript {
             ctx,
             console: Vec::new(),
             errors: Vec::new(),
+            deadline: None,
+            load_limit: LOAD_TIME_LIMIT,
+            event_limit: EVENT_TIME_LIMIT,
+            stopped: false,
         }
+    }
+
+    /// Use other time limits (tests).
+    pub fn set_time_limits(&mut self, load: Duration, event: Duration) {
+        self.load_limit = load;
+        self.event_limit = event;
+    }
+
+    /// The scripts ran past their time limit and were stopped. Nothing of
+    /// this page's runs any more.
+    pub fn stopped(&self) -> bool {
+        self.stopped
     }
 
     /// Lend `doc` to the context, run `f`, then any inline scripts it
     /// inserted and the promise jobs, and take `doc` back.
+    ///
+    /// Runs on a stack of its own size on every system, with a limit well
+    /// before its end, so deep recursion is an error and not a crash.
     fn enter(
         &mut self,
         doc: &mut Document,
         env: Env,
         f: impl FnOnce(&mut Context) -> JsResult<JsValue>,
     ) -> (Option<JsValue>, Outcome) {
+        stacker::grow(SCRIPT_STACK, || {
+            let before = deadline::set_stack_room(SCRIPT_STACK - STACK_RESERVE);
+            let r = self.enter_on_stack(doc, env, f);
+            deadline::restore_stack(before);
+            r
+        })
+    }
+
+    fn enter_on_stack(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        f: impl FnOnce(&mut Context) -> JsResult<JsValue>,
+    ) -> (Option<JsValue>, Outcome) {
+        if self.stopped {
+            return (None, Outcome::default());
+        }
+        let until = self
+            .deadline
+            .unwrap_or_else(|| Instant::now() + self.event_limit);
+        deadline::set(Some(until));
+        deadline::set_memory_room(Some(SCRIPT_MEMORY));
         let lent = std::mem::take(doc);
         HOST.with(|h| {
             *h.borrow_mut() = Some(Host {
@@ -842,7 +938,7 @@ impl PageScript {
                     .map(|h| std::mem::take(&mut h.pending_inline))
                     .unwrap_or_default()
             });
-            if next.is_empty() {
+            if next.is_empty() || deadline::was_hit() {
                 break;
             }
             for text in next {
@@ -852,8 +948,25 @@ impl PageScript {
                 let _ = self.ctx.run_jobs();
             }
         }
+        if deadline::was_hit() {
+            self.stopped = true;
+            errors.push(
+                "The page's scripts took too long or too much memory and were stopped".into(),
+            );
+        }
+        deadline::set(None);
+        deadline::set_memory_room(None);
+        if self.stopped {
+            // Nothing of the page runs again: give its memory back.
+            self.ctx = Context::default();
+        }
         let mut host = HOST.with(|h| h.borrow_mut().take()).expect("host");
         *doc = std::mem::take(&mut host.doc);
+        if host.out.mutated && doc.limit_depth(MAX_SCRIPT_TREE_DEPTH) {
+            errors.push(
+                "The page built elements nested too deeply; the innermost are not shown".into(),
+            );
+        }
         host.out.errors.extend(errors);
         self.console.extend(host.out.console.iter().cloned());
         self.errors.extend(host.out.errors.iter().cloned());
@@ -870,6 +983,13 @@ impl PageScript {
     /// Run the page's scripts in document order, then fire
     /// `DOMContentLoaded` and `load`.
     pub fn run(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
+        self.deadline = Some(Instant::now() + self.load_limit);
+        let total = self.run_all(doc, env, scripts);
+        self.deadline = None;
+        total
+    }
+
+    fn run_all(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
         let mut total = Outcome::default();
         let mut env = env;
         for sc in scripts {
@@ -995,7 +1115,15 @@ impl PageScript {
 
     /// When the next timer is due (page milliseconds), if any.
     pub fn next_timer(&mut self) -> Option<f64> {
-        let v = call_global(&mut self.ctx, "__cognet_nextTimer", &[]).ok()?;
+        if self.stopped {
+            return None;
+        }
+        // A page could replace this function with a slow one.
+        deadline::set(Some(Instant::now() + self.event_limit));
+        let v = call_global(&mut self.ctx, "__cognet_nextTimer", &[]);
+        self.stopped |= deadline::was_hit();
+        deadline::set(None);
+        let v = v.ok()?;
         let n = v.as_number()?;
         (n >= 0.0).then_some(n)
     }

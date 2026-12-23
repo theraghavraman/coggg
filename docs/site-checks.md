@@ -1,4 +1,4 @@
-# Checking Cognet on real sites (1.0)
+# Checking Cognet on real sites
 
 `docs/sites.txt` lists 22 sites that between them use the layouts the web
 is built from: plain documents, old table and float layouts, modern CSS
@@ -29,16 +29,15 @@ For each screenshot, compare with the same page in your usual browser:
 
 ## What is expected not to work yet
 
-- Pages that build their content with **JavaScript** (most web apps, many
-  news front pages) show what the HTML holds, which may be little or
-  nothing. Cognet does not run scripts.
-- **Web fonts** are not downloaded; pages use the bundled fonts.
-- `position: fixed` and `sticky` scroll with the page; there is no
-  scrolling inside boxes with `overflow: auto`.
-- `subgrid` is not supported, and `fr` columns can be narrower than their
-  longest word.
-- `:hover` and `:focus` styles never apply.
-- Transitions, animations, and transforms other than `translate()`.
+- **Web apps**: JavaScript runs, but without modules, `<canvas>`, workers,
+  WebSockets or `<iframe>`; pages built entirely by a large script may stay
+  empty or be stopped after ten seconds.
+- **Web fonts** are not downloaded; pages use the bundled fonts, and
+  characters of icon fonts are left out.
+- `position: sticky` scrolls with the page.
+- `subgrid`, transitions, animations, and transforms other than
+  `translate()`.
+- Video and audio.
 
 When a page looks wrong, `cognet --explain ELEMENT_ID ADDRESS` (or Inspect
 in the window) shows which rule won each property and how the box was

@@ -821,7 +821,7 @@
     clone() { return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url }); }
     static json(d, init) { const h = new Headers((init && init.headers) || {}); h.set("content-type", "application/json"); return new Response(JSON.stringify(d), Object.assign({}, init, { headers: h })); }
   }
-  class Request { constructor(u, init) { init = init || {}; this.url = resolve(u && u.url ? u.url : u); this.method = (init.method || "GET").toUpperCase(); this.headers = new Headers(init.headers); this.body = init.body; this.signal = init.signal || null; } }
+  class Request { constructor(u, init) { init = init || {}; this.url = resolve(u && u.url ? u.url : u); this.method = (init.method || "GET").toUpperCase(); this.headers = new Headers(init.headers); this.body = init.body; this.credentials = init.credentials || "same-origin"; this.signal = init.signal || null; } }
   class AbortSignal extends EventTarget {
     constructor() { super(); this.aborted = false; this.reason = undefined; this.onabort = null; }
     throwIfAborted() { if (this.aborted) throw this.reason; }
@@ -865,7 +865,7 @@
       if (signal) signal.addEventListener("abort", () => { if (pendingFetches.delete(id)) rej(signal.reason); });
       const flat = [];
       headers.forEach((v, k) => { flat.push(k, v); });
-      nat.fetch(id, req.url, method, flat, body);
+      nat.fetch(id, req.url, method, flat, body, (init.credentials || req.credentials) === "include");
     });
   }
   class XMLHttpRequest extends EventTarget {
@@ -892,7 +892,7 @@
     overrideMimeType() {}
     send(body) {
       this._fire("loadstart");
-      startFetch(this._u, { method: this._m, headers: this._h, body }).then((r) => {
+      startFetch(this._u, { method: this._m, headers: this._h, body, credentials: this.withCredentials ? "include" : "same-origin" }).then((r) => {
         this.status = r.status; this.statusText = r.statusText; this.responseURL = r.url; this._rh = r.headers;
         this.responseText = r._body;
         if (this.responseType === "json") { try { this.response = JSON.parse(r._body); } catch (e) { this.response = null; } }

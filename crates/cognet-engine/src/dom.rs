@@ -311,6 +311,28 @@ impl Document {
         path
     }
 
+    /// Drop everything nested deeper than `max` levels. The HTML parser
+    /// already flattens deep markup; this does the same for trees built by
+    /// page scripts, so styling and layout (which recurse) stay bounded.
+    /// Returns whether anything was dropped.
+    pub fn limit_depth(&mut self, max: usize) -> bool {
+        let mut cut = false;
+        let mut stack = vec![(self.root(), 0usize)];
+        while let Some((n, depth)) = stack.pop() {
+            if depth >= max {
+                for c in std::mem::take(&mut self.nodes[n.0].children) {
+                    self.nodes[c.0].parent = None;
+                    cut = true;
+                }
+                continue;
+            }
+            for &c in &self.nodes[n.0].children {
+                stack.push((c, depth + 1));
+            }
+        }
+        cut
+    }
+
     /// All nodes in tree order (pre-order), starting at `from`.
     pub fn descendants(&self, from: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
@@ -443,22 +465,27 @@ impl Document {
     /// Copy `node` and its subtree from `src` into this document (detached);
     /// returns the copy's id.
     pub fn import(&mut self, src: &Document, node: NodeId) -> NodeId {
-        let copy = self.create(src.node(node).data.clone());
-        for &c in &src.node(node).children {
-            if src.is_generated(c) {
-                continue;
+        let root = self.create(src.node(node).data.clone());
+        // Not recursive: a script can build a tree of any depth.
+        let mut todo = vec![(node, root)];
+        while let Some((from, to)) = todo.pop() {
+            for &c in &src.node(from).children {
+                if src.is_generated(c) {
+                    continue;
+                }
+                let copy = self.create(src.node(c).data.clone());
+                self.append(to, copy);
+                todo.push((c, copy));
             }
-            let cc = self.import(src, c);
-            self.append(copy, cc);
         }
-        copy
+        root
     }
 
     /// Serialize the children of `id` as HTML (`innerHTML`).
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut out = String::new();
         for &c in &self.nodes[id.0].children {
-            self.serialize_into(c, &mut out);
+            self.serialize_into(c, &mut out, 0);
         }
         out
     }
@@ -466,18 +493,18 @@ impl Document {
     /// Serialize `id` itself as HTML (`outerHTML`).
     pub fn outer_html(&self, id: NodeId) -> String {
         let mut out = String::new();
-        self.serialize_into(id, &mut out);
+        self.serialize_into(id, &mut out, 0);
         out
     }
 
-    fn serialize_into(&self, id: NodeId, out: &mut String) {
-        if self.is_generated(id) {
+    fn serialize_into(&self, id: NodeId, out: &mut String, depth: usize) {
+        if self.is_generated(id) || depth > 1000 {
             return;
         }
         match &self.nodes[id.0].data {
             NodeData::Document => {
                 for &c in &self.nodes[id.0].children {
-                    self.serialize_into(c, out);
+                    self.serialize_into(c, out, depth + 1);
                 }
             }
             NodeData::Doctype(d) => {
@@ -517,7 +544,7 @@ impl Document {
                     return;
                 }
                 for &c in &self.nodes[id.0].children {
-                    self.serialize_into(c, out);
+                    self.serialize_into(c, out, depth + 1);
                 }
                 let _ = write!(out, "</{}>", e.tag);
             }

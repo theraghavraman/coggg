@@ -16,8 +16,9 @@ on:
         description: "Release tag to build and upload to (for example v0.5.1)"
         required: true
 
+# Only the upload step at the end needs more (it asks for it).
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,11 +36,19 @@ jobs:
           toolchain: "1.97.0"
           components: rustfmt, clippy
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Third-party licences are complete
+        run: python3 scripts/licenses.py --check
+      - name: Known vulnerabilities
+        run: |
+          cargo install cargo-audit --locked --quiet
+          cargo audit
 
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -80,10 +89,10 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Clippy (platform code)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build
         env:
@@ -91,15 +100,15 @@ jobs:
           COGNET_UPDATE_REPO: ${{ github.repository }}
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
-            cargo build --release --target aarch64-apple-darwin
-            cargo build --release --target x86_64-apple-darwin
+            cargo build --release --locked --target aarch64-apple-darwin
+            cargo build --release --locked --target x86_64-apple-darwin
             mkdir -p target/release
             lipo -create -output target/release/cognet \
               target/aarch64-apple-darwin/release/cognet \
               target/x86_64-apple-darwin/release/cognet
             lipo -archs target/release/cognet
           else
-            cargo build --release
+            cargo build --release --locked
           fi
 
       - name: Headless smoke test
@@ -194,18 +203,23 @@ jobs:
           mkdir -p dist
           case "$RUNNER_OS" in
             Linux)
-              name="cognet-$VERSION-linux-x86_64"
-              mkdir -p "dist/$name"
-              cp target/release/cognet README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
-              tar -C dist -czf "dist/$name.tar.gz" "$name"
-              file="$name.tar.gz"
+              scripts/package-linux.sh
+              scripts/package-deb.sh
+              file="cognet-$VERSION-linux-x86_64.tar.gz"
+              extra="cognet_${VERSION}_amd64.deb"
               ;;
             Windows)
               name="cognet-$VERSION-windows-x64"
               mkdir -p "dist/$name"
-              cp target/release/cognet.exe README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+              cp target/release/cognet.exe README.md PRIVACY.md LICENSE-MIT LICENSE-APACHE \
+                THIRD-PARTY-LICENSES.txt "dist/$name/"
               (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
               file="$name.zip"
+              # Inno Setup comes with the runner; install it if that changes.
+              iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+              [ -x "$iscc" ] || choco install innosetup -y --no-progress
+              MSYS2_ARG_CONV_EXCL='*' "$iscc" /Q "/DVersion=$VERSION" 'packaging\windows\cognet.iss'
+              extra="cognet-$VERSION-windows-x64-setup.exe"
               ;;
             macOS)
               COGNET_REQUIRE_UNIVERSAL=1 scripts/package-macos.sh
@@ -222,6 +236,14 @@ jobs:
                 (cd dist && ditto -c -k --keepParent Cognet.app "$file")
                 spctl --assess --type execute --verbose dist/Cognet.app
               fi
+              # The disk image people drag the app out of.
+              scripts/package-dmg.sh
+              extra="Cognet-$VERSION-macos-universal.dmg"
+              if [ -n "$COGNET_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
+                xcrun notarytool submit "dist/$extra" --apple-id "$APPLE_ID" \
+                  --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+                xcrun stapler staple "dist/$extra"
+              fi
               ;;
           esac
           # Check the file as people will receive it (2.0.1): unpack the
@@ -232,10 +254,18 @@ jobs:
             Linux)
               tar -C "$check" -xzf "dist/$file"
               scripts/smoke-test.sh "$check/cognet-$VERSION-linux-x86_64/cognet" "$VERSION"
+              # Install the package as people will, and run what it installed.
+              sudo apt-get install -y -q "./dist/$extra"
+              /usr/bin/cognet --version | grep -q "cognet $VERSION"
               ;;
             Windows)
               7z x -o"$check" "dist/$file" > /dev/null
               "$check/cognet-$VERSION-windows-x64/cognet.exe" --version | grep -q "cognet $VERSION"
+              # Install for this user without questions, run, uninstall.
+              MSYS2_ARG_CONV_EXCL='*' "dist/$extra" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+              installed="$LOCALAPPDATA/Programs/Cognet"
+              "$installed/cognet.exe" --version | grep -q "cognet $VERSION"
+              MSYS2_ARG_CONV_EXCL='*' "$installed/unins000.exe" /VERYSILENT /NORESTART
               if [ "$HAS_WINDOWS_CERT" = true ]; then
                 signtool=$(ls "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/signtool.exe | sort | tail -1)
                 "$signtool" verify //pa //v "$check/cognet-$VERSION-windows-x64/cognet.exe"
@@ -253,8 +283,25 @@ jobs:
           esac
           # sha256sum on Linux and Git Bash (Windows), shasum on macOS.
           if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
-          (cd dist && $sum "$file" > "$file.sha256")
+          (cd dist && $sum "$file" > "$file.sha256" && $sum "$extra" > "$extra.sha256")
           echo "FILE=$file" >> "$GITHUB_ENV"
+          echo "EXTRA=$extra" >> "$GITHUB_ENV"
+
+      - name: Sign the Windows installer
+        if: runner.os == 'Windows' && env.HAS_WINDOWS_CERT == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist/$env:EXTRA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item $pfx
+          $hash = (Get-FileHash "dist/$env:EXTRA" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("dist/$env:EXTRA.sha256", "$hash *$env:EXTRA`n")
 
       - uses: actions/upload-artifact@v7
         with:
@@ -262,9 +309,13 @@ jobs:
           path: |
             dist/${{ env.FILE }}
             dist/${{ env.FILE }}.sha256
+            dist/${{ env.EXTRA }}
+            dist/${{ env.EXTRA }}.sha256
 
       - name: Upload to the release
         if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "dist/$FILE" "dist/$FILE.sha256" --clobber
+        run: |
+          gh release upload "$TAG" "dist/$FILE" "dist/$FILE.sha256" \
+            "dist/$EXTRA" "dist/$EXTRA.sha256" --clobber

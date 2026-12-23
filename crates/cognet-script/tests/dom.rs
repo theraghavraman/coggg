@@ -245,3 +245,74 @@ fn scripts_scroll_boxes() {
     let b = doc.get_element_by_id("b").unwrap();
     assert_eq!(doc.scroll.get(&b).copied(), Some(45.0));
 }
+
+/// One page must never take the browser down with it (2.2): each of these
+/// ends in an error or a stopped page, not a freeze or a crash.
+#[test]
+fn hostile_scripts_are_contained() {
+    use std::time::{Duration, Instant};
+    for (code, stops) in [
+        // Loops spread over functions, callbacks, promises and built-ins.
+        (
+            "function f(){for(let i=0;i<1e7;i++);} for(let i=0;i<1e7;i++) f();",
+            true,
+        ),
+        (
+            "[1].forEach(function f(){for(let i=0;i<1e6;i++);[1,2].forEach(f)})",
+            false,
+        ),
+        ("function f(){return Promise.resolve().then(f)} f()", true),
+        ("Array.prototype.indexOf.call({length:2**53-1},1)", true),
+        ("/(a+)+$/.test('a'.repeat(40)+'b')", true),
+        (
+            "try{for(;;){let x=[1,2,3].map(y=>y)}}catch(e){for(;;);}",
+            true,
+        ),
+        // Growth and nesting.
+        ("let s='x';while(true)s+=s", false),
+        ("eval('['.repeat(1e5))", false),
+        ("eval('1'+'+1'.repeat(1e5))", false),
+        ("eval('!'.repeat(1e5)+'1')", false),
+        (
+            "let o={};for(let i=0;i<1e5;i++)o={o};JSON.stringify(o)",
+            false,
+        ),
+        ("let a=[];for(let i=0;i<1e5;i++)a=[a];String(a)", false),
+        ("(function f(){f()})()", false),
+    ] {
+        let mut doc = cognet_engine::html::parse("<p id=a>text</p>");
+        let mut ps = cognet_script::PageScript::new();
+        ps.set_time_limits(Duration::from_millis(1500), Duration::from_millis(500));
+        let t = Instant::now();
+        let out = ps.run(
+            &mut doc,
+            cognet_script::Env::default(),
+            &[cognet_script::ScriptSource {
+                url: None,
+                text: code.into(),
+            }],
+        );
+        assert!(!out.errors.is_empty(), "{code}");
+        if stops {
+            assert!(ps.stopped(), "{code}: {:?}", out.errors);
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{code}");
+        assert!(doc.get_element_by_id("a").is_some(), "the page is intact");
+    }
+}
+
+#[test]
+fn scripts_cant_nest_elements_without_end() {
+    let mut doc = cognet_engine::html::parse("<body><p id=a>text</p>");
+    let mut ps = cognet_script::PageScript::new();
+    let out = ps.run(
+        &mut doc,
+        cognet_script::Env::default(),
+        &[cognet_script::ScriptSource {
+            url: None,
+            text: "let p=document.body;for(let i=0;i<3000;i++){let d=document.createElement('div');p.appendChild(d);p=d}".into(),
+        }],
+    );
+    assert!(out.errors.iter().any(|e| e.contains("too deeply")));
+    assert!(!doc.limit_depth(cognet_script::MAX_SCRIPT_TREE_DEPTH));
+}

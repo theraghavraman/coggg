@@ -2,16 +2,19 @@
 //! windowing library so it can be driven headlessly in tests.
 
 mod forms;
+pub mod menu;
+pub mod omnibox;
 mod scripting;
+mod view;
 pub use scripting::{ScriptFetchJob, ScriptJob};
+pub use view::HostCommand;
 
 use crate::canvas::{rgb, rgba, Canvas};
 use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::panel::{self, PLine, Row};
 use crate::textfield::TextField;
 use cognet_browser::{
-    bundled::DEMO_URL, parse_address, profile, Fetcher, ImageRequest, NavRequest, Navigation, Page,
-    PostData,
+    bundled::DEMO_URL, profile, Fetcher, ImageRequest, NavRequest, Navigation, Page, PostData,
 };
 use cognet_engine::find::{find_text, TextMatch};
 use cognet_engine::image::ImageStatus;
@@ -30,7 +33,7 @@ pub const NEW_TAB_URL: &str = "cognet://newtab";
 /// Most recently closed tabs kept for Reopen Closed Tab.
 const MAX_CLOSED_TABS: usize = 20;
 pub const STATUS_H: f32 = 24.0;
-pub const SCROLLBAR_W: f32 = 10.0;
+pub const SCROLLBAR_W: f32 = 12.0;
 const PANEL_W: f32 = 420.0;
 const PANEL_HEADER_H: f32 = 36.0;
 const SCROLL_STEP: f32 = 48.0;
@@ -40,6 +43,7 @@ const FIELD_FONT: FontSpec = FontSpec {
     bold: false,
     mono: false,
     italic: false,
+    serif: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +56,8 @@ pub enum Button {
     Bookmark,
     /// Open a new tab.
     NewTab,
+    /// The main menu.
+    Menu,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +77,7 @@ pub enum Key {
     PageDown,
     Space,
     F5,
+    F11,
     F12,
     Tab,
     Other,
@@ -220,11 +227,13 @@ struct TabState {
     script_clock: Instant,
     script_clock_offset: f64,
     script_navigations: u32,
+    zoom: f32,
 }
 
 impl TabState {
-    fn fresh() -> TabState {
+    fn fresh(zoom: f32) -> TabState {
         TabState {
+            zoom,
             nav: Navigation::default(),
             page: None,
             rendering: None,
@@ -343,6 +352,20 @@ pub struct BrowserApp {
     javascript: bool,
     /// An open drop-down list.
     dropdown: Option<forms::Dropdown>,
+    /// This tab's zoom (1.0 is 100%).
+    zoom: f32,
+    menu: Option<menu::PopupMenu>,
+    suggestions: Option<omnibox::Suggestions>,
+    /// Where on the scroll bar's thumb the mouse holds it.
+    scroll_grab: Option<f32>,
+    /// Text an input method is composing.
+    preedit: Option<String>,
+    host_commands: Vec<HostCommand>,
+    /// Tabs of the last run that can be brought back; `true` marks the one
+    /// that was in front.
+    last_session: Vec<(Url, bool)>,
+    private: bool,
+    no_js_forced: bool,
 }
 
 impl Default for BrowserApp {
@@ -354,9 +377,21 @@ impl Default for BrowserApp {
 /// Pages that can be bookmarked: anything but Cognet's error pages and its
 /// own history/bookmarks/new-tab pages.
 fn bookmarkable(p: &Page) -> bool {
-    let own_page = p.url.scheme() == "cognet"
-        && matches!(p.url.host_str(), Some("history" | "bookmarks" | "newtab"));
+    let own_page = p.url.scheme() == "cognet" && profile::is_internal(p.url.as_str());
     !p.is_error() && !own_page
+}
+
+fn downloaded_note(d: &cognet_browser::downloads::DownloadInfo) -> String {
+    let folder = d
+        .path
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    format!(
+        "Downloaded {} ({}) to {folder}",
+        d.file_name,
+        cognet_browser::downloads::format_size(d.bytes),
+    )
 }
 
 fn rect_contains(r: Rect, (x, y): (f32, f32)) -> bool {
@@ -462,7 +497,10 @@ impl BrowserApp {
     /// A browser whose history, bookmarks, cookies and cache live in
     /// `fetcher` (use [`Fetcher::with_profile`] to keep them on disk).
     pub fn with_fetcher(fetcher: Fetcher) -> BrowserApp {
-        fetcher.set_scripts_enabled(std::env::var_os("COGNET_NO_JS").is_none());
+        let no_js_forced = std::env::var_os("COGNET_NO_JS").is_some();
+        let settings = fetcher.settings();
+        let javascript = settings.javascript && !no_js_forced;
+        fetcher.set_scripts_enabled(javascript);
         BrowserApp {
             fonts: FontSet::new(),
             nav: Navigation::default(),
@@ -519,8 +557,17 @@ impl BrowserApp {
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
             script_navigations: 0,
-            javascript: std::env::var_os("COGNET_NO_JS").is_none(),
+            javascript,
             dropdown: None,
+            zoom: settings.zoom as f32 / 100.0,
+            menu: None,
+            suggestions: None,
+            scroll_grab: None,
+            preedit: None,
+            host_commands: Vec::new(),
+            last_session: Vec::new(),
+            private: false,
+            no_js_forced,
         }
     }
 
@@ -529,9 +576,19 @@ impl BrowserApp {
         self.anim_clock = Some(Instant::now());
     }
 
-    /// How long until the screen should be drawn again for an animation.
+    /// How long until the screen should be drawn again for an animation or
+    /// a download's progress.
     pub fn next_frame_in(&self) -> Option<Duration> {
-        self.next_frame_ms.map(Duration::from_millis)
+        let frame = self.next_frame_ms.map(Duration::from_millis);
+        if self.fetcher.active_downloads().is_empty() {
+            return frame;
+        }
+        let tick = Duration::from_millis(250);
+        Some(frame.map_or(tick, |f| f.min(tick)))
+    }
+
+    fn default_zoom(&self) -> f32 {
+        self.fetcher.settings().zoom as f32 / 100.0
     }
 
     // ---------------------------------------------------------------- geometry
@@ -622,21 +679,22 @@ impl BrowserApp {
             Button::Back => Rect::new(8.0, 8.0, 32.0, 32.0),
             Button::Forward => Rect::new(44.0, 8.0, 32.0, 32.0),
             Button::Reload => Rect::new(80.0, 8.0, 32.0, 32.0),
-            Button::Inspect => Rect::new(self.width - 104.0, 8.0, 96.0, 32.0),
-            Button::Bookmark => Rect::new(self.width - 144.0, 8.0, 32.0, 32.0),
-            Button::NewTab => Rect::new(self.width - 180.0, 8.0, 32.0, 32.0),
+            Button::Menu => Rect::new(self.width - 40.0, 8.0, 32.0, 32.0),
+            Button::Inspect => Rect::new(self.width - 134.0, 8.0, 86.0, 32.0),
+            Button::Bookmark => Rect::new(self.width - 174.0, 8.0, 32.0, 32.0),
+            Button::NewTab => Rect::new(self.width - 210.0, 8.0, 32.0, 32.0),
         }
     }
 
     fn address_rect(&self) -> Rect {
-        Rect::new(122.0, 8.0, (self.width - 122.0 - 188.0).max(80.0), 32.0)
+        Rect::new(122.0, 8.0, (self.width - 122.0 - 218.0).max(80.0), 32.0)
     }
 
     // ---------------------------------------------------------------- rendering
 
     /// Layout and display list for the current viewport width (cached).
     pub fn rendering(&mut self) -> Option<&Rendering> {
-        let w = self.page_rect().width;
+        let w = self.view_rect().width;
         let stale = match &self.rendering {
             Some((rw, _)) => (*rw - w).abs() > 0.5,
             None => true,
@@ -685,7 +743,7 @@ impl BrowserApp {
     }
 
     fn max_scroll(&mut self) -> f32 {
-        (self.content_height() - self.page_rect().height).max(0.0)
+        (self.content_height() - self.view_rect().height).max(0.0)
     }
 
     fn clamp_scroll(&mut self) {
@@ -702,7 +760,10 @@ impl BrowserApp {
     fn to_doc(&self, (x, y): (f32, f32)) -> Option<(f32, f32)> {
         let pr = self.page_rect();
         if pr.contains(x, y) {
-            Some((x - pr.x, y - pr.y + self.scroll_y))
+            Some((
+                (x - pr.x) / self.zoom,
+                (y - pr.y) / self.zoom + self.scroll_y,
+            ))
         } else {
             None
         }
@@ -852,6 +913,9 @@ impl BrowserApp {
         }
         self.loading = None;
         self.pending_fetch = None;
+        for d in self.fetcher.active_downloads() {
+            d.cancel();
+        }
         if let Some(p) = &self.page {
             let u = p.url.to_string();
             self.address.set_text(&u);
@@ -874,6 +938,9 @@ impl BrowserApp {
                     .is_some_and(|l| l.generation == generation)
             }) {
                 self.with_tab(i, |app| app.finish_load(generation, page));
+            } else if let Some(d) = &page.download {
+                // You went on to another page while it was arriving.
+                self.status_message = Some(downloaded_note(d));
             }
             return;
         }
@@ -884,17 +951,7 @@ impl BrowserApp {
             .as_ref()
             .is_some_and(|p| p.url.as_str() != "cognet://newtab" && !p.is_error());
         if let (Some(d), true) = (&page.download, showing_page) {
-            let folder = d
-                .path
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            self.status_message = Some(format!(
-                "Downloaded {} ({}) to {}",
-                d.file_name,
-                cognet_browser::downloads::format_size(d.bytes),
-                folder
-            ));
+            self.status_message = Some(downloaded_note(d));
             self.loading = None;
             if let Some(p) = &self.page {
                 if !self.address.focused {
@@ -953,6 +1010,13 @@ impl BrowserApp {
         }
         self.apply_fragment();
         self.clamp_scroll();
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|p| p.url.scheme() == "cognet" && p.url.host_str() == Some("settings"))
+        {
+            self.settings_changed();
+        }
         self.start_page_scripts();
     }
 
@@ -1079,7 +1143,8 @@ impl BrowserApp {
     }
 
     fn go_address(&mut self) {
-        match parse_address(&self.address.text) {
+        self.suggestions = None;
+        match self.fetcher.settings().resolve_input(&self.address.text) {
             Ok(url) => {
                 self.address.blur();
                 self.address.set_text(url.as_str());
@@ -1183,6 +1248,7 @@ impl BrowserApp {
             script_clock: self.script_clock,
             script_clock_offset: self.script_clock_offset,
             script_navigations: self.script_navigations,
+            zoom: self.zoom,
         }
     }
 
@@ -1213,6 +1279,8 @@ impl BrowserApp {
         self.script_clock = t.script_clock;
         self.script_clock_offset = t.script_clock_offset;
         self.script_navigations = t.script_navigations;
+        self.zoom = t.zoom;
+        self.scroll_grab = None;
         self.page_press = None;
         self.hover_node = None;
         self.hover_link = None;
@@ -1246,6 +1314,8 @@ impl BrowserApp {
             return;
         }
         self.remember_scroll();
+        self.suggestions = None;
+        self.menu = None;
         let current = self.stash();
         self.tabs[self.active] = Some(current);
         let next = self.tabs[i].take().expect("tab state");
@@ -1281,7 +1351,7 @@ impl BrowserApp {
         self.tabs.insert(at, None);
         self.active = at;
         self.address.blur();
-        self.unstash(TabState::fresh());
+        self.unstash(TabState::fresh(self.default_zoom()));
         self.navigate_to(url);
         self.relayout_panel();
     }
@@ -1307,7 +1377,8 @@ impl BrowserApp {
     /// behind the active one.
     pub fn open_in_background(&mut self, url: Url) {
         let at = self.active + 1;
-        self.tabs.insert(at, Some(TabState::fresh()));
+        self.tabs
+            .insert(at, Some(TabState::fresh(self.default_zoom())));
         self.with_tab(at, |app| app.navigate_to(url.clone()));
         self.status_message = Some(format!("Opened {url} in a new tab"));
     }
@@ -1517,6 +1588,7 @@ impl BrowserApp {
             Button::Inspect,
             Button::Bookmark,
             Button::NewTab,
+            Button::Menu,
         ]
         .into_iter()
         .find(|&b| rect_contains(self.button_rect(b), p))
@@ -1527,7 +1599,7 @@ impl BrowserApp {
             Button::Back => self.nav.history.can_go_back(),
             Button::Forward => self.nav.history.can_go_forward(),
             Button::Reload => self.page.is_some() || self.loading.is_some(),
-            Button::Inspect | Button::NewTab => true,
+            Button::Inspect | Button::NewTab | Button::Menu => true,
             Button::Bookmark => self.page.as_ref().is_some_and(bookmarkable),
         }
     }
@@ -1552,13 +1624,28 @@ impl BrowserApp {
             }
             Button::Bookmark => self.toggle_bookmark(),
             Button::NewTab => self.open_new_tab(),
+            Button::Menu => self.toggle_main_menu(),
         }
     }
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.menu.is_some() {
+            self.menu_hover(x, y);
+            self.hover_link = None;
+            self.hover_button = None;
+            return;
+        }
+        if self.scroll_grab.is_some() {
+            return self.scroll_bar_drag(y);
+        }
+        if self.suggestions.is_some() && self.drag.is_none() && self.suggestions_hover(x, y) {
+            self.hover_link = None;
+            self.hover_button = None;
+            return;
+        }
         if self.dropdown.is_some() {
-            self.dropdown_hover(x, y);
+            self.dropdown_hover(x / self.zoom, y / self.zoom);
         }
         match self.drag {
             Some(Field::Address) => {
@@ -1592,7 +1679,10 @@ impl BrowserApp {
                 }
                 let cy = y.clamp(pr.y, pr.bottom() - 1.0);
                 let cx = x.clamp(pr.x, pr.right() - 1.0);
-                let doc = (cx - pr.x, cy - pr.y + self.scroll_y);
+                let doc = (
+                    (cx - pr.x) / self.zoom,
+                    (cy - pr.y) / self.zoom + self.scroll_y,
+                );
                 self.rendering();
                 let focus = self
                     .text_map
@@ -1630,6 +1720,11 @@ impl BrowserApp {
         }
     }
 
+    /// A mouse button holds something: the scroll bar, a selection.
+    pub fn is_dragging(&self) -> bool {
+        self.scroll_grab.is_some() || self.page_press.is_some() || self.drag.is_some()
+    }
+
     pub fn mouse_position(&self) -> (f32, f32) {
         self.mouse
     }
@@ -1641,6 +1736,17 @@ impl BrowserApp {
             let (_, p, n, c) = self.find_bar_parts();
             [p, n, c].iter().any(|r| rect_contains(*r, self.mouse))
         };
+        if self.menu.is_some() || self.scroll_grab.is_some() {
+            return CursorKind::Default;
+        }
+        if self
+            .suggestions
+            .as_ref()
+            .is_some_and(|s| s.picked.is_some())
+            && self.mouse.1 > TOOLBAR_H - 4.0
+        {
+            return CursorKind::Pointer;
+        }
         let dragging_text = self.page_press.as_ref().is_some_and(|p| p.dragged);
         if rect_contains(self.address_rect(), self.mouse) || over_find_field || dragging_text {
             CursorKind::Text
@@ -1668,7 +1774,11 @@ impl BrowserApp {
     pub fn mouse_down(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
         self.pressed_button = None;
-        if self.dropdown.is_some() && self.dropdown_press(x, y) {
+        if self.menu_press(x, y) || self.suggestions_press(x, y) {
+            return;
+        }
+        self.suggestions = None;
+        if self.dropdown.is_some() && self.dropdown_press(x / self.zoom, y / self.zoom) {
             return;
         }
         if let Some(hit) = self.tab_hit((x, y)) {
@@ -1703,7 +1813,7 @@ impl BrowserApp {
                     self.drag = Some(Field::Address);
                 }
             } else {
-                self.address.focus_select_all();
+                self.focus_address();
             }
             return;
         }
@@ -1732,6 +1842,9 @@ impl BrowserApp {
                     }
                 }
             }
+            return;
+        }
+        if self.scroll_bar_press(x, y) {
             return;
         }
         self.blur_address();
@@ -1815,6 +1928,7 @@ impl BrowserApp {
     /// click, which follows a link if the press started on one.
     pub fn mouse_up(&mut self) {
         self.drag = None;
+        self.scroll_grab = None;
         let Some(press) = self.page_press.take() else {
             return;
         };
@@ -1823,9 +1937,10 @@ impl BrowserApp {
         }
         // The page's scripts see the click first and may cancel the link.
         if let Some(n) = press.node {
+            let pr = self.page_rect();
             let init = cognet_script::EventInit {
-                client_x: press.start.0,
-                client_y: press.start.1,
+                client_x: (press.start.0 - pr.x) / self.zoom,
+                client_y: (press.start.1 - pr.y) / self.zoom,
                 ctrl: self.primary_held,
                 ..Default::default()
             };
@@ -1875,11 +1990,16 @@ impl BrowserApp {
     }
 
     pub fn wheel(&mut self, dy: f32) {
+        self.menu = None;
+        let page_dy = dy / self.zoom;
+        if self.primary_held {
+            return self.zoom_step(if dy < 0.0 { 1 } else { -1 });
+        }
         if self.inspect && self.panel_rect().contains(self.mouse.0, self.mouse.1) {
             let max = (self.panel_height - self.panel_content_rect().height).max(0.0);
             self.panel_scroll = (self.panel_scroll + dy).clamp(0.0, max);
-        } else if !self.scroll_box(dy) {
-            self.scroll_by(dy);
+        } else if !self.scroll_box(page_dy) {
+            self.scroll_by(page_dy);
         }
         let (x, y) = self.mouse;
         self.mouse_move(x, y);
@@ -1937,11 +2057,16 @@ impl BrowserApp {
         if let Some(b) = self.find.as_mut() {
             b.field.blur();
         }
+        // The new tab page's address says nothing: start empty.
+        if self.address.text == NEW_TAB_URL {
+            self.address.set_text("");
+        }
         self.address.focus_select_all();
     }
 
     /// Put the address bar back to the current page's address and leave it.
     fn blur_address(&mut self) {
+        self.suggestions = None;
         if self.address.focused {
             self.address.blur();
             if let Some(p) = &self.page {
@@ -1965,6 +2090,12 @@ impl BrowserApp {
 
     /// Handle a key press.
     pub fn key(&mut self, key: Key, mods: Mods) {
+        if self.menu_key(&key) {
+            return;
+        }
+        if self.suggestions_key(&key) {
+            return;
+        }
         let editing = self.focused_field();
         let in_control = self.control_has_text_focus();
         // Global shortcuts.
@@ -1983,6 +2114,13 @@ impl BrowserApp {
                     "t" => return self.open_new_tab(),
                     "d" => return self.toggle_bookmark(),
                     "y" => return self.open_internal("cognet://history"),
+                    "n" if mods.shift => return self.run_command(menu::Command::NewPrivateWindow),
+                    "n" => return self.open_new_tab(),
+                    "j" if mods.shift => return self.open_internal("cognet://downloads"),
+                    "," => return self.open_internal("cognet://settings"),
+                    "+" | "=" => return self.zoom_step(1),
+                    "-" | "_" => return self.zoom_step(-1),
+                    "0" => return self.set_zoom_percent(100),
                     // Ctrl+H on Windows and Linux (Cmd+H hides the app on a Mac).
                     "h" if mods.ctrl && !mods.meta => {
                         return self.open_internal("cognet://history")
@@ -2030,8 +2168,12 @@ impl BrowserApp {
             Key::PageDown if mods.ctrl => return self.cycle_tab(1),
             Key::PageUp if mods.ctrl => return self.cycle_tab(-1),
             Key::Backspace | Key::Delete if mods.primary() && mods.shift => {
-                return self.clear_browsing_data()
+                self.open_internal("cognet://settings");
+                self.status_message =
+                    Some("Press \"Clear browsing data\" on this page to confirm".into());
+                return;
             }
+            Key::F11 => return self.host_commands.push(HostCommand::ToggleFullscreen),
             Key::F5 => return self.press(Button::Reload),
             Key::F12 => return self.press(Button::Inspect),
             // Option/Alt+arrows and Cmd+arrows go Back/Forward only when no
@@ -2093,6 +2235,7 @@ impl BrowserApp {
         match editing {
             Some(Field::Address) => {
                 match self.edit(Field::Address, &key, mods) {
+                    Edit::Changed => self.update_suggestions(),
                     Edit::Enter => self.go_address(),
                     Edit::Escape => self.blur_address(),
                     _ => {}
@@ -2110,7 +2253,7 @@ impl BrowserApp {
             }
             None => {}
         }
-        let page_h = self.page_rect().height;
+        let page_h = self.view_rect().height;
         match key {
             Key::Up => self.scroll_by(-SCROLL_STEP),
             Key::Down => self.scroll_by(SCROLL_STEP),
@@ -2226,7 +2369,7 @@ impl BrowserApp {
         else {
             return;
         };
-        let view_h = self.page_rect().height;
+        let view_h = self.view_rect().height;
         // Keep clear of the find bar at the top of the page area.
         let top = self.scroll_y + 52.0;
         let bottom = self.scroll_y + view_h - 8.0;
@@ -2311,17 +2454,32 @@ impl BrowserApp {
 
     pub fn window_title(&self) -> String {
         match &self.page {
+            Some(p) if self.private => format!("{} - Cognet (private)", p.title),
             Some(p) => format!("{} - Cognet", p.title),
+            None if self.private => "Cognet (private)".into(),
             None => "Cognet".into(),
         }
     }
 
     pub fn status_text(&self) -> String {
-        if let Some(l) = &self.loading {
-            return format!("Loading {}…", l.url);
+        let downloads = self.fetcher.active_downloads();
+        if let Some(l) = self.loading.as_ref().filter(|_| downloads.is_empty()) {
+            return format!("Loading {}…", omnibox::display_address(&l.url));
         }
         if let Some(h) = &self.hover_link {
             return h.clone();
+        }
+        if let Some(d) = downloads.last() {
+            let more = match downloads.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
+            };
+            let stop = if self.loading.is_some() {
+                " · press Esc to stop"
+            } else {
+                ""
+            };
+            return format!("Downloading {}{more}{stop}", d.label());
         }
         let pending = self.images_pending();
         if pending > 0 && self.status_message.is_none() {
@@ -2332,8 +2490,9 @@ impl BrowserApp {
         }
         match &self.page {
             Some(p) if p.is_error() => format!("Could not load {}", p.url),
+            Some(p) if p.url.as_str() == NEW_TAB_URL => String::new(),
             Some(p) => {
-                let mut s = p.url.to_string();
+                let mut s = omnibox::display_address(&p.url);
                 if let Some(code) = p.status {
                     if code != 200 {
                         s.push_str(&format!("  ·  HTTP {code}"));
@@ -2355,7 +2514,11 @@ impl BrowserApp {
             self.set_size(w, h);
         }
         canvas.clear(rgb(0xffffff));
+        let scale = canvas.scale;
+        canvas.scale = scale * self.zoom;
         self.draw_page(canvas);
+        canvas.scale = scale;
+        self.draw_scroll_bar(canvas);
         self.draw_find_bar(canvas);
         self.draw_toolbar(canvas);
         self.draw_tab_strip(canvas);
@@ -2363,11 +2526,15 @@ impl BrowserApp {
             self.draw_panel(canvas);
         }
         self.draw_status(canvas);
+        self.draw_preedit(canvas);
+        self.draw_suggestions(canvas);
+        self.draw_menu(canvas);
     }
 
+    /// Draw the page in its own pixels (the canvas is scaled by the zoom).
     fn draw_page(&mut self, canvas: &mut Canvas) {
-        let pr = self.page_rect();
-        let content_h = self.content_height();
+        let pr = self.view_rect();
+        self.rendering();
         let scroll = self.scroll_y;
         let Some((rw, r)) = self.rendering.take() else {
             let f = FontSpec {
@@ -2375,6 +2542,7 @@ impl BrowserApp {
                 bold: false,
                 mono: false,
                 italic: false,
+                serif: false,
             };
             let msg = if self.loading.is_some() {
                 "Loading…"
@@ -2393,7 +2561,7 @@ impl BrowserApp {
             return;
         };
         let dl = &r.display;
-        let with_bar = Rect::new(pr.x, pr.y, pr.width + SCROLLBAR_W, pr.height);
+        let with_bar = Rect::new(pr.x, pr.y, pr.width + SCROLLBAR_W / self.zoom, pr.height);
         canvas.fill_rect(with_bar, dl.canvas, with_bar);
         let ox = pr.x;
         let oy = pr.y - scroll;
@@ -2601,21 +2769,12 @@ impl BrowserApp {
         self.draw_form_overlay(canvas, &r, ox, oy, pr);
         self.rendering = Some((rw, r));
         self.next_frame_ms = next_frame;
-
-        // Scrollbar.
-        if content_h > pr.height {
-            let track = Rect::new(pr.right(), pr.y, SCROLLBAR_W, pr.height);
-            canvas.fill_rect(track, rgb(0xf1f5f9), track);
-            let th = (pr.height / content_h * pr.height).max(24.0);
-            let ty = pr.y + (scroll / (content_h - pr.height)) * (pr.height - th);
-            let thumb = Rect::new(pr.right() + 2.0, ty, SCROLLBAR_W - 4.0, th);
-            canvas.fill_rect(thumb, rgb(0x94a3b8), track);
-        }
     }
 
     fn draw_toolbar(&self, canvas: &mut Canvas) {
         let bar = Rect::new(0.0, 0.0, self.width, TOOLBAR_H);
-        canvas.fill_rect(bar, rgb(0xeef1f5), bar);
+        let tint = if self.private { 0xe3dff2 } else { 0xeef1f5 };
+        canvas.fill_rect(bar, rgb(tint), bar);
         canvas.fill_rect(
             Rect::new(0.0, TOOLBAR_H - 1.0, self.width, 1.0),
             rgb(0xcbd5e1),
@@ -2626,6 +2785,7 @@ impl BrowserApp {
             bold: false,
             mono: false,
             italic: false,
+            serif: false,
         };
         let bookmarked = self.is_bookmarked();
         for (b, glyph) in [
@@ -2637,6 +2797,7 @@ impl BrowserApp {
             ),
             (Button::NewTab, "+"),
             (Button::Bookmark, if bookmarked { "★" } else { "☆" }),
+            (Button::Menu, "☰"),
         ] {
             let r = self.button_rect(b);
             let enabled = self.button_enabled(b);
@@ -2675,31 +2836,13 @@ impl BrowserApp {
                 rgb(0xcbd5e1)
             }),
         );
-        let secure = self
-            .page
-            .as_ref()
-            .is_some_and(|p| p.url.scheme() == "https" && !p.is_error());
-        draw_field(canvas, &self.fonts, &self.address, ar);
-        if secure && !focused {
-            // Small padlock-like marker: verified TLS.
-            let lock = FontSpec {
-                size: 11.0,
-                bold: true,
-                mono: false,
-                italic: false,
-            };
-            let lw = self.fonts.width("TLS", &lock);
-            let lr = Rect::new(ar.right() - lw - 22.0, ar.y + 8.0, lw + 12.0, 16.0);
-            canvas.rounded_rect(lr, 8.0, rgb(0xdcfce7), None);
-            canvas.draw_text(
-                &self.fonts,
-                "TLS",
-                lr.x + 6.0,
-                lr.y + 12.0,
-                lock,
-                rgb(0x166534),
-                bar,
-            );
+        if focused {
+            draw_field(canvas, &self.fonts, &self.address, ar);
+            if self.address.text.is_empty() {
+                self.draw_address_hint(canvas, ar);
+            }
+        } else {
+            self.draw_address(canvas, ar);
         }
 
         // Inspect toggle.
@@ -2726,6 +2869,7 @@ impl BrowserApp {
             bold: true,
             mono: false,
             italic: false,
+            serif: false,
         };
         let label = "Inspect";
         let lw = self.fonts.width(label, &f);
@@ -2738,6 +2882,78 @@ impl BrowserApp {
             fg,
             bar,
         );
+    }
+
+    fn draw_address_hint(&self, canvas: &mut Canvas, ar: Rect) {
+        canvas.draw_text(
+            &self.fonts,
+            "Search or type an address",
+            ar.x + 14.0,
+            ar.y + 21.0,
+            FIELD_FONT,
+            rgb(0x7b8494),
+            ar,
+        );
+    }
+
+    /// The address when it isn't being edited: always from its start, with
+    /// the site's name standing out, and a word on how safe the connection
+    /// is.
+    fn draw_address(&self, canvas: &mut Canvas, ar: Rect) {
+        let small = FontSpec {
+            size: 11.5,
+            bold: true,
+            ..FIELD_FONT
+        };
+        let mut right = ar.right() - 10.0;
+        let mut pill = |canvas: &mut Canvas, text: &str, bg: u32, fg: u32| {
+            let w = self.fonts.width(text, &small) + 14.0;
+            let r = Rect::new(right - w, ar.y + 7.0, w, 18.0);
+            canvas.rounded_rect(r, 9.0, rgb(bg), None);
+            canvas.draw_text(&self.fonts, text, r.x + 7.0, r.y + 13.0, small, rgb(fg), ar);
+            right = r.x - 6.0;
+        };
+        if self.private {
+            pill(canvas, "Private", 0x5b4b9a, 0xffffff);
+        }
+        let shown = match &self.page {
+            Some(p) if self.loading.is_none() => {
+                match (p.url.scheme(), p.is_error()) {
+                    ("https", false) => pill(canvas, "Secure", 0xdcfce7, 0x166534),
+                    ("http", _) => pill(canvas, "Not secure", 0xfef3c7, 0x92400e),
+                    _ => {}
+                }
+                omnibox::display_address(&p.url)
+            }
+            _ => self.address.text.clone(),
+        };
+        if shown.is_empty() || shown == NEW_TAB_URL {
+            return self.draw_address_hint(canvas, ar);
+        }
+        let x = ar.x + 14.0;
+        let shown = omnibox::fit(&self.fonts, &shown, &FIELD_FONT, right - x - 4.0);
+        // Everything but the site's name is grey.
+        let start = shown.find("://").map_or(0, |i| i + 3);
+        let end = shown[start..]
+            .find(['/', '?', '#'])
+            .map_or(shown.len(), |i| start + i);
+        let mut at = x;
+        for (part, color) in [
+            (&shown[..start], 0x6b7280),
+            (&shown[start..end], 0x111827),
+            (&shown[end..], 0x6b7280),
+        ] {
+            canvas.draw_text(
+                &self.fonts,
+                part,
+                at,
+                ar.y + 21.0,
+                FIELD_FONT,
+                rgb(color),
+                ar,
+            );
+            at += self.fonts.width(part, &FIELD_FONT);
+        }
     }
 
     fn draw_tab_strip(&self, canvas: &mut Canvas) {
@@ -2756,6 +2972,7 @@ impl BrowserApp {
             bold: false,
             mono: false,
             italic: false,
+            serif: false,
         };
         let (rects, plus) = self.tab_rects();
         for (i, (r, close)) in rects.iter().enumerate() {
@@ -2842,10 +3059,11 @@ impl BrowserApp {
             bold: true,
             mono: false,
             italic: false,
+            serif: false,
         };
         let title = match &self.explanation {
             Some(e) => format!("How Cognet rendered {}", e.label),
-            None => "Inspector".to_string(),
+            None => "Inspect".to_string(),
         };
         canvas.draw_text(
             &self.fonts,
@@ -2900,6 +3118,7 @@ impl BrowserApp {
                 bold: false,
                 mono: false,
                 italic: false,
+                serif: false,
             };
             canvas.draw_text(
                 &self.fonts,
@@ -2918,6 +3137,7 @@ impl BrowserApp {
             bold: false,
             mono: false,
             italic: false,
+            serif: false,
         };
         let lw = self.fonts.width(&label, &lf);
         let color = if label == "No matches" {
@@ -2939,6 +3159,7 @@ impl BrowserApp {
             bold: false,
             mono: false,
             italic: false,
+            serif: false,
         };
         for (b, glyph) in [(prev, "▲"), (next, "▼"), (close, "✕")] {
             if rect_contains(b, self.mouse) {
@@ -2966,6 +3187,7 @@ impl BrowserApp {
             bold: false,
             mono: false,
             italic: false,
+            serif: false,
         };
         let text = self.status_text();
         let clip = Rect::new(8.0, r.y, self.width - 16.0, STATUS_H);
@@ -3031,6 +3253,7 @@ fn draw_highlight(
             bold: true,
             mono: false,
             italic: false,
+            serif: false,
         };
         let w = fonts.width(&text, &f) + 12.0;
         let mut y = anchor.y - 24.0;

@@ -16,6 +16,7 @@ mod inline_svg;
 pub mod net;
 pub mod profile;
 pub mod scriptnet;
+pub mod settings;
 pub mod updates;
 
 use cognet_engine::css::Stylesheet;
@@ -326,8 +327,11 @@ impl Page {
             .join(href.trim())
             .map_err(|e| format!("Invalid link \"{href}\": {e}"))?;
         match u.scheme() {
-            "http" | "https" | "file" | "cognet" => Ok(u),
-            "javascript" => Err("JavaScript links are not supported in Cognet v0.1".into()),
+            "http" | "https" | "file" | "cognet" => match net::check_reach(&self.url, &u) {
+                Ok(()) => Ok(u),
+                Err(e) => Err(e.to_string()),
+            },
+            "javascript" => Err("Cognet doesn't open \"javascript:\" links".into()),
             s => Err(format!("Links with the \"{s}:\" scheme are not supported")),
         }
     }

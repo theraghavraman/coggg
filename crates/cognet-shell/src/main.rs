@@ -1,7 +1,7 @@
 //! `cognet`: the desktop browser.
 //!
 //! ```text
-//! cognet [ADDRESS]                       open a window (default: the bundled demo)
+//! cognet [ADDRESS]                       open a window
 //! cognet --screenshot OUT.png [ACTIONS] [ADDRESS]
 //!                                      render headlessly to a PNG
 //! cognet --explain ID [ADDRESS]          print the inspector report for #ID
@@ -19,7 +19,7 @@ use cognet_browser::{
     bundled::DEMO_URL, load_images_sync, load_page, load_page_opts, parse_address, profile,
     Fetcher, ImageLimits, ImageLoader, Page,
 };
-use cognet_shell::app::{BrowserApp, CursorKind, Key, Mods};
+use cognet_shell::app::{BrowserApp, CursorKind, HostCommand, Key, Mods};
 use cognet_shell::canvas::Canvas;
 use cognet_shell::clipboard::SystemClipboard;
 use cognet_shell::headless;
@@ -33,7 +33,14 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-const HELP: &str = "Cognet 2.0 - a browser with an independently written rendering engine
+/// Counts memory so a page script can be stopped before it takes it all.
+#[global_allocator]
+static ALLOCATOR: cognet_script::CountingAllocator = cognet_script::CountingAllocator;
+
+const HELP: &str = concat!(
+    "Cognet ",
+    env!("CARGO_PKG_VERSION"),
+    " - a browser with an independently written rendering engine
 
 USAGE:
     cognet [--profile DIR | --private] [--download-dir DIR] [--no-js] [ADDRESS]
@@ -41,13 +48,16 @@ USAGE:
          [--scroll PX] [--back] [--forward] [--address TEXT] [--select ID]
          [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
          [--drag X1,Y1,X2,Y2] [--select-all] [--new-tab ADDRESS] [--bookmark]
+         [--zoom PERCENT] [--menu] [--right-click X,Y] [--type-address TEXT]
          [--type TEXT] [--key Enter|Tab|Shift+Tab|Space|Up|Down|...]
          [--eval JS] [--wait MS] [--no-js] [--timing]
          [--profile DIR] [--download-dir DIR] [ADDRESS]
     cognet --explain ELEMENT_ID [--width PX] [ADDRESS]
     cognet --dump-tree [ADDRESS]
 
-ADDRESS defaults to the bundled demo, cognet://demo/index.html.
+ADDRESS is a web address, a file on this computer, or words to search for.
+Without one, the window opens what Settings says (the new tab page at
+first) and the headless tools open the tour, cognet://demo/index.html.
 
 The window keeps history, bookmarks, cookies and its cache in a profile
 folder (on macOS ~/Library/Application Support/Cognet, on Windows
@@ -70,7 +80,8 @@ Addresses are shown without their query; nothing is saved.
 
 Cognet never checks for updates by itself. Open cognet://update and press
 Check now to ask GitHub Releases once whether a newer version is out.
-";
+"
+);
 
 enum Action {
     Inspect,
@@ -88,6 +99,10 @@ enum Action {
     SelectAll,
     NewTab(String),
     Bookmark,
+    RightClick(f32, f32),
+    Menu,
+    Zoom(u16),
+    TypeAddress(String),
     Type(String),
     Key(String),
     Eval(String),
@@ -123,11 +138,44 @@ fn attach_parent_console() {
     }
 }
 
+/// Report an error Cognet can't go on from. A Windows program started from
+/// Explorer has no console, so it gets a message box too.
+fn fatal(message: &str) {
+    eprintln!("cognet: {message}");
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                window: *mut std::ffi::c_void,
+                text: *const u16,
+                caption: *const u16,
+                kind: u32,
+            ) -> i32;
+        }
+        const MB_ICONERROR: u32 = 0x10;
+        // Only when a window was wanted, not for a mistyped option.
+        if std::env::args().len() <= 2 {
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let (text, caption) = (wide(message), wide("Cognet"));
+            // SAFETY: both strings end in a zero and live until it returns.
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    caption.as_ptr(),
+                    MB_ICONERROR,
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     attach_parent_console();
     if let Err(e) = run() {
-        eprintln!("cognet: {e}");
+        fatal(&e);
         std::process::exit(2);
     }
 }
@@ -226,6 +274,18 @@ fn run() -> Result<(), String> {
             "--select-all" => actions.push(Action::SelectAll),
             "--new-tab" => actions.push(Action::NewTab(next(&mut i)?)),
             "--bookmark" => actions.push(Action::Bookmark),
+            "--right-click" => {
+                let (x, y) = parse_xy(&next(&mut i)?)?;
+                actions.push(Action::RightClick(x, y));
+            }
+            "--menu" => actions.push(Action::Menu),
+            "--type-address" => actions.push(Action::TypeAddress(next(&mut i)?)),
+            "--zoom" => actions.push(Action::Zoom(
+                next(&mut i)?
+                    .trim_end_matches('%')
+                    .parse()
+                    .map_err(|_| "--zoom wants a percentage")?,
+            )),
             "--type" => actions.push(Action::Type(next(&mut i)?)),
             "--key" => actions.push(Action::Key(next(&mut i)?)),
             "--find-next" => actions.push(Action::FindStep(true)),
@@ -235,10 +295,25 @@ fn run() -> Result<(), String> {
         }
         i += 1;
     }
-    let start = match &address {
-        Some(a) => parse_address(a).map_err(|e| e.to_string())?,
-        None => Url::parse(DEMO_URL).expect("demo url"),
+    // A file named on the command line, then an address, then words.
+    let named = match &address {
+        Some(a) => Some(match std::fs::canonicalize(a) {
+            Ok(p) if !a.contains("://") => {
+                Url::from_file_path(p).map_err(|()| format!("can't open {a}"))?
+            }
+            _ => match parse_address(a) {
+                Ok(u) => u,
+                Err(e) if a.contains("://") => return Err(e.to_string()),
+                Err(_) => cognet_browser::settings::Settings::default()
+                    .resolve_input(a)
+                    .map_err(|e| e.to_string())?,
+            },
+        }),
+        None => None,
     };
+    let start = named
+        .clone()
+        .unwrap_or_else(|| Url::parse(DEMO_URL).expect("demo url"));
 
     // Headless runs keep nothing on disk unless a profile is named; the
     // window uses the default profile unless --private is given.
@@ -280,7 +355,9 @@ fn run() -> Result<(), String> {
     if let Some(out) = screenshot {
         let fetcher = headless_fetcher();
         let mut app = BrowserApp::with_fetcher(fetcher.clone());
-        app.set_javascript(!no_js);
+        if no_js {
+            app.force_no_javascript();
+        }
         app.set_size(size.0 as f32, size.1 as f32);
         app.navigate_to(start);
         let settle_started = std::time::Instant::now();
@@ -316,6 +393,14 @@ fn run() -> Result<(), String> {
                     app.open_tab(u);
                 }
                 Action::Bookmark => app.toggle_bookmark(),
+                Action::RightClick(x, y) => app.context_menu(x, y),
+                Action::Menu => app.toggle_main_menu(),
+                Action::Zoom(p) => app.set_zoom_percent(p),
+                Action::TypeAddress(t) => {
+                    app.focus_address();
+                    app.address.set_text("");
+                    app.key(Key::Char(t), Mods::default());
+                }
                 Action::Type(t) => headless::type_text(&mut app, &fetcher, &t),
                 Action::Key(k) => headless::press_key(&mut app, &fetcher, &k)?,
                 Action::Eval(code) => println!("eval: {}", app.eval_script(&code)),
@@ -386,12 +471,35 @@ fn run() -> Result<(), String> {
     }
     fetcher.set_download_dir(download_dir.or_else(cognet_browser::downloads::default_dir));
     let mut app = BrowserApp::with_fetcher(fetcher.clone());
-    app.set_javascript(!no_js);
+    if no_js {
+        app.force_no_javascript();
+    }
+    app.set_private(private);
     // The window uses the system clipboard, opened on the first Copy, Cut
     // or Paste.
     app.set_clipboard(Box::new(SystemClipboard::default()));
+    // What to open: the address given, else what Settings says.
+    let session = fetcher.load_session();
+    let size = session
+        .as_deref()
+        .and_then(BrowserApp::session_size)
+        .unwrap_or((1280.0, 820.0));
+    app.set_last_session(session);
+    let settings = fetcher.settings();
+    use cognet_browser::settings::Startup;
+    let restore = named.is_none() && settings.startup == Startup::Restore;
+    let home = Url::parse(&settings.home)
+        .ok()
+        .filter(|_| settings.startup == Startup::Home);
+    let start = named
+        .or(home)
+        .unwrap_or_else(|| Url::parse(cognet_shell::app::NEW_TAB_URL).expect("new tab url"));
     let mut shell = Shell {
         app,
+        size,
+        restore: restore && !private,
+        session: String::new(),
+        fullscreen: false,
         fetcher,
         proxy: event_loop.create_proxy(),
         win: None,
@@ -464,6 +572,9 @@ fn open_event_loop() -> Result<EventLoop<UserEvent>, String> {
     }
 }
 
+/// Stack of the threads that build pages.
+const PAGE_STACK: usize = 8 * 1024 * 1024;
+
 enum UserEvent {
     Loaded(u64, Box<Page>),
     Script(cognet_shell::app::ScriptJob, Result<String, String>),
@@ -483,6 +594,13 @@ struct Win {
 
 struct Shell {
     app: BrowserApp,
+    /// The window's size when it opens, in logical pixels.
+    size: (f64, f64),
+    /// Bring back the last session's tabs at start.
+    restore: bool,
+    /// The session as last written to disk.
+    session: String,
+    fullscreen: bool,
     fetcher: Fetcher,
     proxy: EventLoopProxy<UserEvent>,
     win: Option<Win>,
@@ -500,10 +618,15 @@ impl Shell {
         while let Some(job) = self.app.take_fetch_job() {
             let fetcher = self.fetcher.clone();
             let proxy = self.proxy.clone();
-            std::thread::spawn(move || {
-                let page = load_page_opts(&fetcher, &job.url, job.reload, job.post);
-                let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
-            });
+            // Parsing and styling recurse into nested elements: give them
+            // the same room the main thread has.
+            let _ = std::thread::Builder::new()
+                .name("page".into())
+                .stack_size(PAGE_STACK)
+                .spawn(move || {
+                    let page = load_page_opts(&fetcher, &job.url, job.reload, job.post);
+                    let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
+                });
         }
         // Network requests from page scripts, each on its own thread.
         while let Some(job) = self.app.take_script_fetch() {
@@ -560,7 +683,26 @@ impl Shell {
             *l = self.app.live_generations();
         }
         self.pump();
+        while let Some(c) = self.app.take_host_command() {
+            self.host_command(c);
+        }
+        // Keep the open tabs on disk, so a crash or a power cut loses
+        // nothing. The window's size alone waits for the exit.
+        let session = self.app.session_text();
+        let tabs = |s: &str| s.split_once('\n').map(|x| x.1.to_string());
+        if tabs(&session) != tabs(&self.session) {
+            self.fetcher.save_session(&session);
+            self.session = session;
+        }
+        let typing = self.app.text_area();
         if let Some(w) = &self.win {
+            // Input methods place their candidates next to the text.
+            if let Some(r) = typing {
+                w.window.set_ime_cursor_area(
+                    winit::dpi::LogicalPosition::new(r.x, r.y),
+                    winit::dpi::LogicalSize::new(r.width.max(1.0), r.height.max(1.0)),
+                );
+            }
             let icon = match self.app.cursor() {
                 CursorKind::Default => CursorIcon::Default,
                 CursorKind::Pointer => CursorIcon::Pointer,
@@ -568,6 +710,28 @@ impl Shell {
             };
             w.window.set_cursor(icon);
             w.window.request_redraw();
+        }
+    }
+
+    fn host_command(&mut self, c: HostCommand) {
+        match c {
+            HostCommand::NewPrivateWindow => {
+                // A separate process shares nothing with this one.
+                let started = std::env::current_exe()
+                    .and_then(|exe| std::process::Command::new(exe).arg("--private").spawn());
+                if let Err(e) = started {
+                    self.app.status_message = Some(format!("Could not open a private window: {e}"));
+                }
+            }
+            HostCommand::ToggleFullscreen => {
+                self.fullscreen = !self.fullscreen;
+                if let Some(w) = &self.win {
+                    w.window.set_fullscreen(
+                        self.fullscreen
+                            .then_some(winit::window::Fullscreen::Borderless(None)),
+                    );
+                }
+            }
         }
     }
 
@@ -596,6 +760,7 @@ fn map_key(k: &WKey) -> Key {
             NamedKey::PageDown => Key::PageDown,
             NamedKey::Space => Key::Space,
             NamedKey::F5 => Key::F5,
+            NamedKey::F11 => Key::F11,
             NamedKey::F12 => Key::F12,
             NamedKey::Tab => Key::Tab,
             _ => Key::Other,
@@ -618,19 +783,35 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
         let attrs = Window::default_attributes()
             .with_title("Cognet")
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 820.0))
+            .with_window_icon(window_icon())
+            .with_inner_size(winit::dpi::LogicalSize::new(self.size.0, self.size.1))
             .with_min_inner_size(winit::dpi::LogicalSize::new(480.0, 320.0));
+        // The name the desktop file uses, so the window gets its icon.
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            use winit::platform::{wayland, x11};
+            let attrs = wayland::WindowAttributesExtWayland::with_name(attrs, "cognet", "cognet");
+            x11::WindowAttributesExtX11::with_name(attrs, "cognet", "cognet")
+        };
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
-                eprintln!("cognet: could not create a window: {e}");
+                fatal(&format!("could not create a window: {e}"));
                 event_loop.exit();
                 return;
             }
         };
-        let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
-        let surface =
-            softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
+        window.set_ime_allowed(true);
+        let made = softbuffer::Context::new(window.clone())
+            .and_then(|c| softbuffer::Surface::new(&c, window.clone()).map(|s| (c, s)));
+        let (context, surface) = match made {
+            Ok(v) => v,
+            Err(e) => {
+                fatal(&format!("could not draw in the window: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
         self.app
@@ -642,7 +823,13 @@ impl ApplicationHandler<UserEvent> for Shell {
             canvas: Canvas::new(size.width, size.height, scale),
         });
         if let Some(start) = self.start.take() {
+            let blank = start.as_str() == cognet_shell::app::NEW_TAB_URL;
             self.app.navigate_to(start);
+            if self.restore {
+                self.app.restore_last_session();
+            } else if blank {
+                self.app.focus_address();
+            }
         }
         self.app.enable_animations();
         self.after_input();
@@ -673,6 +860,19 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let session = self.app.session_text();
+        self.fetcher.save_session(&session);
+        // An unfinished download is removed rather than left half written.
+        let active = self.fetcher.active_downloads();
+        for d in &active {
+            d.cancel();
+        }
+        if !active.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         self.guarded("handling a finished download", |shell| {
             shell.on_user_event(event)
@@ -692,6 +892,14 @@ impl ApplicationHandler<UserEvent> for Shell {
             event_loop.exit();
         }
     }
+}
+
+/// The icon for the title bar and task bar (Windows and X11; a Mac and
+/// Wayland take it from the installed app).
+fn window_icon() -> Option<winit::window::Icon> {
+    let png = include_bytes!("../../../assets/icon/cognet-64.png");
+    let img = cognet_browser::images::decode(png, &ImageLimits::default()).ok()?;
+    winit::window::Icon::from_rgba(img.pixels, img.width, img.height).ok()
 }
 
 impl Shell {
@@ -752,6 +960,9 @@ impl Shell {
                     .mouse_move(position.x as f32 / scale, position.y as f32 / scale);
                 self.after_input();
             }
+            // While a button is held the mouse may leave the window: keep
+            // dragging.
+            WindowEvent::CursorLeft { .. } if self.app.is_dragging() => {}
             WindowEvent::CursorLeft { .. } => {
                 self.app.mouse_move(-1.0, -1.0);
                 self.after_input();
@@ -762,9 +973,21 @@ impl Shell {
                 ..
             } => {
                 match button {
+                    MouseButton::Right => {
+                        let (x, y) = self.last_mouse();
+                        self.app.context_menu(x, y);
+                    }
+                    // Ctrl+click is a right click on a Mac.
+                    MouseButton::Left if cfg!(target_os = "macos") && self.mods.ctrl => {
+                        let (x, y) = self.last_mouse();
+                        self.app.context_menu(x, y);
+                    }
                     MouseButton::Left => {
                         let (x, y) = self.last_mouse();
                         self.app.mouse_down(x, y);
+                        if self.app.quit_requested {
+                            return true;
+                        }
                     }
                     MouseButton::Middle => {
                         let (x, y) = self.last_mouse();
@@ -797,10 +1020,43 @@ impl Shell {
                     if std::env::var_os("COGNET_DEBUG_KEYS").is_some() {
                         eprintln!("key {:?} mods {:?}", event.logical_key, self.mods);
                     }
-                    self.app.key(map_key(&event.logical_key), self.mods);
+                    // AltGr is reported as Ctrl+Alt on Windows: a key that
+                    // types something with it is text, not a shortcut.
+                    let types = event
+                        .text
+                        .as_ref()
+                        .is_some_and(|t| t.chars().all(|c| !c.is_control()));
+                    let mods = if self.mods.ctrl && self.mods.alt && types {
+                        Mods {
+                            ctrl: false,
+                            alt: false,
+                            ..self.mods
+                        }
+                    } else {
+                        self.mods
+                    };
+                    self.app.key(map_key(&event.logical_key), mods);
                     if self.app.quit_requested {
                         return true;
                     }
+                    self.after_input();
+                }
+            }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                self.app.text_input(&text);
+                self.after_input();
+            }
+            WindowEvent::Ime(winit::event::Ime::Preedit(text, _)) => {
+                self.app.set_preedit(Some(text));
+                self.after_input();
+            }
+            WindowEvent::Ime(_) => {
+                self.app.set_preedit(None);
+                self.after_input();
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Ok(u) = Url::from_file_path(path) {
+                    self.app.navigate_to(u);
                     self.after_input();
                 }
             }

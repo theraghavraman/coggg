@@ -133,6 +133,8 @@ fn bookmarks_and_history_pages() {
         .find_all("a")
         .into_iter()
         .filter_map(|a| doc.element(a).unwrap().attr("href").map(str::to_string))
+        // Leave out the bar of links to Cognet's own pages.
+        .filter(|h| h.starts_with("cognet://demo"))
         .collect();
     assert_eq!(hrefs[0], "cognet://demo/flexbox.html", "newest first");
     assert!(hrefs.contains(&"cognet://demo/index.html".to_string()));
@@ -149,16 +151,14 @@ fn bookmarks_and_history_pages() {
     headless::settle(&mut app, &f);
     assert_eq!(url(&app), "cognet://bookmarks");
     assert!(!app.is_bookmarked());
-    assert_eq!(app.page.as_ref().unwrap().styled.doc.find_all("a").len(), 1);
+    let doc = &app.page.as_ref().unwrap().styled.doc;
+    let marks = doc.find_all("a").into_iter().filter(|&a| {
+        let href = doc.element(a).and_then(|e| e.attr("href"));
+        href.is_some_and(|h| h.starts_with("cognet://demo"))
+    });
+    assert_eq!(marks.count(), 1);
     // Clearing browsing data keeps bookmarks.
-    app.key(
-        Key::Backspace,
-        Mods {
-            ctrl: true,
-            shift: true,
-            ..Mods::default()
-        },
-    );
+    app.clear_browsing_data();
     assert!(f.profile().visits.is_empty());
     assert!(f.profile().is_bookmarked("cognet://demo/index.html"));
 }

@@ -8,6 +8,7 @@ const F: FontSpec = FontSpec {
     bold: false,
     mono: false,
     italic: false,
+    serif: false,
 };
 
 #[test]
@@ -16,9 +17,14 @@ fn bundled_characters_use_bundled_faces() {
     for c in ['a', 'Ω', 'Ж', '→'] {
         assert!(fonts.face_id_for(&F, c) < BUNDLED_FACES, "{c}");
     }
-    // Monospace falls back to the sans face before any system font.
+    // Each family and style has its own face.
     let mono = FontSpec { mono: true, ..F };
-    assert_eq!(fonts.face_id_for(&mono, 'a'), 2);
+    let serif = FontSpec { serif: true, ..F };
+    let italic = FontSpec { italic: true, ..F };
+    let ids = [F, mono, serif, italic].map(|f| fonts.face_id_for(&f, 'a'));
+    assert_eq!(ids, [0, 8, 4, 2]);
+    // Icon-font characters without their font take no space.
+    assert_eq!(fonts.width("\u{f015}", &F), 0.0);
 }
 
 #[test]

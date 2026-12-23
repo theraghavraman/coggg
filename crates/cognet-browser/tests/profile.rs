@@ -213,7 +213,16 @@ fn history_bookmarks_and_internal_pages() {
     let links: Vec<_> = page.styled.doc.find_all("a");
     assert!(links.len() >= 2);
     tab.navigate(Url::parse("cognet://bookmarks").unwrap());
-    assert!(tab.page.as_ref().unwrap().styled.doc.find_all("a").len() == 1);
+    let doc = &tab.page.as_ref().unwrap().styled.doc;
+    let marked = |doc: &cognet_engine::Document| {
+        doc.find_all("a")
+            .into_iter()
+            .filter(|&a| {
+                doc.element(a).and_then(|e| e.attr("href")) == Some("cognet://demo/tables.html")
+            })
+            .count()
+    };
+    assert_eq!(marked(doc), 1);
     tab.navigate(Url::parse("cognet://newtab").unwrap());
     assert_eq!(tab.page.as_ref().unwrap().title, "New tab");
     // Internal pages are not themselves history.

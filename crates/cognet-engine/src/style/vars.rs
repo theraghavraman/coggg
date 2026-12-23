@@ -400,7 +400,7 @@ pub fn resolve_units(value: &str, u: &UnitCtx) -> String {
         || lower.contains("vh")
         || lower.contains("vmin")
         || lower.contains("vmax");
-    if !has_fn && !has_vp {
+    if (!has_fn && !has_vp) || crate::css::nested_too_deeply(value) {
         return value.to_string();
     }
     let mut out = String::new();

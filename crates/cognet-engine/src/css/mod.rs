@@ -774,6 +774,29 @@ impl Cursor<'_> {
     }
 }
 
+/// Deepest nesting of brackets in one selector, value or condition. Real
+/// style sheets stay below ten; a hostile one could otherwise overflow the
+/// stack of the recursive parsers.
+pub const MAX_NESTING: usize = 48;
+
+/// Whether `s` nests brackets deeper than [`MAX_NESTING`].
+pub fn nested_too_deeply(s: &str) -> bool {
+    let mut depth = 0usize;
+    for b in s.bytes() {
+        match b {
+            b'(' | b'[' => {
+                depth += 1;
+                if depth > MAX_NESTING {
+                    return true;
+                }
+            }
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Parse a style sheet.
 pub fn parse_stylesheet(text: &str, origin: Origin, label: &str, url: Option<&str>) -> Stylesheet {
     let mut sheet = Stylesheet {
@@ -849,6 +872,9 @@ fn parse_rules(
                     // @keyframes, @container, ...) are skipped with their
                     // block.
                     let condition = prelude[name_end..].trim();
+                    if nested_too_deeply(condition) {
+                        continue;
+                    }
                     if name == "media" && depth < 8 {
                         let text = condition.split_whitespace().collect::<Vec<_>>().join(" ");
                         sheet.media.push(MediaRule {
@@ -935,6 +961,9 @@ pub fn parse_declaration_block(block: &str, first_line: usize) -> Vec<Declaratio
         let line = cur.line;
         let raw = cur.read_until(&[';']);
         cur.bump();
+        if nested_too_deeply(&raw) {
+            continue;
+        }
         let Some((name, value)) = raw.split_once(':') else {
             continue;
         };

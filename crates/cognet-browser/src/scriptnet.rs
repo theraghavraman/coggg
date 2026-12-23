@@ -5,11 +5,13 @@
 //! shouldn't:
 //! - **Same origin or CORS.** A response from another origin is only given
 //!   to the page when the server allows it with
-//!   `Access-Control-Allow-Origin` (`*` or the page's origin). Requests with
-//!   a method other than GET, HEAD or POST, or with a JSON body, to another
-//!   origin are refused (Cognet doesn't send CORS preflights yet).
-//! - **Cookies** go only with same-site requests (third-party cookies stay
-//!   blocked), and `HttpOnly` cookies are never readable by script.
+//!   `Access-Control-Allow-Origin` (`*` or the page's origin). Requests a
+//!   plain form couldn't send (other methods, JSON bodies, extra headers)
+//!   ask first with a CORS preflight (2.2).
+//! - **Cookies** go only with requests to the page's own origin, or to its
+//!   own site when the page asks (`credentials: "include"`) and the server
+//!   agrees; third-party cookies stay blocked, and `HttpOnly` cookies are
+//!   never readable by script.
 //! - **Private network.** A page on the public internet can't reach
 //!   `localhost` or private addresses (routers, printers, local servers).
 //! - Only `http:` and `https:` (and `data:`); at most 8 MB per response.
@@ -29,6 +31,8 @@ pub struct ScriptRequest {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// `credentials: "include"` or `withCredentials`.
+    pub include_credentials: bool,
 }
 
 /// What the page gets back.
@@ -65,6 +69,110 @@ pub fn is_private_host(u: &Url) -> bool {
         }
         None => false,
     }
+}
+
+/// Request headers a page may not set.
+fn forbidden_header(name: &str) -> bool {
+    let k = name.to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "cookie"
+            | "host"
+            | "origin"
+            | "referer"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "user-agent"
+            | "accept-encoding"
+            | "access-control-request-method"
+            | "access-control-request-headers"
+    ) || k.starts_with("sec-")
+        || k.starts_with("proxy-")
+}
+
+/// Headers a page may send to another origin without asking first.
+fn safelisted_header(name: &str, value: &str) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "accept" | "accept-language" | "content-language" => value.len() <= 128,
+        "content-type" => matches!(
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a comma-separated list names `want` (any case), or is `*` where
+/// that counts.
+fn lists(header: Option<&str>, want: &str, star: bool) -> bool {
+    header.unwrap_or("").split(',').map(str::trim).any(|v| {
+        v.eq_ignore_ascii_case(want)
+            || (star && v == "*" && !want.eq_ignore_ascii_case("authorization"))
+    })
+}
+
+/// Ask another origin whether it takes this request (a CORS preflight).
+fn preflight(
+    url: &Url,
+    origin: &str,
+    method: &str,
+    headers: &[String],
+    credentials: bool,
+) -> Result<(), String> {
+    let refused = |why: String| {
+        Err(format!(
+            "Blocked by CORS: {} {why}",
+            url.host_str().unwrap_or("the server")
+        ))
+    };
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        .try_proxy_from_env(!is_private_host(url))
+        .build();
+    let mut r = agent
+        .request("OPTIONS", url.as_str())
+        .set("Origin", origin)
+        .set("Access-Control-Request-Method", method);
+    if !headers.is_empty() {
+        r = r.set("Access-Control-Request-Headers", &headers.join(","));
+    }
+    let resp = match r.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, _)) => {
+            return refused(format!("answered {code} when asked for permission"))
+        }
+        Err(ureq::Error::Transport(t)) => return Err(format!("Network error: {t}")),
+    };
+    if !(200..300).contains(&resp.status()) {
+        return refused("tried to redirect the permission check".into());
+    }
+    let allow = resp
+        .header("access-control-allow-origin")
+        .map(str::trim)
+        .unwrap_or("");
+    if allow != origin && (allow != "*" || credentials) {
+        return refused(format!("doesn't take requests from {origin}"));
+    }
+    let methods = resp.header("access-control-allow-methods");
+    if !matches!(method, "GET" | "HEAD" | "POST") && !lists(methods, method, !credentials) {
+        return refused(format!("doesn't take {method} requests from other sites"));
+    }
+    for h in headers {
+        if !lists(resp.header("access-control-allow-headers"), h, !credentials) {
+            return refused(format!("doesn't take the \"{h}\" header from other sites"));
+        }
+    }
+    Ok(())
 }
 
 impl Fetcher {
@@ -115,23 +223,29 @@ impl Fetcher {
             );
         }
         let same_origin = url.origin() == page.origin();
-        let json_body = req.headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("content-type")
-                && !matches!(
-                    v.split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
-                )
-        });
-        if !same_origin && (!matches!(method.as_str(), "GET" | "HEAD" | "POST") || json_body) {
-            return Err(
-                "Blocked: this cross-origin request needs a CORS preflight, which Cognet doesn't send yet"
-                    .into(),
-            );
+        // Headers the page may set, and those a plain form couldn't send.
+        let mut sent_headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| !forbidden_header(k))
+            .cloned()
+            .collect();
+        let unsafe_headers: Vec<String> = sent_headers
+            .iter()
+            .filter(|(k, v)| !safelisted_header(k, v))
+            .map(|(k, _)| k.to_ascii_lowercase())
+            .collect();
+        let needs_preflight =
+            !matches!(method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty();
+        let page_origin = page.origin().ascii_serialization();
+        if !same_origin && needs_preflight {
+            preflight(
+                &url,
+                &page_origin,
+                &method,
+                &unsafe_headers,
+                req.include_credentials,
+            )?;
         }
         let page_private = is_private_host(page);
         let mut current = url.clone();
@@ -147,32 +261,17 @@ impl Fetcher {
                 .try_proxy_from_env(!is_private_host(&current))
                 .build();
             let mut r = agent.request(&method, current.as_str());
-            for (k, v) in &req.headers {
-                let lk = k.to_ascii_lowercase();
-                // Headers a page may not set.
-                if matches!(
-                    lk.as_str(),
-                    "cookie"
-                        | "host"
-                        | "origin"
-                        | "referer"
-                        | "connection"
-                        | "content-length"
-                        | "user-agent"
-                        | "accept-encoding"
-                        | "proxy-authorization"
-                ) || lk.starts_with("sec-")
-                    || lk.starts_with("proxy-")
-                {
-                    continue;
-                }
+            for (k, v) in &sent_headers {
                 r = r.set(k, v);
             }
-            if current.origin() != page.origin() {
-                r = r.set("Origin", &page.origin().ascii_serialization());
+            let to_own_origin = current.origin() == page.origin();
+            let send_cookies =
+                to_own_origin || (req.include_credentials && same_site(page, &current));
+            if !to_own_origin || !matches!(method.as_str(), "GET" | "HEAD") {
+                r = r.set("Origin", &page_origin);
             }
             let now = crate::profile::now();
-            if same_site(page, &current) {
+            if send_cookies {
                 if let Some(h) = self.cookies().header_for(&current, now) {
                     r = r.set("Cookie", &h);
                 }
@@ -186,17 +285,20 @@ impl Fetcher {
                 Err(ureq::Error::Status(_, resp)) => resp,
                 Err(ureq::Error::Transport(t)) => return Err(format!("Network error: {t}")),
             };
-            if same_site(page, &current) {
+            if send_cookies {
                 let set: Vec<String> = resp
                     .all("set-cookie")
                     .iter()
                     .map(|s| s.to_string())
                     .collect();
                 if !set.is_empty() {
-                    let mut jar = self.cookies();
-                    for sc in &set {
-                        let _ = jar.store(&current, sc, now);
+                    {
+                        let mut jar = self.cookies();
+                        for sc in &set {
+                            let _ = jar.store(&current, sc, now);
+                        }
                     }
+                    self.save_cookies();
                 }
             }
             let st = resp.status();
@@ -215,6 +317,21 @@ impl Fetcher {
                     // Each hop is checked: no redirect into your own network.
                     if is_private_host(&next) && !page_private {
                         return Err("Blocked: a redirect into your own network".into());
+                    }
+                    if page.scheme() == "https"
+                        && next.scheme() == "http"
+                        && !is_private_host(&next)
+                    {
+                        return Err("Blocked: a redirect from https to http".into());
+                    }
+                    if next.origin() != current.origin() {
+                        if needs_preflight && next.origin() != page.origin() {
+                            return Err(
+                                "Blocked: this request can't be redirected to another site".into(),
+                            );
+                        }
+                        // A password or token for one site is not for the next.
+                        sent_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
                     }
                     if matches!(st, 301..=303) {
                         method = "GET".into();
@@ -235,8 +352,16 @@ impl Fetcher {
                 .header("access-control-allow-origin")
                 .map(str::trim)
                 .unwrap_or("");
-            let page_origin = page.origin().ascii_serialization();
-            if allow != "*" && allow != page_origin {
+            let with_credentials = req.include_credentials && same_site(page, &final_url);
+            let agreed = resp
+                .header("access-control-allow-credentials")
+                .is_some_and(|v| v.trim() == "true");
+            let allowed = if with_credentials {
+                allow == page_origin && agreed
+            } else {
+                allow == "*" || allow == page_origin
+            };
+            if !allowed {
                 return Err(format!(
                     "Blocked by CORS: {} didn't allow {} to read the response",
                     final_url.host_str().unwrap_or(""),
@@ -313,6 +438,7 @@ mod tests {
             method: "GET".into(),
             headers: vec![],
             body: None,
+            include_credentials: false,
         };
         let e = f.script_request(&page, &req).unwrap_err();
         assert!(e.contains("your own network") || e.contains("mixed"), "{e}");

@@ -1,0 +1,42 @@
+# Privacy
+
+Cognet collects nothing about you. It has no accounts, no analytics and no
+advertising, and it sends nothing to the people who make it.
+
+## What stays on your computer
+
+Cognet keeps these in its own folder, so it can show them to you again:
+
+- history and bookmarks
+- cookies that sites set, and a cache of pages and pictures
+- your settings, the list of downloads and the tabs you had open
+- crash reports: the page's address without the part after `?`, the error and
+  the version. They are never sent; attach one to an issue if you want to.
+
+The folder is `~/Library/Application Support/Cognet` on macOS,
+`%APPDATA%\Cognet` on Windows and `~/.local/share/cognet` on Linux. On macOS
+and Linux only your user account can read it. The files are not encrypted.
+
+**Settings > Clear browsing data** removes all of it except bookmarks,
+settings and the files you downloaded. Deleting the folder removes everything.
+
+A **private window** keeps nothing on disk. Files you download in it stay.
+Your network and the sites you visit can still see your visits.
+
+## What goes over the network
+
+- **Pages you open**, and the pictures, styles and scripts they use, are asked
+  for from their own servers, which see your internet address as with any
+  browser. Cognet names itself and its version, says it prefers English, and
+  sends no `Referer`. (When a page's script asks another site for data, that
+  site is told the first site's name, as the web's rules require.) Cookies are sent only to the
+  site of the page you are on; third-party cookies are blocked.
+- **Searches** go to the search engine chosen in Settings (DuckDuckGo at
+  first), and only when you press Enter or pick one. Nothing is sent while you
+  type.
+- **Checking for updates** asks GitHub for the newest version number, only when
+  you press Check now.
+
+Nothing else. In particular, Cognet does not check addresses against a list of
+dangerous sites, because that would mean telling someone what you visit; it
+can't warn you about them either.

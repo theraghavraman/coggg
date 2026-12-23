@@ -114,7 +114,7 @@ impl BrowserApp {
         let Some((bb, _)) = self.control_boxes(node) else {
             return;
         };
-        let h = self.page_rect().height;
+        let h = self.view_rect().height;
         if bb.y < self.scroll_y {
             self.scroll_y = (bb.y - 20.0).max(0.0);
         } else if bb.bottom() > self.scroll_y + h {
@@ -377,11 +377,11 @@ impl BrowserApp {
         });
     }
 
-    /// The open drop-down's list rectangle in window coordinates, and the
-    /// first option it shows.
+    /// The open drop-down's list rectangle in the page's own pixels (as
+    /// `view_rect`), and the first option it shows.
     pub(crate) fn dropdown_rect(&self) -> Option<(Rect, usize)> {
         let d = self.dropdown.as_ref()?;
-        let pr = self.page_rect();
+        let pr = self.view_rect();
         let rows = d.options.len().min(MAX_ROWS);
         let h = rows as f32 * ROW_H + 2.0;
         let x = pr.x + d.anchor.x;
@@ -416,7 +416,7 @@ impl BrowserApp {
             return true;
         }
         // A press elsewhere on the page only closes the list.
-        self.page_rect().contains(x, y)
+        self.view_rect().contains(x, y)
     }
 
     pub(crate) fn dropdown_hover(&mut self, x: f32, y: f32) {
@@ -431,6 +431,19 @@ impl BrowserApp {
                 }
             }
         }
+    }
+
+    /// A right click on a text field gives it the keyboard; says whether it
+    /// is a password. `None` when `node` isn't a text field.
+    pub(crate) fn focus_text_control_at(&mut self, node: NodeId) -> Option<bool> {
+        let kind = forms::control_type(&self.page.as_ref()?.styled.doc, node)?;
+        if !kind.is_text_entry() {
+            return None;
+        }
+        if self.focused_control() != Some(node) {
+            self.focus_control(node);
+        }
+        Some(kind == ControlType::Password)
     }
 
     /// Move focus to the next (or previous) control, as Tab does.
@@ -693,6 +706,10 @@ impl BrowserApp {
                 Some("This form needs JavaScript, which Cognet doesn't run".into());
             return;
         }
+        if let Err(e) = cognet_browser::net::check_reach(&page.url, &url) {
+            self.status_message = Some(e.to_string());
+            return;
+        }
         let (body, content_type) = if sub.enctype == "text/plain" {
             (forms::plain_encode(&sub.pairs), "text/plain".to_string())
         } else {
@@ -772,6 +789,7 @@ impl BrowserApp {
                     bold: false,
                     mono: false,
                     italic: false,
+                    serif: false,
                 });
             let rows = d.options.len().min(MAX_ROWS);
             for (k, o) in d.options.iter().enumerate().skip(first).take(rows) {

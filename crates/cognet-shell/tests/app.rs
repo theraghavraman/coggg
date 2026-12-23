@@ -135,7 +135,7 @@ fn address_bar_navigation_and_errors() {
     let (mut app, f) = demo_app();
     headless::type_address(&mut app, &f, "cognet://demo/guide/next.html");
     assert_eq!(app.page.as_ref().unwrap().title, "Cognet guide, page 2");
-    headless::type_address(&mut app, &f, "not a url");
+    headless::type_address(&mut app, &f, "http://not a url");
     assert!(app.page.as_ref().unwrap().is_error());
     headless::type_address(&mut app, &f, "cognet://demo/missing.html");
     assert!(app.page.as_ref().unwrap().is_error());
@@ -210,14 +210,14 @@ fn window_resize_crosses_the_breakpoint() {
         e.flex_item.as_ref().unwrap().direction,
         cognet_engine::style::FlexDirection::Row
     );
-    app.set_size(900.0, 860.0); // 900 - 405 panel (45%) - 10 scrollbar = 485px viewport
+    app.set_size(900.0, 860.0); // 900 - 405 panel (45%) - 12 scrollbar = 483px viewport
     let _ = headless::frame(&mut app, 900, 860);
     let (a, b) = (card_rect(&mut app, "card-a"), card_rect(&mut app, "card-b"));
     assert_eq!(a.x, b.x);
     assert!(b.y > a.bottom());
     // The selection survived and now explains the column layout.
     let e = app.explanation.clone().unwrap();
-    assert_eq!(e.viewport_width, 485.0);
+    assert_eq!(e.viewport_width, 483.0);
     assert_eq!(
         e.flex_item.as_ref().unwrap().direction,
         cognet_engine::style::FlexDirection::Column

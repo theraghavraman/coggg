@@ -210,9 +210,15 @@ impl Canvas {
             radii.map(|v| v * s),
         );
         let Some(path) = pb.finish() else { return };
-        let Some(mask) = self.clip_mask(clip) else {
+        // A mask is as large as the window: only make one when it's needed.
+        let inside = r.x >= clip.x
+            && r.y >= clip.y
+            && r.right() <= clip.right()
+            && r.bottom() <= clip.bottom();
+        let mask = if inside { None } else { self.clip_mask(clip) };
+        if !inside && mask.is_none() {
             return;
-        };
+        }
         let mut p = Self::paint(c);
         p.anti_alias = true;
         self.pixmap.fill_path(
@@ -220,7 +226,7 @@ impl Canvas {
             &p,
             FillRule::Winding,
             Transform::identity(),
-            Some(&mask),
+            mask.as_ref(),
         );
     }
 
@@ -632,7 +638,7 @@ impl Canvas {
                 // Synthesized oblique: shear each row right by tan(14°) of
                 // its height above the baseline, splitting coverage between
                 // the two pixels it lands on.
-                let shear = if font.italic {
+                let shear = if font.italic && face >= cognet_engine::text::SYMBOL_FACE {
                     (base_y - (py as f32 + 0.5)) * OBLIQUE_SLANT
                 } else {
                     0.0

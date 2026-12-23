@@ -56,13 +56,6 @@ pub struct CookieJar {
     cookies: Vec<Cookie>,
 }
 
-/// Second-level labels that, under a two-letter country code, make a
-/// public suffix (`co.uk`, `com.au`, `gov.in`, `ac.jp`, …).
-const SECOND_LEVEL: &[&str] = &[
-    "ac", "co", "com", "edu", "gob", "go", "gov", "ltd", "mil", "ne", "net", "nic", "or", "org",
-    "plc", "sch",
-];
-
 fn is_ip(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[')
 }
@@ -73,12 +66,8 @@ pub fn is_public_suffix(domain: &str) -> bool {
     if is_ip(domain) {
         return false;
     }
-    let labels: Vec<&str> = domain.split('.').collect();
-    match labels.as_slice() {
-        [_] => true,
-        [second, tld] => tld.len() == 2 && SECOND_LEVEL.contains(second),
-        _ => false,
-    }
+    let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    !d.contains('.') || psl::suffix_str(&d) == Some(d.as_str())
 }
 
 /// The registrable domain ("site") of a host: `news.bbc.co.uk` → `bbc.co.uk`.
@@ -87,14 +76,12 @@ pub fn site_of(host: &str) -> String {
     if is_ip(&host) || !host.contains('.') {
         return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let n = labels.len();
-    let take = if n >= 3 && labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]) {
-        3
-    } else {
-        2
-    };
-    labels[n.saturating_sub(take)..].join(".")
+    // The Public Suffix List, so `a.github.io` and `b.github.io` (or two
+    // `co.uk` companies) are different sites.
+    match psl::domain_str(&host) {
+        Some(d) => d.to_string(),
+        None => host,
+    }
 }
 
 /// Whether two URLs belong to the same site (for third-party blocking).
@@ -463,6 +450,7 @@ pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// (year, month, day) for days since 1970-01-01.
+#[cfg(test)]
 pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
