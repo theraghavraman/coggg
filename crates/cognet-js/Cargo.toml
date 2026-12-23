@@ -1,0 +1,29 @@
+[package]
+name = "cognet-js"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Cognet's own JavaScript engine: parser, bytecode compiler, interpreter, garbage collector and standard library, written from scratch without dependencies or unsafe code."
+
+[lib]
+name = "cognet_js"
+
+[[bin]]
+name = "cjs"
+path = "src/bin/cjs.rs"
+
+[[bin]]
+name = "test262"
+path = "src/bin/test262.rs"
+
+[[bin]]
+name = "wasmspec"
+path = "src/bin/wasmspec.rs"
+
+[features]
+# Count which instructions run; for work on the engine itself.
+stats = []
+
+[dependencies]
+

@@ -4,14 +4,11 @@
 //! The host fetches the files. A module runs once every file it imports,
 //! directly or not, has arrived; until then the page goes on without it.
 
-use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer, IMPORT_LATER};
-use boa_engine::object::JsObject;
-use boa_engine::{js_string, Context, JsNativeError, JsResult, JsString, Module, Source};
+use crate::{describe, HOST};
+use cognet_js::vm::{Host, ModuleAnswer, Res, Vm};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::path::Path;
 use std::rc::Rc;
 use url::Url;
 
@@ -19,10 +16,11 @@ use url::Url;
 const MAX_MODULES: usize = 2000;
 
 enum Entry {
-    /// Asked for, not here yet.
-    Fetching,
-    /// Here, with the addresses of what it imports.
-    Ready(Module, Vec<String>),
+    /// Asked for, not here yet; with the `type` it was asked for as.
+    Fetching(String),
+    /// Here, by its number in the engine, with the addresses of what it
+    /// imports.
+    Ready(u32, Vec<String>),
     Failed(String),
 }
 
@@ -95,7 +93,7 @@ impl State {
             .ok_or_else(|| format!("\"{name}\" is neither an address nor in the import map"))
     }
 
-    fn want(&mut self, address: &str) {
+    fn want(&mut self, address: &str, kind: &str) {
         if self.entries.contains_key(address) {
             return;
         }
@@ -103,7 +101,7 @@ impl State {
             Entry::Failed("the page loads too many modules".into())
         } else {
             self.wanted.push(address.to_string());
-            Entry::Fetching
+            Entry::Fetching(kind.to_string())
         };
         self.entries.insert(address.to_string(), entry);
     }
@@ -187,7 +185,7 @@ impl Modules {
         let address = join(src, s.base.as_ref())
             .map(|u| u.to_string())
             .ok_or_else(|| format!("\"{src}\" is not a valid address"))?;
-        s.want(&address);
+        s.want(&address, "");
         Ok(address)
     }
 
@@ -199,18 +197,21 @@ impl Modules {
     /// A module's text is here. `address` is what it is known by, and
     /// `found_at` where it was found (another address after a redirect), from
     /// which its own imports count.
-    pub fn arrived(&self, address: &str, found_at: &str, text: &str, ctx: &mut Context) {
-        let source = Source::from_bytes(text.as_bytes()).with_path(Path::new(found_at));
-        let entry = match Module::parse(source, None, ctx) {
-            Err(e) => Entry::Failed(format!("{found_at}: {e}")),
+    pub fn arrived(&self, address: &str, found_at: &str, text: &str, vm: &mut Vm) {
+        let kind = match self.state.borrow().entries.get(address) {
+            Some(Entry::Fetching(k)) => k.clone(),
+            _ => String::new(),
+        };
+        let entry = match read(vm, found_at, text, &kind) {
+            Err(e) => Entry::Failed(format!("{found_at}: {}", describe(&e, vm))),
             Ok(m) => {
                 let mut s = self.state.borrow_mut();
                 let mut imports = Vec::new();
                 let mut bad = None;
-                for name in m.requests() {
-                    match s.resolve(&name.to_std_string_lossy(), Some(found_at)) {
+                for (name, kind) in vm.module_requests(m) {
+                    match s.resolve(&name, Some(found_at)) {
                         Ok(a) => {
-                            s.want(&a);
+                            s.want(&a, &kind);
                             imports.push(a);
                         }
                         Err(e) => bad = Some(format!("{found_at}: {e}")),
@@ -222,6 +223,7 @@ impl Modules {
                 }
             }
         };
+        vm.temps.clear();
         let mut s = self.state.borrow_mut();
         s.entries.insert(address.to_string(), entry);
     }
@@ -236,47 +238,90 @@ impl Modules {
         self.state.borrow().progress(address)
     }
 
-    pub fn get(&self, address: &str) -> Option<Module> {
+    pub fn get(&self, address: &str) -> Option<u32> {
         match self.state.borrow().entries.get(address) {
-            Some(Entry::Ready(m, _)) => Some(m.clone()),
+            Some(Entry::Ready(m, _)) => Some(*m),
             _ => None,
         }
     }
 
-    fn find(&self, referrer: &Referrer, request: &ModuleRequest) -> JsResult<Module> {
-        let fail = |m: String| Err(JsNativeError::typ().with_message(m).into());
-        let from = referrer.path().and_then(Path::to_str);
+    fn find(&self, from: &str, name: &str, kind: &str) -> ModuleAnswer {
         let mut s = self.state.borrow_mut();
-        let address = match s.resolve(&request.specifier().to_std_string_lossy(), from) {
+        let from = Some(from).filter(|f| !f.is_empty());
+        let address = match s.resolve(name, from) {
             Ok(a) => a,
-            Err(e) => return fail(e),
+            Err(e) => return ModuleAnswer::Failed(e),
         };
-        s.want(&address);
+        s.want(&address, kind);
         match s.progress(&address) {
             Progress::Ready => match s.entries.get(&address) {
-                Some(Entry::Ready(m, _)) => Ok(m.clone()),
-                _ => fail(format!("Could not load module {address}")),
+                Some(Entry::Ready(m, _)) => ModuleAnswer::Ready(*m),
+                _ => ModuleAnswer::Failed(format!("Could not load module {address}")),
             },
             // Not a failure: the engine asks again when more has arrived.
-            Progress::Waiting => fail(IMPORT_LATER.into()),
-            Progress::Failed(e) => fail(e),
+            Progress::Waiting => ModuleAnswer::Later,
+            Progress::Failed(e) => ModuleAnswer::Failed(e),
         }
     }
 }
 
-impl ModuleLoader for Modules {
-    fn load_imported_module(
-        self: Rc<Self>,
-        referrer: Referrer,
-        request: ModuleRequest,
-        _context: &RefCell<&mut Context>,
-    ) -> impl Future<Output = JsResult<Module>> {
-        std::future::ready(self.find(&referrer, &request))
+/// Make a module of a file, by the `type` it was asked for as.
+fn read(vm: &mut Vm, address: &str, text: &str, kind: &str) -> Res<u32> {
+    match kind {
+        "" => vm.parse_module(text, address),
+        "json" => {
+            let v = vm.parse_json(&text.into())?;
+            Ok(vm.value_module(v, address))
+        }
+        "text" => Ok(vm.value_module(text.into(), address)),
+        k => vm.type_error(&format!("Modules of type \"{k}\" are not supported")),
+    }
+}
+
+/// What the engine asks the page for.
+pub(crate) struct PageHost(pub Rc<Modules>);
+
+impl Host for PageHost {
+    fn load_module(&mut self, _: &mut Vm, from: &str, name: &str, kind: &str) -> ModuleAnswer {
+        self.0.find(from, name, kind)
     }
 
-    fn init_import_meta(self: Rc<Self>, meta: &JsObject, module: &Module, ctx: &mut Context) {
-        if let Some(at) = module.path().and_then(Path::to_str) {
-            let _ = meta.create_data_property(js_string!("url"), JsString::from(at), ctx);
-        }
+    fn resolve(&mut self, from: &str, address: &str) -> String {
+        let s = self.0.state.borrow();
+        s.resolve(address, Some(from)).unwrap_or_default()
+    }
+
+    /// Errors in what promises left to do.
+    fn print(&mut self, _: &str, text: &str) {
+        let text = text.strip_prefix("Uncaught ").unwrap_or(text);
+        HOST.with(|h| {
+            if let Ok(mut h) = h.try_borrow_mut() {
+                if let Some(h) = h.as_mut() {
+                    let line = text.lines().next().unwrap_or("");
+                    h.out.errors.push(line.chars().take(500).collect());
+                }
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn offset_minutes(&mut self, ms: f64, local: bool) -> f64 {
+        use chrono::{Local, LocalResult, Offset, TimeZone};
+        let at = ms.clamp(-8.64e15, 8.64e15) as i64;
+        let zone = if local {
+            let Some(t) = chrono::DateTime::from_timestamp_millis(at) else {
+                return 0.0;
+            };
+            match Local.offset_from_local_datetime(&t.naive_utc()) {
+                LocalResult::Single(z) | LocalResult::Ambiguous(z, _) => z,
+                LocalResult::None => return self.offset_minutes(ms - 3_600_000.0, true),
+            }
+        } else {
+            match Local.timestamp_millis_opt(at) {
+                LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => *t.offset(),
+                LocalResult::None => return 0.0,
+            }
+        };
+        zone.fix().local_minus_utc() as f64 / 60.0
     }
 }

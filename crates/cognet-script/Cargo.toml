@@ -1,6 +1,6 @@
 [package]
 name = "cognet-script"
-description = "Cognet JavaScript support: runs page scripts with the Boa interpreter against Cognet's own document tree, events and timers."
+description = "Cognet JavaScript support: runs page scripts with Cognet's own engine against Cognet's own document tree, events and timers."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,10 @@ rust-version.workspace = true
 
 [dependencies]
 cognet-engine = { path = "../cognet-engine" }
-boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+cognet-js = { path = "../cognet-js" }
 stacker = "0.1"
 url = "2"
+
+# The clock's time zone. Elsewhere the engine reads the system's own files.
+[target.'cfg(windows)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

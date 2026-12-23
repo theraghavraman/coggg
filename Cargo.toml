@@ -1,10 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/cognet-engine", "crates/cognet-browser", "crates/cognet-script", "crates/cognet-shell"]
-exclude = ["vendor"]
+members = ["crates/cognet-js", "crates/cognet-engine", "crates/cognet-browser", "crates/cognet-script", "crates/cognet-shell"]
 
 [workspace.package]
-version = "2.3.0"
+version = "3.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.91"
@@ -18,10 +17,3 @@ opt-level = 2
 codegen-units = 1
 lto = "thin"
 strip = "symbols"
-
-# See vendor/README.md.
-[patch.crates-io]
-boa_ast = { path = "vendor/boa_ast" }
-boa_engine = { path = "vendor/boa_engine" }
-boa_parser = { path = "vendor/boa_parser" }
-regress = { path = "vendor/regress" }

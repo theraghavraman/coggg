@@ -1647,7 +1647,7 @@
 
   function reportError(e) {
     let msg, at = null;
-    try { msg = String(e); at = /\((?:unknown at )?([^()\s]*?):(\d+):(\d+)\)/.exec((e && e.stack) || ""); } catch (x) { msg = "an error"; }
+    try { msg = String(e); at = /(?:\(|at )([^()\s]*):(\d+):(\d+)/.exec((e && e.stack) || ""); if (at && at[1] === "<anonymous>") at[1] = ""; } catch (x) { msg = "an error"; }
     out("error", msg + (at ? " (" + at[1] + ":" + at[2] + ":" + at[3] + ")" : ""));
     try {
       const ev = new Event("error", { cancelable: true });
