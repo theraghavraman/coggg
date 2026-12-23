@@ -5,7 +5,7 @@
 
 use crate::dom::NodeId;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageFormat {
@@ -14,6 +14,8 @@ pub enum ImageFormat {
     Gif,
     WebP,
     Svg,
+    /// What a script draws.
+    Canvas,
 }
 
 impl ImageFormat {
@@ -24,6 +26,7 @@ impl ImageFormat {
             ImageFormat::Gif => "GIF",
             ImageFormat::WebP => "WebP",
             ImageFormat::Svg => "SVG",
+            ImageFormat::Canvas => "canvas",
         }
     }
 }
@@ -34,6 +37,76 @@ impl ImageFormat {
 pub struct AnimFrame {
     pub pixels: Vec<u8>,
     pub delay_ms: u32,
+}
+
+/// The pixels of a `<canvas>`: RGBA, 8 bits per channel, premultiplied
+/// alpha, rows top to bottom.
+#[derive(Clone, Debug, Default)]
+pub struct Pixels {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl Pixels {
+    pub fn new(width: u32, height: u32) -> Pixels {
+        Pixels {
+            width,
+            height,
+            data: vec![0; width as usize * height as usize * 4],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let n = self.width as usize * self.height as usize * 4;
+        n == 0 || self.data.len() < n
+    }
+}
+
+/// [`Pixels`] that scripts change while the page shows them.
+#[derive(Clone, Default)]
+pub struct Live(Arc<Mutex<Pixels>>);
+
+impl Live {
+    pub fn new(p: Pixels) -> Live {
+        Live(Arc::new(Mutex::new(p)))
+    }
+
+    pub fn get(&self) -> MutexGuard<'_, Pixels> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn same(&self, other: &Live) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// As a picture of the page.
+    pub fn image(&self) -> RgbaImage {
+        let (width, height) = {
+            let p = self.get();
+            (p.width, p.height)
+        };
+        RgbaImage {
+            has_alpha: true,
+            live: Some(self.clone()),
+            ..RgbaImage::still(width, height, Vec::new(), ImageFormat::Canvas)
+        }
+    }
+}
+
+impl PartialEq for Live {
+    fn eq(&self, other: &Live) -> bool {
+        self.same(other)
+    }
+}
+
+impl Eq for Live {}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let p = self.get();
+        write!(f, "Live({}×{})", p.width, p.height)
+    }
 }
 
 /// Decoded pixels: RGBA, 8 bits per channel, straight (not premultiplied)
@@ -54,6 +127,8 @@ pub struct RgbaImage {
     /// The frames of an animated GIF or WebP (empty for a still image;
     /// `pixels` is always the first frame).
     pub frames: Vec<AnimFrame>,
+    /// For a `<canvas>`: what it shows now, instead of `pixels`.
+    pub live: Option<Live>,
 }
 
 impl RgbaImage {
@@ -84,6 +159,7 @@ impl RgbaImage {
             has_alpha,
             density: 1,
             frames: Vec::new(),
+            live: None,
         }
     }
 

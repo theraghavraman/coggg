@@ -5,6 +5,7 @@
 use super::*;
 use cognet_browser::scriptnet::{ScriptPart, ScriptResponse};
 use cognet_engine::dom::Document;
+use cognet_engine::image::ImageStatus;
 use cognet_script::{
     Env, EventInit, FetchPart, Geometry, Measure, Outcome, PageScript, ScriptSource,
 };
@@ -62,6 +63,53 @@ pub struct ScriptJob {
     pub encoding: Option<&'static cognet_browser::charset::Encoding>,
 }
 
+/// A page lent to its scripts, without its document; and the layout they had
+/// made, if any.
+type Bench = Rc<RefCell<(Page, Option<(f32, cognet_engine::Rendering)>)>>;
+
+/// The page's pictures and fonts, for its canvases.
+struct PageLooks {
+    bench: Bench,
+    fonts: Rc<cognet_engine::FontSet>,
+    url: Url,
+}
+
+impl cognet_script::Looks for PageLooks {
+    fn picture(&self, node: NodeId) -> Option<(ImageStatus, bool)> {
+        let bench = self.bench.borrow();
+        let e = bench.0.images.get(node)?;
+        // Another site's pictures may be shown, but not read.
+        let own = e.url.as_deref().and_then(|u| Url::parse(u).ok());
+        let clean = own.is_some_and(|u| u.scheme() == "data" || u.origin() == self.url.origin());
+        Some((e.status.clone(), clean))
+    }
+
+    fn font(
+        &self,
+        name: &str,
+        node: Option<NodeId>,
+    ) -> Option<(cognet_engine::FontSpec, String)> {
+        let page = &self.bench.borrow().0;
+        let parent = node.and_then(|n| page.styled.styles.get(n));
+        page.styled.canvas_font(name, parent)
+    }
+
+    fn fonts(&self) -> Rc<cognet_engine::FontSet> {
+        self.fonts.clone()
+    }
+
+    fn font_count(&self) -> usize {
+        self.bench.borrow().0.styled.fonts_loaded()
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<cognet_engine::image::RgbaImage, String> {
+        cognet_browser::crash::guard("decoding an image", Some(&self.url), || {
+            cognet_browser::images::decode(bytes, &cognet_browser::ImageLimits::default())
+        })
+        .unwrap_or_else(|c| Err(c.detail))
+    }
+}
+
 impl BrowserApp {
     /// Whether this window runs page scripts (on unless `--no-js` or
     /// `COGNET_NO_JS=1`).
@@ -117,6 +165,7 @@ impl BrowserApp {
             new_rules: page.is_some_and(|p| p.restyle_due == Some(true)),
             restyle_due: page.is_some_and(|p| p.restyle_due.is_some()),
             measure: None,
+            looks: None,
             cookie: page.map_or(String::new(), |p| self.fetcher.script_cookies(&p.url)),
             now_ms: self.script_now_ms(),
             focus: self.control_focus.as_ref().map(|f| f.node),
@@ -141,8 +190,13 @@ impl BrowserApp {
         let url = page.url.clone();
         let (view, fonts) = (env.viewport, self.fonts.clone());
         // The rest of the page waits here, in case a script measures.
-        let bench = Rc::new(RefCell::new((page, None)));
+        let bench: Bench = Rc::new(RefCell::new((page, None)));
         let rest = bench.clone();
+        env.looks = Some(cognet_script::LooksOf(Rc::new(PageLooks {
+            bench: bench.clone(),
+            fonts: self.fonts.clone(),
+            url: url.clone(),
+        })));
         self.measured = None;
         env.measure = Some(Measure(Rc::new(move |doc: &mut Document| {
             let mut bench = rest.borrow_mut();
@@ -175,6 +229,8 @@ impl BrowserApp {
     pub(crate) fn start_page_scripts(&mut self) {
         self.script = None;
         self.script_navigations = 0;
+        self.told_images.clear();
+        self.images_news = false;
         let view = self.view_rect();
         self.told = (self.scroll_y, view.width, view.height);
         if !self.javascript {
@@ -221,6 +277,7 @@ impl BrowserApp {
         self.script_clock_offset = 0.0;
         let mut ps = PageScript::new();
         ps.set_storage(self.fetcher.storage().of(&page.url, self.tab_id));
+        ps.hold_load(page.images.pending() > 0);
         self.script = Some(ps);
         let out = self.with_scripts(|ps, doc, env| ps.run_page(doc, env, &sources, &modules));
         let Some(mut out) = out else { return };
@@ -330,6 +387,7 @@ impl BrowserApp {
     /// Whether the page shown wants something fetched.
     pub fn has_work(&self) -> bool {
         self.pending_fetch.is_some()
+            || self.images_news
             || self.pending_images.is_some()
             || !self.pending_fonts.is_empty()
             || !self.script_jobs.is_empty()
@@ -339,6 +397,9 @@ impl BrowserApp {
     /// Run the page's timers that are due.
     pub fn run_script_timers(&mut self) {
         self.follow_refresh();
+        if std::mem::take(&mut self.images_news) {
+            self.tell_images();
+        }
         let due = match self.script.as_mut().and_then(|s| s.next_timer()) {
             Some(t) => t <= self.script_now_ms(),
             None => false,
@@ -358,6 +419,9 @@ impl BrowserApp {
         let timer = timer.map(|t| Duration::from_millis((t - now).max(0.0) as u64));
         // The page may also be about to go elsewhere by itself.
         let refresh = self.refresh_in().filter(|_| self.loading.is_none());
+        if self.images_news && self.script.is_some() {
+            return Some(Duration::ZERO);
+        }
         match (timer, refresh) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -573,6 +637,44 @@ impl BrowserApp {
         }
     }
 
+    /// Tell the page's scripts of pictures that are here, or won't come; and,
+    /// once that is all of them, that the page is loaded.
+    pub(crate) fn tell_images(&mut self) {
+        if self.script.is_none() {
+            return;
+        }
+        let Some(page) = self.page.as_ref() else {
+            return;
+        };
+        let mut news: Vec<(NodeId, String, bool)> = page
+            .images
+            .entries
+            .iter()
+            .filter(|(_, e)| e.status != ImageStatus::Pending && !e.src.is_empty())
+            .filter(|(n, e)| self.told_images.get(n) != Some(&e.src))
+            .map(|(n, e)| {
+                let here = matches!(e.status, ImageStatus::Loaded(_));
+                (*n, e.src.clone(), here)
+            })
+            .collect();
+        news.sort_by_key(|n| n.0 .0);
+        let page_was = self.page_serial;
+        for (n, src, here) in news {
+            self.told_images.insert(n, src);
+            self.tell(n, if here { "load" } else { "error" });
+            if self.page_serial != page_was {
+                return;
+            }
+        }
+        let waits = self.script.as_ref().is_some_and(|s| s.waits_for_files());
+        let page = self.page.as_ref();
+        if waits && page.is_some_and(|p| p.images.pending() == 0) {
+            if let Some(out) = self.with_scripts(|ps, doc, env| ps.files_done(doc, env)) {
+                self.apply_script_outcome(out);
+            }
+        }
+    }
+
     /// Ask for the pictures and fonts the page has come to need.
     fn plan_page(&mut self) {
         let Some(page) = self.page.as_mut() else {
@@ -643,6 +745,19 @@ impl BrowserApp {
             self.text_map = Some(TextMap::build(&r.1.layout));
             self.rendering = Some(r);
             self.layout_serial += 1;
+        }
+        if !out.images.is_empty() {
+            for n in &out.images {
+                self.told_images.remove(n);
+            }
+            self.plan_page();
+            self.images_news = true;
+        }
+        if out.painted {
+            let wants = |p: &Page| p.styled.canvas_wants_fonts();
+            if self.page.as_ref().is_some_and(wants) {
+                self.plan_fonts();
+            }
         }
         for m in &out.moves {
             let Ok(u) = Url::parse(&m.url) else { continue };

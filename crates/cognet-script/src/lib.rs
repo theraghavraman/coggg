@@ -22,6 +22,7 @@ macro_rules! native {
 }
 
 mod bytes;
+mod canvas;
 mod geometry;
 mod modules;
 mod rendered;
@@ -43,18 +44,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use canvas::Looks;
 pub use geometry::{Geometry, Measure};
 
 /// The JavaScript side of the web API.
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 5] = [
+const PARTS: [&str; 6] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
     include_str!("more.js"),
     include_str!("dom.js"),
+    include_str!("canvas.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -187,6 +190,8 @@ pub struct Env {
     /// Lays the page out as it is now, for scripts that ask how large
     /// something is after changing it.
     pub measure: Option<Measure>,
+    /// The page's pictures and fonts, for its canvases.
+    pub looks: Option<LooksOf>,
     /// `document.cookie` as the page may read it.
     pub cookie: String,
     /// Milliseconds since the page's scripts started.
@@ -202,6 +207,16 @@ pub struct Env {
     /// `history.state` of the entry shown, as JSON, and `history.length`.
     pub history_state: Option<String>,
     pub history_length: usize,
+}
+
+/// [`Looks`] of the page the scripts run for.
+#[derive(Clone)]
+pub struct LooksOf(pub Rc<dyn Looks>);
+
+impl std::fmt::Debug for LooksOf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LooksOf")
+    }
 }
 
 /// Names and values a site keeps, as `localStorage` has them.
@@ -272,6 +287,11 @@ pub struct Outcome {
     pub new_rules: bool,
     /// It is as it was when [`Env::measure`] was last used.
     pub laid_out: bool,
+    /// Something was drawn on a canvas: show the page again.
+    pub painted: bool,
+    /// `<img>` elements whose `src` was set: load them, and tell them when
+    /// they are here, even if the picture already was.
+    pub images: Vec<NodeId>,
     /// `location` was set: (address as written, replace).
     pub navigate: Option<(String, bool)>,
     pub reload: bool,
@@ -312,6 +332,8 @@ impl Outcome {
         }
         self.mutated |= o.mutated;
         self.new_rules |= o.new_rules;
+        self.painted |= o.painted;
+        self.images.extend(o.images);
         self.fetches.extend(o.fetches);
         self.aborted.extend(o.aborted);
         if o.navigate.is_some() {
@@ -374,6 +396,8 @@ struct Host {
     /// Works out styles once the page has changed.
     probe: Option<Probe>,
     storage: [StorageArea; 2],
+    /// Canvases and pictures.
+    store: canvas::Store,
     /// How long scripts have waited for layouts, and may.
     measuring: (Duration, Duration),
 }
@@ -749,6 +773,17 @@ fn register_natives(vm: &mut Vm) {
                 .element(id)
                 .and_then(|e| e.attr(&name))
                 .map(str::to_string);
+            if name == "src" && h.doc.tag(id) == Some("img") {
+                h.out.images.push(id);
+                if !connected(&h.doc, id) {
+                    // Nothing the page shows changes.
+                    h.doc.set_attr(id, &name, &value);
+                    if !h.doc.loose_images.contains(&id) {
+                        h.doc.loose_images.push(id);
+                    }
+                    return Ok(Value::Undefined);
+                }
+            }
             if old.as_deref() != Some(value.as_str()) {
                 h.doc.set_attr(id, &name, &value);
                 h.new_rules |= matches!(h.doc.tag(id), Some("style" | "link"));
@@ -1445,6 +1480,7 @@ fn register_natives(vm: &mut Vm) {
         })
     });
     bytes::install(vm);
+    canvas::install(vm);
     native!(vm, "__c_out", 3, |vm, a| {
         // Requests from the page to the shell.
         let kind = arg_str(vm, a, 0)?;
@@ -1557,7 +1593,11 @@ pub struct PageScript {
     inline: usize,
     /// `DOMContentLoaded` and `load` wait for the page's modules.
     loading: bool,
+    /// `load` also waits for the page's pictures; and it is their turn.
+    hold: bool,
+    held: bool,
     storage: [StorageArea; 2],
+    store: canvas::Store,
 }
 
 impl Default for PageScript {
@@ -1602,7 +1642,10 @@ impl PageScript {
             loose: Vec::new(),
             inline: 0,
             loading: false,
+            hold: false,
+            held: false,
             storage: Default::default(),
+            store: Default::default(),
         }
     }
 
@@ -1672,6 +1715,7 @@ impl PageScript {
                 stale,
                 probe: None,
                 storage: self.storage.clone(),
+                store: std::mem::take(&mut self.store),
                 measuring: (Duration::ZERO, (until - Instant::now()) / 5),
             })
         });
@@ -1701,6 +1745,7 @@ impl PageScript {
         }
         let mut host = HOST.with(|h| h.borrow_mut().take()).expect("host");
         *doc = std::mem::take(&mut host.doc);
+        self.store = std::mem::take(&mut host.store);
         if host.out.mutated && doc.limit_depth(MAX_SCRIPT_TREE_DEPTH) {
             errors.push(
                 "The page built elements nested too deeply; the innermost are not shown".into(),
@@ -1823,10 +1868,37 @@ impl PageScript {
             }
         }
         if std::mem::take(&mut self.loading) {
-            let (_, out) = self.enter(doc, env, |vm| call_global(vm, "__cognet_loaded", &[]));
+            let (_, out) =
+                self.enter(doc, env.clone(), |vm| call_global(vm, "__cognet_ready", &[]));
             total.merge(out);
+            self.held = self.hold;
+            if !self.held && total.navigate.is_none() {
+                let (_, out) = self.enter(doc, env, |vm| call_global(vm, "__cognet_loaded", &[]));
+                total.merge(out);
+            }
         }
         total
+    }
+
+    /// `load` waits until [`PageScript::files_done`]: some of the page's
+    /// pictures are still on their way.
+    pub fn hold_load(&mut self, on: bool) {
+        self.hold = on;
+    }
+
+    /// Whether only pictures are missing for `load`.
+    pub fn waits_for_files(&self) -> bool {
+        self.held && !self.stopped
+    }
+
+    /// All of the page's pictures are here, or won't come.
+    pub fn files_done(&mut self, doc: &mut Document, env: Env) -> Outcome {
+        self.hold = false;
+        if !std::mem::take(&mut self.held) {
+            return Outcome::default();
+        }
+        self.enter(doc, env, |vm| call_global(vm, "__cognet_loaded", &[]))
+            .1
     }
 
     /// Run a module if everything it needs is here. Returns whether it is

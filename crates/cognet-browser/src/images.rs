@@ -39,9 +39,9 @@ impl Default for ImageLimits {
             max_bytes: 10 * 1024 * 1024,
             max_dimension: 8192,
             max_pixels: 16_777_216,
-            max_images: 100,
+            max_images: 1000,
             max_total_bytes: 40 * 1024 * 1024,
-            max_total_pixels: 50_000_000,
+            max_total_pixels: 100_000_000,
         }
     }
 }
@@ -60,8 +60,13 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
     let doc = &page.styled.doc;
     let mut set = ImageSet::default();
     let mut requests = Vec::new();
-    let images = doc.live_nodes().into_iter();
+    // Those a script holds without showing them count too.
+    let loose = doc.loose_images.iter().copied();
+    let images = doc.live_nodes().into_iter().chain(loose);
     for node in images.filter(|&n| doc.tag(n) == Some("img")) {
+        if set.get(node).is_some() {
+            continue;
+        }
         let src = doc
             .element(node)
             .and_then(|e| e.attr("src"))
@@ -232,7 +237,7 @@ pub fn decode(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
         Some(ImageFormat::Gif) => decode_gif(bytes, limits),
         Some(ImageFormat::WebP) => decode_webp(bytes, limits),
         Some(ImageFormat::Svg) => decode_svg(bytes, limits),
-        None => {
+        Some(ImageFormat::Canvas) | None => {
             Err("the data is not an image Cognet can decode (PNG, JPEG, GIF, WebP or SVG)".into())
         }
     }
@@ -328,6 +333,7 @@ fn decode_png(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
         has_alpha,
         density: 1,
         frames: Vec::new(),
+        live: None,
     })
 }
 
@@ -377,6 +383,7 @@ fn decode_jpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> 
         has_alpha: false,
         density: 1,
         frames: Vec::new(),
+        live: None,
     })
 }
 
@@ -604,6 +611,7 @@ fn finish_animation(
         has_alpha,
         density: 1,
         frames,
+        live: None,
     })
 }
 

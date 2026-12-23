@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cognet-canvas = { path = "../cognet-canvas" }
 cognet-engine = { path = "../cognet-engine" }
 cognet-js = { path = "../cognet-js" }
 encoding_rs = "0.8"

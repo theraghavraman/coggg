@@ -3666,6 +3666,56 @@ pub fn accepts(name: &str, value: &str) -> bool {
         })
 }
 
+/// What a script means by a `font` for a canvas: the style of text set in
+/// it, whose sizes in `em` count from `parent`, and the text as it reads it
+/// back. `None` for what isn't a font.
+pub fn canvas_font(text: &str, parent: &ComputedStyle) -> Option<(ComputedStyle, String)> {
+    let parts = crate::css::expand_shorthand(Declaration {
+        property: "font".into(),
+        value: text.to_string(),
+        important: false,
+        line: 0,
+        shorthand: None,
+    });
+    if parts.len() < 2 {
+        return None;
+    }
+    let ctx = Ctx {
+        parent,
+        root_font_size: 16.0,
+    };
+    let units = vars::UnitCtx {
+        em: parent.font_size,
+        rem: 16.0,
+        vw: DEFAULT_VIEWPORT_WIDTH,
+        vh: DEFAULT_VIEWPORT_HEIGHT,
+    };
+    let mut cs = ComputedStyle::initial();
+    let mut family = String::new();
+    for d in &parts {
+        let p = Property::from_name(&d.property)?;
+        let value = vars::resolve_units(&d.value, &units);
+        if !apply_value(p, &value, &mut cs, &ctx, &mut Vec::new()) {
+            return None;
+        }
+        if p == Property::FontFamily {
+            family = d.value.trim().replace('\'', "\"");
+        }
+    }
+    let mut read = String::new();
+    if cs.is_italic() {
+        read += "italic ";
+    }
+    match cs.font_weight {
+        400 => {}
+        700 => read += "bold ",
+        w => read += &format!("{w} "),
+    }
+    let size = (cs.font_size as f64 * 1e4).round() / 1e4;
+    read += &format!("{size}px {family}");
+    Some((cs, read))
+}
+
 /// The computed value of a property by name, as scripts read it. Shorthands
 /// are put together from their parts; `None` for what Cognet doesn't know.
 pub fn computed_by_name(name: &str, cs: &ComputedStyle) -> Option<String> {

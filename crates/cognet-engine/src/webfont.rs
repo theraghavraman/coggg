@@ -81,6 +81,53 @@ pub struct Glyph {
     pub coverage: Vec<u8>,
 }
 
+/// A piece of a letter's outline, in parts of the font's size, `y` upwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seg {
+    Move(f32, f32),
+    Line(f32, f32),
+    Quad(f32, f32, f32, f32),
+    Cubic(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+struct Segs {
+    k: f32,
+    out: Vec<Seg>,
+}
+
+impl OutlineBuilder for Segs {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.out.push(Seg::Move(x * self.k, y * self.k));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.out.push(Seg::Line(x * self.k, y * self.k));
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        let k = self.k;
+        self.out.push(Seg::Quad(a * k, b * k, x * k, y * k));
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        let k = self.k;
+        self.out
+            .push(Seg::Cubic(a * k, b * k, c * k, d * k, x * k, y * k));
+    }
+    fn close(&mut self) {
+        self.out.push(Seg::Close);
+    }
+}
+
+/// The shape `face` has for `c`, or for what it lacks.
+pub(crate) fn outline(face: &Face, c: char) -> Vec<Seg> {
+    let mut segs = Segs {
+        k: 1.0 / (face.units_per_em() as f32).max(16.0),
+        out: Vec::new(),
+    };
+    let glyph = face.glyph_index(c).unwrap_or(GlyphId(0));
+    face.outline_glyph(glyph, &mut segs);
+    segs.out
+}
+
 impl Cut {
     fn covers(&self, c: char) -> bool {
         let c = c as u32;
@@ -119,6 +166,11 @@ impl Cut {
         })
         .unwrap_or(0) as f32
             / self.data.upem
+    }
+
+    /// The shape of `c`, in parts of the font's size.
+    pub fn outline(&self, c: char) -> Vec<Seg> {
+        self.with(|f| outline(f, c)).unwrap_or_default()
     }
 
     /// Draw `c` at `px` pixels.
@@ -504,6 +556,12 @@ impl WebFonts {
             });
         }
         self.made.clear();
+    }
+
+    /// How many files are here.
+    pub fn loaded(&self) -> usize {
+        let here = |e: &&Entry| matches!(e.state, State::Loaded(_));
+        self.entries.iter().filter(here).count()
     }
 
     pub fn has_family(&self, family: &str) -> bool {

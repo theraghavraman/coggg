@@ -4,7 +4,7 @@
 //! `tiny-skia`; glyphs are rasterized by `fontdue` and blended here.
 
 use cognet_engine::css::values::Color;
-use cognet_engine::image::RgbaImage;
+use cognet_engine::image::{Pixels, RgbaImage};
 use cognet_engine::{FontSet, FontSpec, Rect};
 use std::collections::HashMap;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -729,6 +729,10 @@ impl Canvas {
 
     /// Draw `pixels` (one frame of `img`, same size) scaled into `dst`.
     pub fn draw_image_pixels(&mut self, img: &RgbaImage, pixels: &[u8], dst: Rect, clip: Rect) {
+        if let Some(live) = &img.live {
+            self.draw_live(&live.get(), dst, clip);
+            return;
+        }
         if pixels.len() < (img.width as usize * img.height as usize * 4) {
             return;
         }
@@ -799,6 +803,69 @@ impl Canvas {
                     data[i + k] = v.round().clamp(0.0, 255.0) as u8;
                 }
                 data[i + 3] = 255;
+            }
+        }
+    }
+
+    /// Draw what a script drew on its canvas.
+    fn draw_live(&mut self, p: &Pixels, dst: Rect, clip: Rect) {
+        let Some(vis) = intersect(dst, clip) else {
+            return;
+        };
+        let (w, h) = (p.width as usize, p.height as usize);
+        if w == 0 || h == 0 || p.data.len() < w * h * 4 {
+            return;
+        }
+        let s = self.scale;
+        let pw = self.pixmap.width() as i32;
+        let ph = self.pixmap.height() as i32;
+        let x0 = ((vis.x * s).round() as i32).max(0);
+        let y0 = ((vis.y * s).round() as i32).max(0);
+        let x1 = ((vis.right() * s).round() as i32).min(pw);
+        let y1 = ((vis.bottom() * s).round() as i32).min(ph);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // Its own pixels or, larger or smaller, a mix of the nearest four.
+        let exact = (dst.width * s - w as f32).abs() < 0.01 && (dst.height * s - h as f32).abs() < 0.01;
+        let places = |from: i32, to: i32, at: f32, step: f32, most: usize| -> Vec<(usize, usize, u32)> {
+            let keep = |v: f32| (v.max(0.0) as usize).min(most - 1);
+            (from..to)
+                .map(|i| {
+                    if exact {
+                        let v = keep((i as f32 - at.round()).max(0.0));
+                        return (v, v, 0);
+                    }
+                    let v = (i as f32 + 0.5 - at) * step - 0.5;
+                    let low = v.floor();
+                    (keep(low), keep(low + 1.0), ((v - low) * 256.0) as u32)
+                })
+                .collect()
+        };
+        let cols = places(x0, x1, dst.x * s, w as f32 / (dst.width * s), w);
+        let rows = places(y0, y1, dst.y * s, h as f32 / (dst.height * s), h);
+        let data = self.pixmap.data_mut();
+        for (py, &(top, low, fy)) in (y0..y1).zip(&rows) {
+            let row = &mut data[((py * pw + x0) * 4) as usize..][..(x1 - x0) as usize * 4];
+            let (a, b) = (&p.data[top * w * 4..][..w * 4], &p.data[low * w * 4..][..w * 4]);
+            for (d, &(l, r, fx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+                let mut q = [a[l * 4], a[l * 4 + 1], a[l * 4 + 2], a[l * 4 + 3]];
+                if fx != 0 || fy != 0 {
+                    for (k, v) in q.iter_mut().enumerate() {
+                        let up = *v as u32 * (256 - fx) + a[r * 4 + k] as u32 * fx;
+                        let down = b[l * 4 + k] as u32 * (256 - fx) + b[r * 4 + k] as u32 * fx;
+                        *v = ((up * (256 - fy) + down * fy + 0x8000) >> 16) as u8;
+                    }
+                }
+                if q[3] == 255 {
+                    *d = q;
+                } else if q[3] != 0 {
+                    let rest = 255 - q[3] as u32;
+                    for k in 0..3 {
+                        d[k] = (q[k] as u32 + (d[k] as u32 * rest + 127) / 255).min(255) as u8;
+                    }
+                    d[3] = 255;
+                }
             }
         }
     }

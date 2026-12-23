@@ -527,7 +527,9 @@ fn is_block_level(d: Display) -> bool {
 fn build_block(doc: &Document, styles: &Styles, node: NodeId) -> BuildBlock {
     // A form control draws its own content (a button's label included).
     // So does a drawing: its shapes are not boxes.
-    if crate::forms::is_rendered_control(doc, node) || doc.tag(node) == Some("svg") {
+    // What is inside a canvas or a frame is for browsers without them.
+    let own = matches!(doc.tag(node), Some("svg" | "canvas" | "iframe"));
+    if own || crate::forms::is_rendered_control(doc, node) {
         return BuildBlock {
             node,
             children: Vec::new(),
@@ -799,7 +801,7 @@ fn collect(
                                 path: p,
                                 kind: ItemKind::Break,
                             }),
-                            "img" | "svg" => run.push(InlineItem {
+                            "img" | "svg" | "canvas" | "iframe" => run.push(InlineItem {
                                 source: child,
                                 owner: child,
                                 path: p,
@@ -1006,7 +1008,7 @@ impl Ctx<'_> {
     }
 
     pub fn is_image(&self, n: NodeId) -> bool {
-        matches!(self.doc.tag(n), Some("img" | "svg"))
+        matches!(self.doc.tag(n), Some("img" | "svg" | "canvas" | "iframe"))
             || crate::forms::is_rendered_control(self.doc, n)
     }
 
@@ -1017,7 +1019,8 @@ impl Ctx<'_> {
         cb_width: Option<f32>,
         forced: Option<f32>,
     ) -> ImageLayoutInfo {
-        let info = if matches!(self.doc.tag(n), Some("img" | "svg")) {
+        let tag = self.doc.tag(n);
+        let info = if matches!(tag, Some("img" | "svg" | "canvas" | "iframe")) {
             replaced::size_image(self, n, cb_width, forced)
         } else {
             control::size_control(self, n, cb_width, forced)

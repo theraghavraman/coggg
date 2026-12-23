@@ -101,3 +101,12 @@ say('closures', makers[5](), makers[5](), makers[2999]());
 function kind(x) { switch (x) { case 1: return 'one'; case 'a': return 'text'; case undefined: return 'none'; case 3: case 4: return 'more'; default: return typeof x; } }
 for (let i = 0; i < N; i++) kind(i & 3);
 say('switch', kind(1), kind('a'), kind(), kind(4), kind(null), kind(1n));
+
+// Bytes that are cut off at 0 and 255 instead of going round.
+function put(a, v) { for (let i = 0; i < a.length; i++) a[i] = v; return a[0]; }
+const bytes = new Uint8ClampedArray(64);
+for (let i = 0; i < 100; i++) put(bytes, i * 3.7 - 40);
+say('clamped', [0.5, 1.5, 2.5, -0.5, 254.5, 255.5, 256, 1e300, -1e300, Infinity, -Infinity, NaN, 300, -300, 0x7fffffff, 99.49999, 2 ** 31, -0].map(v => put(bytes, v)));
+function invert(a) { for (let i = 0; i < a.length; i++) a[i] = 255 - a[i]; return a.join(); }
+for (let i = 0; i < 101; i++) invert(bytes);
+bytes.set([0, 1, 254, 255]); say('inverted', invert(bytes).slice(0, 12));

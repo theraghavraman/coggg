@@ -2097,11 +2097,11 @@ impl<'a> Comp<'a> {
             return self.heavy(pc);
         }
         if let Some(e) = self.typed_hint(pc, o) {
-            if e == Elem::U8C || !self.maybe(s, Ty::Num) {
+            if !self.maybe(s, Ty::Num) {
                 return self.heavy(pc);
             }
             match e {
-                Elem::F32 | Elem::F64 => {
+                Elem::F32 | Elem::F64 | Elem::U8C => {
                     let f = self.float(s, X0);
                     // Finding the element uses X0 and X1.
                     let f = if f == X0 {
@@ -2115,10 +2115,13 @@ impl<'a> Comp<'a> {
                         self.a.fload(X0, VM, jit_spare());
                         X0
                     });
-                    if e == Elem::F32 {
-                        self.a.fstore32(f, S2, 0);
-                    } else {
-                        self.a.fstore(f, S2, 0);
+                    match e {
+                        Elem::F32 => self.a.fstore32(f, S2, 0),
+                        Elem::F64 => self.a.fstore(f, S2, 0),
+                        _ => {
+                            self.a.to_byte(S0, f);
+                            self.a.store(Width::U8, S0, S2, 0);
+                        }
                     }
                 }
                 _ => {

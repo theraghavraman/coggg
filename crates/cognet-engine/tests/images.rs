@@ -19,6 +19,7 @@ fn rgba(w: u32, h: u32) -> Arc<RgbaImage> {
         has_alpha: false,
         density: 1,
         frames: Vec::new(),
+        live: None,
     })
 }
 

@@ -272,6 +272,10 @@ struct TabState {
     script_running: Vec<(u64, Arc<AtomicBool>)>,
     script_clock: Instant,
     script_clock_offset: f64,
+    /// Pictures the page's scripts have been told about, by `src`; and
+    /// whether there may be more to tell.
+    told_images: HashMap<NodeId, String>,
+    images_news: bool,
     script_navigations: u32,
     refresh: Option<(Instant, Url)>,
     shown_at: Instant,
@@ -313,6 +317,8 @@ impl TabState {
             script_running: Vec::new(),
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
+            told_images: HashMap::new(),
+            images_news: false,
             script_navigations: 0,
             refresh: None,
             shown_at: Instant::now(),
@@ -431,6 +437,10 @@ pub struct BrowserApp {
     script_running: Vec<(u64, Arc<AtomicBool>)>,
     script_clock: Instant,
     script_clock_offset: f64,
+    /// Pictures the page's scripts have been told about, by `src`; and
+    /// whether there may be more to tell.
+    told_images: HashMap<NodeId, String>,
+    images_news: bool,
     script_navigations: u32,
     refresh: Option<(Instant, Url)>,
     shown_at: Instant,
@@ -652,6 +662,8 @@ impl BrowserApp {
             script_running: Vec::new(),
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
+            told_images: HashMap::new(),
+            images_news: false,
             script_navigations: 0,
             refresh: None,
             shown_at: Instant::now(),
@@ -1121,21 +1133,12 @@ impl BrowserApp {
         let Some(page) = self.page.as_mut() else {
             return;
         };
-        let arrived = matches!(status, ImageStatus::Loaded(_));
         page.set_image_status(url, status);
         // The next `rendering()` re-lays out and re-explains the selection.
         self.rendering = None;
         self.clamp_scroll();
         // `onload` and `onerror` of the images that show it.
-        if self.script.is_some() {
-            let shown: Vec<NodeId> = match &self.page {
-                Some(p) => p.images.nodes_of(url.as_str()),
-                None => Vec::new(),
-            };
-            for n in shown {
-                self.tell(n, if arrived { "load" } else { "error" });
-            }
-        }
+        self.tell_images();
     }
 
     /// The fetch the host should perform next (generation, url).
@@ -1512,6 +1515,8 @@ impl BrowserApp {
             script_running: std::mem::take(&mut self.script_running),
             script_clock: self.script_clock,
             script_clock_offset: self.script_clock_offset,
+            told_images: std::mem::take(&mut self.told_images),
+            images_news: self.images_news,
             script_navigations: self.script_navigations,
             refresh: self.refresh.take(),
             shown_at: self.shown_at,
@@ -1555,6 +1560,8 @@ impl BrowserApp {
         self.script_running = t.script_running;
         self.script_clock = t.script_clock;
         self.script_clock_offset = t.script_clock_offset;
+        self.told_images = t.told_images;
+        self.images_news = t.images_news;
         self.script_navigations = t.script_navigations;
         self.refresh = t.refresh;
         self.shown_at = t.shown_at;
@@ -2844,6 +2851,7 @@ impl BrowserApp {
             }
         }
         self.rendering = None;
+        self.images_news = true;
         self.status_message = Some("Stopped loading images".into());
     }
 

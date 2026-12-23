@@ -10,12 +10,12 @@
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null;
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
@@ -25,7 +25,7 @@
   // A <script> put into the page runs at once.
   {
     const insert = nat.insert;
-    nat.insert = (p, c, r) => { if (insert(p, c, r)) runInserted(); };
+    nat.insert = (p, c, r) => { if (loose.size) settle(c); if (insert(p, c, r)) runInserted(); };
   }
   function runInserted() {
     for (;;) {
@@ -34,6 +34,11 @@
   }
   const ID = Symbol("cognet.node");
   const wrappers = new Map();
+  // Canvases that were never put into the page: some pages make one for each
+  // picture they draw. They go when nobody holds them any more.
+  const loose = new Map();
+  const lost = new FinalizationRegistry((id) => { if (!loose.get(id)?.deref()) loose.delete(id); });
+  const settle = (id) => { const w = loose.get(id)?.deref(); if (w) wrappers.set(id, w); loose.delete(id); };
   const out = (kind, v, flag) => nat.out(kind, v === undefined ? "" : v, !!flag);
   const idOf = (n) => {
     if (n === null || n === undefined || n[ID] === undefined) throw new TypeError("Argument is not a Node");
@@ -44,13 +49,14 @@
   function wrap(id) {
     if (id === undefined || id === null || id < 0) return null;
     let w = wrappers.get(id);
-    if (w) return w;
+    if (w || (w = loose.size && loose.get(id)?.deref())) return w;
     const t = nat.nodeType(id);
     if (t === 9) { if (id === 0) return document; w = new Document(id); wrappers.set(id, w); return w; }
     if (t === 1) {
       const tag = nat.tag(id);
       const C = isSvg(id, tag) ? svgByTag.get(tag) || SVGElement : byTag.get(tag) || (tag && tag.includes("-") ? HTMLElement : HTMLUnknownElement);
       w = new C(id);
+      if (C === HTMLCanvasElement && nat.parent(id) < 0) { loose.set(id, new WeakRef(w)); lost.register(w, id); return w; }
       wrappers.set(id, w);
       if (registry.size && registry.has(tag)) upgrade(w);
     } else if (t === 3 || t === 8) { wrapping = true; w = t === 3 ? new Text(id) : new Comment(id); wrapping = false; }
@@ -752,11 +758,13 @@
       if (defaults.has(this) && String(n).toLowerCase() === "value") { defaults.set(this, String(v)); return; }
       const old = upgraded.has(this) ? this.getAttribute(n) : null;
       nat.setAttr(this[ID], String(n), String(v));
+      if (this instanceof HTMLCanvasElement && /^(width|height)$/i.test(n)) art.resized(this);
       this._attributeChanged(n, old, String(v));
     }
     removeAttribute(n) {
       const old = upgraded.has(this) ? this.getAttribute(n) : null;
       nat.removeAttr(this[ID], String(n));
+      if (this instanceof HTMLCanvasElement && /^(width|height)$/i.test(n)) art.resized(this);
       if (old !== null) this._attributeChanged(n, old, null);
     }
     _attributeChanged(n, old, now) {
@@ -1071,10 +1079,7 @@
     set currentTime(v) {}
     get readyState() { return 0; }
   }
-  class HTMLCanvasElement extends HTMLElement {
-    getContext() { return null; }
-    toDataURL() { return "data:,"; }
-  }
+  class HTMLCanvasElement extends HTMLElement {}
   class HTMLAnchorElement extends HTMLElement {
     _u() { try { return new URL(this.getAttribute("href") || "", baseURL()); } catch (e) { return null; } }
     get href() { const u = this._u(); return u ? u.href : ""; }
@@ -1094,10 +1099,19 @@
   }
   reflect(HTMLScriptElement, [["noModule", "nomodule", "b"], ["async", "async", "b"], ["defer", "defer", "b"], ["crossOrigin", "crossorigin"], "integrity"]);
   class HTMLImageElement extends HTMLElement {
-    get complete() { return true; }
-    get naturalWidth() { return this.offsetWidth; }
-    get naturalHeight() { return this.offsetHeight; }
-    decode() { return Promise.resolve(); }
+    get complete() { return art.state(this)[0] !== 1; }
+    get naturalWidth() { return art.state(this)[1]; }
+    get naturalHeight() { return art.state(this)[2]; }
+    decode() {
+      return new Promise((ok, no) => {
+        const look = () => {
+          const [state] = art.state(this);
+          if (state === 2) ok(); else if (state !== 1) no(new DOMException("The picture can't be read", "EncodingError"));
+          return state !== 1;
+        };
+        if (!look()) for (const k of ["load", "error"]) this.addEventListener(k, look, { once: true });
+      });
+    }
   }
   class HTMLFormElement extends HTMLElement {
     get elements() { return keep(3, this, () => liveElements(() => nat.qsa(this[ID], "input, select, textarea, button"))); }
@@ -2009,6 +2023,8 @@
   const dom = makeDom(nat, { ID, document, wrap, list, elements, live, Node, Element, HTMLElement, Document, Event, EventTarget, MouseEvent, UIEvent, KeyboardEvent, PointerEvent, SubmitEvent, DOMException, DOMTokenList, NodeList, HTMLCollection, FormData: net.api.FormData, URL,
     dispatchEvent, addTimer, reflect, more, out, scrollX: () => 0,
     classes: { ...plainClasses, HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLAnchorElement, HTMLImageElement, HTMLScriptElement } });
+  const art = makeCanvas(nat, { ID, HTMLCanvasElement, HTMLImageElement, DOMException, DOMMatrix: dom.api.DOMMatrix, ImageData: more.api.ImageData, Blob, bytesOf: net.bytesOf, EventTarget, addTimer,
+    rightToLeft: (el) => nat.computed(el[ID], "direction") === "rtl" });
 
   // What `structuredClone` and messages make of a value.
   function copyOf(v, o) {
@@ -2188,7 +2204,7 @@
     SVGElement, ...svgClasses, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentType, DocumentFragment, ShadowRoot: class ShadowRoot extends DocumentFragment {}, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, HashChangeEvent, PopStateEvent, MessageEvent, StorageEvent,
     ErrorEvent, CloseEvent, PromiseRejectionEvent, ...more.api,
-    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, TreeWalker, NodeIterator, NodeFilter,
+    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...art.api, TreeWalker, NodeIterator, NodeFilter,
     CSS: { escape: cssIdent, supports: (p, v) => v === undefined ? nat.supports("", String(p)) : nat.supports(String(p), String(v)) },
     DOMTokenList, Storage, URL, URLSearchParams, AbortController, AbortSignal, ...streams.api, ...net.api, ...xpath, WebSocket,
     MutationObserver, WebKitMutationObserver: MutationObserver, PerformanceObserver: Observer,
@@ -2280,10 +2296,12 @@
     written = null;
     startScripts(w.nodes, w.ran);
   });
-  hidden("__cognet_loaded", () => {
+  hidden("__cognet_ready", () => {
     document.readyState = "interactive";
     dispatchEvent(document, new Event("readystatechange"));
     dispatchEvent(document, new Event("DOMContentLoaded", { bubbles: true }));
+  });
+  hidden("__cognet_loaded", () => {
     document.readyState = "complete";
     dispatchEvent(document, new Event("readystatechange"));
     dispatchEvent(G, new Event("load"));

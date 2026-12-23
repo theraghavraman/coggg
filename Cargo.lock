@@ -297,6 +297,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cognet-canvas"
+version = "3.1.0"
+dependencies = [
+ "cognet-engine",
+ "png",
+ "tiny-skia",
+]
+
+[[package]]
 name = "cognet-engine"
 version = "3.1.0"
 dependencies = [
@@ -314,6 +323,7 @@ name = "cognet-script"
 version = "3.1.0"
 dependencies = [
  "chrono",
+ "cognet-canvas",
  "cognet-engine",
  "cognet-js",
  "encoding_rs",

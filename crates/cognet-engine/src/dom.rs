@@ -111,6 +111,10 @@ pub struct Document {
     pub sheets_off: std::collections::HashSet<NodeId>,
     /// Tick boxes a script shows as neither on nor off.
     pub indeterminate: std::collections::HashSet<NodeId>,
+    /// What scripts draw in each `<canvas>`.
+    pub canvases: std::collections::HashMap<NodeId, crate::image::Live>,
+    /// `<img>` elements outside the page whose picture a script asked for.
+    pub loose_images: Vec<NodeId>,
 }
 
 /// The element that stands for a document fragment. It can't occur in
@@ -141,6 +145,8 @@ impl Document {
             sheets_off: Default::default(),
             first_values: Default::default(),
             indeterminate: Default::default(),
+            canvases: Default::default(),
+            loose_images: Vec::new(),
             scroll: Default::default(),
             scripting: false,
         }

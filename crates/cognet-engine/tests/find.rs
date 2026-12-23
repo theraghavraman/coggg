@@ -115,6 +115,7 @@ fn results_follow_a_new_layout() {
         has_alpha: false,
         density: 1,
         frames: Vec::new(),
+        live: None,
     }));
     let after = s.render_with_images(800.0, &FixedMeasurer, &set);
     let y0 = find_text(&before.layout, &FixedMeasurer, "target")[0].rects[0].y;

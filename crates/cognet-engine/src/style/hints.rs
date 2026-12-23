@@ -281,6 +281,13 @@ pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
                 }
             }
         }
+        "iframe" => {
+            if let Some(v) = attr("frameborder") {
+                if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "no") {
+                    push(&shown("frameborder", v), tag, vec![("border-width", "0".into())]);
+                }
+            }
+        }
         "img" => {
             if let Some(v) = attr("align") {
                 match v.trim().to_ascii_lowercase().as_str() {

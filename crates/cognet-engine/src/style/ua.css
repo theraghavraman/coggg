@@ -21,9 +21,11 @@ td, th { display: table-cell; vertical-align: inherit; }
 li { display: list-item; }
 
 head, style, script, title, meta, link, base, template, datalist,
-param, area, map, source, track, audio, video, iframe, object, embed, canvas {
+param, area, map, source, track, audio, video, object, embed {
   display: none;
 }
+
+iframe { border: 2px inset; }
 
 /* The hidden attribute (HTML standard, 15.3.1). Pages can still override
    it with their own display value, as in other browsers. */

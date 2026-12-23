@@ -431,6 +431,13 @@ impl Asm {
         self.near(VS, t);
         self.mov32(d, d);
     }
+    /// The nearest whole number from 0 to 255, for clamped bytes: 0 for what
+    /// isn't a number. Uses X1 and S0; `s` isn't X1.
+    pub fn to_byte(&mut self, d: G, s: F) {
+        self.fimm(X1, 255.0);
+        self.rrr(0x1E60_5800, X1, X1, s);
+        self.rr(0x1E61_0000, d, X1);
+    }
     fn compare(&mut self, a: F, b: F) {
         self.rrr(0x1E60_2000, 0, a, b);
     }

@@ -486,6 +486,16 @@ impl Asm {
         self.jcc(0, t);
         self.mov32(d, d);
     }
+    /// The nearest whole number from 0 to 255, for clamped bytes: 0 for what
+    /// isn't a number. Uses X0, X1 and S0; `s` isn't X1.
+    pub fn to_byte(&mut self, d: G, s: F) {
+        self.fimm(X1, 255.0);
+        // Both of these take the second one if either is no number.
+        self.rr(0xF2, false, &[0x0F, 0x5D], X1, s, false);
+        self.fimm(X0, 0.0);
+        self.rr(0xF2, false, &[0x0F, 0x5F], X1, X0, false);
+        self.rr(0xF2, false, &[0x0F, 0x2D], d, X1, false);
+    }
     /// Compare, and go to `t` if it is so. What isn't a number is never less,
     /// equal or more.
     pub fn fjump(&mut self, r: Rel, a: F, b: F, t: Label) {

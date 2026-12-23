@@ -78,6 +78,43 @@ fn kb(bytes: usize) -> String {
     }
 }
 
+/// The size of a `<canvas>` in its own pixels.
+pub fn canvas_size(doc: &crate::dom::Document, node: NodeId) -> (u32, u32) {
+    let side = |name: &str, usual: u32| {
+        let v = doc.element(node).and_then(|e| e.attr(name));
+        let v = v.map(|v| v.trim().trim_start_matches('+'));
+        let digits = v.map(|v| v.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""));
+        digits.and_then(|d| d.parse().ok()).unwrap_or(usual)
+    };
+    (side("width", 300), side("height", 150))
+}
+
+/// A canvas or a frame: always there, whatever it shows.
+type Shown = (String, bool, Option<String>, Option<(u32, u32)>, Option<Arc<RgbaImage>>);
+
+fn shows_itself(ctx: &Ctx, node: NodeId) -> Option<Shown> {
+    let live = ctx.doc.canvases.get(&node);
+    let pixels = live.map(|l| Arc::new(l.image()));
+    match ctx.doc.tag(node) {
+        Some("canvas") => {
+            let size = canvas_size(ctx.doc, node);
+            let status = match live {
+                Some(_) => format!("drawn on by a script, {}×{} px", size.0, size.1),
+                None => format!("nothing drawn yet, {}×{} px", size.0, size.1),
+            };
+            Some((status, true, None, Some(size), pixels))
+        }
+        Some("iframe") => {
+            let status = match live {
+                Some(_) => "shows a page of its own",
+                None => "empty",
+            };
+            Some((status.into(), true, None, None, pixels))
+        }
+        _ => None,
+    }
+}
+
 /// Size the image `node`. `cb_width` is the containing block's width (None
 /// while measuring max-content, when percentages count as auto).
 /// `forced_width` is a width imposed by a flex container.
@@ -93,18 +130,23 @@ pub(crate) fn size_image(
     // An inline <svg>: its width and height attributes already count as
     // CSS, and nothing is shown in its place when it can't be drawn.
     let svg = ctx.doc.tag(node) == Some("svg");
+    let canvas = ctx.doc.tag(node) == Some("canvas");
+    let frame = ctx.doc.tag(node) == Some("iframe");
     let src = if svg {
         "inline <svg>".to_string()
+    } else if canvas {
+        "<canvas>".to_string()
     } else {
         attr("src").unwrap_or_default()
     };
-    let alt = if svg {
+    let alt = if svg || canvas || frame {
         Some(String::new())
     } else {
         attr("alt")
     };
-    let attr_width = attr("width").filter(|_| !svg);
-    let attr_height = attr("height").filter(|_| !svg);
+    // A canvas's attributes say how many pixels it has, not how large it is.
+    let attr_width = attr("width").filter(|_| !svg && !canvas);
+    let attr_height = attr("height").filter(|_| !svg && !canvas);
     let entry = ctx.images.get(node);
     // An author `width: auto` or `height: auto` still beats the attribute,
     // as in browsers, so "declared" matters, not just the value.
@@ -117,7 +159,9 @@ pub(crate) fn size_image(
     let css_w = declared(Property::Width);
     let css_h = declared(Property::Height);
 
+    let own = shows_itself(ctx, node);
     let (status, loaded, failure, intrinsic, pixels) = match entry.map(|e| &e.status) {
+        _ if own.is_some() => own.unwrap_or_default(),
         Some(ImageStatus::Loaded(img)) => (
             format!(
                 "loaded {}, {}×{} px, {}{}{}",
@@ -272,6 +316,7 @@ pub(crate) fn size_image(
             format!("intrinsic aspect ratio {iw}:{ih}"),
         )),
         _ => match (attr_w, attr_h) {
+            _ if frame => None,
             (Some(Size::Px(aw)), Some(Size::Px(ah))) if ah > 0.0 && aw > 0.0 => Some((
                 aw / ah,
                 format!(
@@ -304,6 +349,14 @@ pub(crate) fn size_image(
     let mut h_src = h_src_given.clone();
     // Whether the width is set, rather than following from the image.
     let w_given = w.is_some();
+    if frame && w.is_none() && ratio.is_none() {
+        w = Some(300.0);
+        w_src = "auto: frames are 300px wide".into();
+    }
+    if frame && h.is_none() && ratio.is_none() {
+        h = Some(150.0);
+        h_src = "auto: frames are 150px tall".into();
+    }
     match (w, h, &ratio) {
         (Some(_), Some(_), _) => {
             if let (Some((r, _)), Some(wv), Some(hv)) = (&ratio, w, h) {

@@ -73,6 +73,8 @@ pub struct StyledDocument {
     style_texts: std::collections::HashMap<NodeId, String>,
     /// The page's own fonts.
     fonts: Mutex<webfont::WebFonts>,
+    /// Fonts that canvases use and nothing else may: family, weight, italic.
+    canvas_fonts: Mutex<Vec<(String, u16, bool)>>,
 }
 
 /// Which `@media` blocks apply, and the window's size if any value depends
@@ -93,6 +95,7 @@ impl Clone for StyledDocument {
             set_aside: self.set_aside.clone(),
             style_texts: self.style_texts.clone(),
             fonts: Mutex::new(self.fonts().clone()),
+            canvas_fonts: Default::default(),
         }
     }
 }
@@ -139,6 +142,7 @@ impl StyledDocument {
             set_aside: Vec::new(),
             style_texts,
             fonts: Default::default(),
+            canvas_fonts: Default::default(),
         };
         page.note_features();
         page.remember(style::DEFAULT_VIEWPORT_WIDTH, styles);
@@ -183,6 +187,50 @@ impl StyledDocument {
                 }
             }
         }
+    }
+
+    /// The font a script names for a canvas, with the page's own fonts as
+    /// far as they are loaded, and its name as the script reads it back.
+    pub fn canvas_font(
+        &self,
+        text: &str,
+        parent: Option<&style::ComputedStyle>,
+    ) -> Option<(text::FontSpec, String)> {
+        let plain;
+        let parent = match parent {
+            Some(p) => p,
+            None => {
+                plain = style::ComputedStyle::initial();
+                &plain
+            }
+        };
+        let (cs, read) = style::canvas_font(text, parent)?;
+        let mut spec = cs.font();
+        let mut fonts = self.fonts();
+        if !fonts.is_empty() {
+            let named = cs.font_names.iter().find(|n| fonts.has_family(n));
+            let found = named.and_then(|n| fonts.font(n, cs.font_weight, cs.is_italic()));
+            spec.web = found.map_or(0, |f| f.id);
+            if let Some(n) = named.filter(|_| spec.web == 0) {
+                let mut asked = self.canvas_fonts.lock().unwrap_or_else(|e| e.into_inner());
+                let want = (n.clone(), cs.font_weight, cs.is_italic());
+                if asked.len() < 100 && !asked.contains(&want) {
+                    asked.push(want);
+                }
+            }
+        }
+        Some((spec, read))
+    }
+
+    /// How many of the page's font files are here.
+    pub fn fonts_loaded(&self) -> usize {
+        self.fonts().loaded()
+    }
+
+    /// Whether a canvas waits for a font of the page.
+    pub fn canvas_wants_fonts(&self) -> bool {
+        let asked = self.canvas_fonts.lock().unwrap_or_else(|e| e.into_inner());
+        !asked.is_empty()
     }
 
     /// Font files the page's text needs that aren't loaded yet. Each is
@@ -232,6 +280,10 @@ impl StyledDocument {
                     t => set.extend(t.apply(&chars.collect::<String>(), true).chars()),
                 }
             }
+        }
+        let mut asked = self.canvas_fonts.lock().unwrap_or_else(|e| e.into_inner());
+        for want in asked.drain(..) {
+            texts.entry(want).or_default().extend(['A', 'a', '0']);
         }
         let mut wants: Vec<_> = texts.into_iter().filter(|(_, t)| !t.is_empty()).collect();
         wants.sort_by(|a, b| a.0.cmp(&b.0));

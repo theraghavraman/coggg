@@ -249,6 +249,7 @@ fn background_image_tiles_over_the_box() {
         has_alpha: false,
         density: 1,
         frames: Vec::new(),
+        live: None,
     });
     let mut set = ImageSet::default();
     set.backgrounds.insert(

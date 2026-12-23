@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::webfont::{self, Cut, Glyph, WebFont, WEB_FACES};
+use crate::webfont::{self, Cut, Glyph, Seg, WebFont, WEB_FACES};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FontSpec {
@@ -167,6 +167,8 @@ struct Fallback {
     /// Coverage of every face read so far: (file, index in collection,
     /// sorted codepoint ranges, loaded face id if loaded).
     index: Vec<Coverage>,
+    /// Files whose outlines were asked for.
+    files: HashMap<PathBuf, Rc<Vec<u8>>>,
     /// Characters already resolved: face id, or None if no font has it.
     resolved: HashMap<(usize, char), Option<usize>>,
 }
@@ -554,6 +556,33 @@ impl FontSet {
             height: m.height,
             coverage,
         }
+    }
+
+    /// The shape of `c` in a face, in parts of the font's size, `y` upwards.
+    pub fn outline(&self, face: usize, c: char) -> Vec<Seg> {
+        if face >= WEB_FACES {
+            return self.cut(face).map(|k| k.outline(c)).unwrap_or_default();
+        }
+        if self.is_blank(face, c) {
+            return Vec::new();
+        }
+        if face < BUNDLED_FACES {
+            let parsed = ttf_parser::Face::parse(BUNDLED[face], 0);
+            return parsed.map(|f| webfont::outline(&f, c)).unwrap_or_default();
+        }
+        // A system font: its file is read again, once.
+        let mut fb = self.fallback.borrow_mut();
+        let Some(k) = fb.index.iter().find(|k| k.loaded == Some(face)) else {
+            return Vec::new();
+        };
+        let (path, index) = (k.path.clone(), k.collection_index);
+        let file = fb.files.entry(path.clone()).or_insert_with(|| {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            Rc::new(bytes)
+        });
+        ttf_parser::Face::parse(file, index)
+            .map(|f| webfont::outline(&f, c))
+            .unwrap_or_default()
     }
 
     /// Whether `face` draws upright letters that `font` wants slanted.
