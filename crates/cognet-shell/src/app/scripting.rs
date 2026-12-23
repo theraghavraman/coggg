@@ -276,6 +276,18 @@ impl BrowserApp {
         prevented
     }
 
+    /// Dialogs and popovers opened or closed.
+    pub(crate) fn script_opened(&mut self, changes: &[cognet_engine::top::Change]) {
+        if self.script.is_none() || self.telling >= MOST_AT_ONCE {
+            return;
+        }
+        let out = self.with_scripts(|ps, doc, env| ps.opened(doc, env, changes));
+        let Some(out) = out else { return };
+        self.telling += 1;
+        self.apply_script_outcome(out);
+        self.telling -= 1;
+    }
+
     /// The page moved within itself: `popstate` and `hashchange`.
     pub(crate) fn script_moved(&mut self, from: &str) {
         if self.script.is_none() || self.telling >= MOST_AT_ONCE {
@@ -706,8 +718,11 @@ impl BrowserApp {
         let modules = out.load_modules.iter().map(|m| (None, m, K::Module));
         for (node, src, kind) in scripts.chain(sheets).chain(modules) {
             if let Ok(u) = base.join(src) {
-                if matches!(u.scheme(), "http" | "https" | "cognet" | "file")
-                    && cognet_browser::net::check_reach(&page_url, &u).is_ok()
+                // Data in the address itself reaches nowhere.
+                let here = u.scheme() == "data" && kind == K::Sheet;
+                if here
+                    || matches!(u.scheme(), "http" | "https" | "cognet" | "file")
+                        && cognet_browser::net::check_reach(&page_url, &u).is_ok()
                 {
                     self.script_jobs.push(ScriptJob {
                         node,

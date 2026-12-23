@@ -24,11 +24,13 @@ macro_rules! native {
 mod bytes;
 mod geometry;
 mod modules;
+mod rendered;
 
 use cognet_engine::css::selector::{parse_selector_list, Selector};
 use cognet_engine::css::supports_condition;
 use cognet_engine::dom::{Document, ElementData, NodeData, NodeId};
 use cognet_engine::style::{accepts, computed_by_name, format_px, knows_property, Probe, Styles};
+use cognet_engine::top::Change;
 use cognet_js::heap::{Args, State, P};
 use cognet_js::stack;
 use cognet_js::value::Value;
@@ -47,11 +49,12 @@ pub use geometry::{Geometry, Measure};
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 4] = [
+const PARTS: [&str; 5] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
     include_str!("more.js"),
+    include_str!("dom.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -356,6 +359,14 @@ impl Host {
         self.env.laid_out = false;
     }
 
+    /// Style sheets come or go with what is under `id`.
+    fn sheets_under(&mut self, id: NodeId) {
+        if !self.new_rules {
+            let is_sheet = |n: NodeId| matches!(self.doc.tag(n), Some("style" | "link"));
+            self.new_rules = is_sheet(id) || self.doc.descendants(id).into_iter().any(is_sheet);
+        }
+    }
+
     /// Where things are now. Once this has taken too long (a script that
     /// changes and measures in a loop), where they were.
     fn geometry(&mut self) -> Option<&Rc<Geometry>> {
@@ -455,6 +466,11 @@ fn s(v: &str) -> Value {
 
 fn array(vm: &mut Vm, values: Vec<Value>) -> Value {
     Value::Obj(vm.new_array(values))
+}
+
+fn changes_array(vm: &mut Vm, changes: &[Change]) -> Value {
+    let one = |c: &Change| [Value::from(c.node.0), Value::from(c.open), c.dialog.into()];
+    array(vm, changes.iter().flat_map(one).collect())
 }
 
 fn ids_array(vm: &mut Vm, ids: &[NodeId]) -> Value {
@@ -644,6 +660,25 @@ fn register_natives(vm: &mut Vm) {
             })
         })
     });
+    native!(vm, "__c_innerText", 1, |vm, a| {
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            h.geometry();
+            let shown = h.env.styles.clone().and_then(|styles| {
+                let (doc, stale) = (&h.doc, h.stale);
+                rendered::text(doc, id, |id| {
+                    doc.element(id)?;
+                    if let Some(style) = styles.get(id).filter(|_| !stale) {
+                        return Some(style.into());
+                    }
+                    let probe = h.probe.get_or_insert_with(|| Probe::new(&styles));
+                    probe.style(doc, id).as_ref().map(rendered::Look::from)
+                })
+            });
+            Ok(s(&shown.unwrap_or_else(|| h.doc.text_content(id))))
+        })
+    });
     native!(vm, "__c_setText", 2, |vm, a| {
         let n = numbers(vm, a);
         let text = arg_str(vm, a, 1)?;
@@ -689,6 +724,7 @@ fn register_natives(vm: &mut Vm) {
                 .map(str::to_string);
             if old.as_deref() != Some(value.as_str()) {
                 h.doc.set_attr(id, &name, &value);
+                h.new_rules |= matches!(h.doc.tag(id), Some("style" | "link"));
                 h.changed();
             }
             Ok(Value::Undefined)
@@ -701,6 +737,7 @@ fn register_natives(vm: &mut Vm) {
             let id = arg_id(h, n, 0)?;
             if h.doc.element(id).and_then(|e| e.attr(&name)).is_some() {
                 h.doc.remove_attr(id, &name);
+                h.new_rules |= matches!(h.doc.tag(id), Some("style" | "link"));
                 h.changed();
             }
             Ok(Value::Undefined)
@@ -828,16 +865,10 @@ fn register_natives(vm: &mut Vm) {
         let v = vm.to_number(&v)?;
         host(vm, |h| {
             let id = arg_id(h, n, 0)?;
-            // Layout keeps it within the content; until then it reads back
-            // as set.
-            h.doc.scroll.insert(
-                id,
-                if v.is_finite() {
-                    v.max(0.0) as f32
-                } else {
-                    0.0
-                },
-            );
+            let most = h.geometry().and_then(|g| g.scroll_max.get(&id).copied());
+            let to = if v.is_nan() { 0.0 } else { v.max(0.0) as f32 };
+            // Without a layout it reads back as set, until there is one.
+            h.doc.scroll.insert(id, to.min(most.unwrap_or(f32::MAX)));
             h.changed();
             Ok(Value::Undefined)
         })
@@ -847,6 +878,7 @@ fn register_natives(vm: &mut Vm) {
         host(vm, |h| {
             let id = arg_id(h, n, 0)?;
             if h.doc.parent(id).is_some() {
+                h.sheets_under(id);
                 h.doc.detach(id);
                 h.changed();
             }
@@ -967,6 +999,7 @@ fn register_natives(vm: &mut Vm) {
         let may_run = vm.arg(a, 2).truthy();
         host(vm, |h| {
             let id = arg_id(h, n, 0)?;
+            h.sheets_under(id);
             for c in visible_children(&h.doc, id) {
                 h.doc.detach(c);
             }
@@ -976,9 +1009,11 @@ fn register_natives(vm: &mut Vm) {
                 let copy = h.doc.import(&frag, k);
                 h.doc.append(id, copy);
             }
+            cognet_engine::validity::note_first_values(&mut h.doc, before);
             if !may_run {
                 never_run(&mut h.doc, before);
             }
+            h.sheets_under(id);
             h.changed();
             Ok(Value::Undefined)
         })
@@ -1018,6 +1053,10 @@ fn register_natives(vm: &mut Vm) {
                 }
             }
             never_run(&mut h.doc, before);
+            cognet_engine::validity::note_first_values(&mut h.doc, before);
+            for n in (before..h.doc.nodes.len()).map(NodeId) {
+                h.new_rules |= matches!(h.doc.tag(n), Some("style" | "link"));
+            }
             h.changed();
             Ok(Value::Undefined)
         })
@@ -1062,6 +1101,153 @@ fn register_natives(vm: &mut Vm) {
             Some(r) => array(vm, r.into_iter().map(|v| Value::from(v as f64)).collect()),
             None => Value::Null,
         })
+    });
+    native!(vm, "__c_at", 2, |vm, a| {
+        // The element at a point of the window.
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            let (x, y) = (n[0] as f32, n[1] as f32);
+            let (w, height) = h.env.viewport;
+            if !(0.0..=w).contains(&x) || !(0.0..=height).contains(&y) {
+                return Ok(Value::from(-1.0));
+            }
+            let scroll = h.env.scroll_y;
+            let layout = h.geometry().map(|g| g.layout.clone());
+            let hit = layout
+                .and_then(|l| cognet_engine::hit::hit_test_scrolled(&l, x, y + scroll, scroll));
+            Ok(Value::from(
+                hit.map_or(-1.0, |id| h.doc.reachable(id).0 as f64),
+            ))
+        })
+    });
+    native!(vm, "__c_open", 3, |vm, a| {
+        // open(element, what, button): dialogs and popovers. Gives what
+        // opened and closed: element, whether open, whether a dialog, ...
+        let n = numbers(vm, a);
+        let what = arg_str(vm, a, 1)?;
+        let changes = host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let changes = match what.as_str() {
+                "popover" => {
+                    let by = arg_id(h, n, 2).ok();
+                    h.doc.show_popover(id, by)
+                }
+                "hide" => h.doc.hide_popover(id),
+                "dialog" => h.doc.show_dialog(id, false),
+                "modal" => h.doc.show_dialog(id, true),
+                "close" => h.doc.close_dialog(id),
+                "press" => match h.doc.press_button(id) {
+                    Some(c) => c,
+                    None => return Ok(None),
+                },
+                "is" => {
+                    let open = h.doc.is_popover_open(id);
+                    return Ok(open.then(Vec::new));
+                }
+                _ => return Ok(None),
+            };
+            if !changes.is_empty() {
+                h.changed();
+            }
+            Ok(Some(changes))
+        })?;
+        Ok(match changes {
+            Some(c) => changes_array(vm, &c),
+            None => Value::Null,
+        })
+    });
+    native!(vm, "__c_validity", 1, |vm, a| {
+        // Whether it is checked at all, what is wrong with it, a message,
+        // and where its steps are counted from.
+        let n = numbers(vm, a);
+        let (all, message, base) = host(vm, |h| {
+            use cognet_engine::validity;
+            let id = arg_id(h, n, 0)?;
+            let on = validity::applies(&h.doc, id);
+            let v = validity::check(&h.doc, id);
+            let all = [
+                on,
+                v.value_missing,
+                v.type_mismatch,
+                v.pattern_mismatch,
+                v.range_underflow,
+                v.range_overflow,
+                v.step_mismatch,
+                v.custom,
+            ];
+            let base = validity::step_base(&h.doc, id);
+            Ok((all, validity::message(&h.doc, id, v), base))
+        })?;
+        let mut all: Vec<Value> = all.into_iter().map(Value::from).collect();
+        all.push(s(&message));
+        all.push(base.map_or(Value::Null, Value::from));
+        Ok(array(vm, all))
+    });
+    native!(vm, "__c_setError", 2, |vm, a| {
+        let n = numbers(vm, a);
+        let text = arg_str(vm, a, 1)?;
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let old = if text.is_empty() {
+                h.doc.custom_errors.remove(&id)
+            } else {
+                h.doc.custom_errors.insert(id, text.clone())
+            };
+            if old.unwrap_or_default() != text {
+                h.changed();
+            }
+            Ok(Value::Undefined)
+        })
+    });
+    native!(vm, "__c_mixed", 2, |vm, a| {
+        // mixed(tick box): is it neither on nor off? mixed(it, whether)
+        let n = numbers(vm, a);
+        let set = vm.arg(a, 1);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let was = h.doc.indeterminate.contains(&id);
+            if !matches!(set, Value::Undefined) && set.truthy() != was {
+                if was {
+                    h.doc.indeterminate.remove(&id);
+                } else {
+                    h.doc.indeterminate.insert(id);
+                }
+                h.changed();
+            }
+            Ok(Value::from(was))
+        })
+    });
+    native!(vm, "__c_sheetOff", 2, |vm, a| {
+        // sheetOff(<style> or <link>): is it off? sheetOff(it, whether)
+        let n = numbers(vm, a);
+        let set = vm.arg(a, 1);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let was = h.doc.sheets_off.contains(&id);
+            if !matches!(set, Value::Undefined) && set.truthy() != was {
+                if was {
+                    h.doc.sheets_off.remove(&id);
+                } else {
+                    h.doc.sheets_off.insert(id);
+                }
+                h.new_rules = true;
+                h.changed();
+            }
+            Ok(Value::from(was))
+        })
+    });
+    native!(vm, "__c_number", 3, |vm, a| {
+        // number(kind, text): a field's text as a number, or null.
+        // number(kind, step, true): how far apart allowed values are.
+        use cognet_engine::validity;
+        let kind = arg_str(vm, a, 0)?;
+        let text = arg_str(vm, a, 1)?;
+        let n = if vm.arg(a, 2).truthy() {
+            validity::step(&kind, Some(&text))
+        } else {
+            validity::number(&kind, &text)
+        };
+        Ok(n.map_or(Value::Null, Value::from))
     });
     native!(vm, "__c_env", 1, |vm, a| {
         let key = arg_str(vm, a, 0)?;
@@ -1869,6 +2055,15 @@ impl PageScript {
     pub fn moved(&mut self, doc: &mut Document, env: Env, from: &str) -> Outcome {
         self.enter(doc, env, |vm| call_global(vm, "__cognet_moved", &[s(from)]))
             .1
+    }
+
+    /// Dialogs and popovers opened or closed.
+    pub fn opened(&mut self, doc: &mut Document, env: Env, changes: &[Change]) -> Outcome {
+        self.enter(doc, env, |vm| {
+            let list = changes_array(vm, changes);
+            call_global(vm, "__cognet_opened", &[list])
+        })
+        .1
     }
 
     /// Whether `node` itself has a listener or handler for `kind`.

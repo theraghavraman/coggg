@@ -28,7 +28,6 @@ const WITHOUT: &[&str] = &[
     "immutable-arraybuffer",
     "joint-iteration",
     "await-dictionary",
-    "legacy-regexp",
     "error-stack-accessor",
     "iterator-chunking",
     "iterator-includes",

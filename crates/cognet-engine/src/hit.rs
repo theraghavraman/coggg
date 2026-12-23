@@ -48,9 +48,8 @@ fn collect_fixed<'a>(b: &'a LayoutBox, out: &mut Vec<(i32, &'a LayoutBox)>) {
     for c in &b.children {
         if let Layer::Fixed { z } = c.layer {
             out.push((z, c));
-        } else {
-            collect_fixed(c, out);
         }
+        collect_fixed(c, out);
     }
 }
 

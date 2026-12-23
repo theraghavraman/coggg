@@ -1,7 +1,7 @@
 //! Where everything on a page is, for scripts that ask.
 
 use cognet_engine::dom::{Document, NodeId};
-use cognet_engine::layout::{Layer, LayoutBox};
+use cognet_engine::layout::{Layer, LayoutBox, LayoutTree};
 use cognet_engine::style::Styles;
 use cognet_engine::Rendering;
 use std::collections::{HashMap, HashSet};
@@ -21,6 +21,7 @@ pub struct Geometry {
     /// The page's height.
     pub height: f32,
     pub styles: Arc<Styles>,
+    pub layout: Arc<LayoutTree>,
 }
 
 /// Lays out a document that a script is changing; `None` if it can't.
@@ -43,6 +44,7 @@ impl Geometry {
             scroll_max: r.layout.scrollers.iter().map(|s| (s.node, s.max)).collect(),
             height: r.layout.height,
             styles: r.styles.clone(),
+            layout: r.layout.clone(),
         };
         if let Some(root) = &r.layout.root {
             g.add(root, false);

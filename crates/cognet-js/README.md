@@ -5,7 +5,7 @@ no `unsafe` code**. It is the engine inside the Cognet browser, and it works
 on its own.
 
 - **Today's JavaScript, but for `Temporal` and `Intl`.** Of the official suite
-  (test262) it passes 82,091 of the 82,092 runs it tries; what is left out is
+  (test262) it passes 82,129 of the 82,130 runs it tries; what is left out is
   said below.
 - **WebAssembly**, including garbage-collected types, exceptions, SIMD, tail
   calls and 64-bit memories. All 66,062 official checks that it runs pass.
@@ -90,7 +90,7 @@ time, which finds values that something forgot to keep; with
 
 The one that fails, `assign-to-global-undefined.js` in strict mode, wants an
 error for a variable that disappears between two halves of one assignment.
-Left out are 6,094 tests: 4,638 about `Temporal`, some that need several
+Left out are 6,075 tests: 4,638 about `Temporal`, some that need several
 threads or several sets of globals, tail calls (which Chrome and Firefox don't
 have either) and proposals that aren't in the language yet; the list is at the
 top of `src/bin/test262.rs`. The folder about `Intl` (3,436 tests) isn't run

@@ -148,6 +148,7 @@ globalThis.__c_net = function (nat, streams, page) {
         if (e.localName === "select") { for (const o of e.querySelectorAll("option")) if (o.selected && !o.disabled) this.append(e.name, o.value); continue; }
         if (e.localName !== "fieldset" && e.localName !== "output" && e.localName !== "object") this.append(e.name, e.value);
       }
+      if (form.localName === "form") page.extra(form, this);
     }
     append(k, v, name) { this.#l.push(entry(k, v, name)); }
     set(k, v, name) { const e = entry(k, v, name), i = this.#l.findIndex((x) => x[0] === e[0]); if (i < 0) this.#l.push(e); else { this.#l[i] = e; this.#l = this.#l.filter((x, j) => j <= i || x[0] !== e[0]); } }

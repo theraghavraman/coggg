@@ -61,6 +61,10 @@ gone through by its links and Back: the same as in Chrome at every step.
 
 **TodoMVC**: 30 of 45, as in 2.3; most of the others lack their files.
 
+**Elements and their functions**: about 180 questions about fields, forms,
+tables, ranges, style sheets, dialogs, popovers, events and `innerText` have the
+same answers as in Chrome. They are tests now (`crates/cognet-shell/tests/elements.rs`).
+
 **Python** 3.14 through Pyodide starts in about 20 seconds (2 in Chrome) and
 then gives the right answers.
 

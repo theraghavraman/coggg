@@ -2192,7 +2192,11 @@ impl BrowserApp {
         };
         self.rendering();
         let new_tab = self.primary_held;
-        let node = self.hit((x, y));
+        // What is behind a modal dialog can't be reached.
+        let node = self.hit((x, y)).and_then(|n| {
+            let doc = &self.page.as_ref()?.styled.doc;
+            Some(doc.reachable(n))
+        });
         if let Some(n) = node {
             let init = self.mouse_init((x, y));
             // A script may keep the press for itself: no focus, no selection.
@@ -2208,6 +2212,8 @@ impl BrowserApp {
                 });
                 return;
             }
+            let away = self.page.as_mut().map(|p| p.styled.doc.click_away(Some(n)));
+            self.opened(&away.unwrap_or_default());
             if self.click_on_control(n, dx, dy) {
                 return;
             }
@@ -2648,6 +2654,10 @@ impl BrowserApp {
 
     /// What a key does by itself.
     fn key_default(&mut self, key: Key, mods: Mods, editing: Option<Field>) {
+        let listed = self.dropdown.is_some();
+        if editing.is_none() && key == Key::Escape && !listed && self.close_topmost() {
+            return;
+        }
         if editing.is_none() && self.control_key(&key, mods) {
             return;
         }

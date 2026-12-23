@@ -83,9 +83,7 @@ impl Walk<'_> {
                 self.found = true;
                 if c.layer == Layer::Normal {
                     // Table cells, which come over the rows they pass.
-                    c.layer = Layer::Positioned {
-                        z: st.z_index.unwrap_or(0),
-                    };
+                    c.layer = Layer::Positioned { z: st.level() };
                 }
                 let within = c.area.unwrap_or(within);
                 let mut natural = c.dims.border_box();

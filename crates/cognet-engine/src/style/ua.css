@@ -29,6 +29,24 @@ param, area, map, source, track, audio, video, iframe, object, embed, canvas {
    it with their own display value, as in other browsers. */
 [hidden]:not([hidden=until-found i]) { display: none; }
 
+/* Dialogs and popovers show when they are opened (HTML standard, 15.3.3). */
+dialog {
+  position: absolute; left: 0; right: 0; width: fit-content; height: fit-content;
+  margin: auto; border: solid; padding: 1em; background-color: white; color: black;
+}
+dialog:not([open]) { display: none; }
+dialog:modal {
+  position: fixed; top: 0; bottom: 0; overflow: auto;
+  max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);
+}
+dialog::backdrop { background-color: rgba(0, 0, 0, 0.1); }
+[popover] {
+  position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content;
+  height: fit-content; margin: auto; border: solid; padding: 0.25em;
+  overflow: auto; background-color: white; color: black;
+}
+[popover]:not(:popover-open):not(dialog[open]) { display: none; }
+
 body { margin: 8px; }
 
 h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold; }

@@ -24,6 +24,28 @@ pub enum Halt {
 
 pub type Res<T> = Result<T, Halt>;
 
+/// What a regular expression found last, from where to where: all of it and
+/// its first nine groups, and its last group.
+#[derive(Debug)]
+pub struct LastMatch {
+    pub text: JsStr,
+    /// `RegExp.input`: the text too, or what a program set it to.
+    pub input: JsStr,
+    pub parts: [(usize, usize); 10],
+    pub last: (usize, usize),
+}
+
+impl Default for LastMatch {
+    fn default() -> LastMatch {
+        LastMatch {
+            text: "".into(),
+            input: "".into(),
+            parts: [(0, 0); 10],
+            last: (0, 0),
+        }
+    }
+}
+
 /// A function under way.
 #[derive(Debug, Default)]
 pub struct Frame {
@@ -290,6 +312,8 @@ pub struct Vm {
     /// Set once a limit was reached.
     pub stopped: Option<&'static str>,
     pub(crate) fuel: u32,
+    /// The text searched last and what was found in it: `RegExp.$1`.
+    pub last_match: LastMatch,
     /// Values the engine's own code is working with, and where those of the
     /// running loop begin.
     pub temps: Vec<Value>,
@@ -364,6 +388,7 @@ impl Vm {
             limits: Limits::default(),
             stopped: None,
             fuel: FUEL,
+            last_match: LastMatch::default(),
             temps: Vec::new(),
             temps_from: 0,
             in_native: false,
@@ -1337,7 +1362,21 @@ impl Vm {
             !halted
         });
         match r {
-            Ok(r) => Ok(r),
+            Ok(Some(found)) => {
+                let part = |i: usize| found.get(i).copied().flatten().unwrap_or((0, 0));
+                self.last_match = LastMatch {
+                    text: text.clone(),
+                    input: text.clone(),
+                    parts: std::array::from_fn(part),
+                    last: if found.len() > 1 {
+                        part(found.len() - 1)
+                    } else {
+                        (0, 0)
+                    },
+                };
+                Ok(Some(found))
+            }
+            Ok(None) => Ok(None),
             Err(_) if halted => Err(Halt::Stop),
             Err(_) => self.stop("a regular expression needs too much memory"),
         }

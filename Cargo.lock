@@ -300,6 +300,7 @@ dependencies = [
 name = "cognet-engine"
 version = "3.0.0"
 dependencies = [
+ "cognet-js",
  "fontdue",
  "ttf-parser",
 ]

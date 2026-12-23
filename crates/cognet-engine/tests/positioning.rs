@@ -342,3 +342,47 @@ fn absolute_boxes_stay_at_their_place_in_the_line() {
     assert_eq!(at("d"), (0.0, 4.0 * line));
     assert_eq!(boxed(&r, &s, "p").dims.border_box().y, 4.0 * line);
 }
+
+#[test]
+fn boxes_as_large_as_their_content_between_given_sides() {
+    let (s, r) = render(
+        &format!(
+            "{RESET}<div id=a style=\"position:relative;width:400px;height:200px\">
+            <div id=b style=\"position:absolute;inset:0;margin:auto;width:fit-content;height:fit-content\">abcde</div>
+            <div id=c style=\"position:absolute;inset:0\">abcde</div></div>"
+        ),
+        400.0,
+    );
+    let b = boxed(&r, &s, "b").dims.border_box();
+    assert_eq!((b.width, b.height), (40.0, 19.2));
+    assert_eq!((b.x, b.y), (180.0, 90.4));
+    let c = boxed(&r, &s, "c").dims.border_box();
+    assert_eq!((c.width, c.height), (400.0, 200.0));
+}
+
+#[test]
+fn dialogs_and_popovers_open_over_everything() {
+    let (mut s, r) = render(
+        "<!DOCTYPE html><dialog id=d>dialog</dialog><div id=p popover><b id=in style=\"position:fixed;top:0;left:0\">x</b></div>
+        <div id=z style=\"position:fixed;inset:0;z-index:99999\"></div>",
+        400.0,
+    );
+    let shown = |s: &StyledDocument, r: &Rendering, i: &str| r.layout.find(id(s, i)).is_some();
+    assert!(!shown(&s, &r, "d") && !shown(&s, &r, "p"));
+    let (d, p) = (id(&s, "d"), id(&s, "p"));
+    assert_eq!(s.doc.show_dialog(d, true).len(), 1);
+    s.doc.show_popover(p, None);
+    s.restyle();
+    let r = s.render(400.0, &FixedMeasurer);
+    let hit = |r: &Rendering, x, y| cognet_engine::hit::hit_test(&r.layout, x, y).unwrap();
+    // What is fixed inside comes with it.
+    assert_eq!(hit(&r, 3.0, 5.0), id(&s, "in"));
+    let at = boxed(&r, &s, "d").dims.border_box();
+    assert_eq!(hit(&r, at.x + 5.0, at.y + 5.0), d);
+    // The page is darker behind the dialog, and not to be reached.
+    let dark = |i: &cognet_engine::DisplayItem| matches!(i.paint, Paint::Rect { color, .. } if color.a == 26);
+    assert_eq!(r.display.fixed.iter().filter(|i| dark(i)).count(), 1);
+    assert_eq!(s.doc.reachable(id(&s, "z")), d);
+    assert_eq!(s.doc.close_dialog(d).len(), 1);
+    assert_eq!(s.doc.reachable(id(&s, "z")), id(&s, "z"));
+}

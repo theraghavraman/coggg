@@ -14,6 +14,20 @@
 use crate::dom::{Document, NodeData, NodeId};
 use std::fmt;
 
+/// States of form fields, dialogs and popovers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Live {
+    Valid,
+    Invalid,
+    InRange,
+    OutOfRange,
+    Default,
+    Indeterminate,
+    Modal,
+    PopoverOpen,
+    Open,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttrOp {
     /// `[a]`
@@ -88,6 +102,8 @@ pub enum PseudoClass {
     Scope,
     /// `:defined`: not an element still waiting for its script.
     Defined,
+    /// `:invalid`, `:popover-open` and other states of single elements.
+    Live(Live),
     /// A state Cognet doesn't track (`:hover`, `:focus`, `:visited`, …):
     /// never matches.
     Dynamic(String),
@@ -541,7 +557,67 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
         }
         PseudoClass::Scope => doc.scope.or_else(|| doc.document_element()) == Some(node),
         PseudoClass::Defined => !tag.contains('-') || doc.custom_elements.contains(tag),
+        PseudoClass::Live(state) => live(doc, node, *state),
         PseudoClass::Dynamic(_) => false,
+    }
+}
+
+fn live(doc: &Document, node: NodeId, state: Live) -> bool {
+    use crate::{forms, validity};
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    let tag = el.tag.as_str();
+    match state {
+        Live::Valid | Live::Invalid => {
+            let wrong = |n: NodeId| validity::applies(doc, n) && !validity::check(doc, n).ok();
+            let any = match tag {
+                "form" => forms::form_controls(doc, node).into_iter().any(wrong),
+                "fieldset" => doc.descendants(node).into_iter().any(wrong),
+                _ if validity::applies(doc, node) => wrong(node),
+                _ => return false,
+            };
+            any == (state == Live::Invalid)
+        }
+        Live::InRange | Live::OutOfRange => {
+            if !["min", "max"].iter().any(|a| el.attr(a).is_some()) || !validity::applies(doc, node)
+            {
+                return false;
+            }
+            let v = validity::check(doc, node);
+            (v.range_underflow || v.range_overflow) == (state == Live::OutOfRange)
+        }
+        // The form's first submit button, and what is chosen to begin with.
+        Live::Default => match forms::control_type(doc, node) {
+            Some(forms::ControlType::Submit | forms::ControlType::ImageButton) => {
+                forms::form_owner(doc, node).is_some_and(|f| {
+                    let submits = |c: &NodeId| {
+                        matches!(
+                            forms::control_type(doc, *c),
+                            Some(forms::ControlType::Submit | forms::ControlType::ImageButton)
+                        )
+                    };
+                    forms::form_controls(doc, f).into_iter().find(submits) == Some(node)
+                })
+            }
+            Some(forms::ControlType::Checkbox | forms::ControlType::Radio) => {
+                el.attr("checked").is_some()
+            }
+            _ => tag == "option" && el.attr("selected").is_some(),
+        },
+        Live::Indeterminate => match forms::control_type(doc, node) {
+            Some(forms::ControlType::Checkbox) => doc.indeterminate.contains(&node),
+            Some(forms::ControlType::Radio) => {
+                !forms::is_checked(doc, node)
+                    && !forms::radio_group(doc, node)
+                        .iter()
+                        .any(|&r| forms::is_checked(doc, r))
+            }
+            _ => tag == "progress" && el.attr("value").is_none(),
+        },
+        Live::Modal => doc.is_modal(node),
+        Live::PopoverOpen => doc.is_popover_open(node),
+        Live::Open => matches!(tag, "details" | "dialog") && el.attr("open").is_some(),
     }
 }
 
@@ -813,16 +889,19 @@ impl Parser<'_> {
             "target" => PseudoClass::Target,
             "scope" => PseudoClass::Scope,
             "defined" => PseudoClass::Defined,
+            "valid" => PseudoClass::Live(Live::Valid),
+            "invalid" => PseudoClass::Live(Live::Invalid),
+            "in-range" => PseudoClass::Live(Live::InRange),
+            "out-of-range" => PseudoClass::Live(Live::OutOfRange),
+            "default" => PseudoClass::Live(Live::Default),
+            "indeterminate" => PseudoClass::Live(Live::Indeterminate),
+            "modal" => PseudoClass::Live(Live::Modal),
+            "popover-open" => PseudoClass::Live(Live::PopoverOpen),
+            "open" => PseudoClass::Live(Live::Open),
             // What Cognet has none of: shadow trees, films playing and so on.
             "host"
             | "visited"
             | "target-within"
-            | "default"
-            | "indeterminate"
-            | "valid"
-            | "invalid"
-            | "in-range"
-            | "out-of-range"
             | "user-invalid"
             | "user-valid"
             | "autofill"
@@ -830,10 +909,6 @@ impl Parser<'_> {
             | "playing"
             | "paused"
             | "fullscreen"
-            | "modal"
-            | "popover-open"
-            | "open"
-            | "closed"
             | "local-link"
             | "past"
             | "current"

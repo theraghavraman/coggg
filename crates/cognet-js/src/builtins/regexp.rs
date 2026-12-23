@@ -5,12 +5,14 @@ use super::string::substitute;
 use super::*;
 use crate::regexp::Captures;
 use crate::string::{JsStr, MAX_LEN};
+use crate::vm::LastMatch;
 
 pub fn setup(vm: &mut Vm) {
     let c = vm.add_class("RegExp", 2, constructor, P::RegExp);
     vm.intr.regexp = c;
     vm.add_getter(c, sym::SPECIES, "[Symbol.species]", return_this);
     vm.add_fns(c, &[("escape", 1, escape)]);
+    old_names(vm, c);
     let p = vm.heap.proto(P::RegExp);
     vm.intr.regexp_exec = vm.add_fn(p, "exec", 1, exec);
     vm.add_fns(
@@ -283,6 +285,10 @@ fn compile(vm: &mut Vm, a: Args) -> Res<Value> {
     if vm.regexp(o).is_none() {
         return vm.wrong_this(a, "RegExp.prototype.compile");
     }
+    // An old function, kept for the plain class only.
+    if vm.heap.proto_of(o) != Some(vm.heap.proto(P::RegExp)) {
+        return vm.type_error("RegExp.prototype.compile doesn't work on other classes");
+    }
     let (p, f) = (vm.arg(a, 0), vm.arg(a, 1));
     let other = p
         .obj()
@@ -356,6 +362,64 @@ fn escape(vm: &mut Vm, a: Args) -> Res<Value> {
         i += size;
     }
     Ok(Value::Str(out.finish()))
+}
+
+/// `RegExp.$1` and its kin, what the last search found. Old, and still used.
+fn old_names(vm: &mut Vm, c: ObjId) {
+    fn check(vm: &mut Vm, a: Args) -> Res<()> {
+        let real = vm.intr.regexp;
+        match vm.this(a) {
+            Value::Obj(o) if o == real => Ok(()),
+            _ => vm.throw(P::TypeError, "Only the RegExp constructor itself has this"),
+        }
+    }
+    fn piece(vm: &mut Vm, a: Args, of: fn(&LastMatch) -> (usize, usize)) -> Res<Value> {
+        check(vm, a)?;
+        let (from, to) = of(&vm.last_match);
+        Ok(Value::Str(vm.last_match.text.slice(from, to)))
+    }
+    fn group<const I: usize>(vm: &mut Vm, a: Args) -> Res<Value> {
+        piece(vm, a, |m| m.parts[I])
+    }
+    let groups: [NativeFn; 9] = [
+        group::<1>, group::<2>, group::<3>, group::<4>, group::<5>, group::<6>, group::<7>,
+        group::<8>, group::<9>,
+    ];
+    for (i, f) in groups.into_iter().enumerate() {
+        let name = format!("${}", i + 1);
+        let k = vm.atom(&name);
+        vm.add_getter(c, k, &name, f);
+    }
+    let others: [(&str, &str, NativeFn); 4] = [
+        ("lastMatch", "$&", group::<0>),
+        ("lastParen", "$+", |vm, a| piece(vm, a, |m| m.last)),
+        ("leftContext", "$`", |vm, a| {
+            piece(vm, a, |m| (0, m.parts[0].0))
+        }),
+        ("rightContext", "$'", |vm, a| {
+            piece(vm, a, |m| (m.parts[0].1, m.text.len()))
+        }),
+    ];
+    for (long, short, f) in others {
+        for name in [long, short] {
+            let k = vm.atom(name);
+            vm.add_getter(c, k, long, f);
+        }
+    }
+    let get: NativeFn = |vm, a| {
+        check(vm, a)?;
+        Ok(Value::Str(vm.last_match.input.clone()))
+    };
+    let set: NativeFn = |vm, a| {
+        check(vm, a)?;
+        let v = vm.arg(a, 0);
+        vm.last_match.input = vm.to_str(&v)?;
+        Ok(Value::Undefined)
+    };
+    for name in ["input", "$_"] {
+        let k = vm.atom(name);
+        vm.add_accessor(c, k, "input", get, Some(set));
+    }
 }
 
 fn exec(vm: &mut Vm, a: Args) -> Res<Value> {

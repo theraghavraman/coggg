@@ -999,7 +999,7 @@ pub(crate) fn layout_flex(
             }
             let cross_size_auto = it.st.is_none_or(|s| {
                 if row {
-                    s.height == Size::Auto
+                    s.height == Size::Auto && !s.height_of_content
                 } else {
                     s.width == Size::Auto && s.width_keyword.is_none()
                 }

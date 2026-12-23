@@ -795,6 +795,9 @@ pub struct ComputedStyle {
     pub list_style_type: ListStyle,
     /// `width: min-content` and the like; `width` is then `auto`.
     pub width_keyword: Option<ContentWidth>,
+    /// `height: fit-content` and the like: as high as the content, also where
+    /// `auto` would fill the space.
+    pub height_of_content: bool,
     /// `list-style-position: inside`: the marker is part of the first line.
     pub list_style_inside: bool,
     pub width: Size,
@@ -866,6 +869,11 @@ pub struct ComputedStyle {
     pub bottom: Size,
     /// `None` is `auto`.
     pub z_index: Option<i32>,
+    /// The place among open dialogs and popovers, from 1; 0 for others.
+    pub top_layer: u16,
+    /// The level of the outermost `position: fixed` box it is in, or is.
+    /// Open dialogs and popovers are over everything else.
+    pub fixed_level: Option<i32>,
     pub float: Float,
     pub clear: Clear,
     pub overflow: Overflow,
@@ -907,6 +915,14 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// The `z-index` it is painted by. What is fixed to the window comes
+    /// with the fixed box it is in.
+    pub fn level(&self) -> i32 {
+        let fixed = self.position == Position::Fixed;
+        let around = self.fixed_level.filter(|_| fixed);
+        around.or(self.z_index).unwrap_or(0)
+    }
+
     pub fn initial() -> ComputedStyle {
         ComputedStyle {
             display: Display::Inline,
@@ -924,6 +940,7 @@ impl ComputedStyle {
             white_space: WhiteSpace::Normal,
             list_style_type: ListStyle::Disc,
             width_keyword: None,
+            height_of_content: false,
             list_style_inside: false,
             width: Size::Auto,
             max_width: Size::Auto,
@@ -973,6 +990,8 @@ impl ComputedStyle {
             right: Size::Auto,
             bottom: Size::Auto,
             z_index: None,
+            top_layer: 0,
+            fixed_level: None,
             float: Float::None,
             clear: Clear::None,
             overflow: Overflow::Visible,
@@ -1478,7 +1497,9 @@ pub fn sheet_sources(doc: &Document) -> Vec<SheetSource> {
     let mut out = Vec::new();
     let mut style_index = 0;
     for n in doc.live_nodes() {
-        let Some(el) = doc.element(n) else { continue };
+        let Some(el) = doc.element(n).filter(|_| !doc.sheets_off.contains(&n)) else {
+            continue;
+        };
         let media = el
             .attr("media")
             .map(str::trim)
@@ -1976,8 +1997,16 @@ impl Cascade {
         if cs.border_box && cs.display != Display::Table {
             apply_border_box(&mut cs, &mut notes);
         }
+        let at = doc.top.iter().position(|s| s.node == id);
+        cs.top_layer = at.map_or(0, |i| (i + 1).min(usize::from(u16::MAX)) as u16);
+        cs.fixed_level = if cs.top_layer > 0 {
+            Some(i32::MAX - i32::from(u16::MAX) + i32::from(cs.top_layer))
+        } else {
+            let own = (cs.position == self::Position::Fixed).then(|| cs.z_index.unwrap_or(0));
+            parent_computed.fixed_level.or(own)
+        };
         // ::before / ::after: no box without content; otherwise its text.
-        if let Some(pe) = doc.generated_pseudo(id) {
+        if doc.is_generated(id) && doc.generated_pseudo(id) != Some("backdrop") {
             match &cs.content {
                 None => cs.display = Display::None,
                 Some(parts) => {
@@ -1997,7 +2026,6 @@ impl Cascade {
                         }
                     }
                     cs.generated_text = text;
-                    let _ = pe;
                 }
             }
         }
@@ -2063,13 +2091,11 @@ pub fn generate_pseudo_elements(doc: &mut Document, author_sheets: &[Stylesheet]
                     v != "none" && v != "normal"
                 }
             });
-            if !has_content {
-                continue;
-            }
             for sel in &rule.selectors {
                 let which = match sel.pseudo_element() {
-                    Some("before") => "before",
-                    Some("after") => "after",
+                    Some("before") if has_content => "before",
+                    Some("after") if has_content => "after",
+                    Some("backdrop") => "backdrop",
                     _ => continue,
                 };
                 wanted.push((relax(sel), which));
@@ -2094,7 +2120,11 @@ pub fn generate_pseudo_elements(doc: &mut Document, author_sheets: &[Stylesheet]
         .collect();
     let mut todo: Vec<(NodeId, &'static str)> = Vec::new();
     for n in elements {
-        for which in ["before", "after"] {
+        let opens = doc.top.iter().any(|s| s.node == n);
+        for which in ["before", "after", "backdrop"] {
+            if which == "backdrop" && !opens {
+                continue;
+            }
             // Test as the host would be tested: a temporary generated child.
             if wanted
                 .iter()
@@ -2446,7 +2476,10 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
             cs.width_keyword = from.width_keyword;
         }
         MaxWidth => cs.max_width = from.max_width,
-        Height => cs.height = from.height,
+        Height => {
+            cs.height = from.height;
+            cs.height_of_content = from.height_of_content;
+        }
         MarginTop | MarginRight | MarginBottom | MarginLeft => cs.margin[i] = from.margin[i],
         PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => cs.padding[i] = from.padding[i],
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
@@ -2913,6 +2946,7 @@ fn apply_value(
                 cs.width_keyword = keyword;
             } else {
                 cs.height = s;
+                cs.height_of_content = keyword.is_some();
             }
         }
         Position => {

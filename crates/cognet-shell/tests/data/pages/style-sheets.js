@@ -1,0 +1,9 @@
+// Style sheets that come, change, go and are turned off.
+const out=[],w=ms=>new Promise(r=>setTimeout(r,ms));const d=document.createElement('div');d.innerHTML='<p id=sp>x</p>';document.body.append(d);const p=d.firstChild,c=()=>getComputedStyle(p).color;const t=async n=>{const a=c();await w(60);out.push(n+' '+a+' '+c())};
+const s=document.createElement('style');s.textContent='#sp{color:rgb(1,2,3)}';document.head.append(s);await t('add');s.remove();await t('remove');
+document.head.append(s);await t('again');s.disabled=true;await t('disabled');s.disabled=false;await t('enabled');s.media='print';await t('print');s.media='';await t('all');s.sheet.disabled=true;await t('sheet off');s.sheet.disabled=false;s.remove();
+const e=document.createElement('div');document.body.append(e);e.innerHTML='<style>#sp{color:rgb(4,5,6)}</style>';await t('inner');e.innerHTML='';await t('emptied');e.innerHTML='<style>#sp{color:rgb(4,5,6)}</style>';e.remove();await t('parent gone');
+const l=document.createElement('link');l.rel='stylesheet';l.href='data:text/css,%23sp{color:rgb(7,8,9)}';document.head.append(l);await w(200);await t('link');l.disabled=true;await t('link off');l.disabled=false;await w(200);await t('link on');l.remove();await t('link gone');
+document.adoptedStyleSheets.push(Object.assign(new CSSStyleSheet(),{}));document.adoptedStyleSheets[0].replaceSync('#sp{color:rgb(9,9,9)}');await t('adopted');document.adoptedStyleSheets.pop();await t('popped');
+s.textContent='@media (min-width:1px){#sp{color:red}}';document.head.append(s);await t('media');s.sheet.cssRules[0].cssRules[0].style.color='blue';await t('rule changed');s.sheet.cssRules[0].insertRule('#sp{color:lime}',1);await t('inserted');out.push(s.sheet.cssRules[0].cssText.replace(/\s+/g,' ').replaceAll(': ',':'),s.sheet.cssRules[0].constructor.name,s.sheet.cssRules[0].cssRules[0].parentRule===s.sheet.cssRules[0]);
+s.remove();d.remove();e.remove();return out.join('\n')

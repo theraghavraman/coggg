@@ -1001,6 +1001,7 @@ pub(crate) fn layout_grid(
                     // An item with height auto fills its row; pictures keep
                     // their shape.
                     if ist.height == Size::Auto
+                        && !ist.height_of_content
                         && ist.aspect_ratio.is_none()
                         && free > 0.0
                         && !ctx.is_image(n)

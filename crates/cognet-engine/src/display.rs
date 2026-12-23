@@ -233,6 +233,8 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             clips: &layout.clips,
             scrollers: &layout.scrollers,
             fixed: std::cell::RefCell::new(Vec::new()),
+            doc,
+            window: Rect::new(0.0, 0.0, layout.viewport_width, layout.viewport_height),
         };
         p.paint_stack(root, None, &mut items);
         let mut layers = p.fixed.into_inner();
@@ -516,6 +518,45 @@ struct Painter<'a> {
     scrollers: &'a [crate::layout::Scroller],
     /// Fixed layers found while painting: (z-index, their paint).
     fixed: std::cell::RefCell<Vec<(i32, Vec<DisplayItem>)>>,
+    doc: &'a Document,
+    window: Rect,
+}
+
+impl Painter<'_> {
+    /// What lies behind an open dialog or popover, over the whole window.
+    fn backdrop(&self, node: NodeId, out: &mut Vec<DisplayItem>) {
+        let own = self.doc.node(node).children.iter();
+        let own = own
+            .filter(|c| self.doc.tag(**c) == Some(crate::dom::BACKDROP_TAG))
+            .find_map(|c| self.styles.get(*c));
+        let color = match own {
+            Some(st) if st.display == crate::style::Display::None => return,
+            Some(st) => {
+                let c = st.background_color;
+                Color {
+                    a: (f32::from(c.a) * st.opacity.clamp(0.0, 1.0)).round() as u8,
+                    ..c
+                }
+            }
+            None if self.doc.is_modal(node) => Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 26,
+            },
+            None => return,
+        };
+        if !color.is_transparent() {
+            out.push(DisplayItem {
+                node: None,
+                paint: Paint::Rect {
+                    rect: self.window,
+                    color,
+                },
+                clip: None,
+            });
+        }
+    }
 }
 
 fn clip_with(a: Option<Rect>, b: Rect) -> Option<Rect> {
@@ -573,6 +614,10 @@ impl Painter<'_> {
                 }
                 Layer::Fixed { z } => {
                     let mut own = Vec::new();
+                    let st = b.node.and_then(|n| self.styles.get(n));
+                    if let Some(n) = b.node.filter(|_| st.is_some_and(|s| s.top_layer > 0)) {
+                        self.backdrop(n, &mut own);
+                    }
                     self.paint_stack(b, None, &mut own);
                     self.fixed.borrow_mut().push((z, own));
                     return;

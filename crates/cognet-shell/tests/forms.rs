@@ -100,7 +100,7 @@ fn required_field_stops_the_submit_until_filled() {
         headless::click(app, f, x, y);
     };
     press_submit(&mut app, &f);
-    assert_eq!(app.status_text(), "Please fill in this field");
+    assert_eq!(app.status_text(), "Please fill out this field.");
     assert_eq!(
         app.focused_control(),
         app.page

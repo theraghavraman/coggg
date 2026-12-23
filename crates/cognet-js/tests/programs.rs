@@ -32,6 +32,7 @@ programs! {
     deep_expressions "deep-expressions.js";
     errors "errors.js";
     generators_and_promises "generators.js";
+    old_regular_expressions "old-regexps.js";
     regular_expressions "regexps.js";
     values_and_library "values.js";
     modules "main.mjs";

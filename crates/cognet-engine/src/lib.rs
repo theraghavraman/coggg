@@ -29,6 +29,8 @@ mod paint_control;
 pub mod style;
 pub mod text;
 pub mod textmap;
+pub mod top;
+pub mod validity;
 pub mod webfont;
 
 pub use display::{DisplayItem, DisplayList, Paint};
@@ -102,7 +104,7 @@ pub struct Rendering {
     /// queries were evaluated against.
     pub viewport_width: f32,
     pub styles: Arc<Styles>,
-    pub layout: LayoutTree,
+    pub layout: Arc<LayoutTree>,
     pub display: DisplayList,
 }
 
@@ -110,6 +112,7 @@ impl StyledDocument {
     /// Stage 1 output plus the page's style sheets in document order (see
     /// [`style::sheet_sources`]).
     pub fn new(mut doc: Document, author_sheets: Vec<css::Stylesheet>) -> StyledDocument {
+        validity::note_first_values(&mut doc, 0);
         style::generate_pseudo_elements(&mut doc, &author_sheets);
         let styles = Arc::new(style::compute_styles(
             &doc,
@@ -497,7 +500,7 @@ impl StyledDocument {
         Rendering {
             viewport_width,
             styles,
-            layout,
+            layout: Arc::new(layout),
             display,
         }
     }
@@ -509,9 +512,8 @@ impl StyledDocument {
             return false;
         }
         let r = rendering;
-        let moved = r
-            .layout
-            .stick(&self.doc, &r.styles, scroll, self.viewport_height);
+        let layout = Arc::make_mut(&mut r.layout);
+        let moved = layout.stick(&self.doc, &r.styles, scroll, self.viewport_height);
         if moved {
             r.display = display::build_display_list(&self.doc, &r.styles, &r.layout);
         }

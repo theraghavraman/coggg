@@ -10,6 +10,7 @@ use crate::canvas::{rgb, rgba, Canvas};
 use crate::textfield::TextField;
 use cognet_engine::dom::NodeId;
 use cognet_engine::forms::{self, ControlType, Method, SelectOption};
+use cognet_engine::validity;
 use cognet_engine::{Rect, Rendering, TextMeasurer};
 
 /// The control with keyboard focus.
@@ -68,6 +69,36 @@ impl BrowserApp {
         }
         self.rendering = None;
         self.text_map = None;
+    }
+
+    /// Dialogs and popovers opened or closed: show it, and tell scripts.
+    pub(crate) fn opened(&mut self, changes: &[cognet_engine::top::Change]) {
+        if changes.is_empty() {
+            return;
+        }
+        self.page_changed(true);
+        self.script_opened(changes);
+    }
+
+    /// Escape closes the popover or modal dialog opened last.
+    pub(crate) fn close_topmost(&mut self) -> bool {
+        let Some(page) = self.page.as_mut() else {
+            return false;
+        };
+        let doc = &mut page.styled.doc;
+        let Some(shown) = doc.topmost() else {
+            return false;
+        };
+        if !shown.modal {
+            let changes = doc.hide_popover(shown.node);
+            self.opened(&changes);
+        } else if !self.script_event(shown.node, "cancel", cognet_script::EventInit::default()) {
+            if let Some(page) = self.page.as_mut() {
+                let changes = page.styled.doc.close_dialog(shown.node);
+                self.opened(&changes);
+            }
+        }
+        true
     }
 
     pub fn focused_control(&self) -> Option<NodeId> {
@@ -356,6 +387,15 @@ impl BrowserApp {
     /// What a click (or Space) does to a control. `at` is the click point
     /// in document coordinates, when the click landed on the control.
     fn activate(&mut self, node: NodeId, kind: ControlType, at: Option<(f32, f32)>) {
+        if kind.is_button() {
+            let doc = &mut self.page.as_mut().unwrap().styled.doc;
+            if kind == ControlType::Button || forms::form_owner(doc, node).is_none() {
+                if let Some(changes) = doc.press_button(node) {
+                    self.opened(&changes);
+                    return;
+                }
+            }
+        }
         match kind {
             ControlType::Checkbox => {
                 let doc = &mut self.page.as_mut().unwrap().styled.doc;
@@ -785,7 +825,7 @@ impl BrowserApp {
     /// Submit the form that `from` belongs to.
     /// `form.submit()` from a script: no `submit` event, no validation.
     pub(crate) fn submit_from_script(&mut self, form: NodeId) {
-        self.submit_checked(form, None, true);
+        self.send_form(form, None);
     }
 
     /// What clicking `node` does, as `element.click()` from a script.
@@ -806,32 +846,53 @@ impl BrowserApp {
                 form
             }
         };
-        // The page's scripts may handle the submission themselves.
-        if self.script_event(form, "submit", cognet_script::EventInit::default()) {
+        if self.has_wrong_fields(form, submitter) {
             return;
         }
-        self.submit_checked(form, submitter, false);
+        // The page's scripts may handle the submission themselves.
+        let init = cognet_script::EventInit {
+            key: submitter.map_or(String::new(), |s| s.0.to_string()),
+            ..Default::default()
+        };
+        if self.script_event(form, "submit", init) {
+            return;
+        }
+        self.send_form(form, submitter);
     }
 
-    fn submit_checked(&mut self, form: NodeId, submitter: Option<NodeId>, from_script: bool) {
-        let Some(page) = &self.page else { return };
+    /// Fields must have values their attributes allow, unless the form or
+    /// the button says not to check. Scripts hear of each that hasn't; the
+    /// first one gets the keyboard and says what is wrong.
+    fn has_wrong_fields(&mut self, form: NodeId, submitter: Option<NodeId>) -> bool {
+        let Some(page) = &self.page else { return true };
         let doc = &page.styled.doc;
-        // Required fields must be filled in first, unless the form or the
-        // button says not to check.
-        let novalidate = from_script
-            || doc
-                .element(form)
-                .is_some_and(|e| e.attr("novalidate").is_some())
-            || submitter
-                .and_then(|s| doc.element(s))
-                .is_some_and(|e| e.attr("formnovalidate").is_some());
-        if !novalidate {
-            if let Some((missing, msg)) = first_invalid(doc, form) {
-                self.focus_control(missing);
-                self.status_message = Some(msg);
-                return;
+        let has = |n: NodeId, a: &str| doc.element(n).is_some_and(|e| e.attr(a).is_some());
+        if has(form, "novalidate") || submitter.is_some_and(|s| has(s, "formnovalidate")) {
+            return false;
+        }
+        let wrong: Vec<(NodeId, String)> = forms::form_controls(doc, form)
+            .into_iter()
+            .filter(|&c| validity::applies(doc, c))
+            .map(|c| (c, validity::check(doc, c)))
+            .filter(|(_, v)| !v.ok())
+            .map(|(c, v)| (c, validity::message(doc, c, v)))
+            .collect();
+        let any = !wrong.is_empty();
+        let mut told = false;
+        for (c, message) in wrong {
+            let kept = self.script_event(c, "invalid", cognet_script::EventInit::default());
+            if !kept && !told && self.page.is_some() {
+                told = true;
+                self.focus_control(c);
+                self.status_message = Some(message);
             }
         }
+        any
+    }
+
+    fn send_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        let Some(page) = &self.page else { return };
+        let doc = &page.styled.doc;
         let sub = forms::submission(doc, form, submitter);
         let base = page.base_url();
         let action = if sub.action.trim().is_empty() {
@@ -1055,37 +1116,4 @@ impl BrowserApp {
 
 fn canvas_all() -> Rect {
     Rect::new(0.0, 0.0, 1.0e6, 1.0e6)
-}
-
-/// The first required control of `form` that is empty or unticked, and the
-/// message to show for it.
-fn first_invalid(doc: &cognet_engine::Document, form: NodeId) -> Option<(NodeId, String)> {
-    for c in forms::form_controls(doc, form) {
-        let el = doc.element(c)?;
-        if el.attr("required").is_none() || forms::is_disabled(doc, c) {
-            continue;
-        }
-        let kind = forms::control_type(doc, c)?;
-        let missing = match kind {
-            ControlType::Checkbox => !forms::is_checked(doc, c),
-            ControlType::Radio => !forms::radio_group(doc, c)
-                .iter()
-                .any(|&r| forms::is_checked(doc, r)),
-            ControlType::Text
-            | ControlType::Password
-            | ControlType::TextArea
-            | ControlType::Select => forms::value(doc, c).trim().is_empty(),
-            _ => false,
-        };
-        if missing {
-            let msg = match kind {
-                ControlType::Checkbox => "Please tick this box to continue",
-                ControlType::Radio => "Please choose one of these options",
-                ControlType::Select => "Please choose an item in the list",
-                _ => "Please fill in this field",
-            };
-            return Some((c, msg.to_string()));
-        }
-    }
-    None
 }

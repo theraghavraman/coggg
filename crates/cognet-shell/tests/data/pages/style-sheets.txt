@@ -1,0 +1,23 @@
+add rgb(1, 2, 3) rgb(1, 2, 3)
+remove rgb(0, 0, 0) rgb(0, 0, 0)
+again rgb(1, 2, 3) rgb(1, 2, 3)
+disabled rgb(0, 0, 0) rgb(0, 0, 0)
+enabled rgb(1, 2, 3) rgb(1, 2, 3)
+print rgb(0, 0, 0) rgb(0, 0, 0)
+all rgb(1, 2, 3) rgb(1, 2, 3)
+sheet off rgb(0, 0, 0) rgb(0, 0, 0)
+inner rgb(4, 5, 6) rgb(4, 5, 6)
+emptied rgb(0, 0, 0) rgb(0, 0, 0)
+parent gone rgb(0, 0, 0) rgb(0, 0, 0)
+link rgb(7, 8, 9) rgb(7, 8, 9)
+link off rgb(0, 0, 0) rgb(0, 0, 0)
+link on rgb(7, 8, 9) rgb(7, 8, 9)
+link gone rgb(0, 0, 0) rgb(0, 0, 0)
+adopted rgb(9, 9, 9) rgb(9, 9, 9)
+popped rgb(0, 0, 0) rgb(0, 0, 0)
+media rgb(255, 0, 0) rgb(255, 0, 0)
+rule changed rgb(0, 0, 255) rgb(0, 0, 255)
+inserted rgb(0, 255, 0) rgb(0, 255, 0)
+@media (min-width:1px) { #sp { color:blue; } #sp { color:lime; } }
+CSSMediaRule
+true

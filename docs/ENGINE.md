@@ -215,10 +215,17 @@ start page as "Images (v0.3)").
   tells of changes, and `element.animate()` keeps time and sends its events,
   though nothing moves: the end is shown at once.
 - `WebSocket` is there but never connects; it fails like an unreachable server.
+- **Forms**: all checks of the HTML standard but those on typing (`tooLong`,
+  `tooShort`, `badInput`), in the engine (`validity.rs`), so that scripts, `:invalid`
+  and submitting agree.
+- **Dialogs and popovers** are in a layer over the page (`top.rs`), in the order
+  they were opened. `::backdrop` takes a colour and opacity.
+- **Ranges** don't follow later changes of the page. What a person marks with
+  the mouse isn't in `getSelection()`.
 - **Margins** of a block and its first and last child come together
   (CSS 2.2, 8.3.1), and floats obey `clear`.
 - Known gaps: workers, IndexedDB, shadow trees (see 2.3), `mousemove` and the
-  other events of a moving mouse, selections in text, `<canvas>`, and keeping
+  other events of a moving mouse, `<canvas>`, and keeping
   the place on the screen when something above it grows (scroll anchoring).
 
 **New in 2.3: fonts, modules and frameworks.**

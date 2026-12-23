@@ -10,7 +10,7 @@ The engine:
 - **Two to nine times faster than before**, measured with Octane; pages with
   scripts open sooner, some in half the time, and the program is 5 MB smaller.
 - **The whole language** but for `Temporal` and `Intl`: it passes all but one of
-  the 82,092 official tests that it runs.
+  the 82,130 official tests that it runs.
 - **WebAssembly**, also with garbage-collected types, exceptions, SIMD and
   64-bit memories. Programs in Rust, Go and C++ run, and Python through Pyodide.
 - **TypeScript files run as they are**: `<script type="module" src="app.ts">`.
@@ -27,6 +27,21 @@ Page scripts:
   have 64 MB instead of 8.
 - `ResizeObserver` and `IntersectionObserver` follow the page, `matchMedia`
   tells of changes, and `element.animate()` says when it is over.
+- **Form fields check themselves**: addresses, patterns, limits, steps and dates,
+  not only required ones, with `checkValidity`, `setCustomValidity`, `:invalid`
+  and `:valid`. A form is checked before its `submit` event, not after it, and
+  the event says which button was pressed.
+- **Fields and forms by name** (`form.email`, `document.login`), choices that
+  are cleared with `options.length = 0`, all functions of tables, ranges that
+  begin and end inside elements, and selections made by scripts.
+- `innerText` is what a reader sees, with its line breaks, and without what is
+  hidden. `elementFromPoint` finds the element.
+- Rules in style sheets can be read and changed (`rule.style`, rules inside
+  `@media`), a shorthand such as `margin` also gives `margin-left`, and a sheet
+  can be turned off (`disabled`) or removed, for example to change the theme.
+- `new Event("x")` can't be cancelled unless it says so. `window.event`,
+  `RegExp.$1`, ARIA attributes as properties, `ElementInternals`, `DOMMatrix`.
+- Many timers at once are quick.
 - `DOMParser` makes whole documents and reads XML. XPath. `URL` follows the
   standard. Templates keep their content to themselves.
 - `crypto` gives real random numbers (they came from `Math.random` before),
@@ -36,6 +51,14 @@ Page scripts:
 - `getComputedStyle` gives `overflow` without an explanation in words.
 
 Pages:
+- **Dialogs and popovers.** A `<dialog>` that isn't open no longer shows. Open
+  ones are over the page, with their backdrop; a modal one keeps clicks from the
+  page, and Escape closes it. `popover`, `popovertarget` and `commandfor` work
+  without scripts.
+- `width: fit-content` and its kin also between two given sides, and
+  `height: fit-content`.
+- What is fixed to the window inside something fixed is placed against the
+  window and painted with it.
 - **Margins come out of a block at its top and bottom** when nothing is between
   them. Many pages were some pixels longer than in other browsers.
 - Floats obey `clear`; boxes taken out of a flex item's flow stand where they

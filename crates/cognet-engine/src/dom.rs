@@ -77,6 +77,8 @@ pub struct DynamicState {
 /// (Cognet 2.0). They can't occur in parsed HTML.
 pub const BEFORE_TAG: &str = "::before";
 pub const AFTER_TAG: &str = "::after";
+/// What is painted behind an open dialog, when the page has rules for it.
+pub const BACKDROP_TAG: &str = "::backdrop";
 
 /// The document tree produced by the HTML tree builder.
 #[derive(Clone, Debug)]
@@ -98,6 +100,17 @@ pub struct Document {
     /// What is in each `<template>`: a stock of content for scripts, in a
     /// tree of its own under a [`FRAGMENT_TAG`] element.
     pub contents: std::collections::HashMap<NodeId, NodeId>,
+    /// Open popovers and modal dialogs, the one on top last.
+    pub top: Vec<crate::top::Shown>,
+    /// What a script says is wrong with a form field.
+    pub custom_errors: std::collections::HashMap<NodeId, String>,
+    /// The number fields the page came with, by the value they had then:
+    /// steps are counted from there.
+    pub first_values: std::collections::HashMap<NodeId, Option<String>>,
+    /// `<style>` and `<link>` elements whose style sheet a script turned off.
+    pub sheets_off: std::collections::HashSet<NodeId>,
+    /// Tick boxes a script shows as neither on nor off.
+    pub indeterminate: std::collections::HashSet<NodeId>,
 }
 
 /// The element that stands for a document fragment. It can't occur in
@@ -123,6 +136,11 @@ impl Document {
             custom_elements: Default::default(),
             scope: None,
             contents: Default::default(),
+            top: Vec::new(),
+            custom_errors: Default::default(),
+            sheets_off: Default::default(),
+            first_values: Default::default(),
+            indeterminate: Default::default(),
             scroll: Default::default(),
             scripting: false,
         }
@@ -139,6 +157,7 @@ impl Document {
         match self.tag(id)? {
             BEFORE_TAG => Some("before"),
             AFTER_TAG => Some("after"),
+            BACKDROP_TAG => Some("backdrop"),
             _ => None,
         }
     }
@@ -147,10 +166,10 @@ impl Document {
     /// `host`, creating it (first or last child, holding one text node) if
     /// it doesn't exist.
     pub fn ensure_pseudo(&mut self, host: NodeId, which: &str) -> NodeId {
-        let tag = if which == "before" {
-            BEFORE_TAG
-        } else {
-            AFTER_TAG
+        let tag = match which {
+            "before" => BEFORE_TAG,
+            "backdrop" => BACKDROP_TAG,
+            _ => AFTER_TAG,
         };
         if let Some(&c) = self.nodes[host.0]
             .children
@@ -490,6 +509,16 @@ impl Document {
     pub fn detach(&mut self, id: NodeId) {
         if let Some(p) = self.nodes[id.0].parent.take() {
             self.nodes[p.0].children.retain(|&c| c != id);
+            // What isn't on the page any more isn't open over it.
+            for i in (0..self.top.len()).rev() {
+                let mut cur = Some(self.top[i].node);
+                while cur.is_some() && cur != Some(id) {
+                    cur = self.parent(cur.unwrap_or(id));
+                }
+                if cur.is_some() {
+                    self.top.remove(i);
+                }
+            }
         }
     }
 

@@ -362,6 +362,8 @@ impl LayoutBox {
 pub struct LayoutTree {
     pub root: Option<LayoutBox>,
     pub viewport_width: f32,
+    /// Height of the window the page was laid out for.
+    pub viewport_height: f32,
     /// Height of the laid-out document (bottom of the root margin box).
     pub height: f32,
     /// How each `<img>` was sized, keyed by element.
@@ -710,6 +712,10 @@ fn collect(
     let summary = closed.then(|| doc.first_summary(parent)).flatten();
     for &child in &doc.node(parent).children {
         if closed && Some(child) != summary {
+            continue;
+        }
+        // Painted by itself, behind the dialog.
+        if doc.tag(child) == Some(crate::dom::BACKDROP_TAG) {
             continue;
         }
         match &doc.node(child).data {
@@ -1065,6 +1071,7 @@ pub fn layout_document(
         return LayoutTree {
             root: None,
             viewport_width,
+            viewport_height: viewport.1,
             height: 0.0,
             images: Default::default(),
             backgrounds: Default::default(),
@@ -1143,6 +1150,7 @@ pub fn layout_document(
         scrollers,
         root: Some(root),
         viewport_width,
+        viewport_height: viewport.1,
         height,
         images: ctx.image_info.into_inner(),
         backgrounds: images
@@ -1693,9 +1701,7 @@ pub(crate) fn layout_block(
                                 px(dy)
                             ));
                         }
-                        lb.layer = Layer::Positioned {
-                            z: cst.z_index.unwrap_or(0),
-                        };
+                        lb.layer = Layer::Positioned { z: cst.level() };
                     }
                 })();
                 children.push(lb);
@@ -1931,10 +1937,20 @@ pub(crate) fn layout_block(
             // The root's are placed against the window: fixed ones for
             // good, absolute ones where it is before scrolling.
             let window = Rect::new(0.0, 0.0, ctx.viewport.0, ctx.viewport.1);
-            for p in pending {
-                lb.children
-                    .push(layout_abs(ctx, &p, window, depth + 1, true));
+            pending.reverse();
+            ctx.abs.borrow_mut().push(Vec::new());
+            while let Some(p) = pending.pop() {
+                let child = layout_abs(ctx, &p, window, depth + 1, true);
+                // Fixed boxes in it are placed against the window too.
+                let mut inner = match ctx.abs.borrow_mut().last_mut() {
+                    Some(list) => std::mem::take(list),
+                    None => Vec::new(),
+                };
+                settle(&child, &mut inner);
+                pending.extend(inner.into_iter().rev());
+                lb.children.push(child);
             }
+            ctx.abs.borrow_mut().pop();
         } else {
             lb.fit.pending = pending;
             place_pending(ctx, &mut lb, depth);
@@ -2132,9 +2148,7 @@ fn place_positioned_item(ctx: &Ctx, lb: &mut LayoutBox, cb_w: f32) {
             lb.translate(dx, dy);
         }
     }
-    lb.layer = Layer::Positioned {
-        z: st.z_index.unwrap_or(0),
-    };
+    lb.layer = Layer::Positioned { z: st.level() };
 }
 
 /// `transform: translate(…)` and `translate` (2.1): move boxes after
@@ -2270,9 +2284,7 @@ fn layout_float(
         }
     ));
     lb.layer = if st.is_positioned() {
-        Layer::Positioned {
-            z: st.z_index.unwrap_or(0),
-        }
+        Layer::Positioned { z: st.level() }
     } else {
         Layer::Float
     };
@@ -2298,6 +2310,10 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
         || st.width.resolve(cb.width).is_some()
     {
         None
+    } else if let Some(k) = st.width_keyword {
+        let avail = cb.width - left.unwrap_or(0.0) - right.unwrap_or(0.0);
+        let w = content_width(ctx, b, avail, depth);
+        Some((w, format!("{} of its content", k.css())))
     } else if let (Some(l), Some(r)) = (left, right) {
         Some((
             (cb.width - l - r - extras - margins).max(0.0),
@@ -2311,7 +2327,8 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
         ))
     };
     ctx.heights.borrow_mut().push(Some(cb.height));
-    if let (Some(t), Some(bo), Size::Auto, false) = (top, bottom, st.height, ctx.is_image(b.node)) {
+    let as_is = ctx.is_image(b.node) || st.height_of_content;
+    if let (Some(t), Some(bo), Size::Auto, false) = (top, bottom, st.height, as_is) {
         let part = |s: Size| s.resolve(cb.width).unwrap_or(0.0);
         let border = st.used_border();
         let v_extra = part(st.padding[0])
@@ -2404,13 +2421,9 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
             "position: fixed is placed against the window and stays put while the page scrolls"
                 .into(),
         );
-        Layer::Fixed {
-            z: st.z_index.unwrap_or(0),
-        }
+        Layer::Fixed { z: st.level() }
     } else {
-        Layer::Positioned {
-            z: st.z_index.unwrap_or(0),
-        }
+        Layer::Positioned { z: st.level() }
     };
     lb
 }
