@@ -3,23 +3,26 @@
 
 use crate::{arg_str, array, host, s, type_err, Does, Host, Wrong};
 use cognet_canvas::{
-    fits, from_straight, Align, Along, Area, Baseline, Canvas, Gradient, Letters, Matrix, Pattern, Picture, Shape,
+    fits, from_straight, straighten, Align, Along, Area, Baseline, Canvas, Gradient, Letters, Matrix, Pattern, Picture, Shape,
     Style, With,
 };
 use cognet_engine::css::values::{parse_color, Color};
 use cognet_engine::dom::NodeId;
-use cognet_engine::image::{ImageStatus, RgbaImage};
+use cognet_engine::image::{ImageStatus, Live, RgbaImage};
 use cognet_engine::text::{FontSet, FontSpec};
 use cognet_js::heap::{Args, P};
 use cognet_js::value::Value;
 use cognet_js::vm::{Res, Vm};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Most pixels all of a page's canvases and pictures may have: half a
 /// gigabyte of memory.
 const MOST_PIXELS: u64 = 128 << 20;
+
+/// Canvases on their way from one thread to another.
+static LENT: Mutex<BTreeMap<u64, Live>> = Mutex::new(BTreeMap::new());
 
 pub(crate) enum Item {
     Canvas(Box<Canvas>),
@@ -736,6 +739,41 @@ fn ink(vm: &mut Vm, a: Args) -> Res<Value> {
                 Some(d) => vm.bytes_value(&d),
                 None => Ok(Value::Null),
             }
+        }
+        "read-picture" => {
+            let data = host(vm, |h| match h.store.items.get(&(id as u32)) {
+                Some(Item::Picture(p, true)) => {
+                    let mut data = p.data.clone();
+                    data.as_chunks_mut::<4>().0.iter_mut().for_each(straighten);
+                    Ok(data)
+                }
+                _ => Err(type_err("the picture can't be read")),
+            })?;
+            vm.bytes_value(&data)
+        }
+        // A canvas for another thread to draw on, by a number for it.
+        "lend" => {
+            let live = host(vm, |h| Ok(h.store.canvas(id)?.live.clone()))?;
+            let n = crate::unique();
+            let mut lent = LENT.lock().unwrap_or_else(|e| e.into_inner());
+            lent.insert(n, live);
+            Ok(Value::from(n as f64))
+        }
+        "borrow" => {
+            let live = LENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(id as u64));
+            let Some(live) = live else {
+                return vm.throw(P::Error, "the canvas is gone");
+            };
+            let made = host(vm, |h| {
+                let c = Canvas::on(live);
+                let (w, hh) = c.size();
+                h.store.pixels += w as u64 * hh as u64;
+                Ok(h.store.add(Item::Canvas(Box::new(c))))
+            })?;
+            Ok(Value::from(made))
         }
         "matrix" => {
             let m = host(vm, |h| Ok(h.store.canvas(id)?.matrix().parts()))?;

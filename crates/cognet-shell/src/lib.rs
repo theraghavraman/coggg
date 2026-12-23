@@ -6,6 +6,7 @@
 pub mod app;
 pub mod canvas;
 pub mod clipboard;
+pub mod crew;
 pub mod mail;
 pub mod panel;
 pub mod textfield;

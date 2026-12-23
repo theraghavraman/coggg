@@ -5,17 +5,19 @@
   "use strict";
   const G = globalThis;
   const nat = {};
+  // What the language itself has.
+  const usual = new Set(Object.getOwnPropertyNames(G).filter((k) => !k.startsWith("__c_")));
   for (const k of ["nodeType", "tag", "parent", "children", "text", "setText", "getAttr",
     "setAttr", "removeAttr", "attrNames", "create", "createText", "insert", "detach", "clone", "content",
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null;
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
@@ -1730,7 +1732,7 @@
   }
   // What addresses on the page are relative to.
   const baseURL = () => {
-    const here = nat.env("url"), id = nat.qs(0, "base[href]");
+    const here = nat.env("base") ?? nat.env("url"), id = nat.qs(0, "base[href]");
     const p = id >= 0 ? nat.url(nat.getAttr(id, "href"), here) : null;
     return p === null ? here : p[0];
   };
@@ -1835,15 +1837,19 @@
     if (timers[i] === t) timers.splice(i, 1);
   };
 
-  function reportError(e) {
+  // Tell the page of an error: whether it wants no more said about it.
+  function tellError(e, note) {
     let msg, at = null;
     try { msg = String(e); at = /(?:\(|at )([^()\s]*):(\d+):(\d+)/.exec((e && e.stack) || ""); if (at && at[1] === "<anonymous>") at[1] = ""; } catch (x) { msg = "an error"; }
-    out("error", msg + (at ? " (" + at[1] + ":" + at[2] + ":" + at[3] + ")" : ""));
+    if (note) out("error", msg + (at ? " (" + at[1] + ":" + at[2] + ":" + at[3] + ")" : ""));
     try {
       const ev = new ErrorEvent("error", { cancelable: true, message: "Uncaught " + msg, error: e, filename: at ? at[1] : "", lineno: at ? +at[2] : 0, colno: at ? +at[3] : 0 });
       dispatchEvent(G, ev);
-    } catch (x) {}
+      if (uncaught && !ev.defaultPrevented) uncaught(e, ev.message, ev.filename, ev.lineno, ev.colno);
+      return ev.defaultPrevented;
+    } catch (x) { return false; }
   }
+  function reportError(e) { tellError(e, true); }
 
   const fmt = (args) => args.map((a) => {
     if (typeof a === "string") return a;
@@ -1947,42 +1953,15 @@
     }
     return out;
   };
-  // Two ends that send each other messages.
-  class MessagePort extends EventTarget {
-    #to = null; #open = false; #early = []; #on = null;
-    static { MessagePort.join = (a, b) => { a.#to = b; b.#to = a; }; }
-    constructor(k) { super(); if (k !== ID) throw new TypeError("Illegal constructor"); }
-    #take(data, ports) { if (this.#open) dispatchEvent(this, new MessageEvent("message", { data, ports })); else this.#early.push([data, ports]); }
-    postMessage(data, o) {
-      const to = this.#to, moved = Array.isArray(o) ? o : (o && o.transfer) || [];
-      const copy = copyOf(data, { transfer: moved });
-      if (to) addTimer(() => to.#take(copy, moved.filter((x) => x instanceof MessagePort)), 0, [], false);
-    }
-    get onmessage() { return this.#on; }
-    set onmessage(f) { this.#on = typeof f === "function" ? f : null; this.start(); }
-    start() { if (this.#open) return; this.#open = true; for (const [d, p] of this.#early.splice(0)) addTimer(() => this.#take(d, p), 0, [], false); }
-    close() { if (this.#to) this.#to.#to = null; this.#to = null; }
-  }
-  const joinPorts = MessagePort.join;
-  delete MessagePort.join;
-  net.handlersOf(MessagePort, ["messageerror", "close"]);
-  class MessageChannel {
-    #a = new MessagePort(ID); #b = new MessagePort(ID);
-    constructor() { joinPorts(this.#a, this.#b); }
-    get port1() { return this.#a; }
-    get port2() { return this.#b; }
-  }
-  // Reaches the scripts of this page only.
-  const channels = new Set();
-  class BroadcastChannel extends EventTarget {
-    constructor(name) { super(); Object.defineProperty(this, "name", { value: String(name), enumerable: true }); channels.add(this); }
-    postMessage(data) {
-      if (!channels.has(this)) throw new DOMException("The channel is closed", "InvalidStateError");
-      for (const c of channels) if (c !== this && c.name === this.name) { const copy = copyOf(data); addTimer(() => { if (channels.has(c)) dispatchEvent(c, new MessageEvent("message", { data: copy, origin: location.origin })); }, 0, [], false); }
-    }
-    close() { channels.delete(this); }
-  }
-  net.handlersOf(BroadcastChannel, ["message", "messageerror"]);
+  // Things that go on in the background, by number, and who hears of them.
+  const background = new Map();
+  let lastAsk = 0;
+  const begin = (kind, hear, ...values) => { const id = ++lastAsk; background.set(id, hear); nat.ask(kind, id, ...values); return id; };
+  let uncaught = null;
+  const crew = makeWorkers(nat, { ID, EventTarget, Event, MessageEvent, ErrorEvent, DOMException, Blob, File, bytesOf: net.bytesOf, handlersOf: net.handlersOf, dispatchEvent, addTimer, background, begin, resolve, out, reportError, copyOf: (v, o) => copyOf(v, o),
+    art: () => art, isOfPage: (v) => v instanceof Node || v instanceof EventTarget || v instanceof Event, usual,
+    handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); }, onError: (f) => { uncaught = f; } });
+  const { MessagePort } = crew;
 
   const formatter = (format, name) => class {
     constructor(l, o) { this._o = o || {}; this.format = (v) => format(v, this._o); }
@@ -2195,10 +2174,6 @@
 
   // Real sockets are still to come: it fails the way an unreachable server
   // does, so that pages fall back to something else.
-  // Things that go on in the background, by number, and who hears of them.
-  const background = new Map();
-  let lastAsk = 0;
-  const begin = (kind, hear, ...values) => { const id = ++lastAsk; background.set(id, hear); nat.ask(kind, id, ...values); return id; };
   class WebSocket extends EventTarget {
     #id; #url; #state = 0; #waiting = 0; #protocol = ""; #kind = "blob";
     constructor(url, protocols = []) {
@@ -2300,7 +2275,7 @@
     moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {}, find: () => false, captureEvents() {}, releaseEvents() {},
     print() {}, open: () => null, close() {}, stop() {}, focus() {}, blur() {},
     postMessage: (data) => { addTimer(() => dispatchEvent(G, new MessageEvent("message", { data: copyOf(data), origin: location.origin, source: G })), 0, [], false); },
-    MessageChannel, MessagePort, BroadcastChannel, CryptoKey, PerformanceEntry,
+    ...crew.api, CryptoKey, PerformanceEntry,
     getComputedStyle,
     matchMedia, getSelection: () => dom.selection,
     scrollTo: (x, y) => out("scroll", typeof x === "object" ? (x.top || 0) : Number(y) || 0),
@@ -2507,5 +2482,8 @@
   });
   hidden("__cognet_hasListeners", () => listenerCount > 0);
   hidden("__cognet_fetchPart", net.arrived);
+  hidden("__cognet_uncaught", (e) => tellError(e, false));
+  hidden("__cognet_unhandled", (promise, reason) => !dispatchEvent(G, new PromiseRejectionEvent("unhandledrejection", { cancelable: true, promise, reason })));
+  hidden("__cognet_worker", (shared, name) => { crew.become(shared, name); });
   hidden("__cognet_news", (id, kind, ...values) => { const f = background.get(id); if (f) f(kind, ...values); });
 })();

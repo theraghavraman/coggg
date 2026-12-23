@@ -310,7 +310,7 @@ struct TabState {
     told_images: HashMap<NodeId, String>,
     images_news: bool,
     /// What the page's scripts have running beside them.
-    beside: background::AllBeside,
+    crew: Option<Rc<std::cell::RefCell<crate::crew::Crew>>>,
     script_navigations: u32,
     refresh: Option<(Instant, Url)>,
     shown_at: Instant,
@@ -354,7 +354,7 @@ impl TabState {
             script_clock_offset: 0.0,
             told_images: HashMap::new(),
             images_news: false,
-            beside: HashMap::new(),
+            crew: None,
             script_navigations: 0,
             refresh: None,
             shown_at: Instant::now(),
@@ -396,6 +396,7 @@ pub struct BrowserApp {
     pub key_place: (String, bool),
     /// Mouse buttons that are down over the page: 1 left, 2 right, 4 middle.
     buttons: u8,
+    control_press: Option<forms::ControlPress>,
     /// Where the page's scripts were last told the mouse is.
     told_mouse: Option<(f32, f32)>,
     tab_id: u64,
@@ -491,7 +492,7 @@ pub struct BrowserApp {
     told_images: HashMap<NodeId, String>,
     images_news: bool,
     /// What the page's scripts have running beside them.
-    beside: background::AllBeside,
+    crew: Option<Rc<std::cell::RefCell<crate::crew::Crew>>>,
     script_navigations: u32,
     refresh: Option<(Instant, Url)>,
     shown_at: Instant,
@@ -657,6 +658,7 @@ impl BrowserApp {
             keys_released: false,
             key_place: (String::new(), false),
             buttons: 0,
+            control_press: None,
             told_mouse: None,
             layout_serial: 0,
             geometry: None,
@@ -721,7 +723,7 @@ impl BrowserApp {
             script_clock_offset: 0.0,
             told_images: HashMap::new(),
             images_news: false,
-            beside: HashMap::new(),
+            crew: None,
             script_navigations: 0,
             refresh: None,
             shown_at: Instant::now(),
@@ -1365,6 +1367,7 @@ impl BrowserApp {
         self.hover_node = None;
         self.hover_link = None;
         self.page_press = None;
+        self.control_press = None;
         self.control_focus = None;
         self.dropdown = None;
         self.scroll_y = 0.0;
@@ -1575,7 +1578,7 @@ impl BrowserApp {
             script_clock_offset: self.script_clock_offset,
             told_images: std::mem::take(&mut self.told_images),
             images_news: self.images_news,
-            beside: std::mem::take(&mut self.beside),
+            crew: self.crew.take(),
             script_navigations: self.script_navigations,
             refresh: self.refresh.take(),
             shown_at: self.shown_at,
@@ -1621,7 +1624,7 @@ impl BrowserApp {
         self.script_clock_offset = t.script_clock_offset;
         self.told_images = t.told_images;
         self.images_news = t.images_news;
-        self.beside = t.beside;
+        self.crew = t.crew;
         self.script_navigations = t.script_navigations;
         self.refresh = t.refresh;
         self.shown_at = t.shown_at;
@@ -1633,6 +1636,7 @@ impl BrowserApp {
         self.zoom = t.zoom;
         self.scroll_grab = None;
         self.page_press = None;
+        self.control_press = None;
         self.hover_node = None;
         self.hover_link = None;
         self.drag = None;
@@ -2130,7 +2134,7 @@ impl BrowserApp {
     }
 
     /// The element the page's scripts are told the mouse is over.
-    fn pointed_at(&mut self) -> Option<NodeId> {
+    pub(crate) fn pointed_at(&mut self) -> Option<NodeId> {
         let (x, y) = self.mouse;
         if self.inspect || !self.page_rect().contains(x, y) {
             return None;
@@ -2163,7 +2167,10 @@ impl BrowserApp {
 
     /// A mouse button holds something: the scroll bar, a selection.
     pub fn is_dragging(&self) -> bool {
-        self.scroll_grab.is_some() || self.page_press.is_some() || self.drag.is_some()
+        self.scroll_grab.is_some()
+            || self.page_press.is_some()
+            || self.control_press.is_some()
+            || self.drag.is_some()
     }
 
     pub fn mouse_position(&self) -> (f32, f32) {
@@ -2413,16 +2420,11 @@ impl BrowserApp {
     pub fn mouse_up(&mut self) {
         self.drag = None;
         self.scroll_grab = None;
-        let was_down = std::mem::take(&mut self.buttons) & 1 != 0;
+        self.buttons = 0;
+        if let Some(c) = self.control_press.take() {
+            return self.release_control(c);
+        }
         let Some(press) = self.page_press.take() else {
-            // A control took the press: only those who follow the mouse
-            // are told.
-            if was_down && self.script.is_some() && self.script_wants("pointerup mouseup") {
-                if let Some(n) = self.pointed_at() {
-                    let init = self.mouse_init(self.mouse);
-                    self.script_event(n, "mouseup", init);
-                }
-            }
             return;
         };
         // The page's scripts see the click first and may cancel the link.
@@ -2525,6 +2527,7 @@ impl BrowserApp {
     fn clear_page_selection(&mut self) {
         self.page_selection = None;
         self.page_press = None;
+        self.control_press = None;
         self.page_caret = None;
     }
 
@@ -3040,7 +3043,7 @@ impl BrowserApp {
     /// `:target`) up to date; restyles only when a selector can see it.
     pub fn sync_dynamic_state(&mut self) {
         let hover_el = if self.inspect { None } else { self.hover_node };
-        let held = self.page_press.is_some();
+        let held = self.page_press.is_some() || self.control_press.is_some();
         let focus = self.control_focus.as_ref().map(|f| f.node);
         let Some(page) = self.page.as_mut() else {
             return;

@@ -484,7 +484,11 @@ globalThis.__c_canvas = function (nat, page) {
   }
 
   return {
-    api: { CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, ImageBitmapRenderingContext, OffscreenCanvas, CanvasGradient, CanvasPattern, Path2D, ImageBitmap, TextMetrics, createImageBitmap },
+    api: { CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, ImageBitmapRenderingContext, OffscreenCanvas, CanvasGradient, CanvasPattern, Path2D, ImageBitmap, ImageData, TextMetrics, createImageBitmap },
+    // For other threads: the canvas itself, or a picture's pixels.
+    lend: (c) => { if (c[S] && c[S].context) error("The canvas is in use", "InvalidStateError"); const n = ink("lend", surface(c)); c[S].kind = "elsewhere"; c[S].context = {}; return n; },
+    borrow: (n, w, h) => { const c = new OffscreenCanvas(w, h); own(c, ink("borrow", n)); Object.defineProperty(c, S, { value: { saved: [], context: null, kind: "" }, writable: true }); return c; },
+    bitmap: (b, w, h) => new ImageBitmap(N, ink("pixels", 0, w, h, b)),
     resized, state: (el) => ink("state", el[ID]), numberOf: (o) => o[N], surface, pictureOf,
   };
 };

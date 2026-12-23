@@ -101,3 +101,20 @@ fn deep_recursion_is_an_error_to_catch() {
         assert!(right, "{code}: {name}");
     }
 }
+
+#[test]
+fn another_thread_can_stop_a_program() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let mut vm = Vm::new();
+    vm.limits.cancel = Some(flag.clone());
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let begun = Instant::now();
+    assert!(vm.run_script("for (;;);", "").is_err());
+    assert!(vm.stopped.is_some());
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    other.join().unwrap();
+}

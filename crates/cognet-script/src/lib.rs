@@ -40,7 +40,7 @@ use modules::{Modules, PageHost, Progress};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,13 +51,14 @@ pub use geometry::{Geometry, Measure};
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 6] = [
+const PARTS: [&str; 7] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
     include_str!("more.js"),
     include_str!("dom.js"),
     include_str!("canvas.js"),
+    include_str!("workers.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -177,6 +178,8 @@ pub struct PageModules {
 #[derive(Clone, Debug, Default)]
 pub struct Env {
     pub url: String,
+    /// What addresses are counted from, if not `url`.
+    pub base: Option<String>,
     /// Window size in CSS px.
     pub viewport: (f32, f32),
     /// Pixels of the screen to one of the page; 0 for not known.
@@ -194,6 +197,10 @@ pub struct Env {
     pub measure: Option<Measure>,
     /// The page's pictures and fonts, for its canvases.
     pub looks: Option<LooksOf>,
+    /// Reads a script at once, for `importScripts`.
+    pub load: Option<Load>,
+    /// Does what scripts want done in the background.
+    pub ask: Option<Now>,
     /// `document.cookie` as the page may read it.
     pub cookie: String,
     /// Milliseconds since the page's scripts started.
@@ -219,6 +226,36 @@ impl std::fmt::Debug for LooksOf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LooksOf")
     }
+}
+
+type Loads = dyn Fn(&str) -> Result<String, String>;
+
+/// Reads the script at an address, or says why not.
+#[derive(Clone)]
+pub struct Load(pub Rc<Loads>);
+
+impl std::fmt::Debug for Load {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Load")
+    }
+}
+
+type Asks = dyn Fn(Ask) -> Option<Ask>;
+
+/// Does an [`Ask`] at once, or gives it back: then it is in [`Outcome::asks`].
+#[derive(Clone)]
+pub struct Now(pub Rc<Asks>);
+
+impl std::fmt::Debug for Now {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Now")
+    }
+}
+
+/// A number nobody else in the program has.
+pub fn unique() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(1 << 40);
+    LAST.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Names and values a site keeps, as `localStorage` has them.
@@ -1402,6 +1439,7 @@ fn register_natives(vm: &mut Vm) {
         host(vm, |h| {
             Ok(match key.as_str() {
                 "url" => s(&h.env.url),
+                "base" => h.env.base.as_deref().map_or(Value::Null, s),
                 "script" => Value::from(h.current.map_or(-1.0, |n| n.0 as f64)),
                 "width" => Value::from(h.env.viewport.0 as f64),
                 "height" => Value::from(h.env.viewport.1 as f64),
@@ -1573,13 +1611,37 @@ fn register_natives(vm: &mut Vm) {
                 },
             });
         }
+        // Most is done at once: a worker may tell how far it is while it
+        // goes on.
+        let mut ask = Ask { id, kind, values };
+        let now = host(vm, |h| Ok(h.env.ask.clone()))?;
+        if let Some(now) = now {
+            match (now.0)(ask) {
+                Some(left) => ask = left,
+                None => return Ok(Value::Undefined),
+            }
+        }
         host(vm, |h| {
             if h.out.asks.len() >= MAX_ASKS {
                 return Err(type_err("too much at once"));
             }
-            h.out.asks.push(Ask { id, kind, values });
+            h.out.asks.push(ask);
             Ok(Value::Undefined)
         })
+    });
+    native!(vm, "__c_unique", 0, |_vm, _a| Ok(Value::from(unique() as f64)));
+    native!(vm, "__c_load", 1, |vm, a| {
+        let url = arg_str(vm, a, 0)?;
+        let load = host(vm, |h| Ok(h.env.load.clone()))?;
+        Ok(match load.map(|l| (l.0)(&url)) {
+            Some(Ok(text)) => array(vm, vec![s(&text)]),
+            Some(Err(e)) => s(&e),
+            None => s("only workers can do that"),
+        })
+    });
+    native!(vm, "__c_runText", 2, |vm, a| {
+        let (text, url) = (arg_str(vm, a, 0)?, arg_str(vm, a, 1)?);
+        vm.run_script(&text, &url)
     });
     native!(vm, "__c_abort", 1, |vm, a| {
         let id = vm.arg(a, 0).num().unwrap_or(0.0) as u64;
@@ -1846,13 +1908,35 @@ impl PageScript {
         let value = match f(&mut self.vm) {
             Ok(v) => Some(v),
             Err(e) => {
-                errors.push(describe(&e, &mut self.vm));
+                let text = describe(&e, &mut self.vm);
+                let heard = match &e {
+                    Halt::Throw(v) => self.tell("__cognet_uncaught", std::slice::from_ref(v)),
+                    Halt::Stop => false,
+                };
+                if !heard {
+                    errors.push(text);
+                }
                 None
             }
         };
         let _ = self.vm.run_jobs();
-        for v in self.vm.take_unhandled() {
-            errors.push(describe(&Halt::Throw(v), &mut self.vm));
+        // Hearing of one can lead to the next, but not for ever.
+        for _ in 0..10 {
+            let all = self.vm.take_unhandled_promises();
+            if all.is_empty() {
+                break;
+            }
+            for (p, v) in &all {
+                self.vm.guard(*p);
+                self.vm.keep(v);
+            }
+            for (p, v) in all {
+                let text = describe(&Halt::Throw(v.clone()), &mut self.vm);
+                if !self.tell("__cognet_unhandled", &[Value::Obj(p), v]) {
+                    errors.push(text);
+                }
+            }
+            let _ = self.vm.run_jobs();
         }
         self.vm.temps.clear();
         if self.vm.stopped.is_some() {
@@ -1896,6 +1980,17 @@ impl PageScript {
         keep(&mut self.console);
         keep(&mut self.errors);
         (value, host.out)
+    }
+
+    /// Tell the page's scripts of an error of theirs: whether they say that
+    /// it needn't be noted.
+    fn tell(&mut self, name: &str, args: &[Value]) -> bool {
+        self.vm.stopped.is_none()
+            && args.iter().all(|a| {
+                self.vm.keep(a);
+                true
+            })
+            && call_global(&mut self.vm, name, args).is_ok_and(|v| v.truthy())
     }
 
     /// Run the page's scripts in document order, then fire
@@ -2264,6 +2359,24 @@ impl PageScript {
             Ok(Value::Undefined)
         })
         .1
+    }
+
+    /// Make this a worker, whose scripts have no page. It may work for as
+    /// long as it wants, until `cancel` is set.
+    pub fn become_worker(
+        &mut self,
+        env: Env,
+        shared: bool,
+        name: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Outcome {
+        const LONG: Duration = Duration::from_secs(1 << 30);
+        self.set_time_limits(LONG, LONG);
+        self.vm.limits.cancel = Some(cancel);
+        let args = [Value::from(shared), s(name)];
+        let mut doc = Document::new();
+        self.enter(&mut doc, env, |vm| call_global(vm, "__cognet_worker", &args))
+            .1
     }
 
     /// Something happened in the background: see [`Ask`].

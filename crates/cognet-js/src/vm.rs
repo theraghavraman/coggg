@@ -249,6 +249,8 @@ intrinsics! {
 #[derive(Clone)]
 pub struct Limits {
     pub until: Option<Instant>,
+    /// Set by another thread when the program is no longer wanted.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// How much longer than that WebAssembly may go on: a whole program in
     /// another language can need a while to begin.
     pub wasm: std::time::Duration,
@@ -265,6 +267,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             until: None,
+            cancel: None,
             wasm: Default::default(),
             heap: 3 << 30,
             memory: None,
@@ -768,6 +771,11 @@ impl Vm {
         }
         if self.limits.until.is_some_and(|t| Instant::now() >= t) {
             return self.stop("too much time");
+        }
+        if let Some(c) = &self.limits.cancel {
+            if c.load(std::sync::atomic::Ordering::Relaxed) {
+                return self.stop("not wanted any more");
+            }
         }
         if let Some((used, most)) = self.limits.memory {
             if used() > most {
@@ -1358,10 +1366,16 @@ impl Vm {
 
     /// Rejected promises that nothing has caught, once the jobs are done.
     pub fn take_unhandled(&mut self) -> Vec<Value> {
+        let all = self.take_unhandled_promises();
+        all.into_iter().map(|p| p.1).collect()
+    }
+
+    /// The same with the promises themselves.
+    pub fn take_unhandled_promises(&mut self) -> Vec<(ObjId, Value)> {
         let all = std::mem::take(&mut self.unhandled);
         all.into_iter()
             .filter_map(|p| match &self.heap.obj(p).kind {
-                Kind::Promise(x) if !x.handled => Some(x.value.clone()),
+                Kind::Promise(x) if !x.handled => Some((p, x.value.clone())),
                 _ => None,
             })
             .collect()

@@ -35,6 +35,25 @@ pub(crate) struct Dropdown {
 const ROW_H: f32 = 22.0;
 const MAX_ROWS: usize = 12;
 
+/// A press on a control or its label, until the button is let go.
+pub(crate) struct ControlPress {
+    node: NodeId,
+    target: NodeId,
+    via_label: bool,
+    /// Where on the page, if on the control itself.
+    at: Option<(f32, f32)>,
+}
+
+/// Whether a control does its work when it is clicked, not when it is
+/// pressed.
+fn clicks(kind: ControlType) -> bool {
+    kind.is_button()
+        || matches!(
+            kind,
+            ControlType::Checkbox | ControlType::Radio | ControlType::File | ControlType::Color
+        )
+}
+
 impl BrowserApp {
     fn doc_ok(&self) -> bool {
         self.page.as_ref().is_some_and(|p| !p.is_error())
@@ -330,21 +349,71 @@ impl BrowserApp {
             return true;
         }
         self.clear_page_selection();
-        let init = self.mouse_init(self.mouse);
-        if via_label {
-            // The label first; the control's own click comes from it.
-            self.script_event(node, "mouseup", init.clone());
-            if self.script_event(node, "click", init.clone()) {
-                return true;
+        let at = (!via_label).then_some((doc_x, doc_y));
+        self.control_press = Some(ControlPress {
+            node,
+            target,
+            via_label,
+            at,
+        });
+        if !via_label {
+            self.focus_control(target);
+            // Fields, lists and sliders answer the press, all else the
+            // click that it may become.
+            if !clicks(kind) && forms::control_type(self.doc(), target) == Some(kind) {
+                self.activate(target, kind, at);
             }
         }
-        self.focus_control(target);
-        if !via_label {
-            self.script_event(target, "mouseup", init.clone());
-        }
-        let at = (!via_label).then_some((doc_x, doc_y));
-        self.click_control(target, kind, at, init);
         true
+    }
+
+    fn doc(&self) -> &cognet_engine::dom::Document {
+        &self.page.as_ref().unwrap().styled.doc
+    }
+
+    /// The button was let go after a press on a control or its label.
+    pub(crate) fn release_control(&mut self, press: ControlPress) {
+        let init = self.mouse_init(self.mouse);
+        let up = self.pointed_at();
+        if let Some(up) = up {
+            self.script_event(up, "mouseup", init.clone());
+        }
+        let ControlPress {
+            node,
+            target,
+            via_label,
+            at,
+        } = press;
+        if !self.doc_ok() {
+            return;
+        }
+        // Let go somewhere else: no click.
+        let doc = self.doc();
+        let label = |n: NodeId| {
+            let mut at = Some(n);
+            while let Some(a) = at.filter(|a| doc.tag(*a) != Some("label")) {
+                at = doc.parent(a);
+            }
+            at
+        };
+        let within = if via_label { label(node) } else { Some(target) };
+        let inside = within.zip(up).is_some_and(|(w, up)| doc.contains(w, up));
+        let kind = forms::control_type(doc, target);
+        let (Some(kind), true) = (kind, inside && !forms::is_disabled(doc, target)) else {
+            return;
+        };
+        if via_label {
+            // The label first; the control's own click comes from it.
+            if self.script_event(node, "click", init.clone()) || !self.doc_ok() {
+                return;
+            }
+            self.focus_control(target);
+        }
+        if via_label || clicks(kind) {
+            self.click_control(target, kind, at, init);
+        } else {
+            self.script_event(target, "click", init);
+        }
     }
 
     /// A click on a control, or the key that does the same: scripts hear of

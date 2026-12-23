@@ -167,6 +167,9 @@ impl BrowserApp {
             restyle_due: page.is_some_and(|p| p.restyle_due.is_some()),
             measure: None,
             looks: None,
+            load: None,
+            ask: self.hands(),
+            base: None,
             cookie: page.map_or(String::new(), |p| self.fetcher.script_cookies(&p.url)),
             now_ms: self.script_now_ms(),
             focus: self.control_focus.as_ref().map(|f| f.node),
@@ -232,7 +235,7 @@ impl BrowserApp {
         self.script_navigations = 0;
         self.told_images.clear();
         self.images_news = false;
-        self.beside.clear();
+        self.crew = None;
         let view = self.view_rect();
         self.told = (self.scroll_y, view.width, view.height);
         if !self.javascript {
@@ -277,9 +280,11 @@ impl BrowserApp {
         };
         self.script_clock = Instant::now();
         self.script_clock_offset = 0.0;
+        let url = page.url.clone();
         let mut ps = PageScript::new();
         ps.set_storage(self.fetcher.storage().of(&page.url, self.tab_id));
         ps.hold_load(page.images.pending() > 0);
+        self.new_crew(url);
         self.script = Some(ps);
         let out = self.with_scripts(|ps, doc, env| ps.run_page(doc, env, &sources, &modules));
         let Some(mut out) = out else { return };
@@ -646,6 +651,9 @@ impl BrowserApp {
         if self.script.is_none() {
             self.script_clock = Instant::now();
             self.script = Some(PageScript::new());
+            if let Some(u) = self.page.as_ref().map(|p| p.url.clone()) {
+                self.new_crew(u);
+            }
         }
         let done = self.with_scripts(|ps, doc, env| ps.eval(doc, env, code));
         let Some((text, out)) = done else {
@@ -739,7 +747,7 @@ impl BrowserApp {
         self.plan_fonts();
     }
 
-    pub(crate) fn apply_script_outcome(&mut self, mut out: Outcome) {
+    pub(crate) fn apply_script_outcome(&mut self, out: Outcome) {
         let stopped = self.script.as_ref().is_some_and(|s| s.stopped());
         let Some(page) = self.page.as_mut() else {
             return;
@@ -850,9 +858,7 @@ impl BrowserApp {
             });
         }
         if stopped {
-            self.beside.clear();
-        } else if !out.asks.is_empty() {
-            self.take_asks(std::mem::take(&mut out.asks));
+            self.crew = None;
         }
         let encoding = self.page.as_ref().map(|p| p.encoding);
         let links = match self.page.as_mut() {
