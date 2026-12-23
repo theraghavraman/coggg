@@ -25,6 +25,7 @@ use cognet_engine::webfont::FontData;
 use cognet_engine::{FontSet, FontSpec, NodeId, Paint, Rect, Rendering, TextMeasurer};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -267,6 +268,8 @@ struct TabState {
     script: Option<cognet_script::PageScript>,
     script_jobs: Vec<ScriptJob>,
     script_fetches: Vec<ScriptFetchJob>,
+    /// Those that are waiting or under way, and what stops them.
+    script_running: Vec<(u64, Arc<AtomicBool>)>,
     script_clock: Instant,
     script_clock_offset: f64,
     script_navigations: u32,
@@ -307,6 +310,7 @@ impl TabState {
             script: None,
             script_jobs: Vec::new(),
             script_fetches: Vec::new(),
+            script_running: Vec::new(),
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
             script_navigations: 0,
@@ -423,6 +427,8 @@ pub struct BrowserApp {
     script: Option<cognet_script::PageScript>,
     script_jobs: Vec<ScriptJob>,
     script_fetches: Vec<ScriptFetchJob>,
+    /// Those that are waiting or under way, and what stops them.
+    script_running: Vec<(u64, Arc<AtomicBool>)>,
     script_clock: Instant,
     script_clock_offset: f64,
     script_navigations: u32,
@@ -643,6 +649,7 @@ impl BrowserApp {
             script: None,
             script_jobs: Vec::new(),
             script_fetches: Vec::new(),
+            script_running: Vec::new(),
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
             script_navigations: 0,
@@ -1286,7 +1293,7 @@ impl BrowserApp {
         self.script = None;
         self.refresh = None;
         self.script_jobs.clear();
-        self.script_fetches.clear();
+        self.drop_script_fetches();
         self.pending_images = None;
         self.page_serial += 1;
         self.rendering = None;
@@ -1502,6 +1509,7 @@ impl BrowserApp {
             script: self.script.take(),
             script_jobs: std::mem::take(&mut self.script_jobs),
             script_fetches: std::mem::take(&mut self.script_fetches),
+            script_running: std::mem::take(&mut self.script_running),
             script_clock: self.script_clock,
             script_clock_offset: self.script_clock_offset,
             script_navigations: self.script_navigations,
@@ -1544,6 +1552,7 @@ impl BrowserApp {
         self.script = t.script;
         self.script_jobs = t.script_jobs;
         self.script_fetches = t.script_fetches;
+        self.script_running = t.script_running;
         self.script_clock = t.script_clock;
         self.script_clock_offset = t.script_clock_offset;
         self.script_navigations = t.script_navigations;

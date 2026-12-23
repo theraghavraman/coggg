@@ -9,6 +9,8 @@ rust-version.workspace = true
 [dependencies]
 cognet-engine = { path = "../cognet-engine" }
 cognet-js = { path = "../cognet-js" }
+encoding_rs = "0.8"
+ring = "0.17"
 stacker = "0.1"
 url = "2"
 

@@ -605,9 +605,10 @@ const PAGE_STACK: usize = 8 * 1024 * 1024;
 enum UserEvent {
     Loaded(u64, Box<Page>),
     Script(cognet_shell::app::ScriptJob, cognet_shell::app::ScriptFile),
+    /// Parts of an answer to a page script's request have arrived.
     ScriptFetch(
-        cognet_shell::app::ScriptFetchJob,
-        Result<cognet_browser::scriptnet::ScriptResponse, String>,
+        Arc<cognet_shell::app::ScriptFetchJob>,
+        Arc<Mutex<Vec<cognet_browser::scriptnet::ScriptPart>>>,
     ),
     Image(u64, Url, cognet_engine::image::ImageStatus),
     Font(
@@ -646,6 +647,9 @@ struct Shell {
 impl Shell {
     /// Start background fetches for anything the app asked to load.
     fn pump(&mut self) {
+        if let Ok(mut l) = self.live.lock() {
+            *l = self.app.live_generations();
+        }
         while let Some(job) = self.app.take_fetch_job() {
             let fetcher = self.fetcher.clone();
             let proxy = self.proxy.clone();
@@ -672,9 +676,26 @@ impl Shell {
         while let Some(job) = self.app.take_script_fetch() {
             let fetcher = self.fetcher.clone();
             let proxy = self.proxy.clone();
+            let live = self.live.clone();
             std::thread::spawn(move || {
-                let reply = fetcher.script_request(&job.page_url, &job.request);
-                let _ = proxy.send_event(UserEvent::ScriptFetch(job, reply));
+                let job = Arc::new(job);
+                let parts: Arc<Mutex<Vec<_>>> = Arc::default();
+                fetcher.script_stream(&job.page_url, &job.request, &mut |part| {
+                    // What the window hasn't taken yet waits together.
+                    let first = {
+                        let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
+                        parts.push(part);
+                        parts.len() == 1
+                    };
+                    let live = live.lock().unwrap_or_else(|e| e.into_inner());
+                    let wanted = live.contains(&job.generation)
+                        && !job.stop.load(std::sync::atomic::Ordering::Relaxed);
+                    wanted
+                        && (!first
+                            || proxy
+                                .send_event(UserEvent::ScriptFetch(job.clone(), parts.clone()))
+                                .is_ok())
+                });
             });
         }
         // Scripts the page inserted are fetched on their own threads.
@@ -712,9 +733,6 @@ impl Shell {
     }
 
     fn after_input(&mut self) {
-        if let Ok(mut l) = self.live.lock() {
-            *l = self.app.live_generations();
-        }
         self.pump();
         while let Some(c) = self.app.take_host_command() {
             self.host_command(c);
@@ -973,8 +991,9 @@ impl Shell {
                 self.app.finish_script(&job, text);
                 self.after_input();
             }
-            UserEvent::ScriptFetch(job, reply) => {
-                self.app.finish_script_fetch(&job, reply);
+            UserEvent::ScriptFetch(job, parts) => {
+                let parts = std::mem::take(&mut *parts.lock().unwrap_or_else(|e| e.into_inner()));
+                self.app.script_fetch_parts(&job, parts);
                 self.after_input();
             }
         }

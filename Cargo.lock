@@ -315,6 +315,8 @@ dependencies = [
  "chrono",
  "cognet-engine",
  "cognet-js",
+ "encoding_rs",
+ "ring",
  "stacker",
  "url",
 ]

@@ -141,7 +141,7 @@ fn unusual_cross_origin_requests_ask_first() {
             &request(format!("http://127.0.0.1:{yes}/"), &json, false),
         )
         .unwrap();
-    assert_eq!(r.body, "answer");
+    assert_eq!(r.body, b"answer");
     let heads = seen.lock().unwrap().clone();
     assert!(heads[0].starts_with("OPTIONS") && heads[1].starts_with("POST"));
     assert!(heads[0].contains("content-type,x-key"));

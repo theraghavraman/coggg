@@ -3,10 +3,14 @@
 //! they ask for (a changed tree, a navigation, an alert, a cookie).
 
 use super::*;
+use cognet_browser::scriptnet::{ScriptPart, ScriptResponse};
 use cognet_engine::dom::Document;
-use cognet_script::{Env, EventInit, Geometry, Measure, Outcome, PageScript, ScriptSource};
+use cognet_script::{
+    Env, EventInit, FetchPart, Geometry, Measure, Outcome, PageScript, ScriptSource,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 /// Most navigations scripts may start for one page load (stops redirect
 /// loops written in script).
@@ -25,6 +29,12 @@ pub enum ScriptJobKind {
     Module,
 }
 
+fn stop_all(running: &mut Vec<(u64, Arc<AtomicBool>)>) {
+    for (_, stop) in running.drain(..) {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The text of a [`ScriptJob`]'s file and the address it was found at.
 pub type ScriptFile = Result<(Url, String), String>;
 
@@ -35,6 +45,8 @@ pub struct ScriptFetchJob {
     pub id: u64,
     pub page_url: Url,
     pub request: cognet_browser::scriptnet::ScriptRequest,
+    /// Set when the page no longer wants the answer.
+    pub stop: Arc<AtomicBool>,
 }
 
 /// A script the page inserted with `src`, waiting to be fetched.
@@ -466,23 +478,56 @@ impl BrowserApp {
     pub fn finish_script_fetch(
         &mut self,
         job: &ScriptFetchJob,
-        reply: Result<cognet_browser::scriptnet::ScriptResponse, String>,
+        reply: Result<ScriptResponse, String>,
     ) {
-        if job.generation != self.page_generation || self.script.is_none() || self.page.is_none() {
+        let parts = match reply {
+            Ok(mut r) => {
+                let body = std::mem::take(&mut r.body);
+                vec![ScriptPart::Head(r), ScriptPart::Body(body), ScriptPart::End]
+            }
+            Err(e) => vec![ScriptPart::Failed(e)],
+        };
+        self.script_fetch_parts(job, parts);
+    }
+
+    /// Something of the answer to a page script's network request arrived.
+    pub fn script_fetch_parts(&mut self, job: &ScriptFetchJob, parts: Vec<ScriptPart>) {
+        if job.generation != self.page_generation {
+            if let Some(i) = self.tab_where(|t| t.page_generation == job.generation) {
+                self.with_tab(i, |app| app.script_fetch_parts(job, parts));
+            }
             return;
         }
-        let reply = reply.map(|r| cognet_script::FetchReply {
-            status: r.status,
-            status_text: r.status_text,
-            url: r.url,
-            content_type: r.content_type,
-            body: r.body,
-            headers: r.headers,
-        });
-        let out = self.with_scripts(|ps, doc, env| ps.fetch_done(doc, env, job.id, reply));
+        if self.script.is_none() || self.page.is_none() || job.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let part = |p| match p {
+            ScriptPart::Head(r) => Some(FetchPart::Head(cognet_script::FetchReply {
+                status: r.status,
+                status_text: r.status_text,
+                url: r.url,
+                content_type: r.content_type,
+                headers: r.headers,
+            })),
+            ScriptPart::Body(b) if b.is_empty() => None,
+            ScriptPart::Body(b) => Some(FetchPart::Body(b)),
+            ScriptPart::End => Some(FetchPart::End),
+            ScriptPart::Failed(e) => Some(FetchPart::Failed(e)),
+        };
+        let parts: Vec<FetchPart> = parts.into_iter().filter_map(part).collect();
+        if matches!(parts.last(), Some(FetchPart::End | FetchPart::Failed(_))) {
+            self.script_running.retain(|(id, _)| *id != job.id);
+        }
+        let out = self.with_scripts(|ps, doc, env| ps.fetch_parts(doc, env, job.id, &parts));
         if let Some(out) = out {
             self.apply_script_outcome(out);
         }
+    }
+
+    /// Nobody waits for the page's network requests any more.
+    pub(crate) fn drop_script_fetches(&mut self) {
+        self.script_fetches.clear();
+        stop_all(&mut self.script_running);
     }
 
     /// Evaluate JavaScript on the current page (headless `--eval`).
@@ -557,6 +602,7 @@ impl BrowserApp {
         if stopped {
             self.script_jobs.clear();
             self.script_fetches.clear();
+            stop_all(&mut self.script_running);
             self.status_message = Some(
                 "This page's scripts took too long or too much memory and were stopped · Reload to try again".into(),
             );
@@ -618,8 +664,17 @@ impl BrowserApp {
         if let Some(m) = out.alerts.last() {
             self.status_message = Some(format!("The page says: {m}"));
         }
+        for id in &out.aborted {
+            self.script_fetches.retain(|f| f.id != *id);
+            if let Some(i) = self.script_running.iter().position(|(n, _)| n == id) {
+                self.script_running.remove(i).1.store(true, Ordering::Relaxed);
+            }
+        }
         for f in &out.fetches {
+            let stop = Arc::new(AtomicBool::new(false));
+            self.script_running.push((f.id, stop.clone()));
             self.script_fetches.push(ScriptFetchJob {
+                stop,
                 generation: self.page_generation,
                 id: f.id,
                 page_url: page_url.clone(),

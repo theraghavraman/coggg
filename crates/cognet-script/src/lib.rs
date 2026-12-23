@@ -14,6 +14,14 @@
 //! and handed back with an [`Outcome`] saying what happened (whether the tree
 //! changed, a navigation, alerts, console output, errors).
 
+macro_rules! native {
+    ($ctx:expr, $name:literal, $len:expr, $f:expr) => {
+        let g = $ctx.global;
+        $ctx.add_fn(g, $name, $len, $f);
+    };
+}
+
+mod bytes;
 mod geometry;
 mod modules;
 
@@ -37,6 +45,9 @@ pub use geometry::{Geometry, Measure};
 
 /// The JavaScript side of the web API.
 pub const PRELUDE: &str = include_str!("prelude.js");
+/// Streams, and what talks to servers: each makes a function that the
+/// prelude calls and takes away.
+const PARTS: [&str; 2] = [include_str!("streams.js"), include_str!("net.js")];
 const PRELUDE_NAME: &str = "internal:prelude";
 
 const STOPPED: &str = "The page's scripts took too long or too much memory and were stopped";
@@ -161,6 +172,9 @@ pub type StorageArea = Arc<Mutex<BTreeMap<String, String>>>;
 /// Most characters (UTF-8 bytes) one storage area holds.
 const MAX_STORAGE: usize = 5_000_000;
 
+/// Most requests a page can make in one go.
+const MAX_FETCHES: usize = 1000;
+
 /// A network request a page script made (`fetch`, `XMLHttpRequest`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FetchCall {
@@ -168,20 +182,30 @@ pub struct FetchCall {
     pub url: String,
     pub method: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
+    pub body: Option<Vec<u8>>,
     /// `credentials: "include"` or `withCredentials`.
     pub include_credentials: bool,
 }
 
-/// The answer to a [`FetchCall`].
+/// The answer to a [`FetchCall`], but for its body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FetchReply {
     pub status: u16,
     pub status_text: String,
     pub url: String,
     pub content_type: String,
-    pub body: String,
     pub headers: Vec<(String, String)>,
+}
+
+/// What comes back for a [`FetchCall`]: the head, any number of pieces of
+/// the body, and the end. `Failed` is a network error, which the page sees
+/// as a rejected promise.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FetchPart {
+    Head(FetchReply),
+    Body(Vec<u8>),
+    End,
+    Failed(String),
 }
 
 /// `history.pushState`, `replaceState` or a new `#…`.
@@ -200,8 +224,10 @@ pub struct PageMove {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
     /// Network requests the page made, to run and answer with
-    /// [`PageScript::fetch_done`].
+    /// [`PageScript::fetch_parts`].
     pub fetches: Vec<FetchCall>,
+    /// Those whose answers it no longer wants.
+    pub aborted: Vec<u64>,
     /// The document tree or attributes changed: restyle and lay out again.
     pub mutated: bool,
     /// Its style sheets changed too.
@@ -249,6 +275,7 @@ impl Outcome {
         self.mutated |= o.mutated;
         self.new_rules |= o.new_rules;
         self.fetches.extend(o.fetches);
+        self.aborted.extend(o.aborted);
         if o.navigate.is_some() {
             self.navigate = o.navigate;
         }
@@ -511,12 +538,6 @@ pub fn runnable_type(t: Option<&str>) -> bool {
     }
 }
 
-macro_rules! native {
-    ($ctx:expr, $name:literal, $len:expr, $f:expr) => {
-        let g = $ctx.global;
-        $ctx.add_fn(g, $name, $len, $f);
-    };
-}
 
 fn register_natives(vm: &mut Vm) {
     native!(vm, "__c_nodeType", 1, |vm, a| {
@@ -1100,23 +1121,33 @@ fn register_natives(vm: &mut Vm) {
         }
         let body = match vm.arg(a, 4) {
             v if v.is_nullish() => None,
-            v => Some(vm.to_str(&v)?.to_rust()),
+            v => Some(vm.source_bytes(&v).unwrap_or_default()),
         };
         let include_credentials = vm.arg(a, 5).truthy();
         host(vm, |h| {
-            if h.out.fetches.len() < 100 {
-                h.out.fetches.push(FetchCall {
-                    id,
-                    url,
-                    method,
-                    headers,
-                    body,
-                    include_credentials,
-                });
+            if h.out.fetches.len() >= MAX_FETCHES {
+                return Err(type_err("too many requests at once"));
             }
+            h.out.fetches.push(FetchCall {
+                id,
+                url,
+                method,
+                headers,
+                body,
+                include_credentials,
+            });
             Ok(Value::Undefined)
         })
     });
+    native!(vm, "__c_abort", 1, |vm, a| {
+        let id = vm.arg(a, 0).num().unwrap_or(0.0) as u64;
+        host(vm, |h| {
+            h.out.fetches.retain(|f| f.id != id);
+            h.out.aborted.push(id);
+            Ok(Value::Undefined)
+        })
+    });
+    bytes::install(vm);
     native!(vm, "__c_out", 3, |vm, a| {
         // Requests from the page to the shell.
         let kind = arg_str(vm, a, 0)?;
@@ -1244,8 +1275,10 @@ impl PageScript {
         let mut vm = Vm::new();
         vm.set_host(Box::new(PageHost(modules.clone())));
         register_natives(&mut vm);
-        if let Err(e) = vm.run_script(PRELUDE, PRELUDE_NAME) {
-            panic!("Cognet's script prelude failed: {}", describe(&e, &mut vm));
+        for part in PARTS.iter().chain([&PRELUDE]) {
+            if let Err(e) = vm.run_script(part, PRELUDE_NAME) {
+                panic!("Cognet's script prelude failed: {}", describe(&e, &mut vm));
+            }
         }
         vm.temps.clear();
         PageScript {
@@ -1655,47 +1688,43 @@ impl PageScript {
         .1
     }
 
-    /// Answer a page's network request (`Err` is a network error the page
-    /// sees as a rejected promise).
-    pub fn fetch_done(
+    /// Hand a page what arrived for one of its network requests.
+    pub fn fetch_parts(
         &mut self,
         doc: &mut Document,
         env: Env,
         id: u64,
-        reply: Result<FetchReply, String>,
+        parts: &[FetchPart],
     ) -> Outcome {
-        let args: Vec<Value> = match &reply {
-            Ok(r) => {
-                let mut flat = Vec::new();
-                for (k, v) in &r.headers {
-                    flat.push(s(k));
-                    flat.push(s(v));
-                }
-                let arr = array(&mut self.vm, flat);
-                vec![
-                    Value::from(id as f64),
-                    Value::from(r.status as f64),
-                    s(&r.status_text),
-                    s(&r.url),
-                    s(&r.content_type),
-                    s(&r.body),
-                    arr,
-                    Value::Null,
-                ]
-            }
-            Err(e) => vec![
-                Value::from(id as f64),
-                Value::from(0),
-                s(""),
-                s(""),
-                s(""),
-                s(""),
-                Value::Null,
-                s(e),
-            ],
-        };
         self.enter(doc, env, |vm| {
-            call_global(vm, "__cognet_fetchDone", &args)
+            let id = Value::from(id as f64);
+            for p in parts {
+                let args: Vec<Value> = match p {
+                    FetchPart::Head(r) => {
+                        let flat = r.headers.iter().flat_map(|(k, v)| [s(k), s(v)]);
+                        let flat = flat.collect();
+                        let headers = array(vm, flat);
+                        vec![
+                            id.clone(),
+                            s("head"),
+                            Value::from(r.status as f64),
+                            s(&r.status_text),
+                            s(&r.url),
+                            s(&r.content_type),
+                            headers,
+                        ]
+                    }
+                    FetchPart::Body(b) => {
+                        let b = vm.bytes_value(b)?;
+                        vm.keep(&b);
+                        vec![id.clone(), s("body"), b]
+                    }
+                    FetchPart::End => vec![id.clone(), s("end")],
+                    FetchPart::Failed(e) => vec![id.clone(), s("failed"), s(e)],
+                };
+                call_global(vm, "__cognet_fetchPart", &args)?;
+            }
+            Ok(Value::Undefined)
         })
         .1
     }

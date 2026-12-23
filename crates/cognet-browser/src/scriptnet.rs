@@ -14,7 +14,10 @@
 //!   never readable by script.
 //! - **Private network.** A page on the public internet can't reach
 //!   `localhost` or private addresses (routers, printers, local servers).
-//! - Only `http:` and `https:` (and `data:`); at most 8 MB per response.
+//! - Only `http:` and `https:` (and `data:`); at most 64 MB per response.
+//!
+//! A reply is handed over as it arrives ([`Fetcher::script_stream`]), so a
+//! page can show an answer while the server is still writing it.
 
 use crate::cookies::same_site;
 use crate::net::{Fetcher, NavError, USER_AGENT};
@@ -22,7 +25,10 @@ use std::io::Read;
 use std::net::Ipv4Addr;
 use url::Url;
 
-pub const MAX_SCRIPT_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_SCRIPT_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Longest wait for the next bytes of a reply.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A request from a page script.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +36,7 @@ pub struct ScriptRequest {
     pub url: String,
     pub method: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
+    pub body: Option<Vec<u8>>,
     /// `credentials: "include"` or `withCredentials`.
     pub include_credentials: bool,
 }
@@ -42,7 +48,7 @@ pub struct ScriptResponse {
     pub status_text: String,
     pub url: String,
     pub content_type: String,
-    pub body: String,
+    pub body: Vec<u8>,
     /// Headers the page may read (CORS-safelisted ones for other origins).
     pub headers: Vec<(String, String)>,
 }
@@ -194,6 +200,17 @@ fn preflight(
     Ok(())
 }
 
+/// A reply on its way to the page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScriptPart {
+    /// Everything but the body, which is empty here.
+    Head(ScriptResponse),
+    Body(Vec<u8>),
+    End,
+    /// The page sees a network error; nothing follows.
+    Failed(String),
+}
+
 impl Fetcher {
     /// Run a page script's request on behalf of the page at `page`.
     pub fn script_request(
@@ -201,6 +218,73 @@ impl Fetcher {
         page: &Url,
         req: &ScriptRequest,
     ) -> Result<ScriptResponse, String> {
+        let mut whole = None;
+        let mut failed = None;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        self.script_stream(page, req, &mut |part| {
+            match part {
+                ScriptPart::Head(r) => whole = Some(r),
+                ScriptPart::Body(b) => {
+                    if let Some(r) = whole.as_mut() {
+                        r.body.extend(b);
+                    }
+                }
+                ScriptPart::End => {}
+                ScriptPart::Failed(e) => failed = Some(e),
+            }
+            std::time::Instant::now() < until
+        });
+        match (failed, whole) {
+            (None, Some(r)) => Ok(r),
+            (e, _) => Err(e.unwrap_or_else(|| "Network error".into())),
+        }
+    }
+
+    /// Run a page script's request and hand its reply over piece by piece,
+    /// until `on` says that nobody waits for it any more.
+    pub fn script_stream(
+        &self,
+        page: &Url,
+        req: &ScriptRequest,
+        on: &mut dyn FnMut(ScriptPart) -> bool,
+    ) {
+        let (head, mut body) = match self.script_open(page, req) {
+            Ok(v) => v,
+            Err(e) => {
+                on(ScriptPart::Failed(e));
+                return;
+            }
+        };
+        if !on(ScriptPart::Head(head)) {
+            return;
+        }
+        let mut room = vec![0; 64 * 1024];
+        let mut left = MAX_SCRIPT_RESPONSE_BYTES;
+        loop {
+            let last = match body.read(&mut room) {
+                Ok(0) => ScriptPart::End,
+                Ok(n) if n as u64 > left => ScriptPart::Failed(NavError::TooLarge.to_string()),
+                Ok(n) => {
+                    left -= n as u64;
+                    if on(ScriptPart::Body(room[..n].to_vec())) {
+                        continue;
+                    }
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => ScriptPart::Failed(format!("Network error: {e}")),
+            };
+            on(last);
+            return;
+        }
+    }
+
+    /// Send the request and read the head of the reply.
+    fn script_open(
+        &self,
+        page: &Url,
+        req: &ScriptRequest,
+    ) -> Result<(ScriptResponse, Box<dyn Read + Send + Sync>), String> {
         let url = page
             .join(req.url.trim())
             .map_err(|_| format!("Invalid URL \"{}\"", req.url))?;
@@ -216,14 +300,15 @@ impl Fetcher {
             let f = self
                 .fetch_bytes(&url, MAX_SCRIPT_RESPONSE_BYTES)
                 .map_err(|e| e.to_string())?;
-            return Ok(ScriptResponse {
+            let head = ScriptResponse {
                 status: 200,
                 status_text: "OK".into(),
                 url: url.to_string(),
                 content_type: f.content_type,
-                body: String::from_utf8_lossy(&f.bytes).into_owned(),
+                body: Vec::new(),
                 headers: Vec::new(),
-            });
+            };
+            return Ok((head, Box::new(std::io::Cursor::new(f.bytes))));
         }
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!(
@@ -275,7 +360,8 @@ impl Fetcher {
             let agent = ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(30))
+                .timeout_read(PATIENCE)
+                .timeout_write(PATIENCE)
                 .user_agent(USER_AGENT)
                 .try_proxy_from_env(!is_private_host(&current))
                 .build();
@@ -296,7 +382,7 @@ impl Fetcher {
                 }
             }
             let sent = match &body {
-                Some(b) if method != "GET" && method != "HEAD" => r.send_string(b),
+                Some(b) if method != "GET" && method != "HEAD" => r.send_bytes(b),
                 _ => r.call(),
             };
             let resp = match sent {
@@ -408,22 +494,15 @@ impl Fetcher {
             .filter(|n| n.as_str() != "set-cookie")
             .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
             .collect();
-        let mut bytes = Vec::new();
-        resp.into_reader()
-            .take(MAX_SCRIPT_RESPONSE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Network error: {e}"))?;
-        if bytes.len() as u64 > MAX_SCRIPT_RESPONSE_BYTES {
-            return Err(NavError::TooLarge.to_string());
-        }
-        Ok(ScriptResponse {
+        let head = ScriptResponse {
             status,
             status_text,
             url: final_url.to_string(),
             content_type,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
+            body: Vec::new(),
             headers,
-        })
+        };
+        Ok((head, resp.into_reader()))
     }
 }
 
