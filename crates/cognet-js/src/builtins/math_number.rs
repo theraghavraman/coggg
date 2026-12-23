@@ -199,10 +199,22 @@ fn two(vm: &mut Vm, a: Args, f: impl Fn(f64, f64) -> f64) -> Res<Value> {
 }
 
 /// To the nearest whole number; halves go up.
-fn round(x: f64) -> f64 {
+pub fn round(x: f64) -> f64 {
     let r = x.floor();
     let r = if x - r >= 0.5 { r + 1.0 } else { r };
     r.copysign(x)
+}
+
+/// The larger of two numbers, or the smaller one.
+pub fn larger(a: f64, b: f64, max: bool) -> f64 {
+    let better = if max { b > a } else { b < a };
+    // -0 is smaller than 0 here.
+    let zero = b == 0.0 && a == 0.0 && b.is_sign_negative() != max;
+    if b.is_nan() || (!a.is_nan() && (better || zero)) {
+        b
+    } else {
+        a
+    }
 }
 
 fn extreme(vm: &mut Vm, a: Args, max: bool) -> Res<Value> {
@@ -214,12 +226,7 @@ fn extreme(vm: &mut Vm, a: Args, max: bool) -> Res<Value> {
     for i in 0..a.n {
         let v = vm.arg(a, i);
         let x = vm.to_number(&v)?;
-        let better = if max { x > best } else { x < best };
-        // -0 is smaller than 0 here.
-        let zero = x == 0.0 && best == 0.0 && x.is_sign_negative() != max;
-        if x.is_nan() || (!best.is_nan() && (better || zero)) {
-            best = x;
-        }
+        best = larger(best, x, max);
     }
     Ok(Value::Num(best))
 }

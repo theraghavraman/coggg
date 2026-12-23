@@ -77,32 +77,59 @@ static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
 /// How much memory the program uses, if it counts that.
 fn allocated() -> usize {
-    ALLOCATED.load(Ordering::Relaxed)
+    (ALLOCATED.load(Ordering::Relaxed) as isize).max(0) as usize
 }
 
-/// The system's allocator, counting what is in use so that a page script
+/// The engine's allocator, counting what is in use so that a page script
 /// can be stopped before it uses up the computer's memory.
 pub struct CountingAllocator;
 
-// SAFETY: every call goes to the system's allocator unchanged; only a
-// counter is kept beside it.
+/// Each thread counts for itself and adds that up now and then: this is asked
+/// for memory all the time.
+const COUNT_TOGETHER: isize = 1 << 16;
+
+fn count(bytes: isize) {
+    thread_local! {
+        static MINE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    let add = |n: isize| {
+        // Taking away is adding the other way round.
+        ALLOCATED.fetch_add(n as usize, Ordering::Relaxed);
+    };
+    let done = MINE.try_with(|mine| {
+        let n = mine.get() + bytes;
+        if n.abs() < COUNT_TOGETHER {
+            mine.set(n);
+        } else {
+            mine.set(0);
+            add(n);
+        }
+    });
+    if done.is_err() {
+        add(bytes);
+    }
+}
+
+use cognet_js::alloc::Quick;
+
+// SAFETY: every call goes to another allocator unchanged; only a counter is
+// kept beside it.
 unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-        ALLOCATED.fetch_add(l.size(), Ordering::Relaxed);
-        std::alloc::System.alloc(l)
+        count(l.size() as isize);
+        Quick.alloc(l)
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
-        ALLOCATED.fetch_add(l.size(), Ordering::Relaxed);
-        std::alloc::System.alloc_zeroed(l)
+        count(l.size() as isize);
+        Quick.alloc_zeroed(l)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-        ALLOCATED.fetch_sub(l.size(), Ordering::Relaxed);
-        std::alloc::System.dealloc(p, l)
+        count(-(l.size() as isize));
+        Quick.dealloc(p, l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new: usize) -> *mut u8 {
-        ALLOCATED.fetch_add(new, Ordering::Relaxed);
-        ALLOCATED.fetch_sub(l.size(), Ordering::Relaxed);
-        std::alloc::System.realloc(p, l, new)
+        count(new as isize - l.size() as isize);
+        Quick.realloc(p, l, new)
     }
 }
 

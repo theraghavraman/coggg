@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "jit")]
+#[global_allocator]
+static MEMORY: cognet_js::alloc::Quick = cognet_js::alloc::Quick;
+
 /// Proposals that aren't part of the language yet, or parts that this
 /// engine doesn't have.
 const WITHOUT: &[&str] = &[

@@ -73,8 +73,9 @@ another); headless runs save them only with --download-dir. Cognet never
 opens or runs a downloaded file. cognet://downloads lists them.
 
 Page JavaScript runs in Cognet's script engine against Cognet's own document
-tree; --no-js (or COGNET_NO_JS=1) turns it off. Headless: --eval JS prints
-the value of JS on the page, --wait MS moves the page's timers forward.
+tree; --no-js (or COGNET_NO_JS=1) turns it off, and --no-jit only its machine
+code. Headless: --eval JS prints the value of JS on the page, --wait MS moves
+the page's timers forward.
 
 --timing prints where the load's time went (page request, parsing, each
 style sheet and script, style, layout, paint and images) to standard error.
@@ -226,6 +227,8 @@ fn run() -> Result<(), String> {
             "--private" => private = true,
             "--download-dir" => download_dir = Some(next(&mut i)?.into()),
             "--no-js" => no_js = true,
+            // Before any page is loaded, so before any engine looks.
+            "--no-jit" => std::env::set_var("COGNET_JS_NO_JIT", "1"),
             "--timing" => timing = true,
             "--eval" => actions.push(Action::Eval(next(&mut i)?)),
             "--wait" => actions.push(Action::Wait(

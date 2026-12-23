@@ -12,28 +12,46 @@ use crate::vm::*;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-/// What to do after an error went up through functions without a handler.
 /// How to go on after an instruction.
-enum Flow {
+pub(crate) enum Flow {
     Next,
     /// Another function is running now.
     Reload,
     Return(Value),
 }
 
+/// What to do after an error went up through functions without a handler.
 enum Unwound {
     Go,
     Return(Value),
     Fail(Halt),
 }
 
-/// A global `let` or `const` in a [`Cache`].
-const LEXICAL: u32 = u32::MAX - 2;
-
 impl Vm {
     /// Run the function that was entered last until it returns.
     pub fn run(&mut self) -> Res<Value> {
-        self.run_with(None)
+        match self.quick_entry() {
+            Some(to) => self.run_from(to),
+            None => self.run_with(None),
+        }
+    }
+
+    /// The same, in machine code from this place on.
+    pub(crate) fn run_from(&mut self, to: usize) -> Res<Value> {
+        let entry = self.frames.len();
+        let pc = self.pc;
+        let native = std::mem::replace(&mut self.in_native, false);
+        let temps = std::mem::replace(&mut self.temps_from, self.temps.len());
+        let r = match self.run_native(to) {
+            Ok(Flow::Return(v)) => Ok(v),
+            Ok(_) => self.run_on(entry, None),
+            Err(h) => self.run_on(entry, Some(h)),
+        };
+        self.pc = pc;
+        self.in_native = native;
+        self.temps.truncate(self.temps_from);
+        self.temps_from = temps;
+        r
     }
 
     fn run_with(&mut self, first: Option<Halt>) -> Res<Value> {
@@ -41,28 +59,33 @@ impl Vm {
         let pc = self.pc;
         let native = std::mem::replace(&mut self.in_native, false);
         let temps = std::mem::replace(&mut self.temps_from, self.temps.len());
-        let mut error = first;
-        if error.is_some() {
+        if first.is_some() {
             self.pc = self.frames[entry - 1].pc.saturating_sub(1) as usize;
         }
-        let r = loop {
-            if let Some(h) = error.take() {
-                match self.unwind(h, entry) {
-                    Unwound::Go => {}
-                    Unwound::Return(v) => break Ok(v),
-                    Unwound::Fail(h) => break Err(h),
-                }
-            }
-            match self.exec() {
-                Ok(v) => break Ok(v),
-                Err(h) => error = Some(h),
-            }
-        };
+        let r = self.run_on(entry, first);
         self.pc = pc;
         self.in_native = native;
         self.temps.truncate(self.temps_from);
         self.temps_from = temps;
         r
+    }
+
+    /// Run until the function that is the `entry`th is done, after an error if
+    /// there is one.
+    fn run_on(&mut self, entry: usize, mut error: Option<Halt>) -> Res<Value> {
+        loop {
+            if let Some(h) = error.take() {
+                match self.unwind(h, entry) {
+                    Unwound::Go => {}
+                    Unwound::Return(v) => return Ok(v),
+                    Unwound::Fail(h) => return Err(h),
+                }
+            }
+            match self.exec() {
+                Ok(v) => return Ok(v),
+                Err(h) => error = Some(h),
+            }
+        }
     }
 
     fn unwind(&mut self, h: Halt, entry: usize) -> Unwound {
@@ -166,13 +189,43 @@ impl Vm {
                 continue;
             }};
         }
+        /// Go over to machine code: back to a function that called this one,
+        /// or if that is 0, at the beginning of the running function or of
+        /// the loop it is in.
+        macro_rules! native {
+            ($to:expr) => {{
+                let to: usize = $to;
+                self.stack = stack;
+                let f = self.frames.top();
+                f.pc = pc as u32;
+                std::mem::swap(&mut code, &mut f.code);
+                let how = if to != 0 {
+                    self.run_back(to)?
+                } else if let Some(to) = self.hot(pc) {
+                    self.run_native(to)?
+                } else {
+                    Flow::Reload
+                };
+                if let Flow::Return(v) = how {
+                    return Ok(v);
+                }
+                stack = std::mem::take(&mut self.stack);
+                load!();
+            }};
+        }
         load!();
+        if pc == 0 && code.jit.called() {
+            native!(0);
+        }
         loop {
             let op = &ops[pc];
             #[cfg(feature = "stats")]
             stats::count(op);
             pc += 1;
             let mut safe = false;
+            // Whether to go on in machine code, and where if that is known.
+            let mut hot = false;
+            let mut to = 0;
             macro_rules! pause {
                 () => {{
                     self.fuel -= 1;
@@ -188,7 +241,11 @@ impl Vm {
                     let t = $t as usize;
                     if t < pc {
                         pc = t;
-                        pause!();
+                        if code.jit.round() {
+                            hot = true;
+                        } else {
+                            pause!();
+                        }
                     } else {
                         pc = t;
                         continue;
@@ -520,10 +577,15 @@ impl Vm {
                                     f.argc = n as u32;
                                     f.ret = d;
                                     f.flags = 0;
+                                    f.back = 0;
                                     (base, pc, env) = (at, 0, new);
                                     ops = &code.ops;
                                     regs = window!();
-                                    pause!();
+                                    if code.jit.called() {
+                                        hot = true;
+                                    } else {
+                                        pause!();
+                                    }
                                 }
                             }
                             Kind::Native(f) => {
@@ -562,6 +624,7 @@ impl Vm {
                                 && self.frames.len() < self.limits.frames;
                             let known = m.of == x.shape
                                 && m.room != Made::NOT_MADE
+                                && c.proto.code.get().is_some_and(|c| c.quick)
                                 && matches!(x.slots[m.slot as usize],
                                     Value::Obj(p) if p.0 == m.proto);
                             if known && room {
@@ -595,10 +658,15 @@ impl Vm {
                                 f.argc = n as u32;
                                 f.ret = d;
                                 f.flags = CONSTRUCT;
+                                f.back = 0;
                                 (base, pc, env) = (at, 0, new);
                                 ops = &code.ops;
                                 regs = window!();
-                                pause!();
+                                if code.jit.called() {
+                                    hot = true;
+                                } else {
+                                    pause!();
+                                }
                             }
                         }
                     }
@@ -608,6 +676,7 @@ impl Vm {
                     let plain = f.flags & CONSTRUCT == 0 || matches!(r!(s), Value::Obj(_));
                     if f.flags & (ENTRY | ASYNC | LEARN) == 0 && plain {
                         let ret = f.ret;
+                        to = f.back;
                         let v = std::mem::take(&mut r!(s));
                         if f.more.is_some() {
                             f.more = None;
@@ -616,13 +685,16 @@ impl Vm {
                         self.frames.leave();
                         load!();
                         r!(ret) = v;
-                        continue;
+                        if to == 0 {
+                            continue;
+                        }
                     }
                 }
                 Op::RetUndef => {
                     let f = self.frames.top();
                     if f.flags & (ENTRY | ASYNC | LEARN) == 0 {
                         let ret = f.ret;
+                        to = f.back;
                         let v = if f.flags & CONSTRUCT != 0 {
                             std::mem::take(&mut r!(0))
                         } else {
@@ -635,7 +707,9 @@ impl Vm {
                         self.frames.leave();
                         load!();
                         r!(ret) = v;
-                        continue;
+                        if to == 0 {
+                            continue;
+                        }
                     }
                 }
 
@@ -893,11 +967,18 @@ impl Vm {
                 }
                 _ => {}
             }
+            if hot || to != 0 {
+                native!(to);
+                continue;
+            }
             self.pc = if safe { pc } else { pc - 1 };
             self.stack = stack;
             let mut at = pc;
             let op = if safe { Op::Safe } else { ops[pc - 1] };
             std::mem::swap(&mut code, &mut self.frames.top().code);
+            if !safe {
+                self.odd(pc - 1);
+            }
             let how = self.exec_slow(op, base, &mut at)?;
             pc = at;
             match how {
@@ -910,8 +991,18 @@ impl Vm {
                     regs = window!();
                 }
                 Flow::Reload => {
+                    // Whoever called may want to go on in machine code.
+                    let back = std::mem::take(&mut self.jit.back);
+                    if back != 0 {
+                        if let Flow::Return(v) = self.run_back(back)? {
+                            return Ok(v);
+                        }
+                    }
                     stack = std::mem::take(&mut self.stack);
                     load!();
+                    if pc == 0 && code.jit.called() {
+                        native!(0);
+                    }
                 }
                 Flow::Return(v) => return Ok(v),
             }
@@ -922,7 +1013,7 @@ impl Vm {
     /// whatever it has no short way for.
     #[inline(never)]
     #[allow(clippy::cognitive_complexity)]
-    fn exec_slow(&mut self, op: Op, base: usize, pc: &mut usize) -> Res<Flow> {
+    pub(crate) fn exec_slow(&mut self, op: Op, base: usize, pc: &mut usize) -> Res<Flow> {
         let code = &self.frames.top().code.clone();
         self.sp = base + code.registers as usize;
         macro_rules! r {
@@ -953,6 +1044,7 @@ impl Vm {
                     return Ok(Flow::Return(v));
                 }
                 self.give(f.ret, v);
+                self.jit.back = f.back;
                 return Ok(Flow::Reload);
             }};
         }
@@ -1258,18 +1350,21 @@ impl Vm {
                     let (id, at) = (*id, *i as usize);
                     if at as f64 == *i {
                         let odd = flag::SPARSE | flag::EXOTIC | flag::FROZEN;
-                        let x = &mut self.heap.objs[id.0 as usize];
+                        let x = &self.heap.objs[id.0 as usize];
                         if x.flags & odd == 0 {
-                            if let Some(v) = x.elems.get_mut(at) {
-                                if !v.is_empty() {
-                                    *v = self.stack[base + s as usize].clone();
+                            if let Some(v) = x.elems.get(at) {
+                                // Filling a gap is adding an element.
+                                let open = x.flags & (flag::FIXED | flag::PROTO) == 0;
+                                if !v.is_empty() || (open && self.usual_array(id)) {
+                                    let x = &mut self.heap.objs[id.0 as usize];
+                                    x.elems[at] = self.stack[base + s as usize].clone();
                                     return Ok(Flow::Next);
                                 }
                             } else if at == x.elems.len()
                                 && x.flags
                                     & (flag::ARRAY | flag::FIXED | flag::LENGTH_FIXED | flag::PROTO)
                                     == flag::ARRAY
-                                && self.plain_index()
+                                && self.usual_array(id)
                             {
                                 let x = &mut self.heap.objs[id.0 as usize];
                                 x.elems.push(self.stack[base + s as usize].clone());
@@ -1701,7 +1796,7 @@ impl Vm {
                     let learn = if let (Value::Obj(_), Kind::Function(c)) =
                         (&self.stack[at], &self.heap.obj(id).kind)
                     {
-                        c.proto.code.get().is_some_and(|c| c.quick) as u8 * LEARN
+                        c.proto.code.get().is_some_and(|c| c.plain) as u8 * LEARN
                     } else {
                         0
                     };
@@ -1742,6 +1837,15 @@ impl Vm {
                     let m =
                         format!("Super constructor {s} of anonymous class is not a constructor");
                     return self.type_error(&m);
+                }
+                if let (Value::Obj(f), Value::Obj(nt)) = (&f, &r!(nt)) {
+                    if matches!(self.heap.obj(*f).kind, Kind::Function(_)) {
+                        let (f, nt) = (*f, *nt);
+                        self.make_this(f, at, nt)?;
+                        self.enter(f, at, n as usize, Some(nt), d, CONSTRUCT)?;
+                        self.step()?;
+                        return Ok(Flow::Reload);
+                    }
                 }
                 let args = self.stack[at + 1..at + 1 + n as usize].to_vec();
                 if let (Value::Obj(f), Value::Obj(nt)) = (f, r!(nt).clone()) {
@@ -1943,8 +2047,12 @@ impl Vm {
             Op::SNe { d, a, b } => r!(d) = Value::Bool(!r!(a).same(&r!(b))),
             Op::InstanceOf { d, a, b } => {
                 save!();
-                if let (Value::Obj(x), Value::Obj(y)) = (&r!(a), &r!(b)) {
-                    if let Some(yes) = self.quick_instance(*x, *y) {
+                if let Value::Obj(y) = r!(b) {
+                    let x = match r!(a) {
+                        Value::Obj(x) => Some(x),
+                        _ => None,
+                    };
+                    if let Some(yes) = self.quick_instance(x, y) {
                         r!(d) = Value::Bool(yes);
                         return Ok(Flow::Next);
                     }
@@ -2609,6 +2717,25 @@ impl Vm {
         a.elems.is_empty() && o.elems.is_empty() && (a.flags | o.flags) & flag::SPARSE == 0
     }
 
+    /// Whether an array inherits from nothing that has numbered properties or
+    /// is odd in some other way.
+    pub(crate) fn usual_array(&self, o: ObjId) -> bool {
+        let last = self.heap.protos.0[P::Array as usize];
+        let mut at = o;
+        for _ in 0..4 {
+            match self.heap.proto_of(at) {
+                Some(p) if p == last => return self.plain_index(),
+                Some(p) => at = p,
+                None => return false,
+            }
+            let x = self.heap.obj(at);
+            if x.flags & (flag::EXOTIC | flag::SPARSE) != 0 || !x.elems.is_empty() {
+                return false;
+            }
+        }
+        false
+    }
+
     fn get_slow(&mut self, code: &Code, v: &Value, ic: u32) -> Res<Value> {
         let k = Key::Str(code.names[ic as usize]);
         let start = match v {
@@ -2623,8 +2750,11 @@ impl Vm {
         };
         let mut at = start;
         loop {
-            let f = self.heap.obj(at).flags;
-            if f & flag::EXOTIC != 0 || (f & flag::ARRAY != 0 && k == Key::Str(n::LENGTH)) {
+            let x = self.heap.obj(at);
+            // Strings are only special in their length and characters.
+            let odd = x.flags & flag::EXOTIC != 0 && !matches!(x.kind, Kind::Str(_));
+            let sized = x.flags & (flag::ARRAY | flag::EXOTIC) != 0;
+            if odd || (sized && k == Key::Str(n::LENGTH)) {
                 return self.get_from(at, k, v);
             }
             if let Some((slot, attrs)) = self.heap.find(at, k) {
@@ -2638,6 +2768,7 @@ impl Vm {
                 let own = at == start;
                 debug_assert!(attrs & ACC == 0);
                 if own || !self.heap.has_flag(start, flag::DICT) {
+                    code.jit.seen(ic, code.caches[ic as usize].get());
                     code.caches[ic as usize].set(Cache {
                         shape: self.heap.obj(start).shape,
                         epoch: self.heap.epoch,
@@ -2667,6 +2798,7 @@ impl Vm {
             let plain = x.flags & (flag::DICT | flag::PROTO | flag::FIXED | flag::LAZY) == 0;
             if let Some((slot, attrs)) = self.heap.find(id, k) {
                 if attrs & (ACC | W) == W {
+                    code.jit.seen(ic, code.caches[ic as usize].get());
                     code.caches[ic as usize].set(Cache {
                         shape: self.heap.obj(id).shape,
                         epoch: 0,
@@ -2687,6 +2819,7 @@ impl Vm {
                     });
                 // Only if this one property was all that changed.
                 if added && self.heap.follows(before, self.heap.obj(id).shape) {
+                    code.jit.seen(ic, code.caches[ic as usize].get());
                     code.caches[ic as usize].set(Cache {
                         shape: before,
                         epoch: self.heap.epoch,
@@ -3194,7 +3327,7 @@ impl Vm {
         Ok((f, proto))
     }
 
-    fn make_arguments(&mut self, old: bool) -> ObjId {
+    pub(crate) fn make_arguments(&mut self, old: bool) -> ObjId {
         let f = self.frames.last().expect("a frame");
         let have = (f.argc).min(f.code.params) as usize;
         let from = f.base as usize + 1;
@@ -3614,6 +3747,7 @@ impl Vm {
     /// Take the running function off the stack, to go on later.
     fn park(&mut self) -> ObjId {
         let mut f = self.frames.pop().expect("a frame");
+        f.back = 0;
         let size = f.code.registers as usize;
         let mut registers = Vec::with_capacity(size);
         let base = f.base as usize;
@@ -3644,7 +3778,7 @@ impl Vm {
     /// A generator's parameters are done: make the generator object.
     fn start(&mut self) -> Res<(Frame, Value)> {
         let f = self.frames.last().expect("a frame");
-        let (func, flags, ret) = (f.func, f.flags, f.ret);
+        let (func, flags, ret, back) = (f.func, f.flags, f.ret, f.back);
         let (proto, is_async) = if func == u32::MAX {
             (None, false)
         } else {
@@ -3676,6 +3810,7 @@ impl Vm {
         let f = Frame {
             flags,
             ret,
+            back,
             ..Default::default()
         };
         Ok((f, Value::Obj(o)))
@@ -3894,38 +4029,52 @@ pub mod stats {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
+    #[derive(Default)]
+    struct All {
+        /// What the interpreter ran, by kind.
+        ops: HashMap<std::mem::Discriminant<Op>, (Op, u64)>,
+        /// What machine code asked the engine to do: how, in which line.
+        asked: HashMap<(&'static str, String, u32), u64>,
+    }
     thread_local! {
-        static ALL: RefCell<(HashMap<(String, String), u64>, String, u64)> = Default::default();
+        static ALL: RefCell<All> = Default::default();
+        static ON: bool = std::env::var_os("CJS_STATS").is_some();
     }
 
     pub fn count(op: &Op) {
-        let name = format!("{op:?}");
-        let name = name.split(' ').next().unwrap_or("").to_string();
-        ALL.with_borrow_mut(|a| {
-            let last = std::mem::replace(&mut a.1, name.clone());
-            *a.0.entry((last, name)).or_default() += 1;
-            a.2 += 1;
-        });
+        if ON.with(|x| *x) {
+            ALL.with_borrow_mut(|a| {
+                a.ops
+                    .entry(std::mem::discriminant(op))
+                    .or_insert((*op, 0))
+                    .1 += 1;
+            });
+        }
+    }
+    pub fn asked(how: &'static str, code: &crate::code::Code, pc: usize) {
+        if ON.with(|x| *x) {
+            let source = code.source.as_ref();
+            let line = source.map_or(0, |s| s.place(code.place(pc)).0);
+            let op = format!("{:?}", code.ops[pc]);
+            ALL.with_borrow_mut(|a| *a.asked.entry((how, op, line)).or_default() += 1);
+        }
     }
 
     pub fn show() {
         ALL.with_borrow(|a| {
-            let mut one: HashMap<&str, u64> = HashMap::new();
-            for (k, v) in &a.0 {
-                *one.entry(&k.1).or_default() += v;
+            let mut ops: Vec<_> = a.ops.values().collect();
+            ops.sort_by_key(|x| std::cmp::Reverse(x.1));
+            eprintln!("interpreted {}", ops.iter().map(|x| x.1).sum::<u64>());
+            for (op, n) in ops.iter().take(20) {
+                let name = format!("{op:?}");
+                eprintln!("{n:10} {}", name.split(' ').next().unwrap_or(""));
             }
-            let share = |v: u64| 100.0 * v as f64 / a.2 as f64;
-            let mut one: Vec<_> = one.into_iter().collect();
-            one.sort_by_key(|x| std::cmp::Reverse(x.1));
-            eprintln!("{} instructions", a.2);
-            one.iter()
-                .take(30)
-                .for_each(|x| eprintln!("{:5.1} {}", share(x.1), x.0));
-            let mut two: Vec<_> = a.0.iter().collect();
-            two.sort_by_key(|x| std::cmp::Reverse(x.1));
-            two.iter()
-                .take(40)
-                .for_each(|x| eprintln!("{:5.1} {} {}", share(*x.1), x.0 .0, x.0 .1));
+            let mut asked: Vec<_> = a.asked.iter().collect();
+            asked.sort_by_key(|x| std::cmp::Reverse(x.1));
+            eprintln!("asked {}", asked.iter().map(|x| x.1).sum::<u64>());
+            for ((how, op, line), n) in asked.iter().take(40) {
+                eprintln!("{n:10} {how} {op} line {line}");
+            }
         });
     }
 }

@@ -1,6 +1,6 @@
 # How Cognet JS works
 
-For those who want to work on it. Sizes and names are of version 0.1.
+For those who want to work on it. Sizes and names are of version 0.2.
 
 ## The way of a program
 
@@ -36,8 +36,8 @@ variables and above whatever an exception handler would need.
 `Value` is an enum of 16 bytes: undefined, null, booleans, numbers, strings
 and big integers (both shared by counting), symbols, and objects, which are a
 number: their place in one large array, the heap (`heap.rs`). That is what
-makes the engine possible without `unsafe`: a stale number can lead to the
-wrong object, never to memory that isn't an object.
+makes the engine possible without `unsafe` but for machine code: a stale
+number can lead to the wrong object, never to memory that isn't an object.
 
 - **Shapes.** Objects with the same properties made in the same order share a
   shape: the list of names and where each is. An instruction that reads a
@@ -52,8 +52,12 @@ wrong object, never to memory that isn't an object.
 ## Memory
 
 A mark-and-sweep collector. It starts when what was allocated since the last
-time is about as much as was alive then. The roots are the registers of all
-running functions, globals, jobs that wait, and `vm.temps`.
+time is about as much as was alive then, but not before 8 MB. The roots are
+the registers of all running functions, globals, jobs that wait, and
+`vm.temps`.
+
+Small pieces come from `alloc.rs` if the program that uses the engine says so
+(`cjs` does): lists of free pieces, one for each size and thread.
 
 **The rule for functions written in Rust:** an object you hold in a Rust
 variable while you allocate or call anything must be reachable, so give it to
@@ -64,12 +68,60 @@ bytes.
 
 Generators and async functions keep a copy of their registers while they wait.
 
+## Machine code
+
+`jit/` makes it, for functions that were called or went round a loop some
+hundred times.
+
+    code ─ flow.rs (what is still wanted where) ─ comp.rs ─ x64.rs or a64.rs ─► mem.rs
+
+**It is the interpreter's equal, not its successor.** A function's registers
+stay at their places on the engine's stack, and its `Frame` on the list of
+frames. So machine code can stop at any instruction and the interpreter goes
+on with it; a loop that runs already can go over to machine code; errors,
+generators and the collector don't know the difference. Calling a function
+from machine code is a new frame and a jump, never a call of the processor's,
+so that the depth of a program is no matter of the real stack.
+
+**It guesses.** `comp.rs` goes through a function noting, for each register,
+what kind of value it has and where (`Rs`), again and again until what it
+takes for true at the head of each loop holds on every way there. Numbers in
+busy loops get a *home* in the processor. What can't be known is guessed: from
+what the caches in `Code` have seen, and from the values that the registers
+and the properties behind them have at that moment (`foresee`). The code
+checks each guess, and if one is wrong it *leaves*: `Vm::left` notes what was
+wrong, and after a dozen times the function is made anew without that guess.
+What was learned is kept in `Learned::hints`, some bits for each instruction.
+
+**Ways out of it**, from cheap to dear: `light`, for what needs the engine but
+can't call anything of the program's (a new object, joining strings): the
+homes stay as they are. `heavy`: do the instruction the interpreter's way;
+everything goes to the stack and is fetched again after. `leave`: the
+interpreter goes on.
+
+**Rules.**
+
+- A guess may be wrong, a fact may not. `Rs` holds facts. If you add one, ask
+  what `heavy`, `light`, `meet` and `convert` do to it.
+- Nothing may be changed before the last `leave` of an instruction, as the
+  interpreter does the whole instruction again.
+- `clean` says that what is on the stack isn't counted. Letting go of a value
+  without writing another one over it would let go of it twice.
+- Objects that machine code knows by number must stay or be noticed when they
+  go: `pins`.
+- Where things are in memory is looked up at the start (`layout.rs`), and if
+  something isn't as expected there is no machine code.
+
+Memory for code can be written or run, never both at once. On macOS a signed
+program needs the entitlement `com.apple.security.cs.allow-jit`; without it,
+or where a system forbids it, everything is interpreted.
+
 ## Limits
 
 `vm.limits` has a time, a size for the heap, a counter of the memory of the
 whole program that a host can lend, a depth for calls, and extra time for
-WebAssembly. The interpreter looks at them after a few thousand jumps and
-calls, and built-in functions with loops call `vm.tick`. A stop is
+WebAssembly. The interpreter and machine code look at them after a few
+thousand jumps and calls, and built-in functions with loops call `vm.tick`. A stop is
 `Halt::Stop`. It isn't an exception: no `catch` and no `finally` runs.
 
 Rust code that calls itself (the parser, `JSON.stringify`, regular
@@ -111,5 +163,13 @@ their input, look at the clock and end; there are no files.
 
 ## Finding out what is slow
 
-`cargo run --release --features stats` counts instructions and pairs of
-them. Octane and the like are run with `cjs FILE`.
+With `--features stats`, `cjs` tells more if these are set:
+
+- `CJS_STATS`: what was interpreted, and what machine code had to ask the
+  engine for, by line of the program. That is where to look first.
+- `CJS_JIT=1`: each function that was made into machine code, and each guess
+  that went wrong; `=2` also shows what was found out about each instruction.
+- `CJS_ASM=FOLDER`: the machine code itself, for a disassembler.
+- `CJS_CODE`: the instructions of each function.
+
+Octane and the like are run with `cjs FILE`.

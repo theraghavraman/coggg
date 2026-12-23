@@ -528,7 +528,7 @@ impl Vm {
     }
 
     /// `instanceof` for a function whose prototype is known already.
-    pub fn quick_instance(&self, o: ObjId, class: ObjId) -> Option<bool> {
+    pub fn quick_instance(&self, o: Option<ObjId>, class: ObjId) -> Option<bool> {
         let x = self.heap.obj(class);
         let Kind::Function(c) = &x.kind else {
             return None;
@@ -540,7 +540,9 @@ impl Vm {
         if !matches!(x.slots.get(m.slot as usize), Some(Value::Obj(p)) if p.0 == m.proto) {
             return None;
         }
-        let mut at = o;
+        let Some(mut at) = o else {
+            return Some(false);
+        };
         for _ in 0..64 {
             if matches!(self.heap.obj(at).kind, Kind::Proxy(_)) {
                 return None;

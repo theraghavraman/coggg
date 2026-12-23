@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.1.0
+
+Busy scripts become machine code.
+
+- **A compiler to machine code**, written for Cognet like the rest of its
+  engine, for Intel and AMD processors and for ARM, Apple's among them. What a
+  page's scripts do again and again runs up to eight times faster than in 3.0:
+  in the Octane tests, Richards went from 1156 to 8705 points, Crypto from 1737
+  to 10,999 and NavierStokes from 2627 to 21,370. Pages open as quickly as
+  before; it is work that takes long which gets shorter.
+- All official tests that passed before pass with machine code too, on both
+  kinds of processors.
+- `cognet --no-jit` (or `COGNET_JS_NO_JIT=1`) runs without it.
+- Memory is given out and collected more quickly, which helps scripts that make
+  many small objects.
+- Methods of strings, getters, `super` and functions called by `forEach`,
+  `map` and `sort` take less time. Lists that are filled from the end are no
+  longer slow.
+- For those who package Cognet: a signed app for macOS now needs the
+  entitlement `com.apple.security.cs.allow-jit`, which
+  `scripts/package-macos.sh` adds.
+
 ## 3.0.0
 
 Cognet has its own JavaScript engine. It was written for Cognet from scratch,

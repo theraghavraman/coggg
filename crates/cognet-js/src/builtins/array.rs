@@ -116,7 +116,7 @@ impl Vm {
     pub fn simple(&self, o: ObjId) -> bool {
         let f = self.heap.obj(o).flags;
         let odd = flag::SPARSE | flag::EXOTIC | flag::FIXED | flag::LENGTH_FIXED;
-        f & flag::ARRAY != 0 && f & odd == 0 && self.plain_index()
+        f & flag::ARRAY != 0 && f & odd == 0 && self.usual_array(o)
     }
 
     /// An element, with the short way for plain arrays.

@@ -20,6 +20,7 @@ check "binary reports $WANT" "'$APP/Contents/MacOS/cognet' --version | grep -qx 
 check "signature valid" "codesign --verify --deep --strict --verbose=2 '$APP'"
 check "signed with a Developer ID (not ad-hoc)" "codesign -dvv '$APP' 2>&1 | grep -q '^Authority=Developer ID Application'"
 check "hardened runtime" "codesign -dvv '$APP' 2>&1 | grep -q 'flags=.*runtime'"
+check "may make machine code" "codesign -d --entitlements - '$APP' 2>/dev/null | grep -q 'com.apple.security.cs.allow-jit'"
 check "secure timestamp" "codesign -dvv '$APP' 2>&1 | grep -q '^Timestamp='"
 check "notarization ticket stapled" "xcrun stapler validate '$APP'"
 check "Gatekeeper accepts it" "spctl --assess --type execute --verbose=4 '$APP'"

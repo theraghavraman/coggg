@@ -1,9 +1,16 @@
 //! Cognet JS: a JavaScript engine written from scratch.
-#![forbid(unsafe_code)]
+//!
+//! There is no unsafe code in it, except in [`jit`], which makes machine code;
+//! without the feature of that name, there is none at all.
+#![cfg_attr(not(feature = "jit"), forbid(unsafe_code))]
+#![cfg_attr(feature = "jit", deny(unsafe_code))]
 // `!(a < b)` is not `a >= b` in a language with NaN, and `from_…` names
 // what a value or a piece of text begins as.
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::wrong_self_convention)]
 
+#[cfg(feature = "jit")]
+#[allow(unsafe_code)]
+pub mod alloc;
 pub mod ast;
 pub mod bigint;
 mod builtins;
@@ -14,6 +21,20 @@ pub mod compiler;
 pub mod conv;
 pub mod date;
 pub mod heap;
+#[cfg(all(
+    feature = "jit",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(unix, all(windows, target_arch = "x86_64")),
+))]
+#[allow(unsafe_code)]
+pub mod jit;
+#[cfg(not(all(
+    feature = "jit",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(unix, all(windows, target_arch = "x86_64")),
+)))]
+#[path = "nojit.rs"]
+pub mod jit;
 pub mod lexer;
 pub mod modules;
 pub mod names;

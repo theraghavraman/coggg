@@ -32,6 +32,12 @@ struct Inner {
     rope: Cell<Option<Box<(JsStr, JsStr)>>>,
 }
 
+impl JsStr {
+    /// Where its length is, in what it points to.
+    #[cfg(feature = "jit")]
+    pub(crate) const LENGTH_AT: usize = std::mem::offset_of!(Inner, len);
+}
+
 impl Drop for Inner {
     // Ropes can be very deep: take them apart without recursion.
     fn drop(&mut self) {

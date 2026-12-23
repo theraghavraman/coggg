@@ -193,7 +193,9 @@ start page as "Images (v0.3)").
 **New in 3.0: a JavaScript engine of its own.**
 - **The language** is run by `crates/cognet-js`; its README says what it passes
   and how fast it is, its DESIGN how it works. Differences to other browsers:
-  no `Temporal`, `Intl` only for American English, no compiler to machine code.
+  no `Temporal`, `Intl` only for American English.
+- **Machine code** (3.1) for functions that run often; `--no-jit` turns it off.
+  WebAssembly and regular expressions are interpreted.
 - **WebAssembly** with everything in version 3.0 of its standard, and
   `compileStreaming` and `instantiateStreaming`. It may work 20 seconds longer
   than the ten other scripts have while a page loads.

@@ -48,8 +48,13 @@ impl Default for LastMatch {
 
 /// A function under way.
 #[derive(Debug, Default)]
+#[repr(C)]
 pub struct Frame {
     pub code: Rc<Code>,
+    /// What most functions don't need.
+    pub more: Option<Box<More>>,
+    /// Where its caller goes on in machine code; 0 if that is interpreted.
+    pub back: usize,
     pub pc: u32,
     /// The place on the stack of register 0, which holds `this`.
     pub base: u32,
@@ -60,8 +65,6 @@ pub struct Frame {
     /// The caller's register for the result.
     pub ret: R,
     pub flags: u8,
-    /// What most functions don't need.
-    pub more: Option<Box<More>>,
 }
 
 #[derive(Debug, Default)]
@@ -127,6 +130,22 @@ impl Frames {
     pub fn leave(&mut self) {
         self.len -= 1;
     }
+    /// Have room for one more, so that machine code needn't ask for it.
+    #[cfg(feature = "jit")]
+    pub(crate) fn room(&mut self, nothing: &Rc<Code>, most: usize) {
+        if self.all.len() <= self.len && self.len < most {
+            for _ in 0..32 {
+                self.all.push(Frame::blank(nothing));
+            }
+        }
+    }
+    /// The places of all functions, and how many there are.
+    #[cfg(feature = "jit")]
+    pub(crate) fn raw(&mut self) -> (*mut Frame, usize) {
+        (self.all.as_mut_ptr(), self.all.len())
+    }
+    #[cfg(feature = "jit")]
+    pub(crate) const LEN_AT: usize = std::mem::offset_of!(Frames, len);
     /// Forget functions that are done.
     pub fn tidy(&mut self) {
         self.all.truncate(self.len);
@@ -147,12 +166,29 @@ pub const RETURNED: u8 = 16;
 pub const LEARN: u8 = 32;
 
 impl Frame {
+    #[cfg(feature = "jit")]
+    fn blank(code: &Rc<Code>) -> Frame {
+        Frame {
+            code: code.clone(),
+            more: None,
+            back: 0,
+            pc: 0,
+            base: 0,
+            env: 0,
+            func: 0,
+            target: None,
+            argc: 0,
+            ret: 0,
+            flags: 0,
+        }
+    }
     pub fn trace(&self, m: &mut Marker) {
         m.envs.push(EnvId(self.env));
         if self.func != u32::MAX {
             m.objs.push(ObjId(self.func));
         }
         m.objs.extend(self.target);
+        self.code.jit.trace(m);
         if let Some(x) = &self.more {
             m.objs.extend(x.co);
             m.objs.extend(x.promise);
@@ -348,6 +384,8 @@ pub struct Vm {
     /// Built-in functions that are written in JavaScript.
     pub internal: QuickMap<&'static str, Value>,
     pub wasm: crate::wasm::Store,
+    /// Machine code for what runs often.
+    pub jit: crate::jit::Jit,
     /// Only for the command line; browsers have their own.
     pub timers: crate::cli::Timers,
 }
@@ -411,9 +449,11 @@ impl Vm {
             joining: Vec::new(),
             internal: Default::default(),
             wasm: Default::default(),
+            jit: Default::default(),
             timers: Default::default(),
         };
         crate::builtins::setup(&mut vm);
+        vm.note_known();
         vm
     }
 
@@ -801,6 +841,7 @@ impl Vm {
             wasm,
             internal,
             typed_classes,
+            jit,
             ..
         } = self;
         let due = heap.collect(&mut |m| {
@@ -814,6 +855,7 @@ impl Vm {
             m.objs.extend(templates.iter());
             m.objs.extend(typed_classes.iter());
             m.objs.extend(unhandled.iter());
+            jit.trace(m);
             for j in jobs.iter() {
                 match j {
                     Job::React(r, _, v) => {
@@ -836,6 +878,7 @@ impl Vm {
             wasm.trace(m);
             internal.values().for_each(|v| m.value(v));
         });
+        self.unpin();
         for (f, v) in due {
             self.jobs.push_back(Job::Call(Value::Obj(f), vec![v]));
         }
@@ -887,9 +930,12 @@ impl Vm {
         let old = self.sp;
         self.sp = at + 1 + argc;
         let r = match &self.heap.obj(id).kind {
-            Kind::Function(_) => self
-                .enter(id, at, argc, None, 0, ENTRY)
-                .and_then(|_| self.run()),
+            Kind::Function(_) => match self.call_quick(id, at, argc) {
+                Some(r) => r,
+                None => self
+                    .enter(id, at, argc, None, 0, ENTRY)
+                    .and_then(|_| self.run()),
+            },
             Kind::Native(f) => {
                 let f = f.f;
                 self.call_native(
@@ -953,7 +999,9 @@ impl Vm {
         match made {
             Ok(mut c) => {
                 c.source = Some(p.source.clone());
-                c.quick = !c.extra && (p.is_gen || !p.is_async);
+                c.plain = p.is_gen || !p.is_async;
+                c.quick = c.plain && !c.extra;
+                c.jit.callable(c.quick, c.old_this);
                 self.heap.bytes += c.ops.len() * 16;
                 #[cfg(feature = "stats")]
                 if std::env::var("CJS_CODE").is_ok() {
@@ -1059,6 +1107,7 @@ impl Vm {
             ret,
             flags,
             more,
+            back: 0,
         });
         Ok(())
     }

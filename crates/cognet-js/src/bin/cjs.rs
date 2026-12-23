@@ -4,6 +4,10 @@ use cognet_js::cli::{describe, Files};
 use cognet_js::vm::{Halt, Vm};
 use std::io::{BufRead, Write};
 
+#[cfg(feature = "jit")]
+#[global_allocator]
+static MEMORY: cognet_js::alloc::Quick = cognet_js::alloc::Quick;
+
 const HELP: &str = "Cognet JS
 
   cjs FILE [ARGUMENTS]   run a file (.js, .mjs, .ts, .mts, .wasm)
@@ -12,6 +16,7 @@ const HELP: &str = "Cognet JS
 
   --module   the file is a module, whatever its name
   --time     say how long it took
+  --no-jit   interpret everything: no machine code
 ";
 
 fn main() {
@@ -35,6 +40,7 @@ fn run() -> i32 {
             .position(|a| a == name);
         i.map(|i| args.remove(i)).is_some()
     };
+    let interpret = flag("--no-jit");
     if flag("--help") {
         print!("{HELP}");
         return 0;
@@ -47,6 +53,9 @@ fn run() -> i32 {
     let start = std::time::Instant::now();
     let mut vm = Vm::new();
     vm.set_host(Box::new(Files::default()));
+    if interpret {
+        vm.jit.turn_off();
+    }
     let code = match args.first().map(String::as_str) {
         None => talk(&mut vm),
         Some("-e") => {

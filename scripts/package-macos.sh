@@ -72,10 +72,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
+# Scripts become machine code while they run, which the hardened runtime only
+# allows to programs that say so. Without it they would be interpreted.
+ENTITLEMENTS=$(mktemp)
+cat > "$ENTITLEMENTS" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+</dict>
+</plist>
+PLIST
 if [ -n "${COGNET_SIGN_IDENTITY:-}" ]; then
-  codesign --force --options runtime --timestamp --sign "$COGNET_SIGN_IDENTITY" "$APP"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" \
+    --sign "$COGNET_SIGN_IDENTITY" "$APP"
 else
   codesign --force --sign - --timestamp=none "$APP"
 fi
+rm -f "$ENTITLEMENTS"
 codesign --verify --deep --strict --verbose=2 "$APP"
 echo "packaged $APP ($VERSION, $(lipo -archs "$APP/Contents/MacOS/cognet"))"

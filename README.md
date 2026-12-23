@@ -45,9 +45,9 @@ It isn't a replacement for your main browser yet. These don't work:
   pages (`<iframe>`), which many sign-in and payment forms need
 - the largest web apps (mail, maps, editors), databases in the page
   (IndexedDB), and components with styles of their own (shadow trees)
-- long calculations at full speed: Cognet's JavaScript engine doesn't make
-  machine code. In the Octane tests it is 7 to 90 times slower than Chrome's,
-  which games and the like will show
+- long calculations at Chrome's speed: since 3.1 Cognet turns busy scripts into
+  machine code, but in the Octane tests it is still 3 to 20 times slower than
+  Chrome's engine; WebAssembly isn't turned into machine code yet
 - uploading files, printing
 - extensions, and sync between computers
 - screen readers: Cognet doesn't describe its window to them yet
