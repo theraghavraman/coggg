@@ -40,8 +40,10 @@ fn hit_test_padding_and_outside() {
     assert_eq!(hit(25.0, 25.0), Some(id(&s, "card")));
     // To the right of the short text but inside the paragraph box.
     assert_eq!(hit(300.0, 40.0), Some(id(&s, "lead")));
-    // In the card's margin: falls through to body.
-    assert_eq!(hit(5.0, 5.0), s.doc.body());
+    // In the card's margin: beside it is the body, and above it, where its
+    // margin comes out of the body, the page's root.
+    assert_eq!(hit(5.0, 25.0), s.doc.body());
+    assert_eq!(hit(5.0, 5.0), s.doc.document_element());
     // Below everything: html.
     assert_eq!(hit(5.0, 5000.0), s.doc.document_element());
 }

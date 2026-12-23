@@ -705,6 +705,7 @@ pub(crate) fn layout_lines(
     let mut top = y;
     for (li, (mut pieces, end)) in lines.into_iter().zip(ends).enumerate() {
         let (band_off, band_w) = bands.get(li).copied().unwrap_or((0.0, width));
+        let edge = x;
         let (x, width) = (x + band_off, band_w);
         // Trim trailing collapsible space (before any closing edges).
         if let Some(last) = pieces.iter_mut().rev().find(|p| p.text != EDGE) {
@@ -792,7 +793,7 @@ pub(crate) fn layout_lines(
                     ctx.mark(it.source, pen, top);
                 } else {
                     let below = if fragments.is_empty() { 0.0 } else { line_h };
-                    ctx.mark(it.source, x, top + below);
+                    ctx.mark(it.source, edge, top + below);
                 }
                 continue;
             }

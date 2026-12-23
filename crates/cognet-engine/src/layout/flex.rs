@@ -770,6 +770,7 @@ pub(crate) fn layout_flex(
                     let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, cw, true);
                     let mut a = anonymous_box(lines, cw, h);
                     a.children = ctx.take_inline_blocks(mark);
+                    a.fit.statics = ctx.marked.take();
                     a
                 }
             };
@@ -906,6 +907,7 @@ pub(crate) fn layout_flex(
                     let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, main, true);
                     let mut a = anonymous_box(lines, main, h);
                     a.children = ctx.take_inline_blocks(mark);
+                    a.fit.statics = ctx.marked.take();
                     a
                 }
             };

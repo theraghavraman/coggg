@@ -944,6 +944,7 @@ pub(crate) fn layout_grid(
                 let (lines, h) = super::inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, w, true);
                 let mut a = flex::anonymous_box(lines, w, h);
                 a.children = ctx.take_inline_blocks(mark);
+                a.fit.statics = ctx.marked.take();
                 (a, 0.0)
             }
         };

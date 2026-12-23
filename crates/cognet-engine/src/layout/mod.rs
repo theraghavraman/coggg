@@ -249,6 +249,11 @@ pub(crate) struct Fit {
     pending: Vec<AbsPending>,
     /// Where in the box's notes those about its flex or grid layout are.
     notes: (usize, usize),
+    /// The margin below the box, when that of its last block came out.
+    below: Option<Margins>,
+    /// Where absolutely positioned boxes would be if they were not. The box
+    /// can move after they were put on the list of their containing block.
+    statics: Vec<(NodeId, f32, f32)>,
 }
 
 /// Painting layer of a box: floats paint over the in-flow blocks around
@@ -313,6 +318,10 @@ impl LayoutBox {
         for p in &mut self.fit.pending {
             p.static_x += dx;
             p.static_y += dy;
+        }
+        for s in &mut self.fit.statics {
+            s.1 += dx;
+            s.2 += dy;
         }
         for c in &mut self.children {
             c.translate(dx, dy);
@@ -870,6 +879,10 @@ pub(crate) struct Ctx<'a> {
     pub(crate) heights: std::cell::RefCell<Vec<Option<f32>>>,
     /// The content height the next box laid out must have.
     pub(crate) given: std::cell::Cell<Option<(NodeId, f32)>>,
+    /// What [`Ctx::mark`] was told since the box around it asked.
+    pub(crate) marked: std::cell::RefCell<Vec<(NodeId, f32, f32)>>,
+    /// The next box laid out is a block in the normal flow of another.
+    pub(crate) in_flow: std::cell::Cell<bool>,
     /// How many more boxes may be arranged again for another height, and how
     /// deep in grids being done over the current one is. Both bound the work
     /// on absurdly nested pages.
@@ -977,6 +990,7 @@ impl Ctx<'_> {
     /// Where an absolutely positioned element would have been, now that the
     /// line it is in is known.
     pub fn mark(&self, n: NodeId, x: f32, y: f32) {
+        self.marked.borrow_mut().push((n, x, y));
         for list in self.abs.borrow_mut().iter_mut().rev() {
             if let Some(p) = list.iter_mut().rev().find(|p| p.block.node == n) {
                 (p.static_x, p.static_y) = (x, y);
@@ -1077,6 +1091,8 @@ pub fn layout_document(
         viewport,
         heights: std::cell::RefCell::new(vec![Some(viewport.1)]),
         given: Default::default(),
+        in_flow: Default::default(),
+        marked: Default::default(),
         refits: std::cell::Cell::new(MAX_REFITS),
         widths: Default::default(),
         regrids: Default::default(),
@@ -1159,14 +1175,88 @@ fn reach(b: &LayoutBox, clips: &std::collections::HashMap<NodeId, Rect>, bottom:
     }
 }
 
-fn collapse(a: f32, b: f32) -> f32 {
-    if a >= 0.0 && b >= 0.0 {
-        a.max(b)
-    } else if a < 0.0 && b < 0.0 {
-        a.min(b)
-    } else {
-        a + b
+/// Margins that have come together: the largest and the most negative.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Margins(f32, f32);
+
+impl Margins {
+    fn of(m: f32) -> Margins {
+        Margins(m.max(0.0), m.min(0.0))
     }
+
+    fn and(self, o: Margins) -> Margins {
+        Margins(self.0.max(o.0), self.1.min(o.1))
+    }
+
+    fn total(self) -> f32 {
+        self.0 + self.1
+    }
+}
+
+/// Whether the margins of what is in this block of the normal flow can't
+/// come out of it: it is laid out as a page of its own.
+fn keeps_margins(ctx: &Ctx, b: &BuildBlock, st: &ComputedStyle) -> bool {
+    b.anon_table
+        || is_button(ctx, b.node)
+        || st.inline_level
+        || st.flow_root
+        || st.overflow != Overflow::Visible
+        || !matches!(st.display, Display::Block | Display::ListItem)
+        || ctx.is_image(b.node)
+}
+
+/// Whether nothing (padding or a border) is between a box's edge on this
+/// side (0 the top, 2 the bottom) and what is in it.
+fn is_open(st: &ComputedStyle, side: usize, cb_w: f32) -> bool {
+    st.used_border()[side] == 0.0 && st.padding[side].resolve(cb_w).unwrap_or(0.0) == 0.0
+}
+
+/// The margin above a block, with those of its first blocks that come out
+/// at its top. The second value is there if the block is empty: all its
+/// margins are one then, the one below it included.
+fn margin_above(
+    ctx: &Ctx,
+    b: &BuildBlock,
+    cb_w: f32,
+    depth: usize,
+) -> (Margins, Option<Margins>) {
+    if b.anon_table {
+        return Default::default();
+    }
+    let st = ctx.style(b.node);
+    let own = |i: usize| Margins::of(st.margin[i].resolve(cb_w).unwrap_or(0.0));
+    let mut all = own(0);
+    if depth > crate::html::MAX_DEPTH || keeps_margins(ctx, b, st) || !is_open(st, 0, cb_w) {
+        return (all, None);
+    }
+    let mut floats = false;
+    for c in &b.children {
+        let BuildChild::Block(c) = c else {
+            return (all, None);
+        };
+        if !c.anon_table {
+            let cst = ctx.style(c.node);
+            if cst.is_out_of_flow() {
+                continue;
+            }
+            if cst.is_floated() {
+                floats = true;
+                continue;
+            }
+            if floats && cst.clear != Clear::None {
+                return (all, None);
+            }
+        }
+        match margin_above(ctx, c, cb_w, depth + 1) {
+            (_, Some(m)) => all = all.and(m),
+            (m, None) => return (all.and(m), None),
+        }
+    }
+    let empty = st.display != Display::ListItem
+        && is_open(st, 2, cb_w)
+        && matches!(st.height, Size::Auto | Size::Px(0.0))
+        && matches!(st.min_height, Size::Auto | Size::Px(0.0));
+    (all, empty.then(|| all.and(own(2))))
 }
 
 /// A `<button>`: its contents are centred in it, and it is no wider than
@@ -1196,6 +1286,7 @@ pub(crate) fn layout_block(
     forced_width: Option<(f32, String)>,
 ) -> LayoutBox {
     let given_h = ctx.given.take().filter(|g| g.0 == b.node).map(|g| g.1);
+    let in_flow = ctx.in_flow.take();
     if b.anon_table {
         return table::layout_table(
             ctx,
@@ -1390,6 +1481,7 @@ pub(crate) fn layout_block(
     let establishes_bfc = depth == 0
         || is_button(ctx, b.node)
         || st.inline_level
+        || st.flow_root
         || forced_width.is_some()
         || st.is_floated()
         || st.is_out_of_flow()
@@ -1410,7 +1502,12 @@ pub(crate) fn layout_block(
     let mut children = Vec::new();
     let mut lines = Vec::new();
     let mut cursor = content_y;
-    let mut prev_mb: Option<f32> = None;
+    // What is in a block of the normal flow can share its margins.
+    let shares = in_flow && !establishes_bfc && !keeps_margins(ctx, b, st);
+    // The margin that ends at `cursor`, and whether what comes next is still
+    // at the top of the block with the block's own margin above it.
+    let mut prev_mb: Option<Margins> = None;
+    let mut at_top = shares && is_open(st, 0, cb_w);
     let direct_inline = b.children.len() == 1 && matches!(b.children[0], BuildChild::Inline(_));
     let is_grid = st.display == Display::Grid && replaced.is_none();
     let is_flex = st.display == Display::Flex || is_grid;
@@ -1435,6 +1532,17 @@ pub(crate) fn layout_block(
         notes.extend(out.notes);
     }
 
+    let mut statics: Vec<(NodeId, f32, f32)> = Vec::new();
+    if is_flex {
+        for c in &b.children {
+            match c {
+                BuildChild::Block(c) if !c.anon_table && ctx.style(c.node).is_out_of_flow() => {
+                    statics.push((c.node, x, content_y));
+                }
+                _ => {}
+            }
+        }
+    }
     for child in b.children.iter().filter(|_| !is_flex) {
         match child {
             BuildChild::Block(cb) => {
@@ -1459,6 +1567,7 @@ pub(crate) fn layout_block(
                     if let Some(l) = list {
                         l.push(pending);
                     }
+                    statics.push((cb.node, x, cursor));
                     continue;
                 }
                 if !cb.anon_table && cst.is_floated() {
@@ -1466,7 +1575,25 @@ pub(crate) fn layout_block(
                     continue;
                 }
                 #[allow(clippy::redundant_closure_call)]
-                let (y_start, cx, cw, clearance_note, collapsed) = (|| {
+                let (y_start, cx, cw, clearance_note, collapsed, empty) = (|| {
+                    let cmt = if cb.anon_table {
+                        0.0
+                    } else {
+                        cst.margin[0].resolve(content_w).unwrap_or(0.0)
+                    };
+                    let (above, mut empty) = margin_above(ctx, cb, content_w, depth + 1);
+                    let before = prev_mb.unwrap_or_default();
+                    // Where the box's border begins, once the margins between
+                    // it and what is above have come together. At the top of
+                    // this block they are above this block already.
+                    let both = before.and(above);
+                    let (mut top, mut collapsed) = if at_top {
+                        (cursor, None)
+                    } else {
+                        let top = cursor - before.total() + both.total();
+                        let told = |p: Margins| (p.total(), above.total(), both.total());
+                        (top, prev_mb.map(told))
+                    };
                     let mut clearance_note = None;
                     if !cb.anon_table && cst.clear != Clear::None {
                         let cy = ctx
@@ -1474,44 +1601,40 @@ pub(crate) fn layout_block(
                             .borrow()
                             .last()
                             .and_then(|f| f.clear_y(cst.clear));
-                        if let Some(cy) = cy {
-                            if cy > cursor {
-                                clearance_note = Some(format!(
-                                    "clear: {} moves the box down {} to below the floats",
-                                    format!("{:?}", cst.clear).to_ascii_lowercase(),
-                                    px(cy - cursor)
-                                ));
-                                cursor = cy;
-                                prev_mb = None;
-                            }
+                        if let Some(cy) = cy.filter(|cy| *cy > top) {
+                            clearance_note = Some(format!(
+                                "clear: {} moves the box down {} to below the floats",
+                                format!("{:?}", cst.clear).to_ascii_lowercase(),
+                                px(cy - top)
+                            ));
+                            top = cy;
+                            collapsed = None;
+                            empty = None;
                         }
                     }
-                    let cmt = if cb.anon_table {
-                        0.0
-                    } else {
-                        cst.margin[0].resolve(content_w).unwrap_or(0.0)
-                    };
-                    let (y_start, collapsed) = match prev_mb {
-                        Some(pmb) => {
-                            let c = collapse(pmb, cmt);
-                            (cursor - pmb + c - cmt, Some((pmb, cmt, c)))
-                        }
-                        None => (cursor, None),
-                    };
+                    if let Some(all) = empty.filter(|_| !at_top) {
+                        // All its margins are one with those around it.
+                        let all = before.and(all);
+                        cursor += all.total() - before.total();
+                        prev_mb = Some(all);
+                    }
+                    let y_start = top - cmt;
                     // A block that makes its own formatting context (a table,
                     // overflow other than visible, a flex container) is placed
                     // beside floats rather than under them.
                     let child_bfc = cb.anon_table
+                        || cst.flow_root
                         || cst.overflow != Overflow::Visible
-                        || matches!(cst.display, Display::Flex | Display::Table);
+                        || matches!(cst.display, Display::Flex | Display::Grid | Display::Table);
                     let (cx, cw) = if child_bfc {
-                        let (off, w) = ctx.float_band(y_start + cmt, 1.0, x, content_w);
+                        let (off, w) = ctx.float_band(top, 1.0, x, content_w);
                         (x + off, w)
                     } else {
                         (x, content_w)
                     };
-                    (y_start, cx, cw, clearance_note, collapsed)
+                    (y_start, cx, cw, clearance_note, collapsed, empty)
                 })();
+                ctx.in_flow.set(true);
                 let mut lb = layout_block(ctx, cb, cx, cw, y_start, depth + 1, None);
                 #[allow(clippy::redundant_closure_call)]
                 (|| {
@@ -1534,8 +1657,13 @@ pub(crate) fn layout_block(
                             ));
                         }
                     }
-                    cursor = lb.dims.margin_box().bottom();
-                    prev_mb = Some(lb.dims.margin.bottom);
+                    if empty.is_none() {
+                        let below = Margins::of(lb.dims.margin.bottom);
+                        let below = lb.fit.below.unwrap_or(below);
+                        cursor = lb.dims.border_box().bottom() + below.total();
+                        prev_mb = Some(below);
+                        at_top = false;
+                    }
                     if !cb.anon_table && cst.is_positioned() {
                         // Relative offsets move the box after layout; the space
                         // it takes in the flow stays where it was.
@@ -1569,6 +1697,10 @@ pub(crate) fn layout_block(
                         children.is_empty(),
                     );
                     let blocks = ctx.take_inline_blocks(mark);
+                    for m in ctx.marked.take() {
+                        statics.retain(|s| s.0 != m.0);
+                        statics.push(m);
+                    }
                     if direct_inline {
                         lines = ls;
                         children.extend(blocks);
@@ -1595,12 +1727,38 @@ pub(crate) fn layout_block(
                     }
                     cursor += h;
                     prev_mb = None;
+                    at_top = false;
                 })();
             }
         }
     }
 
     ctx.heights.borrow_mut().pop();
+    // The last block's margin comes out at the bottom of this one, if
+    // nothing holds it in.
+    let own_mb = Margins::of(margin[2]);
+    let below = prev_mb.filter(|_| {
+        shares
+            && given_h.is_none()
+            && is_open(st, 2, cb_w)
+            && matches!(st.height, Size::Auto)
+            && st.aspect_ratio.is_none()
+    });
+    let below = below.filter(|m| {
+        // Unless `min-height` makes room for it.
+        let least = ctx.known_height(st.min_height).unwrap_or(0.0);
+        cursor - m.total() - content_y >= least
+    });
+    if let Some(m) = below {
+        cursor -= m.total();
+        if m.total() != 0.0 {
+            notes.push(format!(
+                "The margin ({}) of the last block in it comes out below it and becomes one with its own ({})",
+                px(m.total()),
+                px(own_mb.total())
+            ));
+        }
+    }
     // The height of the content alone.
     let mut own_h = 0.0;
     #[allow(clippy::redundant_closure_call)]
@@ -1617,7 +1775,8 @@ pub(crate) fn layout_block(
                 }
             }
         }
-        let mut content_h = cursor - content_y;
+        // Negative margins can't make it less than nothing.
+        let mut content_h = (cursor - content_y).max(0.0);
         own_h = content_h;
         if let Some(r) = &replaced {
             content_h = r.height;
@@ -1734,6 +1893,8 @@ pub(crate) fn layout_block(
         flow: lb.children.len(),
         pending: Vec::new(),
         notes: flow_notes,
+        below: below.map(|m| m.and(own_mb)),
+        statics,
     };
     if is_button(ctx, b.node) && !is_flex {
         // Laid out from the top; what it has is centred next.
@@ -1745,7 +1906,8 @@ pub(crate) fn layout_block(
         fit_height(ctx, b, &mut lb, content_h, depth);
     }
     if abs_cb {
-        let pending = ctx.abs.borrow_mut().pop().unwrap_or_default();
+        let mut pending = ctx.abs.borrow_mut().pop().unwrap_or_default();
+        settle(&lb, &mut pending);
         if depth == 0 {
             // The root's are placed against the window: fixed ones for
             // good, absolute ones where it is before scrolling.
@@ -1760,6 +1922,29 @@ pub(crate) fn layout_block(
         }
     }
     lb
+}
+
+/// The boxes around those waiting for `lb` are in their places now: so is
+/// where each would be if it weren't positioned. A box laid out twice
+/// waits only once.
+fn settle(lb: &LayoutBox, pending: &mut Vec<AbsPending>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut last = std::collections::HashSet::new();
+    let mut keep: Vec<bool> = pending.iter().rev().map(|p| last.insert(p.block.node)).collect();
+    keep.reverse();
+    let mut keep = keep.into_iter();
+    pending.retain(|_| keep.next().unwrap_or(true));
+    let mut todo = vec![lb];
+    while let Some(b) = todo.pop() {
+        for (node, x, y) in &b.fit.statics {
+            if let Some(p) = pending.iter_mut().find(|p| p.block.node == *node) {
+                (p.static_x, p.static_y) = (*x, *y);
+            }
+        }
+        todo.extend(&b.children);
+    }
 }
 
 /// Lay out the absolutely positioned boxes waiting for `lb`, their
@@ -2023,6 +2208,11 @@ fn layout_float(
 ) -> LayoutBox {
     let st = ctx.style(b.node);
     let left = st.float == crate::style::Float::Left;
+    let below = match st.clear {
+        Clear::None => None,
+        c => ctx.floats.borrow().last().and_then(|f| f.clear_y(c)),
+    };
+    let cursor = below.map_or(cursor, |y| y.max(cursor));
     let forced = if ctx.is_image(b.node)
         || st.display == Display::Table
         || st.width.resolve(cb_w).is_some()

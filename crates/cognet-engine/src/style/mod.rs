@@ -828,6 +828,8 @@ pub struct ComputedStyle {
     /// An atomic inline box: `inline-block`, `inline-flex`, `inline-table`
     /// (`display` then says how its inside is laid out).
     pub inline_level: bool,
+    /// `display: flow-root`: a block that keeps its floats and margins in.
+    pub flow_root: bool,
     pub grid: std::sync::Arc<GridStyle>,
     /// `justify-items` and `justify-self` (grid only).
     pub justify_items: ItemAlign,
@@ -945,6 +947,7 @@ impl ComputedStyle {
             order: 0,
             border_box: false,
             inline_level: false,
+            flow_root: false,
             grid: GridStyle::initial(),
             justify_items: ItemAlign::Stretch,
             justify_self: None,
@@ -2420,6 +2423,7 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         Display => {
             cs.display = from.display;
             cs.inline_level = from.inline_level;
+            cs.flow_root = from.flow_root;
         }
         Color => cs.color = from.color,
         BackgroundColor => cs.background_color = from.background_color,
@@ -2622,6 +2626,7 @@ fn apply_value(
     let fs = cs.font_size;
     match prop {
         Display => {
+            cs.flow_root = v.trim().eq_ignore_ascii_case("flow-root");
             cs.inline_level = matches!(
                 v.as_str(),
                 "inline-block" | "inline-flex" | "inline-table" | "inline-grid"

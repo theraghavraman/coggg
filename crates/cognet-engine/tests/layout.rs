@@ -251,3 +251,64 @@ fn real_fonts_measure_consistently() {
     let bold = cognet_engine::FontSpec { bold: true, ..f };
     assert!(fonts.width("Hello, world", &bold) > w);
 }
+
+/// Top and height of the box of each element with an id, in order.
+fn boxes(html: &str, width: f32) -> Vec<(String, f32, f32)> {
+    let s = StyledDocument::from_html(&format!(
+        "<style>* {{ margin: 0; line-height: 20px }}</style>{html}"
+    ));
+    let r = s.render(width, &FixedMeasurer);
+    let mut out = Vec::new();
+    let mut todo = vec![&r.layout.root];
+    while let Some(b) = todo.pop() {
+        let id = b.node.and_then(|n| s.doc.element(n)?.id());
+        if let Some(id) = id {
+            let r = b.dims.border_box();
+            out.push((id.to_string(), r.y, r.height));
+        }
+        todo.extend(b.children.iter().rev());
+    }
+    out
+}
+
+#[test]
+fn margins_come_out_of_blocks() {
+    let is = |html: &str, want: &[(&str, f32, f32)]| {
+        let got = boxes(html, 300.0);
+        let got: Vec<_> = got.iter().map(|(i, y, h)| (i.as_str(), *y, *h)).collect();
+        assert_eq!(got, want, "{html}");
+    };
+    // The first and last child's margins are one with their parent's.
+    is(
+        "<div id=a style='margin: 10px 0'><p id=b style='margin: 30px 0 25px'>x</p></div><p id=c style='margin-top: 5px'>y</p>",
+        &[("a", 30.0, 20.0), ("b", 30.0, 20.0), ("c", 75.0, 20.0)],
+    );
+    // Padding, a border or a context of its own keeps them in.
+    for keeps in ["padding: 1px 0", "border: solid; border-width: 1px 0"] {
+        is(
+            &format!("<div id=a style='{keeps}'><p id=b style='margin: 10px 0'>x</p></div>"),
+            &[("a", 0.0, 42.0), ("b", 11.0, 20.0)],
+        );
+    }
+    for keeps in ["overflow: hidden", "display: flow-root", "display: flex"] {
+        is(
+            &format!("<div id=a style='{keeps}'><p id=b style='margin: 10px 0'>x</p></div>"),
+            &[("a", 0.0, 40.0), ("b", 10.0, 20.0)],
+        );
+    }
+    // All margins of an empty block are one, negative ones taken off.
+    is(
+        "<p id=a>x</p><div id=b style='margin: 10px 0 30px'></div><p id=c style='margin-top: -5px'>y</p>",
+        &[("a", 0.0, 20.0), ("b", 30.0, 0.0), ("c", 45.0, 20.0)],
+    );
+    // `min-height` that isn't reached makes room for the last margin.
+    is(
+        "<div id=a style='min-height: 50px'><p style='margin-bottom: 10px'>x</p></div><p id=c>y</p>",
+        &[("a", 0.0, 50.0), ("c", 50.0, 20.0)],
+    );
+    // A float with `clear` goes below the floats before it.
+    is(
+        "<div id=a style='float: left; width: 50px; height: 30px'></div><div id=b style='float: left; clear: left; width: 50px; height: 10px'></div>",
+        &[("a", 0.0, 30.0), ("b", 30.0, 10.0)],
+    );
+}
