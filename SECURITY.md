@@ -36,8 +36,13 @@ Know these before you rely on it:
 
 - **No sandbox and no separate processes.** All tabs share one process with
   your user account's rights. The engine is memory-safe Rust apart from small
-  parts of its dependencies, but the big browsers have a second wall and
-  Cognet doesn't.
+  parts of its dependencies, the allocator and the compiler to machine code,
+  but the big browsers have a second wall and Cognet doesn't.
+- **Machine code** (since 3.1). In every browser the compiler for scripts is
+  where most dangerous mistakes were found, because Rust can't check what it
+  writes. Cognet's is tested with the official suite and with random programs,
+  but it is new. `cognet --no-jit` runs without it: slower, and with one thing
+  less to go wrong.
 - No warnings about known dangerous sites, and no memory of which sites
   insist on `https` (HSTS).
 - A public name that points at a private address (DNS rebinding) is not
