@@ -941,7 +941,7 @@ pub(crate) fn layout_grid(
             BuildChild::Block(cb) => layout_item(ctx, cb, st.justify_items, w, depth),
             BuildChild::Inline(inl) => {
                 let mark = ctx.inline_mark();
-                let (lines, h) = super::inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, w);
+                let (lines, h) = super::inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, w, true);
                 let mut a = flex::anonymous_box(lines, w, h);
                 a.children = ctx.take_inline_blocks(mark);
                 (a, 0.0)
@@ -1019,6 +1019,7 @@ pub(crate) fn layout_grid(
         }
         let mb = lb.dims.margin_box();
         lb.translate(x + left - mb.x, y + top + dy - mb.y);
+        lb.area = Some((y + top, y + top + h));
         children.push(lb);
     }
     GridOutput {

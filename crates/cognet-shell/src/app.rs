@@ -44,6 +44,7 @@ const FIELD_FONT: FontSpec = FontSpec {
     mono: false,
     italic: false,
     serif: false,
+    ..FontSpec::PLAIN
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -775,6 +776,11 @@ impl BrowserApp {
             // Layout changed (resize, image load, new page): find again so
             // highlights match the new boxes.
             self.refresh_find(false);
+        }
+        if let (Some((_, r)), Some(p)) = (&mut self.rendering, &self.page) {
+            if p.styled.scroll_to(r, self.scroll_y) {
+                self.text_map = Some(TextMap::build(&r.layout));
+            }
         }
         self.rendering.as_ref().map(|(_, r)| r)
     }
@@ -2748,6 +2754,7 @@ impl BrowserApp {
                 mono: false,
                 italic: false,
                 serif: false,
+                ..FontSpec::PLAIN
             };
             let msg = if self.loading.is_some() {
                 "Loading…"
@@ -3002,6 +3009,7 @@ impl BrowserApp {
             mono: false,
             italic: false,
             serif: false,
+            ..FontSpec::PLAIN
         };
         let bookmarked = self.is_bookmarked();
         for (b, glyph) in [
@@ -3086,6 +3094,7 @@ impl BrowserApp {
             mono: false,
             italic: false,
             serif: false,
+            ..FontSpec::PLAIN
         };
         let label = "Inspect";
         let lw = self.fonts.width(label, &f);
@@ -3189,6 +3198,7 @@ impl BrowserApp {
             mono: false,
             italic: false,
             serif: false,
+            ..FontSpec::PLAIN
         };
         let (rects, plus) = self.tab_rects();
         for (i, (r, close)) in rects.iter().enumerate() {
@@ -3276,6 +3286,7 @@ impl BrowserApp {
             mono: false,
             italic: false,
             serif: false,
+            ..FontSpec::PLAIN
         };
         let title = match &self.explanation {
             Some(e) => format!("How Cognet rendered {}", e.label),
@@ -3335,6 +3346,7 @@ impl BrowserApp {
                 mono: false,
                 italic: false,
                 serif: false,
+                ..FontSpec::PLAIN
             };
             canvas.draw_text(
                 &self.fonts,
@@ -3354,6 +3366,7 @@ impl BrowserApp {
             mono: false,
             italic: false,
             serif: false,
+            ..FontSpec::PLAIN
         };
         let lw = self.fonts.width(&label, &lf);
         let color = if label == "No matches" {
@@ -3376,6 +3389,7 @@ impl BrowserApp {
             mono: false,
             italic: false,
             serif: false,
+            ..FontSpec::PLAIN
         };
         for (b, glyph) in [(prev, "▲"), (next, "▼"), (close, "✕")] {
             if rect_contains(b, self.mouse) {
@@ -3404,6 +3418,7 @@ impl BrowserApp {
             mono: false,
             italic: false,
             serif: false,
+            ..FontSpec::PLAIN
         };
         let text = self.status_text();
         let clip = Rect::new(8.0, r.y, self.width - 16.0, STATUS_H);
@@ -3470,6 +3485,7 @@ fn draw_highlight(
             mono: false,
             italic: false,
             serif: false,
+            ..FontSpec::PLAIN
         };
         let w = fonts.width(&text, &f) + 12.0;
         let mut y = anchor.y - 24.0;

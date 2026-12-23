@@ -9,6 +9,7 @@ const F: FontSpec = FontSpec {
     mono: false,
     italic: false,
     serif: false,
+    ..FontSpec::PLAIN
 };
 
 #[test]

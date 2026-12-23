@@ -14,6 +14,7 @@ mod grid;
 pub use grid::grid_template_areas;
 mod inline;
 mod replaced;
+mod sticky;
 mod table;
 
 pub use control::{control_name, ControlPaint, PLACEHOLDER, SELECT_ARROW_W};
@@ -221,6 +222,11 @@ pub struct LayoutBox {
     pub border_colors: Option<[Color; 4]>,
     /// How the box is painted relative to normal-flow content.
     pub layer: Layer,
+    /// How far `position: sticky` has moved the box from where it was laid
+    /// out.
+    pub stuck: f32,
+    /// The top and bottom of its grid area, for a grid item.
+    pub(crate) area: Option<(f32, f32)>,
     /// For giving the box another height later.
     pub(crate) fit: Fit,
 }
@@ -288,6 +294,10 @@ impl LayoutBox {
     pub fn translate(&mut self, dx: f32, dy: f32) {
         self.dims.content.x += dx;
         self.dims.content.y += dy;
+        if let Some(a) = &mut self.area {
+            a.0 += dy;
+            a.1 += dy;
+        }
         for l in &mut self.lines {
             l.translate(dx, dy);
         }
@@ -345,6 +355,10 @@ pub struct LayoutTree {
     /// Boxes that cut off what sticks out of them (`overflow` other than
     /// `visible`), with their padding box.
     pub clips: std::collections::HashMap<NodeId, Rect>,
+    /// Some box is `position: sticky` and may move when the page scrolls.
+    pub sticky: bool,
+    /// Elements the mouse goes through.
+    pub intangible: std::collections::HashSet<NodeId>,
 }
 
 /// A box whose content can scroll, after layout.
@@ -971,14 +985,7 @@ impl Ctx<'_> {
     }
 
     pub fn font(&self, n: NodeId) -> FontSpec {
-        let s = self.style(n);
-        FontSpec {
-            size: s.font_size,
-            bold: s.is_bold(),
-            mono: s.font_family == crate::style::FontFamily::Monospace,
-            serif: s.font_family == crate::style::FontFamily::Serif,
-            italic: s.is_italic(),
-        }
+        self.style(n).font()
     }
 }
 
@@ -1000,6 +1007,8 @@ pub fn layout_document(
             backgrounds: Default::default(),
             scrollers: Vec::new(),
             clips: Default::default(),
+            sticky: false,
+            intangible: Default::default(),
         };
     };
     let ctx = Ctx {
@@ -1054,7 +1063,12 @@ pub fn layout_document(
     // instance on a page with `html { height: 100% }`.
     let mut height = root.dims.margin_box().bottom();
     reach(&root, &clips, &mut height);
-    LayoutTree {
+    let mut tree = LayoutTree {
+        sticky: false,
+        intangible: (0..doc.nodes.len())
+            .map(NodeId)
+            .filter(|&n| styles.get(n).is_some_and(|s| s.untouchable || s.invisible))
+            .collect(),
         clips,
         scrollers,
         root: Some(root),
@@ -1069,7 +1083,9 @@ pub fn layout_document(
                 _ => None,
             })
             .collect(),
-    }
+    };
+    tree.stick(doc, styles, 0.0, viewport.1);
+    tree
 }
 
 /// Extend `bottom` to the lowest edge in `b` that can be scrolled to.
@@ -1478,9 +1494,6 @@ pub(crate) fn layout_block(
                                 px(dy)
                             ));
                         }
-                        if cst.position == Position::Sticky {
-                            lb.notes.push("position: sticky is laid out like relative without offsets: Cognet doesn't stick boxes while scrolling".into());
-                        }
                         lb.layer = Layer::Positioned {
                             z: cst.z_index.unwrap_or(0),
                         };
@@ -1492,7 +1505,15 @@ pub(crate) fn layout_block(
                 #[allow(clippy::redundant_closure_call)]
                 (|| {
                     let mark = ctx.inline_mark();
-                    let (ls, h) = inline::layout_lines(ctx, items, b.node, x, cursor, content_w);
+                    let (ls, h) = inline::layout_lines(
+                        ctx,
+                        items,
+                        b.node,
+                        x,
+                        cursor,
+                        content_w,
+                        children.is_empty(),
+                    );
                     let blocks = ctx.take_inline_blocks(mark);
                     if direct_inline {
                         lines = ls;
@@ -1512,6 +1533,8 @@ pub(crate) fn layout_block(
                             flex_item: None,
                             border_colors: None,
                             layer: Layer::Normal,
+                            stuck: 0.0,
+                            area: None,
                             fit: Fit::default(),
                         });
                     }
@@ -1642,6 +1665,8 @@ pub(crate) fn layout_block(
         flex_item: None,
         border_colors: None,
         layer: Layer::Normal,
+        stuck: 0.0,
+        area: None,
         fit: Fit::default(),
     };
     if st.display == Display::ListItem && st.list_style_type != ListStyle::None {

@@ -1237,6 +1237,8 @@ fn layout_table_boxes(
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
+                    stuck: 0.0,
+                    area: None,
                     fit: Default::default(),
                 }
             }
@@ -1249,7 +1251,7 @@ fn layout_table_boxes(
             }
             CellSrc::Inline(items, style) => {
                 let mark = ctx.inline_mark();
-                let (lines, h) = inline::layout_lines(ctx, items, style, x, 0.0, w);
+                let (lines, h) = inline::layout_lines(ctx, items, style, x, 0.0, w, true);
                 let blocks = ctx.take_inline_blocks(mark);
                 LayoutBox {
                     node: None,
@@ -1265,6 +1267,8 @@ fn layout_table_boxes(
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
+                    stuck: 0.0,
+                    area: None,
                     fit: Default::default(),
                 }
             }
@@ -1495,6 +1499,8 @@ fn layout_table_boxes(
             flex_item: None,
             border_colors: None,
             layer: Layer::Normal,
+            stuck: 0.0,
+            area: None,
             fit: Default::default(),
         }));
     }
@@ -1531,6 +1537,8 @@ fn layout_table_boxes(
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
+                    stuck: 0.0,
+                    area: None,
                     fit: Default::default(),
                 });
             }
@@ -1577,6 +1585,8 @@ fn layout_table_boxes(
             None
         },
         layer: Layer::Normal,
+        stuck: 0.0,
+        area: None,
         fit: Default::default(),
     };
     if grid.captions.is_empty() {
@@ -1624,6 +1634,8 @@ fn layout_table_boxes(
         flex_item: None,
         border_colors: None,
         layer: Layer::Normal,
+        stuck: 0.0,
+        area: None,
         fit: Default::default(),
     }
 }

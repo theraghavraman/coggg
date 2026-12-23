@@ -385,6 +385,7 @@ fn font_of(l: &PLine) -> FontSpec {
         mono: l.mono,
         italic: false,
         serif: false,
+        ..FontSpec::PLAIN
     }
 }
 
@@ -526,6 +527,7 @@ fn draw_box_model(canvas: &mut Canvas, fonts: &FontSet, d: &Dimensions, r: Rect,
         mono: false,
         italic: false,
         serif: false,
+        ..FontSpec::PLAIN
     };
     let label_font = FontSpec {
         size: 10.0,
@@ -533,6 +535,7 @@ fn draw_box_model(canvas: &mut Canvas, fonts: &FontSet, d: &Dimensions, r: Rect,
         mono: false,
         italic: false,
         serif: false,
+        ..FontSpec::PLAIN
     };
     let layers = [
         ("margin", rgba(0xf9cc9d, 255), d.margin),

@@ -57,6 +57,7 @@ const FONT: FontSpec = FontSpec {
     mono: false,
     serif: false,
     italic: false,
+    ..FontSpec::PLAIN
 };
 
 fn item(label: &str, keys: &str, enabled: bool, command: Command) -> MenuItem {

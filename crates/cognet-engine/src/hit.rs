@@ -1,12 +1,13 @@
 //! Hit testing: which element is at a point in document coordinates.
 //!
-//! Text fragments win over the boxes behind them, later siblings win over
-//! earlier ones, and descendants are checked even when they overflow their
-//! parent. Anonymous boxes defer to their parent element.
+//! What is painted on top wins: positioned boxes by their `z-index`, then
+//! floats, then ordinary content, where text wins over the boxes behind it,
+//! later siblings over earlier ones, and descendants are checked even when
+//! they overflow their parent. Anonymous boxes defer to their parent element.
+//! What is invisible or has `pointer-events: none` lets clicks through.
 
 use crate::dom::{Document, NodeId};
-use crate::layout::{LayoutBox, LayoutTree, Rect};
-use std::collections::HashMap;
+use crate::layout::{Layer, LayoutBox, LayoutTree};
 
 /// The element under (`x`, `y`), in document coordinates.
 pub fn hit_test(layout: &LayoutTree, x: f32, y: f32) -> Option<NodeId> {
@@ -19,12 +20,14 @@ pub fn hit_test_scrolled(layout: &LayoutTree, x: f32, y: f32, scroll: f32) -> Op
     let root = layout.root.as_ref()?;
     let mut fixed = Vec::new();
     collect_fixed(root, &mut fixed);
-    for f in fixed.iter().rev() {
-        if let Some(n) = hit_box_clipped(f, x, y - scroll, true, &layout.clips) {
+    fixed.sort_by_key(|(z, _)| *z);
+    let at = |y| Hit { layout, x, y };
+    for (_, f) in fixed.iter().rev() {
+        if let Some(n) = at(y - scroll).stack(f) {
             return Some(n);
         }
     }
-    hit_box_clipped(root, x, y, false, &layout.clips).or(root.node)
+    at(y).stack(root).or(root.node)
 }
 
 /// The innermost scrolling box at (`x`, `y`) that can still scroll by `dy`
@@ -41,57 +44,102 @@ pub fn scroller_at(layout: &LayoutTree, x: f32, y: f32, dy: f32) -> Option<NodeI
         .map(|s| s.node)
 }
 
-fn collect_fixed<'a>(b: &'a LayoutBox, out: &mut Vec<&'a LayoutBox>) {
+fn collect_fixed<'a>(b: &'a LayoutBox, out: &mut Vec<(i32, &'a LayoutBox)>) {
     for c in &b.children {
-        if matches!(c.layer, crate::layout::Layer::Fixed { .. }) {
-            out.push(c);
+        if let Layer::Fixed { z } = c.layer {
+            out.push((z, c));
         } else {
             collect_fixed(c, out);
         }
     }
 }
 
-fn hit_box_clipped(
-    b: &LayoutBox,
+/// Looks for what is on top at a point, in the reverse of the order things
+/// are painted in (see `paint_stack` in `display.rs`).
+struct Hit<'a> {
+    layout: &'a LayoutTree,
     x: f32,
     y: f32,
-    top: bool,
-    clips: &HashMap<NodeId, Rect>,
-) -> Option<NodeId> {
-    if !top && matches!(b.layer, crate::layout::Layer::Fixed { .. }) {
-        return None;
+}
+
+impl<'a> Hit<'a> {
+    /// `b` and what is in it, with the positioned boxes and floats it
+    /// paints over its ordinary content.
+    fn stack(&self, b: &'a LayoutBox) -> Option<NodeId> {
+        let (mut floats, mut positioned) = (Vec::new(), Vec::new());
+        self.collect(b, &mut floats, &mut positioned);
+        positioned.sort_by_key(|(z, _)| *z);
+        let below = positioned.partition_point(|(z, _)| *z < 0);
+        let (below, above) = positioned.split_at(below);
+        let boxes =
+            |list: &[(i32, &'a LayoutBox)]| list.iter().rev().find_map(|(_, b)| self.stack(b));
+        boxes(above)
+            .or_else(|| floats.iter().rev().find_map(|b| self.stack(b)))
+            .or_else(|| self.flow(b))
+            .or_else(|| boxes(below))
     }
-    // Content that is cut off or scrolled away can't be clicked.
-    let outside = b
-        .node
-        .and_then(|n| clips.get(&n))
-        .is_some_and(|r| !r.contains(x, y));
-    if outside {
-        return b.node.filter(|_| b.dims.border_box().contains(x, y));
+
+    /// Content that is cut off or scrolled away can't be clicked.
+    fn cut_off(&self, b: &LayoutBox) -> bool {
+        b.node
+            .and_then(|n| self.layout.clips.get(&n))
+            .is_some_and(|r| !r.contains(self.x, self.y))
     }
-    for c in b.children.iter().rev() {
-        if let Some(n) = hit_box_clipped(c, x, y, false, clips) {
-            return Some(n);
+
+    /// The floats and positioned boxes `b`'s stack paints on their own.
+    fn collect(
+        &self,
+        b: &'a LayoutBox,
+        floats: &mut Vec<&'a LayoutBox>,
+        positioned: &mut Vec<(i32, &'a LayoutBox)>,
+    ) {
+        if self.cut_off(b) {
+            return;
         }
-    }
-    for line in b.lines.iter().rev() {
-        if y >= line.rect.y && y < line.rect.bottom() {
-            for f in line.fragments.iter().rev() {
-                if x >= f.rect.x && x < f.rect.right() {
-                    return Some(f.owner);
-                }
+        for c in &b.children {
+            match c.layer {
+                Layer::Normal => self.collect(c, floats, positioned),
+                Layer::Float => floats.push(c),
+                Layer::Positioned { z } => positioned.push((z, c)),
+                Layer::Fixed { .. } => {}
             }
         }
     }
-    if let Some(m) = &b.marker {
-        if m.rect.contains(x, y) {
-            return b.node;
+
+    /// `n`, unless clicks go through it.
+    fn solid(&self, n: NodeId) -> Option<NodeId> {
+        (!self.layout.intangible.contains(&n)).then_some(n)
+    }
+
+    /// The ordinary content of `b`, and `b` itself.
+    fn flow(&self, b: &LayoutBox) -> Option<NodeId> {
+        let (x, y) = (self.x, self.y);
+        let own = || {
+            b.node
+                .filter(|_| b.dims.border_box().contains(x, y))
+                .and_then(|n| self.solid(n))
+        };
+        if self.cut_off(b) {
+            return own();
         }
+        let ordinary = b.children.iter().filter(|c| c.layer == Layer::Normal);
+        if let Some(n) = ordinary.rev().find_map(|c| self.flow(c)) {
+            return Some(n);
+        }
+        for line in b.lines.iter().rev() {
+            if y >= line.rect.y && y < line.rect.bottom() {
+                let at = |f: &&crate::layout::Fragment| x >= f.rect.x && x < f.rect.right();
+                let hit = line.fragments.iter().rev().filter(at);
+                if let Some(n) = hit.filter_map(|f| self.solid(f.owner)).next() {
+                    return Some(n);
+                }
+            }
+        }
+        if b.marker.as_ref().is_some_and(|m| m.rect.contains(x, y)) {
+            return b.node.and_then(|n| self.solid(n));
+        }
+        own()
     }
-    if b.node.is_some() && b.dims.border_box().contains(x, y) {
-        return b.node;
-    }
-    None
 }
 
 /// The nearest `<a href>` at or above `node`, with its raw `href`.

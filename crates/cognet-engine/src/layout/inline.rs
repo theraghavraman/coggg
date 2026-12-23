@@ -389,7 +389,8 @@ impl Breaker<'_, '_> {
 
 /// Break `items` into line boxes starting at (`x`, `y`), `width` wide.
 /// `block` is the block container whose style supplies the strut and
-/// `text-align`. Returns the lines and their total height.
+/// `text-align`; `first_of_block` when its first line is among them, which
+/// `text-indent` moves. Returns the lines and their total height.
 pub(crate) fn layout_lines(
     ctx: &Ctx,
     items: &[InlineItem],
@@ -397,6 +398,7 @@ pub(crate) fn layout_lines(
     x: f32,
     y: f32,
     width: f32,
+    first_of_block: bool,
 ) -> (Vec<LineBox>, f32) {
     let measuring = width >= MEASURING;
     let toks = tokenize(ctx, items);
@@ -531,7 +533,12 @@ pub(crate) fn layout_lines(
         }
         ctx.float_band(y + i as f32 * line_est, line_est, x, width)
     };
-    let first = band_fn(0);
+    let mut first = band_fn(0);
+    if first_of_block && bst.text_indent != crate::style::Size::Px(0.0) {
+        let around = if measuring { 0.0 } else { width };
+        let indent = bst.text_indent.resolve(around).unwrap_or(0.0);
+        first = (first.0 + indent, first.1 - indent);
+    }
     let mut br = Breaker {
         ctx,
         items,
@@ -861,6 +868,9 @@ pub(crate) fn layout_lines(
             });
             pen += w;
         }
+        if bst.ellipsis && bst.overflow != crate::style::Overflow::Visible && line_w > width + 0.5 {
+            cut_with_ellipsis(ctx, &mut fragments, x + width);
+        }
         // Inline boxes: union of fragment rects per inline element.
         let mut inline_boxes: Vec<InlineBox> = Vec::new();
         for f in &fragments {
@@ -884,6 +894,38 @@ pub(crate) fn layout_lines(
         top += line_h;
     }
     (out, top - y)
+}
+
+/// `text-overflow: ellipsis`: end the line with `…` before `edge`, leaving
+/// out what doesn't fit.
+fn cut_with_ellipsis(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32) {
+    let Some(i) = fragments.iter().position(|f| f.rect.right() > edge) else {
+        return;
+    };
+    // The piece that crosses the edge, or one before it when `…` alone
+    // doesn't fit there.
+    for i in (0..=i).rev() {
+        let f = &fragments[i];
+        if f.image_content.is_some() || (f.text.is_empty() && i > 0) {
+            continue;
+        }
+        let room = edge - f.rect.x;
+        let fits = |t: &str| ctx.measurer.width(t, &f.font) <= room;
+        let ends = f.text.char_indices().map(|(n, _)| n).collect::<Vec<_>>();
+        let kept = ends
+            .partition_point(|&n| fits(&format!("{}…", f.text[..n].trim_end())))
+            .checked_sub(1);
+        if let Some(k) = kept.or((i == 0).then_some(0)) {
+            let end = ends.get(k).copied().unwrap_or(0);
+            let text = format!("{}…", f.text[..end].trim_end());
+            let w = ctx.measurer.width(&text, &f.font);
+            let f = &mut fragments[i];
+            f.rect.width = w;
+            f.text = text;
+            fragments.truncate(i + 1);
+            return;
+        }
+    }
 }
 
 /// The baseline of the last line box inside `lb` (absolute y).

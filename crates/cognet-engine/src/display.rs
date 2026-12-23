@@ -492,13 +492,7 @@ fn paint_image(
             clip,
         });
     }
-    let font = FontSpec {
-        size: st.font_size,
-        bold: st.is_bold(),
-        mono: st.font_family == crate::style::FontFamily::Monospace,
-        serif: st.font_family == crate::style::FontFamily::Serif,
-        italic: st.is_italic(),
-    };
+    let font = st.font();
     out.push(DisplayItem {
         node: Some(node),
         paint: Paint::ClippedText {

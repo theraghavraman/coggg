@@ -287,6 +287,8 @@ pub(crate) fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> Layou
         flex_item: None,
         border_colors: None,
         layer: Layer::Normal,
+        stuck: 0.0,
+        area: None,
         fit: super::Fit {
             own: h,
             done: h,
@@ -298,7 +300,7 @@ pub(crate) fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> Layou
 /// How wide a run of inline content is when nothing wraps.
 pub(crate) fn inline_max_width(ctx: &Ctx, items: &[super::InlineItem], node: NodeId) -> f32 {
     ctx.width_of(super::WidthKey::run(items, true), || {
-        let (lines, _) = inline::layout_lines(ctx, items, node, 0.0, 0.0, inline::MEASURING);
+        let (lines, _) = inline::layout_lines(ctx, items, node, 0.0, 0.0, inline::MEASURING, true);
         lines.iter().map(|l| l.rect.width).fold(0.0, f32::max)
     })
 }
@@ -764,7 +766,7 @@ pub(crate) fn layout_flex(
                 ),
                 BuildChild::Inline(inl) => {
                     let mark = ctx.inline_mark();
-                    let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, cw);
+                    let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, cw, true);
                     let mut a = anonymous_box(lines, cw, h);
                     a.children = ctx.take_inline_blocks(mark);
                     a
@@ -900,7 +902,7 @@ pub(crate) fn layout_flex(
                 }
                 BuildChild::Inline(inl) => {
                     let mark = ctx.inline_mark();
-                    let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, main);
+                    let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, main, true);
                     let mut a = anonymous_box(lines, main, h);
                     a.children = ctx.take_inline_blocks(mark);
                     a

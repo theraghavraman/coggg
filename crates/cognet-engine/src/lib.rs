@@ -386,6 +386,22 @@ impl StyledDocument {
         }
     }
 
+    /// Move `rendering`'s sticky boxes to where they are with the page
+    /// scrolled to `scroll`. Returns whether anything moved.
+    pub fn scroll_to(&self, rendering: &mut Rendering, scroll: f32) -> bool {
+        if !rendering.layout.sticky {
+            return false;
+        }
+        let r = rendering;
+        let moved = r
+            .layout
+            .stick(&self.doc, &r.styles, scroll, self.viewport_height);
+        if moved {
+            r.display = display::build_display_list(&self.doc, &r.styles, &r.layout);
+        }
+        moved
+    }
+
     pub fn explain(&self, rendering: &Rendering, node: NodeId) -> Option<inspect::Explanation> {
         inspect::explain(
             &self.doc,

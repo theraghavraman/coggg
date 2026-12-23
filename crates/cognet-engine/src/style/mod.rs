@@ -155,6 +155,11 @@ properties! {
     Visibility => "visibility", inherited: true, initial: "visible";
     TextTransform => "text-transform", inherited: true, initial: "none";
     Opacity => "opacity", inherited: false, initial: "1";
+    LetterSpacing => "letter-spacing", inherited: true, initial: "normal";
+    WordSpacing => "word-spacing", inherited: true, initial: "normal";
+    TextIndent => "text-indent", inherited: true, initial: "0";
+    TextOverflow => "text-overflow", inherited: false, initial: "clip";
+    PointerEvents => "pointer-events", inherited: true, initial: "auto";
 }
 
 /// `text-transform`.
@@ -879,6 +884,14 @@ pub struct ComputedStyle {
     /// `visibility: hidden` (or `collapse`): laid out but not painted.
     pub invisible: bool,
     pub text_transform: TextTransform,
+    /// `letter-spacing` and `word-spacing` in px.
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+    pub text_indent: Size,
+    /// `text-overflow: ellipsis`.
+    pub ellipsis: bool,
+    /// `pointer-events: none`.
+    pub untouchable: bool,
     pub opacity: f32,
     /// A `background-image` gradient (2.0), painted under any url() image.
     pub background_gradient: Option<effects::Gradient>,
@@ -965,6 +978,11 @@ impl ComputedStyle {
             box_shadow: Vec::new(),
             invisible: false,
             text_transform: TextTransform::None,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            text_indent: Size::Px(0.0),
+            ellipsis: false,
+            untouchable: false,
             opacity: 1.0,
             background_gradient: None,
         }
@@ -1023,6 +1041,19 @@ impl ComputedStyle {
 
     pub fn is_floated(&self) -> bool {
         self.float != Float::None && !self.is_out_of_flow()
+    }
+
+    /// The font its text is set in.
+    pub fn font(&self) -> crate::text::FontSpec {
+        crate::text::FontSpec {
+            size: self.font_size,
+            bold: self.is_bold(),
+            mono: self.font_family == FontFamily::Monospace,
+            serif: self.font_family == FontFamily::Serif,
+            italic: self.is_italic(),
+            letter: self.letter_spacing,
+            word: self.word_spacing,
+        }
     }
 
     pub fn is_italic(&self) -> bool {
@@ -2266,6 +2297,11 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::BoxShadow,
     Property::Visibility,
     Property::TextTransform,
+    Property::LetterSpacing,
+    Property::WordSpacing,
+    Property::TextIndent,
+    Property::TextOverflow,
+    Property::PointerEvents,
     Property::Opacity,
 ];
 
@@ -2396,6 +2432,11 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         BoxShadow => cs.box_shadow = from.box_shadow.clone(),
         Visibility => cs.invisible = from.invisible,
         TextTransform => cs.text_transform = from.text_transform,
+        LetterSpacing => cs.letter_spacing = from.letter_spacing,
+        WordSpacing => cs.word_spacing = from.word_spacing,
+        TextIndent => cs.text_indent = from.text_indent,
+        TextOverflow => cs.ellipsis = from.ellipsis,
+        PointerEvents => cs.untouchable = from.untouchable,
         Opacity => cs.opacity = from.opacity,
         BackgroundRepeat => cs.background_repeat = from.background_repeat,
         BackgroundPosition => cs.background_position = from.background_position,
@@ -3292,6 +3333,40 @@ fn apply_value(
                 _ => return false,
             };
         }
+        LetterSpacing | WordSpacing => {
+            let px = match v.as_str() {
+                "normal" => 0.0,
+                _ => match parse_length(&v).map(|l| resolve_len(l, fs, ctx.root_font_size)) {
+                    Some(Size::Px(p)) => p,
+                    // A percentage of the width of a space, which is about a
+                    // quarter of the font's size.
+                    Some(Size::Percent(p)) => p / 100.0 * fs * 0.25,
+                    _ => return false,
+                },
+            };
+            if prop == LetterSpacing {
+                cs.letter_spacing = px;
+            } else {
+                cs.word_spacing = px;
+            }
+        }
+        TextIndent => {
+            let len = v.split_whitespace().next().and_then(parse_length);
+            cs.text_indent = match len {
+                Some(l) => resolve_len(l, fs, ctx.root_font_size),
+                None => return false,
+            };
+        }
+        PointerEvents => cs.untouchable = v == "none",
+        TextOverflow => {
+            // One value for each end of the line, or one for the end.
+            cs.ellipsis = match v.split_whitespace().next_back() {
+                Some("clip") => false,
+                Some("ellipsis") => true,
+                Some(s) if s.starts_with(['"', '\'']) => true,
+                _ => return false,
+            };
+        }
         TextTransform => {
             cs.text_transform = match v.as_str() {
                 "none" => self::TextTransform::None,
@@ -3457,6 +3532,17 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
                 parts.join(" ")
             }
         }
+        LetterSpacing | WordSpacing => match if prop == LetterSpacing {
+            cs.letter_spacing
+        } else {
+            cs.word_spacing
+        } {
+            0.0 => "normal".to_string(),
+            v => format!("{v}px"),
+        },
+        TextIndent => fmt_size(cs.text_indent, "0"),
+        PointerEvents => if cs.untouchable { "none" } else { "auto" }.to_string(),
+        TextOverflow => if cs.ellipsis { "ellipsis" } else { "clip" }.to_string(),
         WhiteSpace => match cs.white_space {
             self::WhiteSpace::Normal => "normal",
             self::WhiteSpace::NoWrap => "nowrap",

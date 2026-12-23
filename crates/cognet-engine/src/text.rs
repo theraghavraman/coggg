@@ -17,9 +17,34 @@ pub struct FontSpec {
     /// Italic or oblique: the family's italic face (2.2), or a fallback
     /// face slanted by 14°.
     pub italic: bool,
+    /// `letter-spacing` and `word-spacing`: added after every character,
+    /// and after every space, in px.
+    pub letter: f32,
+    pub word: f32,
 }
 
 impl FontSpec {
+    /// 16 px sans, upright and regular, with nothing added.
+    pub const PLAIN: FontSpec = FontSpec {
+        size: 16.0,
+        bold: false,
+        mono: false,
+        serif: false,
+        italic: false,
+        letter: 0.0,
+        word: 0.0,
+    };
+
+    /// What `letter-spacing` and `word-spacing` add after `c`.
+    fn extra(&self, c: char) -> f32 {
+        self.letter
+            + if matches!(c, ' ' | '\u{a0}') {
+                self.word
+            } else {
+                0.0
+            }
+    }
+
     /// Index into [`BUNDLED`]: four faces per family (regular, bold,
     /// italic, bold italic).
     pub fn face_index(&self) -> usize {
@@ -52,7 +77,7 @@ pub struct FixedMeasurer;
 
 impl TextMeasurer for FixedMeasurer {
     fn width(&self, text: &str, font: &FontSpec) -> f32 {
-        text.chars().count() as f32 * font.size * 0.5
+        text.chars().map(|c| font.size * 0.5 + font.extra(c)).sum()
     }
     fn metrics(&self, font: &FontSpec) -> VMetrics {
         VMetrics {
@@ -504,7 +529,7 @@ impl FontSet {
             if !self.is_blank(face, c) {
                 out.push((c, x, face));
             }
-            x += self.advance(face, c) * scale;
+            x += self.advance(face, c) * scale + font.extra(c);
             prev = Some((c, face));
         }
         out
@@ -525,7 +550,7 @@ impl TextMeasurer for FontSet {
                     }
                 }
             }
-            w += self.advance(face, c) * scale;
+            w += self.advance(face, c) * scale + font.extra(c);
             prev = Some((c, face));
         }
         w

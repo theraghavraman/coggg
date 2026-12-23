@@ -779,6 +779,7 @@ impl BrowserApp {
                     mono: false,
                     italic: false,
                     serif: false,
+                    ..cognet_engine::FontSpec::PLAIN
                 });
             let rows = d.options.len().min(MAX_ROWS);
             for (k, o) in d.options.iter().enumerate().skip(first).take(rows) {
