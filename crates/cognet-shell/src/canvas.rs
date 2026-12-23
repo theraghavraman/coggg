@@ -14,7 +14,7 @@ type GlyphKey = (usize, char, u32);
 pub struct Canvas {
     pub pixmap: Pixmap,
     pub scale: f32,
-    glyphs: HashMap<GlyphKey, (fontdue::Metrics, Vec<u8>)>,
+    glyphs: HashMap<GlyphKey, cognet_engine::webfont::Glyph>,
 }
 
 /// tan(14°): the slant of synthesized oblique text (CSS Fonts 4 default).
@@ -656,12 +656,13 @@ impl Canvas {
                 continue;
             }
             let key = (face, c, key_size);
-            let (m, bitmap) = &*self
+            let slants = fonts.slants(face, &font);
+            let m = &*self
                 .glyphs
                 .entry(key)
-                .or_insert_with(|| fonts.face_by_id(face).rasterize(c, raster_px));
-            let gx = ((x + off) * s + m.xmin as f32).round() as i32;
-            let gy = (base_y - m.ymin as f32 - m.height as f32).round() as i32;
+                .or_insert_with(|| fonts.draw(face, c, raster_px));
+            let gx = ((x + off) * s + m.x as f32).round() as i32;
+            let gy = (base_y - m.y as f32 - m.height as f32).round() as i32;
             if gx >= clip_x1
                 || gy >= clip_y1
                 || gx + m.width as i32 <= clip_x0
@@ -692,7 +693,7 @@ impl Canvas {
                 // Synthesized oblique: shear each row right by tan(14°) of
                 // its height above the baseline, splitting coverage between
                 // the two pixels it lands on.
-                let shear = if font.italic && face >= cognet_engine::text::SYMBOL_FACE {
+                let shear = if slants {
                     (base_y - (py as f32 + 0.5)) * OBLIQUE_SLANT
                 } else {
                     0.0
@@ -701,7 +702,7 @@ impl Canvas {
                 let frac = shear - whole;
                 let whole = whole as i32;
                 for col in 0..m.width as i32 {
-                    let cov = bitmap[(row as usize) * m.width + col as usize] as u32;
+                    let cov = m.coverage[(row as usize) * m.width + col as usize] as u32;
                     if cov == 0 {
                         continue;
                     }

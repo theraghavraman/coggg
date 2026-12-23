@@ -28,6 +28,11 @@ pub mod headless {
                 app.finish_load(job.generation, page);
                 continue;
             }
+            if let Some(job) = app.take_font_job() {
+                let font = job.load(fetcher);
+                app.finish_font(&job, font);
+                continue;
+            }
             if let Some(job) = app.take_script_fetch() {
                 let reply = fetcher.script_request(&job.page_url, &job.request);
                 app.finish_script_fetch(&job, reply);

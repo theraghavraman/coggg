@@ -7,6 +7,9 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::webfont::{self, Cut, Glyph, WebFont, WEB_FACES};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FontSpec {
@@ -17,6 +20,9 @@ pub struct FontSpec {
     /// Italic or oblique: the family's italic face (2.2), or a fallback
     /// face slanted by 14°.
     pub italic: bool,
+    /// A font of the page (see [`crate::webfont`]), or 0. The fields above
+    /// say what stands in for the characters it doesn't have.
+    pub web: u32,
     /// `letter-spacing` and `word-spacing`: added after every character,
     /// and after every space, in px.
     pub letter: f32,
@@ -31,6 +37,7 @@ impl FontSpec {
         mono: false,
         serif: false,
         italic: false,
+        web: 0,
         letter: 0.0,
         word: 0.0,
     };
@@ -134,6 +141,17 @@ pub struct FontSet {
     faces: [OnceCell<fontdue::Font>; BUNDLED_FACES],
     advances: RefCell<HashMap<(usize, char), f32>>,
     fallback: RefCell<Fallback>,
+    web: RefCell<WebCache>,
+}
+
+/// What is known of the pages' own fonts.
+#[derive(Default)]
+struct WebCache {
+    fonts: HashMap<u32, Option<Arc<WebFont>>>,
+    cuts: HashMap<usize, Option<Arc<Cut>>>,
+    /// Which face draws a character: its id, or 0 when none does.
+    faces: HashMap<(u32, char), usize>,
+    kerns: HashMap<(usize, char, char), f32>,
 }
 
 #[derive(Default)]
@@ -426,6 +444,7 @@ impl FontSet {
             faces: Default::default(),
             advances: RefCell::new(HashMap::new()),
             fallback: RefCell::new(Fallback::default()),
+            web: Default::default(),
         }
     }
 
@@ -445,6 +464,11 @@ impl FontSet {
     /// character, else a fallback face that does (or the bundled face,
     /// which draws a box, if none does).
     pub fn face_id_for(&self, font: &FontSpec, c: char) -> usize {
+        if font.web != 0 {
+            if let Some(id) = self.web_face(font.web, c) {
+                return id;
+            }
+        }
         let primary = font.face_index();
         if matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..) {
             return primary;
@@ -462,6 +486,83 @@ impl FontSet {
         let found = fb.find(c);
         fb.resolved.insert((primary, c), found);
         found.unwrap_or(primary)
+    }
+
+    fn web_font(&self, id: u32) -> Option<Arc<WebFont>> {
+        let mut web = self.web.borrow_mut();
+        // Fonts of pages long gone.
+        if web.fonts.len() > 200 || web.kerns.len() > 200_000 || web.faces.len() > 200_000 {
+            *web = WebCache::default();
+        }
+        web.fonts
+            .entry(id)
+            .or_insert_with(|| webfont::font(id))
+            .clone()
+    }
+
+    /// The page font's face that draws `c`.
+    fn web_face(&self, font: u32, c: char) -> Option<usize> {
+        if let Some(&id) = self.web.borrow().faces.get(&(font, c)) {
+            return (id != 0).then_some(id);
+        }
+        let f = self.web_font(font)?;
+        let blank = c.is_whitespace() || c.is_control();
+        let id = match f.cut_for(c) {
+            Some(cut) => cut.id,
+            None if blank => f.first().id,
+            None => 0,
+        };
+        self.web.borrow_mut().faces.insert((font, c), id);
+        (id != 0).then_some(id)
+    }
+
+    fn cut(&self, id: usize) -> Option<Arc<Cut>> {
+        let mut web = self.web.borrow_mut();
+        let cut = web.cuts.entry(id).or_insert_with(|| webfont::cut(id));
+        cut.clone()
+    }
+
+    /// Room between `a` and `b`, both drawn by `face`, in px.
+    fn kern(&self, face: usize, a: char, b: char, size: f32) -> f32 {
+        if face < BUNDLED_FACES {
+            return self
+                .bundled(face)
+                .horizontal_kern(a, b, size)
+                .unwrap_or(0.0);
+        }
+        if face < WEB_FACES {
+            return 0.0;
+        }
+        if let Some(k) = self.web.borrow().kerns.get(&(face, a, b)) {
+            return k * size;
+        }
+        let k = self.cut(face).map_or(0.0, |c| c.kern(a, b));
+        self.web.borrow_mut().kerns.insert((face, a, b), k);
+        k * size
+    }
+
+    /// Draw `c` with a face at `px` pixels.
+    pub fn draw(&self, face: usize, c: char, px: f32) -> Glyph {
+        if face >= WEB_FACES {
+            return self.cut(face).map(|k| k.draw(c, px)).unwrap_or_default();
+        }
+        let (m, coverage) = self.face_by_id(face).rasterize(c, px);
+        Glyph {
+            x: m.xmin,
+            y: m.ymin,
+            width: m.width,
+            height: m.height,
+            coverage,
+        }
+    }
+
+    /// Whether `face` draws upright letters that `font` wants slanted.
+    pub fn slants(&self, face: usize, font: &FontSpec) -> bool {
+        if face >= WEB_FACES {
+            self.cut(face).is_some_and(|c| c.slant)
+        } else {
+            font.italic && face >= SYMBOL_FACE
+        }
     }
 
     /// A face by id (see [`FontSet::face_id_for`]).
@@ -484,7 +585,8 @@ impl FontSet {
     /// Icon fonts put their pictures in Unicode's private use area. Without
     /// the font there is nothing to draw, and a row of boxes helps nobody.
     fn is_blank(&self, face: usize, c: char) -> bool {
-        matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..)
+        face < WEB_FACES
+            && matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..)
             && self.face_by_id(face).lookup_glyph_index(c) == 0
     }
 
@@ -494,6 +596,8 @@ impl FontSet {
         }
         let a = if self.is_blank(face, c) {
             0.0
+        } else if face >= WEB_FACES {
+            self.cut(face).map_or(0.5, |k| k.advance(c)) * REF_SIZE
         } else {
             self.face_by_id(face).metrics(c, REF_SIZE).advance_width
         };
@@ -520,10 +624,8 @@ impl FontSet {
         for c in text.chars() {
             let face = self.face_id_for(font, c);
             if let Some((p, pf)) = prev {
-                if pf == face && face < BUNDLED_FACES {
-                    if let Some(k) = self.bundled(face).horizontal_kern(p, c, font.size) {
-                        x += k;
-                    }
+                if pf == face {
+                    x += self.kern(face, p, c, font.size);
                 }
             }
             if !self.is_blank(face, c) {
@@ -544,10 +646,8 @@ impl TextMeasurer for FontSet {
         for c in text.chars() {
             let face = self.face_id_for(font, c);
             if let Some((p, pf)) = prev {
-                if pf == face && face < BUNDLED_FACES {
-                    if let Some(k) = self.bundled(face).horizontal_kern(p, c, font.size) {
-                        w += k;
-                    }
+                if pf == face {
+                    w += self.kern(face, p, c, font.size);
                 }
             }
             w += self.advance(face, c) * scale + font.extra(c);
@@ -557,6 +657,13 @@ impl TextMeasurer for FontSet {
     }
 
     fn metrics(&self, font: &FontSpec) -> VMetrics {
+        if let Some(f) = (font.web != 0).then(|| self.web_font(font.web)).flatten() {
+            let (ascent, descent) = f.heights();
+            return VMetrics {
+                ascent: ascent * font.size,
+                descent: descent * font.size,
+            };
+        }
         match self.face(font).horizontal_line_metrics(font.size) {
             Some(m) => VMetrics {
                 ascent: m.ascent,

@@ -152,6 +152,12 @@ pub struct Stylesheet {
     pub media_attr: Option<(String, usize)>,
     /// `@media` blocks in source order; rules point into this list.
     pub media: Vec<MediaRule>,
+    /// `@font-face` rules.
+    pub font_faces: Vec<FontFaceRule>,
+    /// `@import` rules, to be fetched.
+    pub imports: Vec<Import>,
+    /// The sheets they brought in, which come before this one's own rules.
+    pub imported: Vec<Stylesheet>,
     /// Cascade layer names (`@layer`) in the order this sheet first
     /// mentions them; nested layers are joined with dots (`base.reset`).
     pub layers: Vec<String>,
@@ -160,7 +166,226 @@ pub struct Stylesheet {
     pub layer_ranks: Vec<u32>,
 }
 
+/// An `@font-face` rule (2.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontFaceRule {
+    /// In lower case.
+    pub family: String,
+    /// Addresses of files in a format Cognet reads, best first.
+    pub sources: Vec<String>,
+    /// Lightest and heaviest weight the file is for.
+    pub weight: (f32, f32),
+    pub italic: bool,
+    /// The characters it is for; empty means all.
+    pub ranges: Vec<(u32, u32)>,
+}
+
+/// An `@import` rule (2.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Import {
+    pub url: String,
+    pub media: String,
+    /// `layer(name)`, or an empty name for a plain `layer`.
+    pub layer: Option<String>,
+}
+
+/// The text of `url(…)` or of a string.
+fn css_address(t: &str) -> Option<String> {
+    let t = t.trim();
+    let inner = match t.get(..4) {
+        Some(p) if p.eq_ignore_ascii_case("url(") => t[4..].strip_suffix(')')?.trim(),
+        _ if t.starts_with(['"', '\'']) => t,
+        _ => return None,
+    };
+    let inner = inner.trim_matches(['"', '\'']);
+    (!inner.trim().is_empty()).then(|| inner.trim().replace('\\', ""))
+}
+
+/// Split at `sep` (or at white space, for a space), but not inside quotes
+/// and parentheses.
+fn split_outside(s: &str, sep: char) -> Vec<String> {
+    let (mut out, mut cur, mut depth, mut quote) = (Vec::new(), String::new(), 0, None);
+    for c in s.chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+        let at = c == sep || (sep == ' ' && c.is_whitespace());
+        if at && depth <= 0 && quote.is_none() {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+            // `url(a.woff2)format("woff2")` needs no space.
+            if sep == ' ' && c == ')' && depth == 0 && quote.is_none() {
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+    }
+    out.push(cur);
+    out.retain(|p| !p.trim().is_empty());
+    out
+}
+
+/// `"x.css" layer(base) supports(display: grid) screen and (…)`.
+fn parse_import(text: &str) -> Option<Import> {
+    let mut parts = split_outside(text, ' ').into_iter().peekable();
+    let url = css_address(&parts.next()?)?;
+    let mut layer = None;
+    if let Some(p) = parts.peek() {
+        let l = p.to_ascii_lowercase();
+        if l == "layer" || l.starts_with("layer(") {
+            layer = Some(p.get(6..).unwrap_or("").trim_end_matches(')').trim().into());
+            parts.next();
+        }
+    }
+    if let Some(p) = parts.peek() {
+        let condition = match p.get(..9) {
+            Some(s) if s.eq_ignore_ascii_case("supports(") => Some(p[8..].to_string()),
+            _ => None,
+        };
+        if let Some(c) = condition {
+            if supports_condition(&c) != Some(true) {
+                return None;
+            }
+            parts.next();
+        }
+    }
+    let media = parts.collect::<Vec<_>>().join(" ");
+    Some(Import { url, media, layer })
+}
+
+fn parse_font_face(declarations: &[Declaration]) -> Option<FontFaceRule> {
+    let find = |name: &str| {
+        let d = declarations.iter().rev().find(|d| d.property == name)?;
+        Some(d.value.trim())
+    };
+    let family = find("font-family")?.trim_matches(['"', '\'']);
+    let family = family.replace('\\', "");
+    let mut sources = Vec::new();
+    // An older rule for Internet Explorer can come before the real one.
+    for d in declarations.iter().filter(|d| d.property == "src") {
+        let mut found = Vec::new();
+        for s in split_outside(&d.value, ',') {
+            let parts = split_outside(&s, ' ');
+            let Some(url) = parts.first().and_then(|p| css_address(p)) else {
+                continue;
+            };
+            let hint = parts[1..].concat().to_ascii_lowercase();
+            let path = url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let readable = if hint.contains("embedded-opentype") {
+                false
+            } else if hint.contains("format(") {
+                ["woff", "truetype", "opentype"]
+                    .iter()
+                    .any(|f| hint.contains(f))
+            } else {
+                !path.ends_with(".eot") && !path.ends_with(".svg")
+            };
+            if readable {
+                found.push(url);
+            }
+        }
+        if !found.is_empty() {
+            sources = found;
+        }
+    }
+    if family.is_empty() || sources.is_empty() {
+        return None;
+    }
+    let weights: Vec<f32> = find("font-weight")
+        .unwrap_or("400")
+        .split_whitespace()
+        .filter_map(|w| match w.to_ascii_lowercase().as_str() {
+            "normal" => Some(400.0),
+            "bold" => Some(700.0),
+            "auto" => None,
+            n => n.parse().ok(),
+        })
+        .collect();
+    let weight = match weights[..] {
+        [a, b, ..] => (a.min(b), a.max(b)),
+        [a] => (a, a),
+        [] => (1.0, 1000.0),
+    };
+    let ranges = find("unicode-range")
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|r| {
+            let r = r.trim();
+            let r = r.strip_prefix("U+").or_else(|| r.strip_prefix("u+"))?;
+            let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+            match r.split_once('-') {
+                Some((a, b)) => Some((hex(a)?, hex(b)?)),
+                // `4??` is 400 to 4FF.
+                None => Some((hex(&r.replace('?', "0"))?, hex(&r.replace('?', "F"))?)),
+            }
+        })
+        .collect();
+    let style = find("font-style").unwrap_or("").to_ascii_lowercase();
+    Some(FontFaceRule {
+        family: family.to_lowercase(),
+        sources,
+        weight,
+        italic: style.starts_with("italic") || style.starts_with("oblique"),
+        ranges,
+    })
+}
+
 impl Stylesheet {
+    /// This sheet with the ones it imports, in cascade order. Imports of a
+    /// sheet that doesn't apply at `width` are left out.
+    pub fn with_imports(&self, width: Option<f32>) -> Vec<&Stylesheet> {
+        let off = match (width, &self.media_attr) {
+            (Some(w), Some((_, at))) => !self.media[*at].matches_self(w),
+            _ => false,
+        };
+        let mut out = Vec::new();
+        if !off {
+            for s in &self.imported {
+                out.extend(s.with_imports(width));
+            }
+        }
+        out.push(self);
+        out
+    }
+
+    /// Add the sheet an `@import` rule brought in.
+    pub fn add_import(&mut self, import: &Import, mut sheet: Stylesheet) {
+        sheet.restrict_to_media(&import.media);
+        if let Some(name) = &import.layer {
+            sheet.put_in_layer(name);
+        }
+        self.imported.push(sheet);
+    }
+
+    /// Put every rule in the layer `name`, and its own layers inside it.
+    fn put_in_layer(&mut self, name: &str) {
+        let name = if name.is_empty() {
+            // One of its own.
+            format!(" anonymous {}", self.url.as_deref().unwrap_or(&self.label))
+        } else {
+            name.to_string()
+        };
+        for l in &mut self.layers {
+            *l = format!("{name}.{l}");
+        }
+        self.layers.insert(0, name.clone());
+        for r in &mut self.rules {
+            r.layer = Some(r.layer.map_or(0, |l| l + 1));
+        }
+        for s in &mut self.imported {
+            s.put_in_layer(&name);
+        }
+    }
+
     /// Whether a rule's media condition (including enclosing blocks)
     /// matches the viewport width.
     pub fn media_matches(&self, media: Option<usize>, viewport_width: f32) -> bool {
@@ -829,6 +1054,9 @@ pub fn parse_stylesheet(text: &str, origin: Origin, label: &str, url: Option<&st
     let mut sheet = Stylesheet {
         owner: None,
         media_attr: None,
+        font_faces: Vec::new(),
+        imports: Vec::new(),
+        imported: Vec::new(),
         origin,
         label: label.to_string(),
         url: url.map(str::to_string),
@@ -897,14 +1125,17 @@ fn parse_rules(
                         .unwrap_or(prelude.len());
                     let name = prelude[1..name_end].to_ascii_lowercase();
                     // @media, @supports and @layer are supported (nested up
-                    // to a sane depth); other at-rules (@font-face,
-                    // @keyframes, @container, ...) are skipped with their
+                    // to a sane depth), and @font-face; other at-rules
+                    // (@keyframes, @container, ...) are skipped with their
                     // block.
                     let condition = prelude[name_end..].trim();
                     if nested_too_deeply(condition) {
                         continue;
                     }
-                    if name == "media" && depth < 8 {
+                    if name == "font-face" {
+                        let d = parse_declaration_block(&block, block_line);
+                        sheet.font_faces.extend(parse_font_face(&d));
+                    } else if name == "media" && depth < 8 {
                         let text = condition.split_whitespace().collect::<Vec<_>>().join(" ");
                         sheet.media.push(MediaRule {
                             text: if text.is_empty() { "all".into() } else { text },
@@ -938,7 +1169,11 @@ fn parse_rules(
                     let name_end = prelude
                         .find(|c: char| c.is_whitespace() || c == '(')
                         .unwrap_or(prelude.len());
-                    if prelude[1..name_end].eq_ignore_ascii_case("layer") {
+                    let name = &prelude[1..name_end];
+                    if name.eq_ignore_ascii_case("import") && depth == 0 && sheet.rules.is_empty() {
+                        sheet.imports.extend(parse_import(&prelude[name_end..]));
+                    }
+                    if name.eq_ignore_ascii_case("layer") {
                         for n in prelude[name_end..].split(',') {
                             let n = n.trim();
                             if !n.is_empty() {

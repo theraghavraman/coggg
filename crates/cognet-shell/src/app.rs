@@ -14,14 +14,17 @@ use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::panel::{self, PLine, Row};
 use crate::textfield::TextField;
 use cognet_browser::{
-    bundled::DEMO_URL, profile, Fetcher, ImageRequest, NavRequest, Navigation, Page, PostData,
+    bundled::DEMO_URL, profile, Fetcher, FontRequest, ImageRequest, NavRequest, Navigation, Page,
+    PostData,
 };
 use cognet_engine::find::{find_text, TextMatch};
 use cognet_engine::image::ImageStatus;
 use cognet_engine::inspect::{BoxInfo, Explanation};
 use cognet_engine::textmap::{TextMap, TextPos};
+use cognet_engine::webfont::FontData;
 use cognet_engine::{FontSet, FontSpec, NodeId, Paint, Rect, Rendering, TextMeasurer};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -214,6 +217,20 @@ pub struct ImageBatch {
     pub jobs: Vec<ImageRequest>,
 }
 
+/// A font to fetch for a page.
+#[derive(Clone, Debug)]
+pub struct FontJob {
+    pub generation: u64,
+    pub page_url: Url,
+    pub request: FontRequest,
+}
+
+impl FontJob {
+    pub fn load(&self, fetcher: &Fetcher) -> Result<Arc<FontData>, String> {
+        cognet_browser::load_font(fetcher, &self.page_url, &self.request.url, false)
+    }
+}
+
 /// Most times in a row pages may send the user on within a second of being
 /// shown.
 const MAX_QUICK_MOVES: u32 = 20;
@@ -232,6 +249,7 @@ struct TabState {
     loading: Option<Loading>,
     pending_fetch: Option<FetchJob>,
     pending_images: Option<(u64, Vec<ImageRequest>, bool)>,
+    pending_fonts: Vec<FontJob>,
     page_generation: u64,
     page_serial: u64,
     find: Option<FindBar>,
@@ -269,6 +287,7 @@ impl TabState {
             loading: None,
             pending_fetch: None,
             pending_images: None,
+            pending_fonts: Vec::new(),
             page_generation: 0,
             page_serial: 0,
             find: None,
@@ -329,6 +348,7 @@ pub struct BrowserApp {
     /// earlier page are ignored.
     page_generation: u64,
     pending_images: Option<(u64, Vec<ImageRequest>, bool)>,
+    pending_fonts: Vec<FontJob>,
     /// Bumped whenever a different document is shown (including Cognet's own
     /// error pages), so per-document state such as find results is redone.
     page_serial: u64,
@@ -562,6 +582,7 @@ impl BrowserApp {
             generation: 0,
             page_generation: 0,
             pending_images: None,
+            pending_fonts: Vec::new(),
             page_serial: 0,
             clipboard: Box::new(MemoryClipboard::default()),
             find: None,
@@ -961,6 +982,50 @@ impl BrowserApp {
         self.take_image_batch().map(|b| (b.generation, b.jobs))
     }
 
+    /// The next font to fetch, for any tab.
+    pub fn take_font_job(&mut self) -> Option<FontJob> {
+        let mut background = self.tabs.iter_mut().flatten();
+        self.pending_fonts
+            .pop()
+            .or_else(|| background.find_map(|t| t.pending_fonts.pop()))
+    }
+
+    /// Ask for the fonts the page's text needs and doesn't have.
+    pub(crate) fn plan_fonts(&mut self) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        for request in page.font_requests() {
+            self.pending_fonts.push(FontJob {
+                generation: self.page_generation,
+                page_url: page.url.clone(),
+                request,
+            });
+        }
+    }
+
+    /// A font arrived, or couldn't be used: lay the page out again with it.
+    pub fn finish_font(&mut self, job: &FontJob, font: Result<Arc<FontData>, String>) {
+        if job.generation != self.page_generation {
+            if let Some(i) = self.tab_where(|t| t.page_generation == job.generation) {
+                self.with_tab(i, |app| app.finish_font(job, font));
+            }
+            return;
+        }
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        let use_it = font.is_ok();
+        page.set_font(&job.request, font);
+        if use_it {
+            self.rendering = None;
+            self.clamp_scroll();
+        } else {
+            // The next address in the list, if there is one.
+            self.plan_fonts();
+        }
+    }
+
     /// The next page's images to load, from any tab.
     pub fn take_image_batch(&mut self) -> Option<ImageBatch> {
         let url_of = |p: &Option<Page>| p.as_ref().map(|p| p.url.clone());
@@ -1159,6 +1224,8 @@ impl BrowserApp {
         {
             self.settings_changed();
         }
+        self.pending_fonts.clear();
+        self.plan_fonts();
         self.plan_refresh();
         self.start_page_scripts();
         if self.status_message.is_none() && self.loading.is_none() {
@@ -1381,6 +1448,7 @@ impl BrowserApp {
             loading: self.loading.take(),
             pending_fetch: self.pending_fetch.take(),
             pending_images: self.pending_images.take(),
+            pending_fonts: std::mem::take(&mut self.pending_fonts),
             page_generation: self.page_generation,
             page_serial: self.page_serial,
             find: self.find.take(),
@@ -1416,6 +1484,7 @@ impl BrowserApp {
         self.loading = t.loading;
         self.pending_fetch = t.pending_fetch;
         self.pending_images = t.pending_images;
+        self.pending_fonts = t.pending_fonts;
         self.page_generation = t.page_generation;
         self.page_serial = t.page_serial;
         self.find = t.find;

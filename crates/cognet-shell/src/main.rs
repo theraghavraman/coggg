@@ -331,6 +331,7 @@ fn run() -> Result<(), String> {
         let mut page = load_page(&fetcher, &start);
         if explain.is_some() {
             load_images_sync(&fetcher, &mut page);
+            cognet_browser::load_fonts_sync(&fetcher, &mut page);
         }
         if dump {
             print!("{}", page.styled.doc.dump());
@@ -583,6 +584,10 @@ enum UserEvent {
         Result<cognet_browser::scriptnet::ScriptResponse, String>,
     ),
     Image(u64, Url, cognet_engine::image::ImageStatus),
+    Font(
+        Box<cognet_shell::app::FontJob>,
+        Result<Arc<cognet_engine::webfont::FontData>, String>,
+    ),
 }
 
 struct Win {
@@ -627,6 +632,15 @@ impl Shell {
                     let page = load_page_for(&fetcher, &job.url, &job.options());
                     let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
                 });
+        }
+        // Fonts, a few at a time; the page shows other letters until then.
+        while let Some(job) = self.app.take_font_job() {
+            let fetcher = self.fetcher.clone();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let font = job.load(&fetcher);
+                let _ = proxy.send_event(UserEvent::Font(Box::new(job), font));
+            });
         }
         // Network requests from page scripts, each on its own thread.
         while let Some(job) = self.app.take_script_fetch() {
@@ -923,6 +937,10 @@ impl Shell {
             }
             UserEvent::Image(generation, url, status) => {
                 self.app.finish_image(generation, &url, status);
+                self.after_input();
+            }
+            UserEvent::Font(job, font) => {
+                self.app.finish_font(&job, font);
                 self.after_input();
             }
             UserEvent::Script(job, text) => {

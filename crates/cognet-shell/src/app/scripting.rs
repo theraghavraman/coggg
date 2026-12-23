@@ -215,6 +215,7 @@ impl BrowserApp {
     pub fn has_work(&self) -> bool {
         self.pending_fetch.is_some()
             || self.pending_images.is_some()
+            || !self.pending_fonts.is_empty()
             || !self.script_jobs.is_empty()
             || !self.script_fetches.is_empty()
     }
@@ -294,6 +295,7 @@ impl BrowserApp {
                 self.rendering = None;
                 self.text_map = None;
             }
+            self.plan_fonts();
             self.tell(job.node, "load");
             return;
         }
@@ -450,6 +452,7 @@ impl BrowserApp {
             }
             self.rendering = None;
             self.text_map = None;
+            self.plan_fonts();
         }
         if let Some(u) = &out.url_change {
             if let Ok(u) = Url::parse(u) {

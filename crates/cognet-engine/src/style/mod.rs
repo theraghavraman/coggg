@@ -781,6 +781,13 @@ pub struct ComputedStyle {
     pub font_size: f32,
     pub font_weight: u16,
     pub font_family: FontFamily,
+    /// The families named before (and with) the one `font_family` stands
+    /// for, in lower case: a font of the page may have one of these names.
+    pub font_names: std::sync::Arc<[String]>,
+    /// The page's font it is set in (see [`crate::webfont`]), or 0, and what
+    /// `line-height: normal` is in it.
+    pub web_font: u32,
+    pub normal_line: f32,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_decoration: TextDecoration,
@@ -906,6 +913,9 @@ impl ComputedStyle {
             font_size: 16.0,
             font_weight: 400,
             font_family: FontFamily::SansSerif,
+            font_names: std::sync::Arc::new([]),
+            web_font: 0,
+            normal_line: 1.2,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Left,
             text_decoration: TextDecoration::default(),
@@ -1051,6 +1061,7 @@ impl ComputedStyle {
             mono: self.font_family == FontFamily::Monospace,
             serif: self.font_family == FontFamily::Serif,
             italic: self.is_italic(),
+            web: self.web_font,
             letter: self.letter_spacing,
             word: self.word_spacing,
         }
@@ -1067,7 +1078,7 @@ impl ComputedStyle {
     /// Used line height in px.
     pub fn line_height_px(&self) -> f32 {
         match self.line_height {
-            LineHeight::Normal => self.font_size * 1.2,
+            LineHeight::Normal => self.font_size * self.normal_line,
             LineHeight::Number(n) => self.font_size * n,
             LineHeight::Px(px) => px,
         }
@@ -1149,6 +1160,11 @@ pub struct Styles {
 }
 
 impl Styles {
+    /// Every element's style, to be completed.
+    pub(crate) fn all_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
+        self.nodes.iter_mut().flatten().map(|n| &mut n.computed)
+    }
+
     pub fn node(&self, id: NodeId) -> Option<&NodeStyle> {
         self.nodes.get(id.0)?.as_ref()
     }
@@ -1530,6 +1546,7 @@ pub const DEFAULT_VIEWPORT_HEIGHT: f32 = 800.0;
 pub fn media_signature(sheets: &[Stylesheet], viewport_width: f32) -> Vec<bool> {
     sheets
         .iter()
+        .flat_map(|s| s.with_imports(None))
         .flat_map(|s| s.media.iter().map(move |m| m.matches_self(viewport_width)))
         .collect()
 }
@@ -1554,7 +1571,13 @@ pub fn compute_styles(
             None,
         ));
     }
-    sheets.extend(author_sheets);
+    for s in &author_sheets {
+        let all = s.with_imports(Some(viewport_width));
+        sheets.extend(all.into_iter().cloned().map(|mut s| {
+            s.imported.clear();
+            s
+        }));
+    }
     rank_layers(&mut sheets);
     let page_sheet_count = sheets.len();
 
@@ -1576,6 +1599,9 @@ pub fn compute_styles(
                 inline_sheet = Some(Stylesheet {
                     owner: None,
                     media_attr: None,
+                    font_faces: Vec::new(),
+                    imports: Vec::new(),
+                    imported: Vec::new(),
                     origin: Origin::Inline,
                     label: format!("style attribute on <{}>", doc.label(id)),
                     url: None,
@@ -1655,6 +1681,9 @@ pub fn compute_styles(
             sheets.push(Stylesheet {
                 owner: None,
                 media_attr: None,
+                font_faces: Vec::new(),
+                imports: Vec::new(),
+                imported: Vec::new(),
                 origin: Origin::Hint,
                 label: format!("HTML attribute {}", hint.label),
                 url: None,
@@ -1962,7 +1991,7 @@ pub fn generate_pseudo_elements(doc: &mut Document, author_sheets: &[Stylesheet]
         s
     }
     let mut wanted: Vec<(Selector, &'static str)> = Vec::new();
-    for sheet in author_sheets {
+    for sheet in author_sheets.iter().flat_map(|s| s.with_imports(None)) {
         for rule in &sheet.rules {
             let has_content = rule.declarations.iter().any(|d| {
                 d.property == "content" && {
@@ -2333,7 +2362,10 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         BackgroundColor => cs.background_color = from.background_color,
         FontSize => cs.font_size = from.font_size,
         FontWeight => cs.font_weight = from.font_weight,
-        FontFamily => cs.font_family = from.font_family,
+        FontFamily => {
+            cs.font_family = from.font_family;
+            cs.font_names = from.font_names.clone();
+        }
         LineHeight => cs.line_height = from.line_height,
         TextAlign => cs.text_align = from.text_align,
         TextDecoration => cs.text_decoration = from.text_decoration,
@@ -2629,6 +2661,7 @@ fn apply_value(
         }
         FontFamily => {
             let mut fam = None;
+            let mut names = Vec::new();
             // The first family Cognet can classify wins. A named font it
             // doesn't know ("Source Sans 3", "Helvetica") is skipped, so a
             // list like `"Source Code Pro", monospace` still ends up mono.
@@ -2638,6 +2671,7 @@ fn apply_value(
                     .trim_matches(|c| c == '"' || c == '\'')
                     .replace('\\', "")
                     .to_ascii_lowercase();
+                names.push(f.clone());
                 let f = f.as_str();
                 let guess = match f {
                     "monospace" => Some(self::FontFamily::Monospace),
@@ -2680,6 +2714,9 @@ fn apply_value(
                     fam = guess;
                     break;
                 }
+            }
+            if !v.trim().is_empty() {
+                cs.font_names = names.into();
             }
             match fam {
                 Some(f) => cs.font_family = f,

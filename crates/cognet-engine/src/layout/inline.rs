@@ -885,7 +885,12 @@ pub(crate) fn layout_lines(
             }
         }
         out.push(LineBox {
-            rect: Rect::new(x, top, if measuring { line_w } else { width }, line_h),
+            rect: Rect::new(
+                x,
+                top,
+                if measuring { line_w + band_off } else { width },
+                line_h,
+            ),
             baseline: line_baseline,
             fragments,
             inline_boxes,

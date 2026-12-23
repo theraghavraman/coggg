@@ -12,6 +12,7 @@ pub mod charset;
 pub mod cookies;
 pub mod crash;
 pub mod downloads;
+pub mod fonts;
 pub mod images;
 mod inline_svg;
 pub mod net;
@@ -24,6 +25,7 @@ pub mod updates;
 use cognet_engine::css::Stylesheet;
 use cognet_engine::style::{sheet_sources, style_element_sheet, SheetSource};
 use cognet_engine::{css, html, NodeId, StyledDocument};
+pub use fonts::{load_font, load_fonts_sync, FontRequest};
 pub use images::{load_images_sync, ImageLimits, ImageLoader, ImageRequest};
 pub use net::{parse_address, FetchOptions, Fetcher, NavError, PostData};
 use url::Url;
@@ -590,6 +592,7 @@ fn page_from_text(
         ..FetchOptions::default()
     };
     let mut timing = LoadTiming::default();
+    let started = std::time::Instant::now();
     let (mut fetched, wall) = match fetcher {
         Some(f) => fetch_subresources(f, subs.clone(), &opts, SUBRESOURCE_WAIT),
         None => (
@@ -693,6 +696,10 @@ fn page_from_text(
                 (None, None) => log.push(format!("Script {u} not loaded (offline)")),
             },
         }
+    }
+    if let Some(f) = fetcher {
+        let deadline = started + SUBRESOURCE_WAIT;
+        fonts::load_imports(f, &mut sheets, &base, &opts, deadline, &mut log);
     }
     let pending_note = (late_sheets + late_scripts > 0).then(|| {
         let mut parts = Vec::new();

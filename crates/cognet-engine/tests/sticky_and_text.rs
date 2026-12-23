@@ -156,6 +156,8 @@ fn the_first_line_can_be_indented_and_a_long_one_cut() {
     );
     assert_eq!(lines(&p, "c")[0].0, 20);
     assert_eq!(lines(&p, "logo")[0].0, -9999);
+    let q = page("<b id=i style='display:inline-block;text-indent:20px'>aa bb</b>");
+    assert_eq!(lines(&q, "i"), [(20, 45, "aa bb".into())]);
     assert_eq!(lines(&p, "e"), [(0, 50, "aaaa bbbb…".into())]);
     assert_eq!(lines(&p, "s"), [(0, 20, "aaaa".into())]);
     assert_eq!(lines(&p, "v"), [(0, 70, "aaaa bbbb cccc".into())]);

@@ -29,6 +29,7 @@ mod paint_control;
 pub mod style;
 pub mod text;
 pub mod textmap;
+pub mod webfont;
 
 pub use display::{DisplayItem, DisplayList, Paint};
 pub use dom::{Document, NodeId};
@@ -64,6 +65,8 @@ pub struct StyledDocument {
     /// The text each `<style>` element's sheet was made from, and the
     /// address each `<link>` was last loaded from.
     style_texts: std::collections::HashMap<NodeId, String>,
+    /// The page's own fonts.
+    fonts: Mutex<webfont::WebFonts>,
 }
 
 /// Which `@media` blocks apply, and the window's size if any value depends
@@ -82,6 +85,7 @@ impl Clone for StyledDocument {
             viewport_units: self.viewport_units,
             set_aside: self.set_aside.clone(),
             style_texts: self.style_texts.clone(),
+            fonts: Mutex::new(self.fonts().clone()),
         }
     }
 }
@@ -125,6 +129,7 @@ impl StyledDocument {
             viewport_units: false,
             set_aside: Vec::new(),
             style_texts,
+            fonts: Default::default(),
         };
         page.note_features();
         page.remember(style::DEFAULT_VIEWPORT_WIDTH, styles);
@@ -133,13 +138,126 @@ impl StyledDocument {
 
     /// What the sheets in use need to be told about.
     fn note_features(&mut self) {
-        let rules = || self.sheets.iter().flat_map(|s| &s.rules);
+        let sheets = || self.sheets.iter().flat_map(|s| s.with_imports(None));
+        let rules = || sheets().flat_map(|s| &s.rules);
         let units = rules()
             .flat_map(|r| &r.declarations)
             .any(|d| style::vars::uses_viewport(&d.value));
         let dynamic = rules().flat_map(|r| &r.selectors).any(|s| s.is_dynamic());
+        let faces = sheets().flat_map(|s| s.font_faces.iter().map(|f| (f, s.url.as_deref())));
+        self.fonts().set_rules(faces);
         self.viewport_units = units;
         self.dynamic = dynamic;
+    }
+
+    fn fonts(&self) -> std::sync::MutexGuard<'_, webfont::WebFonts> {
+        self.fonts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The cascade, with each element's font.
+    fn cascade(&self, width: f32, height: f32) -> Arc<Styles> {
+        let mut styles = style::compute_styles(&self.doc, self.sheets.clone(), width, height);
+        self.choose_fonts(&mut styles);
+        Arc::new(styles)
+    }
+
+    /// Give each element the page's font it asks for, as far as loaded.
+    fn choose_fonts(&self, styles: &mut Styles) {
+        let mut fonts = self.fonts();
+        if !fonts.is_empty() {
+            for s in styles.all_mut() {
+                let named = s.font_names.iter().find(|n| fonts.has_family(n));
+                let found = named.and_then(|n| fonts.font(n, s.font_weight, s.is_italic()));
+                if let Some(f) = found {
+                    s.web_font = f.id;
+                    s.normal_line = f.line();
+                }
+            }
+        }
+    }
+
+    /// Font files the page's text needs that aren't loaded yet. Each is
+    /// returned once; hand the file to [`StyledDocument::font_arrived`].
+    pub fn fonts_wanted(&self) -> Vec<webfont::FontWanted> {
+        let mut fonts = self.fonts();
+        if fonts.is_empty() {
+            return Vec::new();
+        }
+        let mut texts: std::collections::HashMap<_, std::collections::HashSet<char>> =
+            Default::default();
+        for (i, node) in self.doc.nodes.iter().enumerate() {
+            let id = NodeId(i);
+            let (owner, texts_of): (_, Vec<&str>) = match &node.data {
+                dom::NodeData::Text(t) => match node.parent {
+                    Some(p) => (p, vec![t]),
+                    None => continue,
+                },
+                dom::NodeData::Element(e) if matches!(e.tag.as_str(), "input" | "textarea") => {
+                    let shown = ["value", "placeholder"].iter().filter_map(|a| e.attr(a));
+                    (id, shown.collect())
+                }
+                dom::NodeData::Element(_) => (id, Vec::new()),
+                _ => continue,
+            };
+            let Some(s) = self
+                .styles
+                .get(owner)
+                .filter(|s| s.display != style::Display::None)
+            else {
+                continue;
+            };
+            let made = Some(s.generated_text.as_str()).filter(|t| owner == id && !t.is_empty());
+            let mut chars = texts_of
+                .into_iter()
+                .chain(made)
+                .flat_map(str::chars)
+                .peekable();
+            if chars.peek().is_none() {
+                continue;
+            }
+            if let Some(n) = s.font_names.iter().find(|n| fonts.has_family(n)) {
+                let want = (n.clone(), s.font_weight, s.is_italic());
+                let set = texts.entry(want).or_default();
+                match s.text_transform {
+                    style::TextTransform::None => set.extend(chars.filter(|c| !c.is_whitespace())),
+                    t => set.extend(t.apply(&chars.collect::<String>(), true).chars()),
+                }
+            }
+        }
+        let mut wants: Vec<_> = texts.into_iter().filter(|(_, t)| !t.is_empty()).collect();
+        wants.sort_by(|a, b| a.0.cmp(&b.0));
+        wants
+            .iter()
+            .flat_map(|(want, text)| fonts.wanted(want, text))
+            .collect()
+    }
+
+    /// A font file from [`StyledDocument::fonts_wanted`] arrived (`None` when
+    /// it couldn't be loaded). The next rendering uses it.
+    pub fn font_arrived(
+        &mut self,
+        wanted: &webfont::FontWanted,
+        data: Option<Arc<webfont::FontData>>,
+    ) {
+        let use_it = data.is_some();
+        self.fonts().arrived(wanted, data);
+        if use_it {
+            // Nothing else changes, so the cascade needn't run again.
+            let again = |old: &Arc<Styles>| {
+                let mut styles = (**old).clone();
+                self.choose_fonts(&mut styles);
+                Arc::new(styles)
+            };
+            let fresh = again(&self.styles);
+            if let Some((_, s)) = &mut *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
+                *s = if Arc::ptr_eq(s, &self.styles) {
+                    fresh.clone()
+                } else {
+                    again(s)
+                };
+            }
+            self.styles = fresh;
+        }
     }
 
     /// Follow what scripts did to the page's `<link>` and `<style>` elements:
@@ -329,12 +447,7 @@ impl StyledDocument {
                 return s;
             }
         }
-        let styles = Arc::new(style::compute_styles(
-            &self.doc,
-            self.sheets.clone(),
-            viewport_width,
-            self.viewport_height,
-        ));
+        let styles = self.cascade(viewport_width, self.viewport_height);
         *cache = Some((sig, styles.clone()));
         styles
     }
@@ -345,12 +458,7 @@ impl StyledDocument {
     pub fn restyle(&mut self) {
         self.update_sheets();
         style::generate_pseudo_elements(&mut self.doc, &self.sheets);
-        let fresh = Arc::new(style::compute_styles(
-            &self.doc,
-            self.sheets.clone(),
-            style::DEFAULT_VIEWPORT_WIDTH,
-            self.viewport_height,
-        ));
+        let fresh = self.cascade(style::DEFAULT_VIEWPORT_WIDTH, self.viewport_height);
         self.remember(style::DEFAULT_VIEWPORT_WIDTH, fresh.clone());
         self.styles = fresh;
     }
