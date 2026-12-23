@@ -6,7 +6,7 @@ pub mod menu;
 pub mod omnibox;
 mod scripting;
 mod view;
-pub use scripting::{ScriptFetchJob, ScriptJob};
+pub use scripting::{ScriptFetchJob, ScriptFile, ScriptJob, ScriptJobKind};
 pub use view::HostCommand;
 
 use crate::canvas::{rgb, rgba, Canvas};
@@ -1228,10 +1228,7 @@ impl BrowserApp {
         self.plan_fonts();
         self.plan_refresh();
         self.start_page_scripts();
-        if self.status_message.is_none() && self.loading.is_none() {
-            let why = self.page.as_ref().and_then(Page::empty_without_modules);
-            self.status_message = why.map(str::to_string);
-        }
+        self.note_empty_page();
     }
 
     /// The engine hit a bug while showing or using the current page. The

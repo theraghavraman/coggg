@@ -263,7 +263,22 @@ pub(crate) enum ResolveExportError {
     Ambiguous,
 }
 
+/// Cognet patch: a module loader answers a dynamic `import()` with a
+/// `TypeError` saying this when the file is still on its way. The import then
+/// waits until [`Context::retry_imports`].
+pub const IMPORT_LATER: &str = "cognet: import later";
+
 impl Module {
+    /// Cognet patch: the specifiers of the modules this one imports, so the
+    /// host can fetch them before it loads the module.
+    #[must_use]
+    pub fn requests(&self) -> Vec<JsString> {
+        match self.kind() {
+            ModuleKind::SourceText(src) => src.requests(),
+            ModuleKind::Synthetic(_) => Vec::new(),
+        }
+    }
+
     /// Abstract operation [`ParseModule ( sourceText, realm, hostDefined )`][spec].
     ///
     /// Parses the provided `src` as an ECMAScript module, returning an error if parsing fails.

@@ -578,7 +578,7 @@ const PAGE_STACK: usize = 8 * 1024 * 1024;
 
 enum UserEvent {
     Loaded(u64, Box<Page>),
-    Script(cognet_shell::app::ScriptJob, Result<String, String>),
+    Script(cognet_shell::app::ScriptJob, cognet_shell::app::ScriptFile),
     ScriptFetch(
         cognet_shell::app::ScriptFetchJob,
         Result<cognet_browser::scriptnet::ScriptResponse, String>,

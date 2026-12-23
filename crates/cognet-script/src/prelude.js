@@ -31,7 +31,7 @@
       const tag = nat.tag(id);
       const C = tag === "input" ? HTMLInputElement : tag === "form" ? HTMLFormElement
         : tag === "a" ? HTMLAnchorElement : tag === "img" ? HTMLImageElement
-        : tag === "select" ? HTMLSelectElement : tag === "template" ? HTMLTemplateElement
+        : tag === "script" ? HTMLScriptElement : tag === "select" ? HTMLSelectElement : tag === "template" ? HTMLTemplateElement
         : HTMLElement;
       w = new C(id);
       wrappers.set(id, w);
@@ -612,6 +612,12 @@
     get protocol() { const u = this._u(); return u ? u.protocol : ""; }
     get origin() { const u = this._u(); return u ? u.origin : ""; }
   }
+  class HTMLScriptElement extends HTMLElement {
+    static supports(type) { return type === "classic" || type === "module" || type === "importmap"; }
+    get text() { return this.textContent; }
+    set text(v) { this.textContent = v; }
+  }
+  reflect(HTMLScriptElement, [["noModule", "nomodule", "b"], ["async", "async", "b"], ["defer", "defer", "b"], ["crossOrigin", "crossorigin"], "integrity"]);
   class HTMLImageElement extends HTMLElement {
     get complete() { return true; }
     get naturalWidth() { return this.offsetWidth; }
@@ -1076,7 +1082,7 @@
     localStorage: new Storage(), sessionStorage: new Storage(),
     Node, Element, HTMLElement, HTMLInputElement, HTMLSelectElement, HTMLAnchorElement, HTMLImageElement,
     HTMLFormElement, HTMLTemplateElement, HTMLDivElement: HTMLElement, HTMLButtonElement: HTMLElement,
-    HTMLTextAreaElement: HTMLElement, HTMLBodyElement: HTMLElement, HTMLScriptElement: HTMLElement,
+    HTMLTextAreaElement: HTMLElement, HTMLBodyElement: HTMLElement, HTMLScriptElement,
     HTMLCanvasElement: HTMLElement, HTMLIFrameElement: HTMLElement, HTMLVideoElement: HTMLElement,
     SVGElement: HTMLElement, Text, Comment, CharacterData, Document, DocumentFragment, EventTarget,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent,
@@ -1139,6 +1145,16 @@
     },
   }));
 
+  // An import map as lines of scope, name and address.
+  hidden("__cognet_importMap", (text) => {
+    const map = JSON.parse(text), out = [];
+    const add = (scope, names) => {
+      for (const [k, v] of Object.entries(names || {})) if (typeof v === "string") out.push([scope, k, v].join("\t"));
+    };
+    add("", map.imports);
+    for (const [scope, names] of Object.entries(map.scopes || {})) add(scope, names);
+    return out.join("\n");
+  });
   hidden("__cognet_loaded", () => {
     document.readyState = "interactive";
     dispatchEvent(document, new Event("readystatechange"));

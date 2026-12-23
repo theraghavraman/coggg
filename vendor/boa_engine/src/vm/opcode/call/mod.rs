@@ -333,6 +333,34 @@ fn parse_import_attributes(
     Ok(ModuleRequest::new(specifier, attributes.into_boxed_slice()))
 }
 
+/// Cognet patch: a dynamic import whose file hasn't arrived.
+pub(crate) struct WaitingImport(Referrer, ModuleRequest, PromiseCapability, u32);
+
+impl Context {
+    /// Cognet patch: carry on with the dynamic imports that were waiting for
+    /// files, with the next [`Context::run_jobs`].
+    pub fn retry_imports(&mut self) {
+        for WaitingImport(referrer, request, cap, phase) in
+            std::mem::take(&mut self.waiting_imports)
+        {
+            let job = NativeAsyncJob::with_realm(
+                async move |context| {
+                    load_dyn_import(referrer, request, cap, phase, context).await?;
+                    Ok(JsValue::undefined())
+                },
+                self.realm().clone(),
+            );
+            self.enqueue_job(job.into());
+        }
+    }
+
+    /// Cognet patch: whether any dynamic import waits for files.
+    #[must_use]
+    pub fn has_waiting_imports(&self) -> bool {
+        !self.waiting_imports.is_empty()
+    }
+}
+
 /// Loads the module of a dynamic import. This combines the operations:
 /// - [`HostLoadImportedModule(referrer, specifierString, empty, promiseCapability).`][load]
 /// - [`FinishLoadingImportedModule ( referrer, specifier, payload, result )`][finish]
@@ -361,6 +389,18 @@ async fn load_dyn_import(
     // https://tc39.es/ecma262/#sec-FinishLoadingImportedModule
 
     let module = match completion {
+        // Cognet patch: the file is on its way.
+        Err(err)
+            if err
+                .as_native()
+                .is_some_and(|e| *e.message() == *crate::module::IMPORT_LATER) =>
+        {
+            context
+                .borrow_mut()
+                .waiting_imports
+                .push(WaitingImport(referrer, request, cap, phase));
+            return Ok(());
+        }
         // 1. If moduleCompletion is an abrupt completion, then
         Err(err) => {
             // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « moduleCompletion.[[Value]] »).

@@ -130,6 +130,9 @@ pub struct Context {
     /// Unique identifier for each parser instance used during the context lifetime.
     parser_identifier: u32,
 
+    /// Cognet patch: see [`Context::retry_imports`].
+    pub(crate) waiting_imports: Vec<crate::vm::opcode::WaitingImport>,
+
     data: HostDefined<dyn Any>,
 }
 
@@ -1259,6 +1262,7 @@ impl ContextBuilder {
             optimizer_options: OptimizerOptions::OPTIMIZE_ALL,
             root_shape,
             parser_identifier: 0,
+            waiting_imports: Vec::new(),
             can_block: self.can_block,
             data: HostDefined::default(),
         };

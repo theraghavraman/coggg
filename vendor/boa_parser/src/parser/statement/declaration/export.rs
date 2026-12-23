@@ -109,12 +109,15 @@ where
             TokenKind::Punctuator(Punctuator::OpenBlock) => {
                 let names = NamedExports.parse(cursor, interner)?;
 
-                let next = cursor.peek(0, interner).or_abrupt()?;
+                // Cognet patch: the file may end here, without a semicolon.
+                let next = cursor.peek(0, interner)?;
 
-                if matches!(
-                    next.kind(),
-                    TokenKind::IdentifierName((Sym::FROM, ContainsEscapeSequence(false)))
-                ) {
+                if next.is_some_and(|next| {
+                    matches!(
+                        next.kind(),
+                        TokenKind::IdentifierName((Sym::FROM, ContainsEscapeSequence(false)))
+                    )
+                }) {
                     let specifier =
                         FromClause::new("export declaration").parse(cursor, interner)?;
                     let attributes =
@@ -166,6 +169,10 @@ where
             TokenKind::Keyword((Keyword::Default, false)) => {
                 cursor.advance(interner);
 
+                // Cognet patch: `export default async () => {}` is an expression.
+                let function_next = cursor.peek(1, interner)?.is_some_and(|t| {
+                    matches!(t.kind(), TokenKind::Keyword((Keyword::Function, false)))
+                });
                 let tok = cursor.peek(0, interner).or_abrupt()?;
 
                 match tok.kind() {
@@ -183,7 +190,7 @@ where
                             )
                         }
                     }
-                    TokenKind::Keyword((Keyword::Async, false)) => {
+                    TokenKind::Keyword((Keyword::Async, false)) if function_next => {
                         let next_token = cursor.peek(2, interner).or_abrupt()?;
                         if next_token.kind() == &TokenKind::Punctuator(Punctuator::Mul) {
                             AstExportDeclaration::DefaultAsyncGeneratorDeclaration(

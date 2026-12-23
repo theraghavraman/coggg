@@ -14,14 +14,19 @@
 //! and handed back with an [`Outcome`] saying what happened (whether the tree
 //! changed, a navigation, alerts, console output, errors).
 
+mod modules;
+
+use boa_engine::builtins::promise::PromiseState;
 use boa_engine::{
     deadline, js_string, Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue,
     NativeFunction, Source,
 };
 use cognet_engine::css::selector::{parse_selector_list, Selector};
 use cognet_engine::dom::{Document, ElementData, NodeData, NodeId};
+use modules::{Modules, Progress};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -82,6 +87,25 @@ pub const MAX_SCRIPT_TREE_DEPTH: usize = cognet_engine::html::MAX_DEPTH + 40;
 pub struct ScriptSource {
     pub url: Option<String>,
     pub text: String,
+}
+
+/// A `<script type="module">`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleSource {
+    pub node: NodeId,
+    /// `src`, for the host to fetch; without one, `text` is the module.
+    pub src: Option<String>,
+    pub text: String,
+}
+
+/// The modules in a page, and what their names mean.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageModules {
+    /// The address that others in the page count from.
+    pub base: String,
+    /// The text of `<script type="importmap">`.
+    pub import_map: Option<String>,
+    pub list: Vec<ModuleSource>,
 }
 
 /// What the page sees of the world while a script runs.
@@ -149,6 +173,10 @@ pub struct Outcome {
     /// External scripts the page added (`<script src>` inserted by script):
     /// the element and its `src`.
     pub load_scripts: Vec<(NodeId, String)>,
+    /// Module files to fetch; hand them to [`PageScript::module_arrived`].
+    pub load_modules: Vec<String>,
+    /// `<script type="module">` elements that ran, or failed.
+    pub modules_done: Vec<(NodeId, bool)>,
     /// `window.scrollTo` / `scrollIntoView`: document y to scroll to.
     pub scroll_to: Option<f32>,
     /// `element.focus()`.
@@ -177,6 +205,8 @@ impl Outcome {
         self.default_prevented |= o.default_prevented;
         self.set_cookies.extend(o.set_cookies);
         self.load_scripts.extend(o.load_scripts);
+        self.load_modules.extend(o.load_modules);
+        self.modules_done.extend(o.modules_done);
         if o.scroll_to.is_some() {
             self.scroll_to = o.scroll_to;
         }
@@ -207,6 +237,8 @@ struct Host {
     out: Outcome,
     /// Inline `<script>` elements inserted by script, to run next.
     pending_inline: Vec<String>,
+    /// Modules inserted by script.
+    pending_modules: Vec<ModuleSource>,
 }
 
 thread_local! {
@@ -308,11 +340,20 @@ fn note_inserted_scripts(h: &mut Host, id: NodeId) {
             continue;
         }
         let el = h.doc.element(n).unwrap();
-        if el.attr("data-cognet-ran").is_some() || !runnable_type(el.attr("type")) {
+        let module = is_module(el.attr("type"));
+        if el.attr("data-cognet-ran").is_some() || !(module || runnable_type(el.attr("type"))) {
+            continue;
+        }
+        if !module && el.attr("nomodule").is_some() {
             continue;
         }
         let src = el.attr("src").map(str::to_string);
         h.doc.set_attr(n, "data-cognet-ran", "");
+        if module {
+            let text = h.doc.text_content(n);
+            h.pending_modules.push(ModuleSource { node: n, src, text });
+            continue;
+        }
         match src {
             Some(src) => h.out.load_scripts.push((n, src)),
             None => {
@@ -321,6 +362,11 @@ fn note_inserted_scripts(h: &mut Host, id: NodeId) {
             }
         }
     }
+}
+
+/// `<script type="module">`.
+pub fn is_module(t: Option<&str>) -> bool {
+    t.is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
 }
 
 /// Classic scripts only: no modules, no data blocks.
@@ -836,6 +882,15 @@ pub struct PageScript {
     load_limit: Duration,
     event_limit: Duration,
     stopped: bool,
+    modules: Rc<Modules>,
+    /// The page's modules still to run, in order, and those that scripts
+    /// inserted, which run as they come: address and element.
+    queue: VecDeque<(String, NodeId)>,
+    loose: Vec<(String, NodeId)>,
+    /// Inline modules seen so far.
+    inline: usize,
+    /// `DOMContentLoaded` and `load` wait for the page's modules.
+    loading: bool,
 }
 
 impl Default for PageScript {
@@ -846,7 +901,11 @@ impl Default for PageScript {
 
 impl PageScript {
     pub fn new() -> PageScript {
-        let mut ctx = Context::default();
+        let modules: Rc<Modules> = Rc::default();
+        let mut ctx = Context::builder()
+            .module_loader(modules.clone())
+            .build()
+            .expect("a script context");
         ctx.runtime_limits_mut()
             .set_loop_iteration_limit(LOOP_LIMIT);
         ctx.runtime_limits_mut()
@@ -863,6 +922,11 @@ impl PageScript {
             load_limit: LOAD_TIME_LIMIT,
             event_limit: EVENT_TIME_LIMIT,
             stopped: false,
+            modules,
+            queue: VecDeque::new(),
+            loose: Vec::new(),
+            inline: 0,
+            loading: false,
         }
     }
 
@@ -918,6 +982,7 @@ impl PageScript {
                 env,
                 out: Outcome::default(),
                 pending_inline: Vec::new(),
+                pending_modules: Vec::new(),
             })
         });
         let mut errors = Vec::new();
@@ -969,6 +1034,15 @@ impl PageScript {
             );
         }
         host.out.errors.extend(errors);
+        for m in std::mem::take(&mut host.pending_modules) {
+            match self.add_module(&m) {
+                Ok(a) => self.loose.push((a, m.node)),
+                Err(e) => host.out.errors.push(e),
+            }
+        }
+        if !self.stopped {
+            host.out.load_modules.extend(self.modules.take_wanted());
+        }
         self.console.extend(host.out.console.iter().cloned());
         self.errors.extend(host.out.errors.iter().cloned());
         let keep = |v: &mut Vec<String>| {
@@ -984,20 +1058,181 @@ impl PageScript {
     /// Run the page's scripts in document order, then fire
     /// `DOMContentLoaded` and `load`.
     pub fn run(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
+        let modules = PageModules {
+            base: env.url.clone(),
+            ..Default::default()
+        };
+        self.run_page(doc, env, scripts, &modules)
+    }
+
+    /// Run the page's scripts in document order, then its modules once their
+    /// files are here, then fire `DOMContentLoaded` and `load`.
+    pub fn run_page(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        scripts: &[ScriptSource],
+        modules: &PageModules,
+    ) -> Outcome {
         self.deadline = Some(Instant::now() + self.load_limit);
-        let total = self.run_all(doc, env, scripts);
+        self.modules.set_base(&modules.base);
+        self.loading = true;
+        let mut total = Outcome::default();
+        if let Some(map) = &modules.import_map {
+            let mut lines = String::new();
+            let (_, out) = self.enter(doc, env.clone(), |ctx| {
+                let v = call_global(ctx, "__cognet_importMap", &[s(map)])?;
+                lines = v.to_string(ctx)?.to_std_string_lossy();
+                Ok(v)
+            });
+            total.merge(out);
+            self.modules.set_import_map(&lines);
+        }
+        total.merge(self.run_all(doc, env.clone(), scripts));
+        if total.navigate.is_none() {
+            for m in &modules.list {
+                match self.add_module(m) {
+                    Ok(a) => self.queue.push_back((a, m.node)),
+                    Err(e) => total.errors.push(e),
+                }
+            }
+            total.load_modules.extend(self.modules.take_wanted());
+            total.merge(self.advance(doc, env));
+        }
         self.deadline = None;
         total
+    }
+
+    /// Note a module of the page, and return the address it is known by.
+    fn add_module(&mut self, m: &ModuleSource) -> Result<String, String> {
+        if let Some(src) = &m.src {
+            return self.modules.want_from_page(src);
+        }
+        self.inline += 1;
+        let base = self.modules.base();
+        let address = format!("{base}#cognet-inline-{}", self.inline);
+        let modules = self.modules.clone();
+        // Parsing needs the same room as running.
+        stacker::grow(SCRIPT_STACK, || {
+            let before = deadline::set_stack_room(SCRIPT_STACK - STACK_RESERVE);
+            modules.arrived(&address, &base, &m.text, &mut self.ctx);
+            deadline::restore_stack(before);
+        });
+        Ok(address)
+    }
+
+    /// Run the modules whose files are all here.
+    fn advance(&mut self, doc: &mut Document, env: Env) -> Outcome {
+        let mut total = Outcome::default();
+        if self.ctx.has_waiting_imports() {
+            let (_, out) = self.enter(doc, env.clone(), |ctx| {
+                ctx.retry_imports();
+                Ok(JsValue::undefined())
+            });
+            total.merge(out);
+        }
+        for (address, node) in std::mem::take(&mut self.loose) {
+            if !self.run_module(doc, &env, &address, node, &mut total) {
+                self.loose.push((address, node));
+            }
+        }
+        while let Some((address, node)) = self.queue.pop_front() {
+            if !self.run_module(doc, &env, &address, node, &mut total) {
+                self.queue.push_front((address, node));
+                return total;
+            }
+            if total.navigate.is_some() {
+                self.queue.clear();
+                self.loading = false;
+                return total;
+            }
+        }
+        if std::mem::take(&mut self.loading) {
+            let (_, out) = self.enter(doc, env, |ctx| call_global(ctx, "__cognet_loaded", &[]));
+            total.merge(out);
+        }
+        total
+    }
+
+    /// Run a module if everything it needs is here. Returns whether it is
+    /// done with, for better or worse.
+    fn run_module(
+        &mut self,
+        doc: &mut Document,
+        env: &Env,
+        address: &str,
+        node: NodeId,
+        total: &mut Outcome,
+    ) -> bool {
+        match self.modules.progress(address) {
+            Progress::Waiting => return false,
+            Progress::Failed(e) => {
+                self.errors.push(e.clone());
+                total.errors.push(e);
+                total.modules_done.push((node, false));
+                return true;
+            }
+            Progress::Ready => {}
+        }
+        let Some(module) = self.modules.get(address) else {
+            return true;
+        };
+        let (v, out) = self.enter(doc, env.clone(), |ctx| {
+            let done = module.load_link_evaluate(ctx);
+            ctx.run_jobs()?;
+            match done.state() {
+                PromiseState::Rejected(e) => Err(JsError::from_opaque(e)),
+                _ => Ok(JsValue::undefined()),
+            }
+        });
+        total.merge(out);
+        total.modules_done.push((node, v.is_some()));
+        true
+    }
+
+    /// A module file from [`Outcome::load_modules`] arrived: the address it
+    /// was found at, and its text; or why it didn't.
+    pub fn module_arrived(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        address: &str,
+        file: Result<(String, String), String>,
+    ) -> Outcome {
+        if self.stopped {
+            return Outcome::default();
+        }
+        self.deadline = Some(Instant::now() + self.load_limit);
+        match file {
+            Err(e) => self.modules.failed(address, &e),
+            Ok((found_at, text)) => {
+                let modules = self.modules.clone();
+                stacker::grow(SCRIPT_STACK, || {
+                    let before = deadline::set_stack_room(SCRIPT_STACK - STACK_RESERVE);
+                    modules.arrived(address, &found_at, &text, &mut self.ctx);
+                    deadline::restore_stack(before);
+                });
+            }
+        }
+        let mut total = Outcome {
+            load_modules: self.modules.take_wanted(),
+            ..Default::default()
+        };
+        total.merge(self.advance(doc, env));
+        self.deadline = None;
+        total
+    }
+
+    /// Whether the page's modules are still arriving.
+    pub fn waits_for_modules(&self) -> bool {
+        self.loading && !self.stopped
     }
 
     fn run_all(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
         let mut total = Outcome::default();
         let mut env = env;
         for sc in scripts {
-            let (_, out) = self.enter(doc, env.clone(), |ctx| {
-                let src = Source::from_bytes(sc.text.as_bytes());
-                ctx.eval(src)
-            });
+            let (_, out) = self.enter(doc, env.clone(), |ctx| eval_script(ctx, sc));
             if let Some(u) = &out.url_change {
                 env.url = u.clone();
             }
@@ -1009,11 +1244,9 @@ impl PageScript {
             }
             total.merge(out);
             if total.navigate.is_some() {
-                return total;
+                break;
             }
         }
-        let (_, out) = self.enter(doc, env, |ctx| call_global(ctx, "__cognet_loaded", &[]));
-        total.merge(out);
         total
     }
 
@@ -1021,9 +1254,7 @@ impl PageScript {
     pub fn run_more(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
         let mut total = Outcome::default();
         for sc in scripts {
-            let (_, out) = self.enter(doc, env.clone(), |ctx| {
-                ctx.eval(Source::from_bytes(sc.text.as_bytes()))
-            });
+            let (_, out) = self.enter(doc, env.clone(), |ctx| eval_script(ctx, sc));
             total.merge(out);
         }
         total
@@ -1191,6 +1422,15 @@ fn call_global(ctx: &mut Context, name: &str, args: &[JsValue]) -> JsResult<JsVa
     }
 }
 
+/// Run a classic script; what it imports counts from its own address.
+fn eval_script(ctx: &mut Context, script: &ScriptSource) -> JsResult<JsValue> {
+    let source = Source::from_bytes(script.text.as_bytes());
+    match &script.url {
+        Some(u) => ctx.eval(source.with_path(std::path::Path::new(u))),
+        None => ctx.eval(source),
+    }
+}
+
 fn describe(e: &JsError, ctx: &mut Context) -> String {
     let _ = ctx;
     let s = e.to_string();
@@ -1206,7 +1446,7 @@ pub fn collect_scripts(doc: &mut Document) -> Vec<(NodeId, Option<String>, Strin
         if el.tag != "script" || el.attr("data-cognet-ran").is_some() {
             continue;
         }
-        if !runnable_type(el.attr("type")) {
+        if !runnable_type(el.attr("type")) || el.attr("nomodule").is_some() {
             continue;
         }
         let src = el

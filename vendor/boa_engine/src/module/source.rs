@@ -490,6 +490,12 @@ impl SourceTextModule {
     /// Abstract operation [`InnerModuleLoading`][spec].
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-InnerModuleLoading
+    /// Cognet patch, see [`Module::requests`].
+    pub(super) fn requests(&self) -> Vec<JsString> {
+        let requested = &self.code.requested_modules;
+        requested.iter().map(|r| r.specifier().clone()).collect()
+    }
+
     pub(super) fn inner_load(
         &self,
         module_self: &Module,

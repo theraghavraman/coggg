@@ -1,5 +1,5 @@
-//! What sites do by themselves (2.2): send you on, bring in style sheets
-//! and scripts later, and build the page with modules. Against a local
+//! What sites do by themselves: send you on, bring in style sheets and
+//! scripts later (2.2), and build the page with modules (2.3). Against a local
 //! server on 127.0.0.1.
 
 use cognet_browser::Fetcher;
@@ -68,11 +68,22 @@ fn page(path: &str) -> Option<(&'static str, &'static str)> {
         "/part.js" => ("text/javascript", "window.part = 'ran';"),
         "/app" => (
             "text/html",
-            "<title>App</title><div id=root></div><script type=module src=/app.js></script><noscript>Needs JavaScript</noscript>",
+            "<title>App</title><div id=root></div><script type=module src=/app.js></script><script nomodule>document.title = 'old'</script><noscript>Needs JavaScript</noscript>",
         ),
+        "/app.js" => (
+            "text/javascript",
+            "import { hello } from './lib/hello.js';
+             document.addEventListener('DOMContentLoaded', () => document.title = 'Loaded once');
+             const root = document.getElementById('root');
+             root.textContent = 'built by ' + hello;
+             import('./lib/more.js').then((m) => root.append(m.default));",
+        ),
+        "/lib/hello.js" => ("text/javascript", "export const hello = new URL(import.meta.url).pathname"),
+        "/lib/more.js" => ("text/javascript", "export default ', then more'"),
+        "/broken" => ("text/html", "<div id=root></div><script type=module src=/gone.js></script>"),
         "/enhanced" => (
             "text/html",
-            "<p>Readable</p><script type=module src=/app.js></script>",
+            "<p>Readable</p><script type=module src=/gone.js></script>",
         ),
         _ => return None,
     })
@@ -263,14 +274,27 @@ fn style_sheets_and_scripts_that_come_later() {
 }
 
 #[test]
-fn an_empty_page_says_why() {
+fn a_page_built_by_a_module() {
     let mut s = site();
     s.open("/app");
-    assert!(
-        s.app.status_text().contains("JavaScript modules"),
-        "{}",
-        s.app.status_text()
+    let doc = &s.app.page.as_ref().unwrap().styled.doc;
+    assert_eq!(
+        doc.text_content(s.id("root").unwrap()),
+        "built by /lib/hello.js, then more"
     );
+    assert_eq!(s.app.page.as_ref().unwrap().title, "Loaded once");
+    assert_eq!(
+        s.asked(),
+        ["/app", "/app.js", "/lib/hello.js", "/lib/more.js"]
+    );
+    // One whose module fails says why nothing is there.
+    s.open("/broken");
+    let status = s.app.status_text();
+    assert!(
+        status.starts_with("This page is empty: its script failed"),
+        "{status}"
+    );
+    assert!(status.contains("/gone.js"), "{status}");
     s.open("/enhanced");
-    assert!(!s.app.status_text().contains("modules"));
+    assert!(!s.app.status_text().contains("empty"));
 }

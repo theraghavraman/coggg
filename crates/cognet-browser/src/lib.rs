@@ -59,6 +59,10 @@ pub struct Page {
     /// The page's classic scripts in document order (2.0), external ones
     /// already fetched. The shell runs them once the page is shown.
     pub scripts: Vec<PageScriptSource>,
+    /// Its JavaScript modules, whose files are fetched as they are needed,
+    /// and its import map (2.3).
+    pub modules: Vec<PageModule>,
+    pub import_map: Option<String>,
     /// Where the time went while loading (2.0.1; `cognet --timing`).
     pub timing: LoadTiming,
     /// Set when the page is shown without style sheets or scripts that
@@ -225,16 +229,53 @@ fn parse_refresh(content: &str) -> Option<(std::time::Duration, Option<String>)>
     ))
 }
 
-/// Whether the document has JavaScript modules, which Cognet doesn't run.
-fn has_modules(doc: &cognet_engine::Document) -> bool {
-    doc.descendants(doc.root()).into_iter().any(|n| {
-        doc.element(n).is_some_and(|el| {
-            el.tag == "script"
-                && el
-                    .attr("type")
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
-        })
-    })
+/// A `<script type="module">` of a page.
+#[derive(Clone, Debug)]
+pub struct PageModule {
+    pub node: NodeId,
+    /// Its file, or its text when it has none.
+    pub src: Option<Url>,
+    pub text: String,
+}
+
+/// The page's modules in order, each marked as taken, and its import map.
+fn plan_modules(
+    doc: &mut cognet_engine::Document,
+    base: &Url,
+    log: &mut Vec<String>,
+) -> (Vec<PageModule>, Option<String>) {
+    let (mut out, mut map) = (Vec::new(), None);
+    for n in doc.live_nodes() {
+        let Some(el) = doc.element(n).filter(|e| e.tag == "script") else {
+            continue;
+        };
+        let kind = el.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+        if kind == "importmap" && map.is_none() {
+            map = Some(doc.text_content(n));
+        }
+        if kind != "module" {
+            continue;
+        }
+        let src = el.attr("src").map(str::trim).filter(|s| !s.is_empty());
+        let src = match src.map(|s| base.join(s)) {
+            Some(Ok(u)) => Some(u),
+            Some(Err(_)) => {
+                log.push("Skipped a module with an invalid address".into());
+                continue;
+            }
+            None => None,
+        };
+        let text = match src {
+            Some(_) => String::new(),
+            None => doc.text_content(n),
+        };
+        out.push(PageModule { node: n, src, text });
+    }
+    out.truncate(MAX_PAGE_SCRIPTS);
+    for m in &out {
+        doc.set_attr(m.node, "data-cognet-ran", "");
+    }
+    (out, map)
 }
 
 /// A page's script before its file is fetched.
@@ -255,7 +296,11 @@ fn plan_scripts(
     let mut found = Vec::new();
     for n in doc.live_nodes() {
         let Some(el) = doc.element(n) else { continue };
-        if el.tag != "script" || !runnable_script_type(el.attr("type")) {
+        // `nomodule` ones are for browsers without modules.
+        if el.tag != "script"
+            || !runnable_script_type(el.attr("type"))
+            || el.attr("nomodule").is_some()
+        {
             continue;
         }
         let src = el
@@ -264,9 +309,6 @@ fn plan_scripts(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         found.push((n, src));
-    }
-    if fetch && has_modules(doc) {
-        log.push("Skipped JavaScript modules, which Cognet can't run yet".into());
     }
     if !fetch {
         if !found.is_empty() {
@@ -379,27 +421,23 @@ fn escape(s: &str) -> String {
 }
 
 impl Page {
-    /// Why the page is empty, if it is because Cognet can't run what builds
-    /// it: nothing to see, and scripts that are JavaScript modules.
-    pub fn empty_without_modules(&self) -> Option<&'static str> {
+    /// Whether there is nothing to see on the page.
+    pub fn is_empty(&self) -> bool {
         let doc = &self.styled.doc;
-        if self.is_error() || !has_modules(doc) {
-            return None;
-        }
         let mut stack = vec![doc.root()];
         while let Some(n) = stack.pop() {
             match &doc.node(n).data {
-                cognet_engine::dom::NodeData::Text(t) if !t.trim().is_empty() => return None,
+                cognet_engine::dom::NodeData::Text(t) if !t.trim().is_empty() => return false,
                 cognet_engine::dom::NodeData::Element(e) => match e.tag.as_str() {
                     "head" | "script" | "style" | "noscript" | "template" => continue,
-                    "img" | "svg" | "input" | "button" | "select" | "textarea" => return None,
+                    "img" | "svg" | "input" | "button" | "select" | "textarea" => return false,
                     _ => {}
                 },
                 _ => {}
             }
             stack.extend(&doc.node(n).children);
         }
-        Some("This page is empty without JavaScript modules, which Cognet can't run yet")
+        true
     }
 
     /// URL that relative links resolve against: `<base href>` if present
@@ -513,6 +551,8 @@ fn page_from_text(
         form_defaults: Default::default(),
         download: None,
         scripts: Vec::new(),
+        modules: Vec::new(),
+        import_map: None,
         timing: LoadTiming::default(),
         pending_note: None,
     };
@@ -572,6 +612,11 @@ fn page_from_text(
         plan_scripts(&mut doc, &base, fetch_scripts, &mut log)
     } else {
         Vec::new()
+    };
+    let (modules, import_map) = if scripting {
+        plan_modules(&mut doc, &base, &mut log)
+    } else {
+        Default::default()
     };
 
     let mut subs = Vec::new();
@@ -733,6 +778,8 @@ fn page_from_text(
         styled,
         sheet_log: log,
         scripts,
+        modules,
+        import_map,
         timing,
         pending_note,
         ..base_page

@@ -9,6 +9,18 @@ use cognet_script::{Env, EventInit, Outcome, PageScript, ScriptSource};
 /// loops written in script).
 const MAX_SCRIPT_NAVIGATIONS: u32 = 5;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptJobKind {
+    Script,
+    /// A `<link>`'s style sheet.
+    Sheet,
+    /// A JavaScript module.
+    Module,
+}
+
+/// The text of a [`ScriptJob`]'s file and the address it was found at.
+pub type ScriptFile = Result<(Url, String), String>;
+
 /// A network request from a page script, waiting to run.
 #[derive(Clone, Debug)]
 pub struct ScriptFetchJob {
@@ -21,10 +33,9 @@ pub struct ScriptFetchJob {
 /// A script the page inserted with `src`, waiting to be fetched.
 #[derive(Clone, Debug)]
 pub struct ScriptJob {
-    /// The `<script>` or `<link>` element.
-    pub node: NodeId,
-    /// A `<link>`'s style sheet rather than a script.
-    pub sheet: bool,
+    /// The `<script>` or `<link>` element, if one asked for it.
+    pub node: Option<NodeId>,
+    pub kind: ScriptJobKind,
     pub generation: u64,
     pub url: Url,
     pub page_url: Url,
@@ -114,7 +125,7 @@ impl BrowserApp {
             }
             _ => false,
         });
-        if page.scripts.is_empty() && !has_inline_handlers {
+        if page.scripts.is_empty() && page.modules.is_empty() && !has_inline_handlers {
             return;
         }
         let sources: Vec<ScriptSource> = page
@@ -125,12 +136,25 @@ impl BrowserApp {
                 text: s.text.clone(),
             })
             .collect();
+        let modules = cognet_script::PageModules {
+            base: page.base_url().to_string(),
+            import_map: page.import_map.clone(),
+            list: page
+                .modules
+                .iter()
+                .map(|m| cognet_script::ModuleSource {
+                    node: m.node,
+                    src: m.src.as_ref().map(|u| u.to_string()),
+                    text: m.text.clone(),
+                })
+                .collect(),
+        };
         self.script_clock = Instant::now();
         self.script_clock_offset = 0.0;
         let env = self.script_env();
         let mut ps = PageScript::new();
         let page = self.page.as_mut().unwrap();
-        let mut out = ps.run(&mut page.styled.doc, env, &sources);
+        let mut out = ps.run_page(&mut page.styled.doc, env, &sources, &modules);
         self.script = Some(ps);
         // A page that goes elsewhere while it loads was only on the way.
         if let Some((_, replace)) = &mut out.navigate {
@@ -261,34 +285,49 @@ impl BrowserApp {
     }
 
     /// A script or style sheet the page inserted finished loading.
-    pub fn finish_script(&mut self, job: &ScriptJob, text: Result<String, String>) {
+    pub fn finish_script(&mut self, job: &ScriptJob, file: ScriptFile) {
         if job.generation != self.page_generation || self.script.is_none() {
             return;
         }
-        let text = match text {
-            Ok(t) => t,
+        if job.kind == ScriptJobKind::Module {
+            let file = file.map(|(u, t)| (u.to_string(), t));
+            let env = self.script_env();
+            let mut ps = self.script.take().unwrap();
+            let page = self.page.as_mut().unwrap();
+            let doc = &mut page.styled.doc;
+            let out = ps.module_arrived(doc, env, job.url.as_str(), file);
+            self.script = Some(ps);
+            self.apply_script_outcome(out);
+            self.note_empty_page();
+            return;
+        }
+        let sheet = job.kind == ScriptJobKind::Sheet;
+        let (url, text) = match file {
+            Ok(f) => f,
             Err(e) => {
                 if let Some(p) = self.page.as_mut() {
-                    let what = if job.sheet { "style sheet" } else { "script" };
+                    let what = if sheet { "style sheet" } else { "script" };
                     p.sheet_log
                         .push(format!("Could not load {what} {}: {e}", job.url));
                 }
-                self.tell(job.node, "error");
+                if let Some(n) = job.node {
+                    self.tell(n, "error");
+                }
                 return;
             }
         };
-        if job.sheet {
+        if let (true, Some(node)) = (sheet, job.node) {
             if let Some(p) = self.page.as_mut() {
                 let label = job.url.path_segments().and_then(|mut s| s.next_back());
                 let label = label.filter(|l| !l.is_empty()).unwrap_or(job.url.as_str());
                 p.sheet_log.push(format!("Loaded style sheet {}", job.url));
                 p.styled.add_link_sheet(
-                    job.node,
+                    node,
                     cognet_engine::css::parse_stylesheet(
                         &text,
                         cognet_engine::css::Origin::Author,
                         label,
-                        Some(job.url.as_str()),
+                        Some(url.as_str()),
                     ),
                 );
                 p.styled.restyle();
@@ -296,7 +335,7 @@ impl BrowserApp {
                 self.text_map = None;
             }
             self.plan_fonts();
-            self.tell(job.node, "load");
+            self.tell(node, "load");
             return;
         }
         let env = self.script_env();
@@ -312,7 +351,25 @@ impl BrowserApp {
         );
         self.script = Some(ps);
         self.apply_script_outcome(out);
-        self.tell(job.node, "load");
+        if let Some(n) = job.node {
+            self.tell(n, "load");
+        }
+    }
+
+    /// Say so when a page shows nothing because its scripts failed.
+    pub(crate) fn note_empty_page(&mut self) {
+        let (Some(page), None) = (&self.page, &self.loading) else {
+            return;
+        };
+        let failed = match &self.script {
+            Some(s) if s.waits_for_modules() => return,
+            Some(s) => s.errors.last(),
+            None => None,
+        };
+        if let Some(e) = failed.filter(|_| !page.is_error() && page.is_empty()) {
+            let e: String = e.chars().take(160).collect();
+            self.status_message = Some(format!("This page is empty: its script failed ({e})"));
+        }
     }
 
     /// Tell the page that `node`'s file arrived (`load`) or didn't
@@ -330,19 +387,17 @@ impl BrowserApp {
     }
 
     /// Fetch what a [`ScriptJob`] asks for.
-    pub fn fetch_script_job(
-        fetcher: &cognet_browser::Fetcher,
-        job: &ScriptJob,
-    ) -> Result<String, String> {
+    pub fn fetch_script_job(fetcher: &cognet_browser::Fetcher, job: &ScriptJob) -> ScriptFile {
         let opts = cognet_browser::FetchOptions {
             first_party: Some(job.page_url.clone()),
             encoding: job.encoding,
             ..Default::default()
         };
-        if job.sheet {
-            fetcher.fetch_stylesheet_with(&job.url, &opts)
+        if job.kind == ScriptJobKind::Sheet {
+            let text = fetcher.fetch_stylesheet_with(&job.url, &opts);
+            text.map(|t| (job.url.clone(), t))
         } else {
-            fetcher.fetch_script_with(&job.url, &opts)
+            fetcher.fetch_script_at(&job.url, &opts)
         }
         .map_err(|e| e.to_string())
     }
@@ -495,15 +550,21 @@ impl BrowserApp {
         };
         let base = self.page.as_ref().map(|p| p.base_url());
         let base = base.unwrap_or(page_url.clone());
-        let parts = out.load_scripts.iter().map(|p| (p, false));
-        for ((node, src), sheet) in parts.chain(links.iter().map(|p| (p, true))) {
+        use ScriptJobKind as K;
+        let scripts = out
+            .load_scripts
+            .iter()
+            .map(|p| (Some(p.0), &p.1, K::Script));
+        let sheets = links.iter().map(|p| (Some(p.0), &p.1, K::Sheet));
+        let modules = out.load_modules.iter().map(|m| (None, m, K::Module));
+        for (node, src, kind) in scripts.chain(sheets).chain(modules) {
             if let Ok(u) = base.join(src) {
                 if matches!(u.scheme(), "http" | "https" | "cognet" | "file")
                     && cognet_browser::net::check_reach(&page_url, &u).is_ok()
                 {
                     self.script_jobs.push(ScriptJob {
-                        node: *node,
-                        sheet,
+                        node,
+                        kind,
                         generation: self.page_generation,
                         url: u,
                         page_url: page_url.clone(),
@@ -511,6 +572,9 @@ impl BrowserApp {
                     });
                 }
             }
+        }
+        for (n, ok) in out.modules_done {
+            self.tell(n, if ok { "load" } else { "error" });
         }
         if let Some(n) = out.focus {
             self.focus_control(n);

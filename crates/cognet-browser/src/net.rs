@@ -468,15 +468,22 @@ impl Fetcher {
 
     /// Fetch a script for a page (`opts.first_party`).
     pub fn fetch_script_with(&self, url: &Url, opts: &FetchOptions) -> Result<String, NavError> {
+        self.fetch_script_at(url, opts).map(|f| f.1)
+    }
+
+    /// Like [`Fetcher::fetch_script_with`], with the address the script was
+    /// found at in the end.
+    pub fn fetch_script_at(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+    ) -> Result<(Url, String), NavError> {
         let f = self.fetch_limited(url, MAX_SCRIPT_BYTES, "*/*", opts)?;
         if f.status >= 400 {
             return Err(NavError::Http(f.status));
         }
-        Ok(charset::decode_part(
-            &f.bytes,
-            &f.content_type,
-            opts.encoding,
-        ))
+        let text = charset::decode_part(&f.bytes, &f.content_type, opts.encoding);
+        Ok((f.final_url, text))
     }
 
     /// Whether this fetcher writes to a profile folder.

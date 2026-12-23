@@ -470,6 +470,7 @@ dependencies = [
  "boa_engine",
  "cognet-engine",
  "stacker",
+ "url",
 ]
 
 [[package]]
