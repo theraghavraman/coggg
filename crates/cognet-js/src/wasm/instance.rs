@@ -789,11 +789,12 @@ impl Vm {
                 "imported mutable global must be a WebAssembly.Global object",
             );
         }
-        let fits = match (want.ty, v) {
-            (Ty::I32 | Ty::F32 | Ty::F64, Value::Num(_)) | (Ty::I64, Value::Big(_)) => true,
-            (Ty::Ref(_), _) => true,
-            _ => false,
-        };
+        let fits = matches!(
+            (want.ty, v),
+            (Ty::I32 | Ty::F32 | Ty::F64, Value::Num(_))
+                | (Ty::I64, Value::Big(_))
+                | (Ty::Ref(_), _)
+        );
         if !fits {
             return self.no_link(m, i, "global import must be a number, valid Wasm reference, or WebAssembly.Global object");
         }

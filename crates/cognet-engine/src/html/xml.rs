@@ -163,7 +163,9 @@ pub fn parse(text: &str) -> Result<Xml, String> {
                 }
                 let (k, r) = name(rest)?;
                 let r = r.trim_start_matches(space).strip_prefix('=');
-                let r = r.ok_or("an attribute has no value")?.trim_start_matches(space);
+                let r = r
+                    .ok_or("an attribute has no value")?
+                    .trim_start_matches(space);
                 let quote = r.get(..1).filter(|q| matches!(*q, "\"" | "'"));
                 let quote = quote.ok_or("an attribute's value has no quotes")?;
                 let (v, r) = until(&r[1..], quote, "an attribute's value")?;
@@ -215,8 +217,23 @@ mod tests {
     #[test]
     fn says_what_is_wrong() {
         for bad in [
-            "", "x", "<a>", "<a></b>", "<a/><b/>", "<a b/>", "<a b=c/>", "<a b='1' b='2'/>",
-            "<a>&nope;</a>", "<a", "<", "<a>&", "</a>", "<!--", "<a/>x", "<![CDATA[x]]>", "<!",
+            "",
+            "x",
+            "<a>",
+            "<a></b>",
+            "<a/><b/>",
+            "<a b/>",
+            "<a b=c/>",
+            "<a b='1' b='2'/>",
+            "<a>&nope;</a>",
+            "<a",
+            "<",
+            "<a>&",
+            "</a>",
+            "<!--",
+            "<a/>x",
+            "<![CDATA[x]]>",
+            "<!",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

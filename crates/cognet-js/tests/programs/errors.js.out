@@ -1,0 +1,17 @@
+Cannot read properties of null (reading 'x') b,a
+ReferenceError: nothing is not defined
+TypeError: Assignment to constant variable.
+ReferenceError: Cannot access 'x' before initialization
+TypeError: Cannot read properties of undefined (reading 'foo')
+TypeError: (intermediate value).f is not a function
+RangeError: Invalid array length
+TypeError: Cannot mix BigInt and other types, use explicit conversions
+TypeError: Reduce of empty array with no initial value
+SyntaxError
+RangeError SyntaxError TypeError RangeError TypeError
+finally
+try
+f1
+f2
+end
+used,disposed

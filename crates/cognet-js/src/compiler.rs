@@ -2174,8 +2174,8 @@ impl<'a> Comp<'a> {
                 body,
                 is_await,
             } => {
-                let it = self.tmp();
-                (self.tmp(), self.tmp());
+                // It takes three registers.
+                let [it, ..] = [self.tmp(), self.tmp(), self.tmp()];
                 self.head(scope, object, it)?;
                 self.place(object.pos);
                 self.op(if *is_await {

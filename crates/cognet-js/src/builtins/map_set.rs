@@ -54,7 +54,7 @@ pub fn setup(vm: &mut Vm) {
                 if let Some(v) = table(vm, a, false, "")?.get(&k) {
                     return Ok(v.clone());
                 }
-                let v = vm.call(&f, &Value::Undefined, &[k.clone()])?;
+                let v = vm.call(&f, &Value::Undefined, std::slice::from_ref(&k))?;
                 table(vm, a, false, "")?.set(k, v.clone());
                 vm.heap.bytes += 100;
                 Ok(v)
@@ -435,7 +435,9 @@ fn other(vm: &mut Vm, a: Args, name: &str) -> Res<Other> {
 
 impl Other {
     fn has(&self, vm: &mut Vm, k: &Value) -> Res<bool> {
-        Ok(vm.call(&self.has, &self.me, &[k.clone()])?.truthy())
+        Ok(vm
+            .call(&self.has, &self.me, std::slice::from_ref(k))?
+            .truthy())
     }
 
     /// Run `f` on each key; it says whether to go on.

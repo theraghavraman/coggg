@@ -1214,12 +1214,7 @@ fn is_open(st: &ComputedStyle, side: usize, cb_w: f32) -> bool {
 /// The margin above a block, with those of its first blocks that come out
 /// at its top. The second value is there if the block is empty: all its
 /// margins are one then, the one below it included.
-fn margin_above(
-    ctx: &Ctx,
-    b: &BuildBlock,
-    cb_w: f32,
-    depth: usize,
-) -> (Margins, Option<Margins>) {
+fn margin_above(ctx: &Ctx, b: &BuildBlock, cb_w: f32, depth: usize) -> (Margins, Option<Margins>) {
     if b.anon_table {
         return Default::default();
     }
@@ -1932,7 +1927,11 @@ fn settle(lb: &LayoutBox, pending: &mut Vec<AbsPending>) {
         return;
     }
     let mut last = std::collections::HashSet::new();
-    let mut keep: Vec<bool> = pending.iter().rev().map(|p| last.insert(p.block.node)).collect();
+    let mut keep: Vec<bool> = pending
+        .iter()
+        .rev()
+        .map(|p| last.insert(p.block.node))
+        .collect();
     keep.reverse();
     let mut keep = keep.into_iter();
     pending.retain(|_| keep.next().unwrap_or(true));

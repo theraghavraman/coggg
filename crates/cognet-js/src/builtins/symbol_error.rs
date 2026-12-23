@@ -374,7 +374,7 @@ fn dispose_one(vm: &mut Vm, (v, f, how): &(Value, Value, u8)) -> Res<Value> {
     match how & 3 {
         _ if f.is_undefined() => Ok(Value::Undefined),
         0 => vm.call(f, v, &[]),
-        1 => vm.call(f, &Value::Undefined, &[v.clone()]),
+        1 => vm.call(f, &Value::Undefined, std::slice::from_ref(v)),
         _ => vm.call(f, &Value::Undefined, &[]),
     }
 }

@@ -29,11 +29,11 @@ use cognet_engine::css::selector::{parse_selector_list, Selector};
 use cognet_engine::css::supports_condition;
 use cognet_engine::dom::{Document, ElementData, NodeData, NodeId};
 use cognet_engine::style::{accepts, computed_by_name, format_px, knows_property, Probe, Styles};
-use modules::{Modules, PageHost, Progress};
 use cognet_js::heap::{Args, State, P};
 use cognet_js::stack;
 use cognet_js::value::Value;
 use cognet_js::vm::{Halt, Res, Vm};
+use modules::{Modules, PageHost, Progress};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -558,36 +558,35 @@ pub fn runnable_type(t: Option<&str>) -> bool {
     }
 }
 
-
 fn register_natives(vm: &mut Vm) {
     native!(vm, "__c_nodeType", 1, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        Ok(Value::from(match &h.doc.node(id).data {
-            NodeData::Element(_) => 1,
-            NodeData::Text(_) => 3,
-            NodeData::Comment(_) => 8,
-            NodeData::Document => 9,
-            NodeData::Doctype(_) => 10,
-        }))
+            let id = arg_id(h, n, 0)?;
+            Ok(Value::from(match &h.doc.node(id).data {
+                NodeData::Element(_) => 1,
+                NodeData::Text(_) => 3,
+                NodeData::Comment(_) => 8,
+                NodeData::Document => 9,
+                NodeData::Doctype(_) => 10,
+            }))
         })
     });
     native!(vm, "__c_tag", 1, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        Ok(match h.doc.tag(id) {
-            Some(t) => s(t),
-            None => Value::Null,
-        })
+            let id = arg_id(h, n, 0)?;
+            Ok(match h.doc.tag(id) {
+                Some(t) => s(t),
+                None => Value::Null,
+            })
         })
     });
     native!(vm, "__c_parent", 1, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        Ok(Value::from(h.doc.parent(id).map_or(-1.0, |p| p.0 as f64)))
+            let id = arg_id(h, n, 0)?;
+            Ok(Value::from(h.doc.parent(id).map_or(-1.0, |p| p.0 as f64)))
         })
     });
     native!(vm, "__c_children", 1, |vm, a| {
@@ -626,12 +625,12 @@ fn register_natives(vm: &mut Vm) {
     native!(vm, "__c_text", 1, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        Ok(match &h.doc.node(id).data {
-            NodeData::Text(t) | NodeData::Comment(t) => s(t),
-            NodeData::Document | NodeData::Doctype(_) => Value::Null,
-            NodeData::Element(_) => s(&h.doc.text_content(id)),
-        })
+            let id = arg_id(h, n, 0)?;
+            Ok(match &h.doc.node(id).data {
+                NodeData::Text(t) | NodeData::Comment(t) => s(t),
+                NodeData::Document | NodeData::Doctype(_) => Value::Null,
+                NodeData::Element(_) => s(&h.doc.text_content(id)),
+            })
         })
     });
     native!(vm, "__c_setText", 2, |vm, a| {
@@ -735,46 +734,48 @@ fn register_natives(vm: &mut Vm) {
     native!(vm, "__c_insert", 3, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
-        // insert(parent, child, before | -1)
-        let parent = arg_id(h, n, 0)?;
-        let child = arg_id(h, n, 1)?;
-        if h.doc.contains(child, parent) {
-            return Err(Wrong::Plain("HierarchyRequestError: the new child contains the parent".into()));
-        }
-        if matches!(
-            h.doc.node(parent).data,
-            NodeData::Text(_) | NodeData::Comment(_)
-        ) {
-            return Err(type_err(
-                "HierarchyRequestError: text nodes have no children",
-            ));
-        }
-        h.doc.detach(child);
-        let before = n[2];
-        if before >= 0.0 && (before as usize) < h.doc.nodes.len() {
-            let b = NodeId(before as usize);
-            if h.doc.parent(b) != Some(parent) {
-                return Err(type_err("NotFoundError: the reference node is not a child"));
+            // insert(parent, child, before | -1)
+            let parent = arg_id(h, n, 0)?;
+            let child = arg_id(h, n, 1)?;
+            if h.doc.contains(child, parent) {
+                return Err(Wrong::Plain(
+                    "HierarchyRequestError: the new child contains the parent".into(),
+                ));
             }
-            h.doc.insert_before(parent, child, b);
-        } else {
-            // Keep a generated ::after last.
-            let after = h
-                .doc
-                .node(parent)
-                .children
-                .iter()
-                .copied()
-                .find(|&c| h.doc.generated_pseudo(c) == Some("after"));
-            match after {
-                Some(g) => h.doc.insert_before(parent, child, g),
-                None => h.doc.append(parent, child),
+            if matches!(
+                h.doc.node(parent).data,
+                NodeData::Text(_) | NodeData::Comment(_)
+            ) {
+                return Err(type_err(
+                    "HierarchyRequestError: text nodes have no children",
+                ));
             }
-        }
-        h.changed();
-        note_inserted_scripts(h, child);
-        // Scripts in it run before the call returns (see `runInserted`).
-        Ok(Value::from(!h.pending_inline.is_empty()))
+            h.doc.detach(child);
+            let before = n[2];
+            if before >= 0.0 && (before as usize) < h.doc.nodes.len() {
+                let b = NodeId(before as usize);
+                if h.doc.parent(b) != Some(parent) {
+                    return Err(type_err("NotFoundError: the reference node is not a child"));
+                }
+                h.doc.insert_before(parent, child, b);
+            } else {
+                // Keep a generated ::after last.
+                let after = h
+                    .doc
+                    .node(parent)
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&c| h.doc.generated_pseudo(c) == Some("after"));
+                match after {
+                    Some(g) => h.doc.insert_before(parent, child, g),
+                    None => h.doc.append(parent, child),
+                }
+            }
+            h.changed();
+            note_inserted_scripts(h, child);
+            // Scripts in it run before the call returns (see `runInserted`).
+            Ok(Value::from(!h.pending_inline.is_empty()))
         })
     });
     native!(vm, "__c_runNext", 0, |vm, _| {
@@ -796,18 +797,18 @@ fn register_natives(vm: &mut Vm) {
     native!(vm, "__c_scrollTop", 1, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        Ok(Value::from(
-            h.doc.scroll.get(&id).copied().unwrap_or(0.0) as f64
-        ))
+            let id = arg_id(h, n, 0)?;
+            Ok(Value::from(
+                h.doc.scroll.get(&id).copied().unwrap_or(0.0) as f64
+            ))
         })
     });
     native!(vm, "__c_scrollMax", 1, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        let max = h.geometry().and_then(|g| g.scroll_max.get(&id).copied());
-        Ok(Value::from(max.unwrap_or(0.0) as f64))
+            let id = arg_id(h, n, 0)?;
+            let max = h.geometry().and_then(|g| g.scroll_max.get(&id).copied());
+            Ok(Value::from(max.unwrap_or(0.0) as f64))
         })
     });
     native!(vm, "__c_setScrollTop", 2, |vm, a| {
@@ -833,20 +834,20 @@ fn register_natives(vm: &mut Vm) {
     native!(vm, "__c_detach", 1, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        if h.doc.parent(id).is_some() {
-            h.doc.detach(id);
-            h.changed();
-        }
-        Ok(Value::Undefined)
+            let id = arg_id(h, n, 0)?;
+            if h.doc.parent(id).is_some() {
+                h.doc.detach(id);
+                h.changed();
+            }
+            Ok(Value::Undefined)
         })
     });
     native!(vm, "__c_clone", 2, |vm, a| {
         let n = numbers(vm, a);
         let deep = vm.arg(a, 1).truthy();
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        Ok(Value::from(h.doc.duplicate(id, deep).0 as f64))
+            let id = arg_id(h, n, 0)?;
+            Ok(Value::from(h.doc.duplicate(id, deep).0 as f64))
         })
     });
     native!(vm, "__c_qs", 2, |vm, a| {
@@ -941,12 +942,12 @@ fn register_natives(vm: &mut Vm) {
         let n = numbers(vm, a);
         let outer = vm.arg(a, 1).truthy();
         host(vm, |h| {
-        let id = arg_id(h, n, 0)?;
-        Ok(s(&if outer {
-            h.doc.outer_html(id)
-        } else {
-            h.doc.inner_html(id)
-        }))
+            let id = arg_id(h, n, 0)?;
+            Ok(s(&if outer {
+                h.doc.outer_html(id)
+            } else {
+                h.doc.inner_html(id)
+            }))
         })
     });
     native!(vm, "__c_setInnerHTML", 3, |vm, a| {
@@ -1767,10 +1768,8 @@ impl PageScript {
     /// Run timers that are due at `env.now_ms`.
     pub fn run_timers(&mut self, doc: &mut Document, env: Env) -> Outcome {
         let now = Value::from(env.now_ms);
-        self.enter(doc, env, |vm| {
-            call_global(vm, "__cognet_runTimers", &[now])
-        })
-        .1
+        self.enter(doc, env, |vm| call_global(vm, "__cognet_runTimers", &[now]))
+            .1
     }
 
     /// Hand a page what arrived for one of its network requests.
@@ -1857,10 +1856,8 @@ impl PageScript {
     /// The address changed within the page: a link to `#…`, Back or Forward.
     /// `env` has the new address and state.
     pub fn moved(&mut self, doc: &mut Document, env: Env, from: &str) -> Outcome {
-        self.enter(doc, env, |vm| {
-            call_global(vm, "__cognet_moved", &[s(from)])
-        })
-        .1
+        self.enter(doc, env, |vm| call_global(vm, "__cognet_moved", &[s(from)]))
+            .1
     }
 
     /// Whether `node` itself has a listener or handler for `kind`.

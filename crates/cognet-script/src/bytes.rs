@@ -211,11 +211,7 @@ pub(crate) fn install(vm: &mut Vm) {
                 true
             }
         };
-        Ok(if set {
-            parts_of(vm, &u)
-        } else {
-            Value::Null
-        })
+        Ok(if set { parts_of(vm, &u) } else { Value::Null })
     });
     native!(vm, "__c_form", 1, |vm, a| {
         // `a=1&b=2` as names and values in turn.

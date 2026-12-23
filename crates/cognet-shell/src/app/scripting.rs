@@ -667,7 +667,10 @@ impl BrowserApp {
         for id in &out.aborted {
             self.script_fetches.retain(|f| f.id != *id);
             if let Some(i) = self.script_running.iter().position(|(n, _)| n == id) {
-                self.script_running.remove(i).1.store(true, Ordering::Relaxed);
+                self.script_running
+                    .remove(i)
+                    .1
+                    .store(true, Ordering::Relaxed);
             }
         }
         for f in &out.fetches {

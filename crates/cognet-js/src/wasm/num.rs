@@ -127,7 +127,7 @@ macro_rules! exact {
         if v.is_nan() {
             return Err(Trap::Conversion);
         }
-        if !(v >= $low && v < $high) {
+        if !($low..$high).contains(&v) {
             return Err(Trap::Conversion);
         }
         v as $t

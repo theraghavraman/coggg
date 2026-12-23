@@ -74,7 +74,7 @@ impl std::ops::DerefMut for Frames {
 
 impl Frames {
     pub fn push(&mut self, f: Frame) {
-        *self.next() = f;
+        *self.one_more() = f;
     }
     pub fn pop(&mut self) -> Option<Frame> {
         self.len = self.len.checked_sub(1)?;
@@ -92,7 +92,7 @@ impl Frames {
     }
     /// Room for one more function, with whatever was in there.
     #[inline(always)]
-    pub fn next(&mut self) -> &mut Frame {
+    pub fn one_more(&mut self) -> &mut Frame {
         if self.len == self.all.len() {
             self.all.push(Frame::default());
         }

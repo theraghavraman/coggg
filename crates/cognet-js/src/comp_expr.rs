@@ -1478,8 +1478,8 @@ impl Comp<'_> {
             }
             Pat::Array(items, rest, pos) => {
                 self.place(*pos);
-                let it = self.tmp();
-                (self.tmp(), self.tmp());
+                // It takes three registers.
+                let [it, ..] = [self.tmp(), self.tmp(), self.tmp()];
                 self.op(Op::Iter { d: it, s: v });
                 self.with_iterator(it, false, |c| {
                     for e in items {

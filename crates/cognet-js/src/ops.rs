@@ -378,14 +378,14 @@ impl Vm {
                 if too_big(x.bits() + y.bits()) {
                     return self.range_error("Maximum BigInt size exceeded");
                 }
-                self.tick((x.bits() * y.bits() >> 16) as u32)?;
+                self.tick(((x.bits() * y.bits()) >> 16) as u32)?;
                 x.mul(y)
             }
             Math::Div | Math::Mod => {
                 if y.is_zero() {
                     return self.range_error("Division by zero");
                 }
-                self.tick((x.bits() * y.bits() >> 16) as u32)?;
+                self.tick(((x.bits() * y.bits()) >> 16) as u32)?;
                 let (q, r) = x.div_rem(y);
                 if op == Math::Div {
                     q

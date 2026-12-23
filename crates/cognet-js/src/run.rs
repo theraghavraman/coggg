@@ -508,7 +508,7 @@ impl Vm {
                                     let f = self.frames.top();
                                     f.pc = pc as u32;
                                     std::mem::swap(&mut code, &mut f.code);
-                                    let f = self.frames.next();
+                                    let f = self.frames.one_more();
                                     if !Rc::ptr_eq(&f.code, next) {
                                         f.code = next.clone();
                                     }
@@ -539,16 +539,12 @@ impl Vm {
                                     n: argc,
                                     target: None,
                                 };
-                                match self.call_native(f, args) {
-                                    Ok(v) => {
-                                        stack = std::mem::take(&mut self.stack);
-                                        std::mem::swap(&mut code, &mut self.frames.top().code);
-                                        ops = &code.ops;
-                                        regs = window!();
-                                        r!(d) = v;
-                                    }
-                                    Err(h) => return Err(h),
-                                }
+                                let v = self.call_native(f, args)?;
+                                stack = std::mem::take(&mut self.stack);
+                                std::mem::swap(&mut code, &mut self.frames.top().code);
+                                ops = &code.ops;
+                                regs = window!();
+                                r!(d) = v;
                                 pause!();
                             }
                             _ => {}
@@ -587,7 +583,7 @@ impl Vm {
                                 let f = self.frames.top();
                                 f.pc = pc as u32;
                                 std::mem::swap(&mut code, &mut f.code);
-                                let f = self.frames.next();
+                                let f = self.frames.one_more();
                                 if !Rc::ptr_eq(&f.code, next) {
                                     f.code = next.clone();
                                 }
@@ -1781,7 +1777,7 @@ impl Vm {
             Op::Import { d, s, options } => {
                 save!();
                 let (s, o) = (r!(s).clone(), r!(options).clone());
-                r!(d) = self.import_call(&s, &o, &code)?;
+                r!(d) = self.import_call(&s, &o, code)?;
             }
             Op::Ret { s } => {
                 let v = r!(s).clone();

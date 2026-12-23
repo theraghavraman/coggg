@@ -9,6 +9,8 @@ use super::module::*;
 use super::types::*;
 use std::rc::Rc;
 
+type Tys = Rc<[Ty]>;
+
 /// Where a value on the stack is.
 #[derive(Clone, Copy, Debug)]
 enum At {
@@ -491,7 +493,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
         }
     }
 
-    fn block_type(&mut self) -> Read<(Rc<[Ty]>, Rc<[Ty]>)> {
+    fn block_type(&mut self) -> Read<(Tys, Tys)> {
         let none = self.empty.clone();
         match self.r.peek() {
             Some(0x40) => {

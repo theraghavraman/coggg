@@ -1,0 +1,7 @@
+child secret 5 14 1 true false [object Kid] base 7
+12 true 3 true
+true true Fail: no 5
+ReferenceError
+mixed 9
+3
+constructor,tell true

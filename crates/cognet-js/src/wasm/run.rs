@@ -437,23 +437,23 @@ impl Vm {
                     }),
                     Op::Shl32 { d, a, b } => put32!(d, {
                         let (x, y) = (r!(a) as u32, r!(b) as u32);
-                        x.wrapping_shl(y as u32)
+                        x.wrapping_shl(y)
                     }),
                     Op::ShrS32 { d, a, b } => put32!(d, {
                         let (x, y) = (r!(a) as u32, r!(b) as u32);
-                        (x as i32).wrapping_shr(y as u32) as u32
+                        (x as i32).wrapping_shr(y) as u32
                     }),
                     Op::ShrU32 { d, a, b } => put32!(d, {
                         let (x, y) = (r!(a) as u32, r!(b) as u32);
-                        x.wrapping_shr(y as u32)
+                        x.wrapping_shr(y)
                     }),
                     Op::Rotl32 { d, a, b } => put32!(d, {
                         let (x, y) = (r!(a) as u32, r!(b) as u32);
-                        x.rotate_left(y as u32 & 31)
+                        x.rotate_left(y & 31)
                     }),
                     Op::Rotr32 { d, a, b } => put32!(d, {
                         let (x, y) = (r!(a) as u32, r!(b) as u32);
-                        x.rotate_right(y as u32 & 31)
+                        x.rotate_right(y & 31)
                     }),
                     Op::LtS32 { d, a, b } => put32!(d, {
                         let (x, y) = (r!(a) as u32, r!(b) as u32);
@@ -510,19 +510,19 @@ impl Vm {
                     }),
                     Op::ShlI32 { d, a, v } => put32!(d, {
                         let (x, v) = (r!(a) as u32, v as i32 as u32);
-                        x.wrapping_shl(v as u32)
+                        x.wrapping_shl(v)
                     }),
                     Op::ShrSI32 { d, a, v } => put32!(d, {
                         let (x, v) = (r!(a) as u32, v as i32 as u32);
-                        (x as i32).wrapping_shr(v as u32) as u32
+                        (x as i32).wrapping_shr(v) as u32
                     }),
                     Op::ShrUI32 { d, a, v } => put32!(d, {
                         let (x, v) = (r!(a) as u32, v as i32 as u32);
-                        x.wrapping_shr(v as u32)
+                        x.wrapping_shr(v)
                     }),
                     Op::RotlI32 { d, a, v } => put32!(d, {
                         let (x, v) = (r!(a) as u32, v as i32 as u32);
-                        x.rotate_left(v as u32)
+                        x.rotate_left(v)
                     }),
                     Op::EqI32 { d, a, v } => put32!(d, {
                         let (x, v) = (r!(a) as u32, v as i32 as u32);

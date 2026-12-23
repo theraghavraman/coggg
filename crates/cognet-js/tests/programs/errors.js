@@ -1,0 +1,6 @@
+function a() { b(); } function b() { null.x; } try { a(); } catch (e) { console.log(e.message, e.stack.split('\n').slice(1, 3).map((l) => l.trim().split(' ')[1]).join()); }
+const t = (f) => { try { return f(); } catch (e) { return e.name + ': ' + e.message; } };
+console.log(t(() => nothing)); console.log(t(() => { const c = 1; c = 2; })); console.log(t(() => { x; let x; })); console.log(t(() => undefined.foo)); console.log(t(() => ({}).f())); console.log(t(() => new Array(-1))); console.log(t(() => 1n + 1)); console.log(t(() => [].reduce((a, b) => a))); console.log(t(() => JSON.parse('{bad'.slice(0, 1))).split(':')[0]);
+console.log(t(() => { let n = 0; const f = () => { n++; f(); }; f(); }).split(':')[0], t(() => new Function('return ]')).split(':')[0], t(() => Symbol() + '').split(':')[0], t(() => 'x'.repeat(-1)).split(':')[0], t(() => Object.defineProperty(Object.freeze({}), 'a', {})).split(':')[0]);
+const f = () => { try { return 'try'; } finally { console.log('finally'); } }; console.log(f()); const g = () => { for (const x of [1, 2]) { try { continue; } finally { console.log('f' + x); } } return 'end'; }; console.log(g());
+{ const log = []; { using r = { [Symbol.dispose]() { log.push('disposed'); } }; log.push('used'); } console.log(log.join()); }

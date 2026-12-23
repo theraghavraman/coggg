@@ -1,5 +1,8 @@
 //! Cognet JS: a JavaScript engine written from scratch.
 #![forbid(unsafe_code)]
+// `!(a < b)` is not `a >= b` in a language with NaN, and `from_…` names
+// what a value or a piece of text begins as.
+#![allow(clippy::neg_cmp_op_on_partial_ord, clippy::wrong_self_convention)]
 
 pub mod ast;
 pub mod bigint;

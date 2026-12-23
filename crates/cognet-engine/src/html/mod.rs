@@ -316,9 +316,8 @@ impl TreeBuilder {
                     // In head mode: text inside <title>, <style> and so on
                     // belongs to that element; space stays where it is.
                     let cur = self.current();
-                    let in_head_element = self.head.is_some()
-                        && Some(cur) != self.head
-                        && Some(cur) != self.html;
+                    let in_head_element =
+                        self.head.is_some() && Some(cur) != self.head && Some(cur) != self.html;
                     if in_head_element {
                         self.insert_text(&t);
                         return;

@@ -326,10 +326,7 @@ fn round_text(s: &str, places: usize) -> String {
 
 pub fn to_fixed(v: f64, places: usize) -> String {
     let s = round_text(&exact(v.abs()), places);
-    let zero = s.bytes().all(|b| b == b'0' || b == b'.');
-    if v < 0.0 && !zero {
-        format!("-{s}")
-    } else if v < 0.0 {
+    if v < 0.0 {
         format!("-{s}")
     } else {
         s
@@ -500,7 +497,7 @@ mod tests {
         assert_eq!(string_to_number(&" 0x1F ".into()), 31.0);
         assert_eq!(string_to_number(&"1.e3".into()), 1000.0);
         assert!(string_to_number(&"1 2".into()).is_nan());
-        assert_eq!(parse_float(&"3.14abc".into()), 3.14);
+        assert_eq!(parse_float(&"2.75abc".into()), 2.75);
         assert_eq!(parse_int(&"  -0x10z".into(), 0), -16.0);
         assert_eq!(to_int32(4294967295.0), -1);
         assert_eq!(to_int32(1e25), -2147483648);

@@ -203,12 +203,12 @@ impl Run {
                 ty,
                 limits: limits(10, 20, wide, false),
             };
-            let t = vm.new_table(&t, refs::NULL).ok().expect("a table");
+            let t = vm.new_table(&t, refs::NULL).expect("a table");
             spectest.insert(name, t);
         }
         for (name, shared) in [("memory", false), ("shared_memory", true)] {
             let m = vm.new_memory(&limits(1, 2, false, shared));
-            spectest.insert(name, m.ok().expect("a memory"));
+            spectest.insert(name, m.expect("a memory"));
         }
         keep.extend(spectest.values().copied());
         for o in keep {

@@ -107,6 +107,7 @@ impl Vm {
                 Value::Str(s) => text_quoted(s),
                 Value::Num(x) if *x == 0.0 && x.is_sign_negative() => "-0".into(),
                 Value::Sym(s) => self.key_text(Key::Sym(*s)),
+                Value::Big(_) => self.show(v) + "n",
                 v => self.show(v),
             };
         };

@@ -288,6 +288,9 @@ impl Items {
     pub fn len(&self) -> usize {
         each!(self, v => v.len())
     }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     pub fn size(&self) -> usize {
         match self {
             Items::B1(_) => 1,
@@ -299,7 +302,10 @@ impl Items {
     }
     #[inline]
     pub fn get(&self, i: usize) -> Option<u128> {
-        each!(self, v => v.get(i).map(|v| *v as u128))
+        #[allow(clippy::unnecessary_cast)]
+        {
+            each!(self, v => v.get(i).map(|v| *v as u128))
+        }
     }
     #[inline]
     pub fn set(&mut self, i: usize, x: u128) -> Option<()> {

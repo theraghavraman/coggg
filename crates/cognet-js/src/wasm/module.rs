@@ -349,7 +349,7 @@ pub fn read(bytes: Rc<[u8]>, types: &mut Types, provide: &Provide) -> Read<Modul
             r.at = from;
             return r.bad("malformed section id");
         };
-        if order + 1 <= last {
+        if order < last {
             return r.bad("unexpected section");
         }
         last = order + 1;

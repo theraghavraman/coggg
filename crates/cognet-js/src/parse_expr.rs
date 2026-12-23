@@ -850,6 +850,15 @@ impl Parser<'_> {
                 }
                 self.load(at);
             }
+            if self.ts && next.t == T::P(P::Lt) {
+                // `async <T>(x: T) => …`
+                let at = self.save();
+                self.bump()?;
+                if let Some(e) = self.ts_arrow(pos, true)? {
+                    return Ok(e);
+                }
+                self.load(at);
+            }
         }
         self.identifier(n::ASYNC, pos)
     }
@@ -1031,10 +1040,7 @@ impl Parser<'_> {
     pub(crate) fn modifies(&mut self) -> PResult<bool> {
         let t = self.peek()?;
         Ok(match t.t {
-            T::P(p) => match p {
-                P::LBracket | P::Star | P::LBrace => true,
-                _ => false,
-            },
+            T::P(p) => matches!(p, P::LBracket | P::Star | P::LBrace),
             T::Eof => false,
             _ => true,
         })

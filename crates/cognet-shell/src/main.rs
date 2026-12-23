@@ -604,7 +604,7 @@ const PAGE_STACK: usize = 8 * 1024 * 1024;
 
 enum UserEvent {
     Loaded(u64, Box<Page>),
-    Script(cognet_shell::app::ScriptJob, cognet_shell::app::ScriptFile),
+    Script(Box<cognet_shell::app::ScriptJob>, cognet_shell::app::ScriptFile),
     /// Parts of an answer to a page script's request have arrived.
     ScriptFetch(
         Arc<cognet_shell::app::ScriptFetchJob>,
@@ -704,7 +704,7 @@ impl Shell {
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
                 let text = BrowserApp::fetch_script_job(&fetcher, &job);
-                let _ = proxy.send_event(UserEvent::Script(job, text));
+                let _ = proxy.send_event(UserEvent::Script(Box::new(job), text));
             });
         }
         // Images are fetched and decoded on worker threads, several at a
