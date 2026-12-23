@@ -46,8 +46,8 @@ It isn't a replacement for your main browser yet. These don't work:
 - the largest web apps (mail, maps, editors), databases in the page
   (IndexedDB), and components with styles of their own (shadow trees)
 - long calculations at full speed: Cognet's JavaScript engine doesn't make
-  machine code, so games and the like are ten and more times slower than in
-  Chrome
+  machine code. In the Octane tests it is 7 to 90 times slower than Chrome's,
+  which games and the like will show
 - uploading files, printing
 - extensions, and sync between computers
 - screen readers: Cognet doesn't describe its window to them yet
