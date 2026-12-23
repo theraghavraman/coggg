@@ -5,8 +5,10 @@
 which CSS rule won, which ones it beat, what was inherited and from where, and
 how the box got its size.
 
-Cognet has its own rendering engine, written from scratch in Rust. It doesn't
-use Chromium, WebKit or Gecko.
+Cognet has its own rendering engine and its own JavaScript engine, both written
+from scratch in Rust. It doesn't use Chromium, WebKit or Gecko, nor V8.
+[The JavaScript engine](crates/cognet-js/README.md) also runs WebAssembly and
+TypeScript, and works without the browser.
 
 ![Cognet explaining how an element was laid out](docs/images/inspect.png)
 
@@ -33,14 +35,19 @@ doesn't know the developer, that release was not signed:
 ## What it's good at, and what it isn't
 
 Cognet suits articles, documentation, blogs, forums and other pages made of
-text and pictures, small web apps, and anyone learning or debugging CSS.
+text and pictures, web apps made with today's frameworks (React, Vue, Svelte,
+Angular, Next.js, Nuxt, SvelteKit, Astro and others) as long as they don't need
+what is listed below, and anyone learning or debugging CSS.
 
 It isn't a replacement for your main browser yet. These don't work:
 
 - video and audio, `<canvas>`, WebGL, WebSockets, workers, and pages inside
   pages (`<iframe>`), which many sign-in and payment forms need
-- the largest web apps (mail, maps, editors), and components with styles of
-  their own (shadow trees)
+- the largest web apps (mail, maps, editors), databases in the page
+  (IndexedDB), and components with styles of their own (shadow trees)
+- long calculations at full speed: Cognet's JavaScript engine doesn't make
+  machine code, so games and the like are ten and more times slower than in
+  Chrome
 - uploading files, printing
 - extensions, and sync between computers
 - screen readers: Cognet doesn't describe its window to them yet

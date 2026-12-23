@@ -106,7 +106,8 @@ start page as "Images (v0.3)").
 
 **New in 2.0 release candidate: JavaScript.**
 - **Page scripts run.** Inline and external classic `<script>` elements run
-  in order after the page loads, through the Boa script engine. Scripts change Cognet's own document
+  in order after the page loads (since 3.0 on Cognet's own engine, before that on
+  Boa). Scripts change Cognet's own document
   tree, so the layout, the painting and the inspector stay Cognet's own, and
   Inspect still explains every box a script makes.
 - **The DOM most pages use:** `document.querySelector`/`All`, `getElementById`,
@@ -189,6 +190,36 @@ start page as "Images (v0.3)").
   their callbacks (no shadow trees, no `is=`); elements by their `id` as
   names; `<meta http-equiv="refresh">`.
 
+**New in 3.0: a JavaScript engine of its own.**
+- **The language** is run by `crates/cognet-js`; its README says what it passes
+  and how fast it is, its DESIGN how it works. Differences to other browsers:
+  no `Temporal`, `Intl` only for American English, no compiler to machine code.
+- **WebAssembly** with everything in version 3.0 of its standard, and
+  `compileStreaming` and `instantiateStreaming`. It may work 20 seconds longer
+  than the ten other scripts have while a page loads.
+- **TypeScript**: modules whose address ends in `.ts` or `.mts` run as they are.
+  Other browsers don't do that.
+- **Limits.** `COGNET_SCRIPT_SECONDS=60` gives scripts another time limit than
+  10 seconds for loading and 4 for an event.
+- **Requests** carry bytes both ways and can be read while they arrive
+  (`response.body`), up to 64 MB. `EventSource`, `Request`, `Blob`, `File`,
+  `FileReader`, multipart forms, `AbortSignal.any` and `timeout`.
+- **Streams**: `ReadableStream`, `WritableStream`, `TransformStream` and the
+  text streams. No `CompressionStream`.
+- `crypto.getRandomValues` from the system's random numbers, `randomUUID`,
+  `subtle.digest` and HMAC; not the rest of `subtle`.
+- **Documents apart from the page** (`DOMParser`, `createHTMLDocument`) are whole
+  documents, also from XML. What is in a `<template>` is out of the page.
+  XPath 1.0 (`document.evaluate`).
+- `ResizeObserver` and `IntersectionObserver` follow the page, `matchMedia`
+  tells of changes, and `element.animate()` keeps time and sends its events,
+  though nothing moves: the end is shown at once.
+- `WebSocket` is there but never connects; it fails like an unreachable server.
+- **Margins** of a block and its first and last child come together
+  (CSS 2.2, 8.3.1), and floats obey `clear`.
+- Known gaps: workers, IndexedDB, shadow trees (see 2.3), `mousemove` and the
+  other events of a moving mouse, selections in text, `<canvas>`.
+
 **New in 2.3: fonts, modules and frameworks.**
 - **Web fonts.** `@font-face` with `src` lists, `format()`, `unicode-range`,
   weights (also a range, for variable fonts) and italics; TrueType and CFF
@@ -218,11 +249,9 @@ start page as "Images (v0.3)").
 - **Storage** is per site, in memory, 5 MB each and 50 MB together;
   `sessionStorage` is per tab.
 - **The page's API** covers what React, Preact, Vue, Svelte, Angular, Lit,
-  jQuery, Backbone, Mithril, Knockout, Riot and others use. Known gaps: shadow
-  trees (what a component puts in its shadow tree is shown as its ordinary
-  content, without slots or styles of its own), `mousemove` and the other
-  events of a moving mouse, `IntersectionObserver` that follows scrolling,
-  selections in text, `RegExp.$1`, and `Intl` in languages other than English.
+  jQuery, Backbone, Mithril, Knockout, Riot and others use. What a component
+  puts in its shadow tree is shown as its ordinary content, without slots or
+  styles of its own.
 
 **Fixed in 2.0.1.**
 - **Pages built with modern CSS hold together.** Rules inside `@layer` and
@@ -679,6 +708,8 @@ work everywhere); "Option" means Option on macOS and Ctrl elsewhere.
 ```
 crates/
   cognet-engine/   rendering engine, no window or network code, runs headless
+  cognet-js/       JavaScript engine: no page, no network, no dependencies
+  cognet-script/   the page as scripts see it, on that engine
   cognet-browser/  networking, bundled demo, page loading, history
   cognet-shell/    the window, custom-drawn controls and the inspector panel (binary: cognet)
 demo/            the bundled demo pages (compiled into the binary)
@@ -1001,7 +1032,8 @@ Every property accepts `inherit`, `initial` and `unset`. Lengths: px, em, rem,
 one wins (the inspector lists them as "invalid value, ignored").
 
 **Layout.** Block formatting with auto widths, explicit and percentage widths,
-`max-width`, auto-margin centring, adjacent-sibling margin collapsing,
+`max-width`, auto-margin centring, collapsing margins (between siblings, and
+with the first and last child),
 anonymous blocks for mixed inline and block content, list markers outside the
 content box. Inline formatting with whitespace collapsing, greedy line
 breaking at spaces, emergency breaking of words wider than the line,
@@ -1157,8 +1189,7 @@ PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scr
 multiple background layers, rounded clipping of images and children,
 the few flexbox details listed above as unsupported, table column
 backgrounds, `empty-cells`, `counter()` in generated content,
-parent–child
-margin collapsing, media features other than min-/max-width, complex text shaping
+media features other than min-/max-width, complex text shaping
 and right-to-left text (characters outside the bundled fonts need a system
 font that has them), selecting image alt text or list markers, find across separate blocks or
 in image alt text, text shadows, transforms other than `translate()`, animations, and broad website

@@ -1,6 +1,6 @@
 ; Installer for Windows (Inno Setup 6). Installs for the current user, so it
 ; asks for no administrator rights.
-;   ISCC.exe /DVersion=2.3.0 packaging\windows\cognet.iss
+;   ISCC.exe /DVersion=3.0.0 packaging\windows\cognet.iss
 ; Expects target\release\cognet.exe (signed first, for a public release).
 
 #ifndef Version

@@ -1,5 +1,54 @@
 # Changelog
 
+## 3.0.0
+
+Cognet has its own JavaScript engine. It was written for Cognet from scratch,
+has no dependencies and no unsafe code, and takes the place of Boa. Includes
+everything in 2.3.0.
+
+The engine:
+- **Two to nine times faster than before**, measured with Octane; pages with
+  scripts open sooner, some in half the time, and the program is 5 MB smaller.
+- **The whole language** but for `Temporal` and `Intl`: it passes all but one of
+  the 82,092 official tests that it runs.
+- **WebAssembly**, also with garbage-collected types, exceptions, SIMD and
+  64-bit memories. Programs in Rust, Go and C++ run, and Python through Pyodide.
+- **TypeScript files run as they are**: `<script type="module" src="app.ts">`.
+- Endless and hungry scripts are stopped wherever they are, also inside
+  regular expressions and WebAssembly.
+
+Page scripts:
+- **Sites made with Next.js, Nuxt, SvelteKit and Astro** come to life and can be
+  gone through by their links; so do small apps with the current React, Vue,
+  Svelte, Solid, Angular, Lit, Preact, Alpine, htmx and others.
+- **Replies are bytes and can be read while they arrive**, so that text a server
+  is still writing shows as it comes. `ReadableStream` and its kin, `Request`,
+  `EventSource`, `FileReader`, forms with files, `AbortSignal.any`. A reply can
+  have 64 MB instead of 8.
+- `ResizeObserver` and `IntersectionObserver` follow the page, `matchMedia`
+  tells of changes, and `element.animate()` says when it is over.
+- `DOMParser` makes whole documents and reads XML. XPath. `URL` follows the
+  standard. Templates keep their content to themselves.
+- `crypto` gives real random numbers (they came from `Math.random` before),
+  digests and HMAC.
+- `performance.now()` goes on while a script runs.
+- Requests of a page in another tab are no longer lost.
+- `getComputedStyle` gives `overflow` without an explanation in words.
+
+Pages:
+- **Margins come out of a block at its top and bottom** when nothing is between
+  them. Many pages were some pixels longer than in other browsers.
+- Floats obey `clear`; boxes taken out of a flex item's flow stand where they
+  should; `overflow: clip` and the body's `overflow` don't change the layout.
+- Scripts in the head stay in the head, and space and comments around the head
+  and body are where the standard puts them.
+- `scrollIntoView` scrolls the box around an element, not only the page.
+
+Tools:
+- `cjs`, the engine by itself, is in `crates/cognet-js`.
+- `COGNET_SCRIPT_SECONDS` sets how long scripts may take. `--wait` goes through
+  a page's timers one after the other.
+
 ## 2.3.0
 
 Pages that are programs work, and pages look like themselves: their own fonts,

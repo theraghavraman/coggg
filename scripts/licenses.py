@@ -101,8 +101,7 @@ def main():
         "Software and fonts included in Cognet\n",
         "Cognet itself is under the MIT licence or the Apache licence 2.0, at your\n"
         "choice. It contains the packages below, each under its own licence. The\n"
-        "licence texts follow the list. Boa and regress are included with small\n"
-        "changes (see vendor/README.md in the source).\n",
+        "licence texts follow the list.\n",
         "Packages:\n" + "\n".join(listing) + "\n",
         "Fonts:\n  Liberation Sans, Serif and Mono 2.1.5 (SIL Open Font License 1.1)\n"
         "  DejaVu Sans (Bitstream Vera and Arev licences)\n",
@@ -112,6 +111,8 @@ def main():
     fonts = ROOT / "assets/fonts"
     for title, name in [("Liberation fonts", "LIBERATION-LICENSE.txt"), ("DejaVu Sans", "DEJAVU-LICENSE.txt")]:
         parts.append(f"{line}\n{title}\n{line}\n\n{(fonts / name).read_text('utf-8').strip()}\n")
+    unicode = (ROOT / "crates/cognet-js/LICENSE-UNICODE").read_text("utf-8").strip()
+    parts.append(f"{line}\nUnicode data in the JavaScript engine\n{line}\n\n{unicode}\n")
     new = "\n".join(parts)
     if "--check" in sys.argv:
         if not OUT.exists() or OUT.read_text("utf-8") != new:

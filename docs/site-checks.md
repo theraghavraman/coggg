@@ -30,8 +30,8 @@ For each screenshot, compare with the same page in your usual browser:
 ## What is expected not to work yet
 
 - **Web apps**: JavaScript and its modules run, but without `<canvas>`,
-  workers, WebSockets, shadow trees or `<iframe>`; pages built entirely by a
-  very large script may be stopped after ten seconds. A page that is empty
+  workers, WebSockets, IndexedDB, shadow trees or `<iframe>`; pages built
+  entirely by a very large script may be stopped after ten seconds. A page that is empty
   because its script failed says so in the status bar.
 - Container queries, `subgrid`, transitions, animations, and transforms other than
   `translate()`.
@@ -40,6 +40,34 @@ For each screenshot, compare with the same page in your usual browser:
 When a page looks wrong, `cognet --explain ELEMENT_ID ADDRESS` (or Inspect
 in the window) shows which rule won each property and how the box was
 sized, which is usually enough to see which missing feature is to blame.
+
+## Checked for 3.0
+
+The JavaScript engine is new, so the scripts were looked at most. All of this
+was done on a machine that can't reach most websites, in Chrome 159
+and in Cognet with the same steps.
+
+**The same small app in 13 frameworks**, each in the version current in
+December 2026: React 19.3, Vue 3.5 (built, and compiled in the page), Svelte
+5.63, Solid 2.0, Preact 11.3, Angular 22.3, Lit 3.3, Mithril 2.3, Alpine 3.17,
+petite-vue 0.4, Stimulus 3.2 and htmx 2.0. It counts, keeps a list that is
+typed into and deleted from, shows and hides a part and loads data. At each of
+eight points all of them showed the same text as in Chrome.
+
+**Sites made by the big builders**: Next.js 16.5 (server components, actions,
+transitions, links), Nuxt, SvelteKit and Astro with React, Svelte and Vue parts
+and its client router. Made on the server, brought to life in the page, then
+gone through by its links and Back: the same as in Chrome at every step.
+
+**TodoMVC**: 30 of 45, as in 2.3; most of the others lack their files.
+
+**Python** 3.14 through Pyodide starts in about 20 seconds (2 in Chrome) and
+then gives the right answers.
+
+**Places.** 750 pages of nested boxes with random margins, padding and borders
+were laid out in both: 98 % are the same to the pixel. With floats among them
+it is 66 %; what is left is mostly floats in the middle of a line that don't
+fit beside it.
 
 ## Checked for 2.3
 

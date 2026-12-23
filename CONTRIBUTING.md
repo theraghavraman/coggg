@@ -2,8 +2,8 @@
 
 ## The rule that matters most
 
-Cognet's engine is its own: no WebView, no other browser's engine and no CSS
-layout library. And no site-specific fixes: when a site looks wrong, find the
+Cognet's engines are its own: no WebView, no other browser's engine, no
+JavaScript engine of others and no CSS layout library. And no site-specific fixes: when a site looks wrong, find the
 CSS or HTML feature behind it and fix that, with a small page in the tests.
 
 ## Where things are
@@ -12,10 +12,10 @@ CSS or HTML feature behind it and fix that, with a small page in the tests.
 | --- | --- |
 | `crates/cognet-engine` | HTML, CSS, layout, the display list, hit testing, the inspector's explanations |
 | `crates/cognet-browser` | Network, cookies, cache, images, downloads, settings, Cognet's own pages |
-| `crates/cognet-script` | JavaScript (through [Boa](https://boajs.dev)) and the DOM |
+| `crates/cognet-js` | The JavaScript engine: language, library, WebAssembly, TypeScript; see its README and DESIGN. It is also a project of its own: copy it over whole after changing it there |
+| `crates/cognet-script` | What pages' scripts see: the DOM, events, `fetch` and the rest, on that engine |
 | `crates/cognet-shell` | The window, menus, tabs, the inspector panel and the command line |
 | `demo/` | The built-in tour, `cognet://demo/…` |
-| `vendor/` | Three crates with small patches; see its README |
 | `packaging/`, `scripts/` | Installers and release tools |
 
 ## Before you open a pull request
