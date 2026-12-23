@@ -853,6 +853,8 @@ impl Vm {
             | ShrI { a, .. }
             | UShrI { a, .. } => one(a),
             Get { o, .. } | Length { o, .. } if text(r(o)) => TEXT,
+            // No list: the cache knows by now where else a length can be.
+            Length { o, .. } if matches!(r(o), Value::Obj(_)) => 0,
             GetAt { o, k, .. } => match (r(o), r(k)) {
                 (Value::Str(_), Value::Num(_)) => TEXT,
                 (Value::Obj(o), Value::Num(_)) => match &self.heap.obj(*o).kind {
