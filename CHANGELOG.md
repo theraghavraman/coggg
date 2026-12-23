@@ -16,8 +16,8 @@ Busy scripts become machine code.
 - Memory is given out and collected more quickly, which helps scripts that make
   many small objects.
 - Methods of strings, getters, `super` and functions called by `forEach`,
-  `map` and `sort` take less time. Lists that are filled from the end are no
-  longer slow.
+  `map` and `sort` take less time. Lists that are filled from the end, and the
+  `length` of typed arrays, are no longer slow.
 - For those who package Cognet: a signed app for macOS now needs the
   entitlement `com.apple.security.cs.allow-jit`, which
   `scripts/package-macos.sh` adds.

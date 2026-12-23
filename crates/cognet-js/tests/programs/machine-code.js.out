@@ -21,6 +21,9 @@ Float32Array: 300 -1 1.7000000476837158 2147483648 4294967296 NaN -0 12 NaN
 Float64Array: 300 -1 1.7 2147483648 4294967297 NaN -0 12 NaN
 shrunk: 9 2 undefined
 grown: 9 12 9
+size: 7 mine 102 2 4 5 undefined
+size after: 3 3
+gone: 0 undefined
 math: 11251506
 changed: 30
 back: 28

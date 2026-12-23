@@ -60,6 +60,13 @@ for (let i = 0; i < 300; i++) store(view, i);
 resizable.resize(2); say('shrunk', store(view, 9), view.length, at(view, 5));
 resizable.resize(12); say('grown', store(view, 9), view.length, at(view, 11));
 
+function size(a) { return a.length; }
+for (let i = 0; i < N; i++) size(i & 1 ? new Uint8Array(4) : view);
+const own = new Uint8Array(3); Object.defineProperty(own, 'length', { value: 'mine' });
+class Bytes extends Uint8Array { get length() { return super.length + 100; } }
+say('size', size(new Float32Array(7)), size(own), size(new Bytes(2)), size([1, 2]), size('four'), size({ length: 5 }), size({}));
+resizable.resize(3); say('size after', size(view), size(new Uint16Array(3))); const gone = new Uint8Array(6); gone.buffer.transfer(); say('gone', size(gone), at(gone, 0));
+
 // Functions that are changed while they are in use.
 function floor(n) { let s = 0; for (let i = 0; i < n; i++) s += Math.floor(i / 2) + Math.max(i, 3) + Math.abs(-i) + Math.sqrt(4); return s; }
 say('math', floor(N));

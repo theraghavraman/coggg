@@ -1732,6 +1732,11 @@ impl<'a> Comp<'a> {
 
     /// Shapes seen at this place, best guess first.
     fn seen(&self, ic: u32) -> Vec<Cache> {
+        let mut all = self.all_seen(ic);
+        all.retain(|c| c.holder != TYPED);
+        all
+    }
+    fn all_seen(&self, ic: u32) -> Vec<Cache> {
         let c = self.code.caches[ic as usize].get();
         let mut all: Vec<Cache> = self.learned.pics.get(&ic).cloned().unwrap_or_default();
         if c.shape != u32::MAX && !all.iter().any(|x| x.shape == c.shape) {
@@ -2289,7 +2294,7 @@ impl Comp<'_> {
 
             Get { d, o, ic } => self.get(pc, d, o, ic),
             Set { o, s, ic } => self.set(pc, o, s, ic),
-            Length { d, o, .. } => self.length(pc, d, o),
+            Length { d, o, ic } => self.length(pc, d, o, ic),
             GetAt { d, o, k } => self.get_at(pc, d, o, k),
             SetAt { o, k, s } => self.set_at(pc, o, k, s),
 
@@ -2723,7 +2728,7 @@ impl Comp<'_> {
             || (self.ty(o) == Ty::Any && matches!(self.guess(o), Some(Value::Str(_))))
     }
 
-    fn length(&mut self, pc: usize, d: R, o: R) {
+    fn length(&mut self, pc: usize, d: R, o: R, ic: u32) {
         if self.hint(pc, LONG) {
             return self.heavy(pc);
         }
@@ -2734,6 +2739,13 @@ impl Comp<'_> {
             }
             self.a.load(Width::W64, S1, REGS, slot(o) + 8);
             self.a.load(Width::W32, S0, S1, text_length());
+        } else if self.maybe(o, Ty::Obj) && !self.all_seen(ic).is_empty() {
+            let mut typed = self.all_seen(ic);
+            typed.retain(|c| c.holder == TYPED);
+            if typed.is_empty() {
+                return self.get(pc, d, o, ic);
+            }
+            self.typed_length(o, &typed);
         } else if self.maybe(o, Ty::Obj) {
             let g = self.object_of(o, S2);
             let l = self.leave(What::Op);
@@ -2752,6 +2764,38 @@ impl Comp<'_> {
         self.a.jump_if(Cond::Lt, l);
         self.weigh(d, false);
         self.have_int(d, S0);
+    }
+
+    /// How long a typed array of one of these shapes is, in S0.
+    fn typed_length(&mut self, o: R, shapes: &[Cache]) {
+        let g = self.object_of(o, S2);
+        let l = self.leave(What::Shape);
+        let fine = self.a.label();
+        for c in &shapes[1..] {
+            self.a.cmp_mem_imm(g, OBJ_SHAPE, c.shape as i32);
+            self.a.jump_if(Cond::Eq, fine);
+        }
+        self.a.cmp_mem_imm(g, OBJ_SHAPE, shapes[0].shape as i32);
+        self.a.jump_if(Cond::Ne, l);
+        self.a.bind(fine);
+        if !self.st.epoch {
+            self.look_epoch(l);
+        }
+        let l = self.leave(What::Op);
+        self.a.load(Width::W64, S4, g, OBJ_KIND + 8);
+        self.a.cmp_mem_imm(S4, typed_length(), 1);
+        self.a.jump_if(Cond::Ne, l);
+        self.a.load(Width::W64, S0, S4, typed_length() + 8);
+        // Its memory must be one that can't shrink, and still be there.
+        self.a.load(Width::W32, S2, S4, typed_buffer());
+        self.a.load(Width::W64, S3, VM, vm_objs());
+        self.a.object(S2, S3, S2);
+        self.a.load(Width::W64, S3, S2, OBJ_KIND + 8);
+        self.a.cmp_mem_imm(S3, buffer_max(), 0);
+        self.a.jump_if(Cond::Ne, l);
+        self.a.load(Width::U8, S3, S3, buffer_gone());
+        self.a.cmp32_imm(S3, 0);
+        self.a.jump_if(Cond::Ne, l);
     }
 
     // ---- calculating ----

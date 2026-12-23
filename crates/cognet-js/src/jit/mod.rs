@@ -29,7 +29,7 @@ mod mem;
 #[cfg(target_arch = "x86_64")]
 mod x64;
 
-use crate::code::{Cache, Code, Op, LEXICAL, OWN};
+use crate::code::{Cache, Code, Op, LEXICAL, OWN, TYPED};
 use crate::heap::*;
 use crate::ops::{num_op, Math};
 use crate::run::Flow;
@@ -770,7 +770,10 @@ impl Vm {
 
     fn shape_hint(&self, code: &Code, pc: usize, base: usize, l: &mut Learned) -> u16 {
         let (o, ic) = match code.ops[pc] {
-            Op::Get { o, ic, .. } | Op::Set { o, ic, .. } | Op::Define { o, ic, .. } => (o, ic),
+            Op::Get { o, ic, .. }
+            | Op::Set { o, ic, .. }
+            | Op::Define { o, ic, .. }
+            | Op::Length { o, ic, .. } => (o, ic),
             Op::GetGlobal { ic, .. } | Op::SetGlobal { ic, .. } => {
                 let c = code.caches[ic as usize].get();
                 let g = self.heap.obj(self.global);

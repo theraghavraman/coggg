@@ -215,6 +215,7 @@ places! {
     typed_buffer = offset_of!(Typed, buffer);
     typed_offset = offset_of!(Typed, offset);
     buffer_max = offset_of!(Buffer, max);
+    buffer_gone = offset_of!(Buffer, detached);
     buffer_len = offset_of!(Buffer, data) as i32 + list().len;
     buffer_data = offset_of!(Buffer, data) as i32 + list().ptr;
     text_length = COUNTED + JsStr::LENGTH_AT;

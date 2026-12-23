@@ -54,6 +54,10 @@ pub fn setup(vm: &mut Vm) {
         let t = this_typed(vm, a, "length")?.1;
         Ok(vm.typed_len(&t).unwrap_or(0).into())
     });
+    let a = vm.heap.find(proto, Key::Str(n::LENGTH));
+    if let Some(Value::Accessor(a)) = a.map(|a| &vm.heap.obj(proto).slots[a.0 as usize]) {
+        vm.intr.typed_length = a.get.unwrap_or(vm.intr.typed_length);
+    }
     vm.add_getter(
         proto,
         sym::TO_STRING_TAG,

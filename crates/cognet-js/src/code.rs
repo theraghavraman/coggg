@@ -994,6 +994,8 @@ pub struct Cache {
 pub const OWN: u32 = u32::MAX;
 /// A global `let` or `const`; `slot` says which.
 pub const LEXICAL: u32 = u32::MAX - 2;
+/// `length` of a typed array, which is the usual one.
+pub const TYPED: u32 = u32::MAX - 3;
 /// The property isn't there: adding it leads to the shape in `epoch`'s place.
 pub const ADD: u32 = u32::MAX - 1;
 

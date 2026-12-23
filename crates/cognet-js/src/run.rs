@@ -412,12 +412,24 @@ impl Vm {
                         }
                     }
                 }
-                Op::Length { d, o, .. } => match &r!(o) {
+                Op::Length { d, o, ic } => match &r!(o) {
                     Value::Str(s) => num!(d, s.len() as f64),
                     Value::Obj(o) => {
                         let x = &self.heap.objs[o.0 as usize];
                         if x.flags & (flag::ARRAY | flag::SPARSE) == flag::ARRAY {
                             num!(d, x.elems.len() as f64)
+                        }
+                        let c = code.caches[ic as usize].get();
+                        if c.shape == x.shape {
+                            if c.holder == OWN {
+                                r!(d) = x.slots[c.slot as usize].clone();
+                                continue;
+                            }
+                            if let (TYPED, Kind::Typed(t)) = (c.holder, &x.kind) {
+                                if c.epoch == self.heap.epoch {
+                                    num!(d, self.typed_len(t).unwrap_or(0) as f64)
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -2750,6 +2762,19 @@ impl Vm {
             let odd = x.flags & flag::EXOTIC != 0 && !matches!(x.kind, Kind::Str(_));
             let sized = x.flags & (flag::ARRAY | flag::EXOTIC) != 0;
             if odd || (sized && k == Key::Str(n::LENGTH)) {
+                if let (Kind::Typed(t), true) = (&x.kind, k == Key::Str(n::LENGTH)) {
+                    let t = **t;
+                    if at == start && self.usual_length(at) {
+                        code.jit.seen(ic, code.caches[ic as usize].get());
+                        code.caches[ic as usize].set(Cache {
+                            shape: self.heap.obj(at).shape,
+                            epoch: self.heap.epoch,
+                            holder: TYPED,
+                            slot: 0,
+                        });
+                        return Ok(self.typed_len(&t).unwrap_or(0).into());
+                    }
+                }
                 return self.get_from(at, k, v);
             }
             if let Some((slot, attrs)) = self.heap.find(at, k) {
@@ -2778,6 +2803,26 @@ impl Vm {
                 None => return Ok(Value::Undefined),
             }
         }
+    }
+
+    /// Whether a typed array has the `length` they all inherit.
+    fn usual_length(&mut self, o: ObjId) -> bool {
+        let k = Key::Str(n::LENGTH);
+        if self.heap.has_flag(o, flag::DICT) || self.heap.find(o, k).is_some() {
+            return false;
+        }
+        let mut at = o;
+        while let Some(p) = self.heap.proto_of(at) {
+            if self.heap.has_flag(p, flag::EXOTIC) {
+                return false;
+            }
+            if let Some((slot, _)) = self.heap.find(p, k) {
+                let v = &self.heap.obj(p).slots[slot as usize];
+                return matches!(v, Value::Accessor(a) if a.get == Some(self.intr.typed_length));
+            }
+            at = p;
+        }
+        false
     }
 
     fn set_slow(&mut self, code: &Code, o: &Value, v: Value, ic: u32) -> Res<()> {

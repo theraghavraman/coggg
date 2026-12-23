@@ -241,7 +241,7 @@ macro_rules! intrinsics {
 intrinsics! {
     array_values array_iter_next map_iter_next set_iter_next string_iter_next generator_next
     has_instance promise promise_then eval thrower regexp_exec regexp array iterator
-    map_set set_add
+    map_set set_add typed_length
 }
 
 /// Limits a host can set. Past them a program is stopped for good, except
