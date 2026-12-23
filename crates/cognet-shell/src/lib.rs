@@ -50,8 +50,10 @@ pub mod headless {
     /// itself again): that ends here after [`MAX_STEPS`] of them.
     pub fn settle(app: &mut BrowserApp, fetcher: &Fetcher) {
         let mut rounds = 0;
+        let mut steps = 0;
         let begun = Instant::now();
-        for _ in 0..MAX_STEPS {
+        while steps < MAX_STEPS {
+            steps += 1;
             if let Some(job) = app.take_fetch_job() {
                 let page = load_page_for(fetcher, &job.url, &job.options());
                 app.finish_load(job.generation, page);
@@ -67,6 +69,12 @@ pub mod headless {
                 app.finish_script(&job, text);
                 continue;
             }
+            // What scripts do bit by bit, such as the requests of a database.
+            if begun.elapsed() < PATIENCE && app.scripts_busy() {
+                app.run_script_timers();
+                steps -= 1;
+                continue;
+            }
             // Timers already due (setTimeout 0, a just-finished interval).
             let due = |app: &mut BrowserApp| {
                 let next = app.next_script_timer_in();
@@ -77,8 +85,9 @@ pub mod headless {
                 rounds += 1;
                 continue;
             }
-            if !app.mail().is_empty() {
+            if !app.mail().is_empty() && begun.elapsed() < PATIENCE {
                 app.read_mail();
+                steps -= 1;
                 continue;
             }
             // Only now, once for all that the scripts have done.
@@ -99,11 +108,13 @@ pub mod headless {
             }
             // Threads beside the page: an answer may be on its way.
             if app.has_beside() && begun.elapsed() < PATIENCE {
-                if app.mail().is_expected() {
-                    app.mail().wait(PATIENCE);
-                    continue;
-                }
-                if app.mail().wait(QUIET) {
+                let most = if app.mail().is_expected() {
+                    PATIENCE
+                } else {
+                    QUIET
+                };
+                if app.mail().wait(most) || most == PATIENCE {
+                    steps -= 1;
                     continue;
                 }
             }

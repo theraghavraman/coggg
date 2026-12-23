@@ -3,13 +3,14 @@
 //! and so has each worker.
 
 use crate::mail::{office, Address, Letter, Mailbox, What};
+use cognet_browser::databases::{Site, Tell, Word};
 use cognet_browser::scriptnet::{ScriptPart, ScriptRequest};
 use cognet_browser::socket::{SocketCall, SocketOrder, SocketPart};
 use cognet_browser::Fetcher;
 use cognet_engine::image::{ImageStatus, RgbaImage};
 use cognet_engine::{FontSet, FontSpec, NodeId};
 use cognet_script::{
-    Ask, Datum, Env, FetchPart, FetchReply, Load, LooksOf, ModuleSource, Now, Outcome, PageModules,
+    Answer, Ask, Datum, Db, Env, FetchPart, FetchReply, Load, LooksOf, ModuleSource, Now, Outcome, PageModules,
     PageScript, ScriptSource,
 };
 use std::collections::HashMap;
@@ -58,6 +59,8 @@ pub struct Crew {
     shared: Vec<Arc<WorkerHold>>,
     /// Ports or channels lead here.
     known: bool,
+    /// The site's databases, once asked for, and how they answer.
+    databases: Option<(Arc<Site>, Tell)>,
 }
 
 impl Drop for Crew {
@@ -65,6 +68,29 @@ impl Drop for Crew {
         if self.known {
             office().forget(&self.home);
         }
+        if let Some((site, mine)) = self.databases.take() {
+            site.gone(&|t| Arc::ptr_eq(t, &mine));
+        }
+    }
+}
+
+fn word(d: Datum) -> Word {
+    match d {
+        Datum::None => Word::None,
+        Datum::Flag(b) => Word::Flag(b),
+        Datum::Number(n) => Word::Number(n),
+        Datum::Text(t) => Word::Text(t),
+        Datum::Bytes(b) => Word::Bytes(b),
+    }
+}
+
+fn datum(w: Word) -> Datum {
+    match w {
+        Word::None => Datum::None,
+        Word::Flag(b) => Datum::Flag(b),
+        Word::Number(n) => Datum::Number(n),
+        Word::Text(t) => Datum::Text(t),
+        Word::Bytes(b) => Datum::Bytes(b),
     }
 }
 
@@ -85,6 +111,7 @@ impl Crew {
             beside: HashMap::new(),
             shared: Vec::new(),
             known: false,
+            databases: None,
         }
     }
 
@@ -98,6 +125,59 @@ impl Crew {
     /// Something ended by itself.
     pub fn ended(&mut self, id: u64) {
         self.beside.remove(&id);
+    }
+
+    /// Something of the site's databases.
+    pub fn database(&mut self, kind: &str, values: Vec<Datum>) -> Answer {
+        if self.databases.is_none() {
+            let site = match self.page.scheme() {
+                // Every file is a site of its own.
+                "file" => format!("file:{}", self.page.path()),
+                _ if self.page.origin().is_tuple() => self.page.origin().ascii_serialization(),
+                _ => {
+                    let why = "pages without a site have no databases";
+                    return Err(("SecurityError".into(), why.into()));
+                }
+            };
+            let home = self.home.clone();
+            let tell: Tell = Arc::new(move |id, kind, words: Vec<Word>| {
+                home.tell(id, kind, words.into_iter().map(datum).collect())
+            });
+            self.databases = Some((self.fetcher.databases().of(&site), tell));
+        }
+        let Some((site, tell)) = &self.databases else {
+            return Ok(Vec::new());
+        };
+        let n = |i: usize| values.get(i).map_or(0, |v| v.number() as u64);
+        let on = |i: usize| values.get(i) == Some(&Datum::Flag(true));
+        let text = |i: usize| values.get(i).map_or("", |v| v.text());
+        match kind {
+            "run" => {
+                let (id, what) = (n(0), text(1).to_string());
+                let words: Vec<Word> = values.into_iter().skip(2).map(word).collect();
+                let r = site.run(id, &what, &words);
+                return r
+                    .map(|w| w.into_iter().map(datum).collect())
+                    .map_err(|e| (e.0.to_string(), e.1));
+            }
+            "ask" => {
+                let version = values.get(4).map(|v| v.number()).filter(|v| *v > 0.0);
+                site.ask(tell.clone(), text(0), [n(1), n(2), n(3)], version, on(5));
+            }
+            "begin" => {
+                let stores = values.iter().skip(3).map(|v| v.text().to_string());
+                site.begin(n(0), n(1), stores.collect(), on(2));
+            }
+            "finish" => site.finish(n(0), on(1)),
+            "answered" => site.answered(n(0)),
+            "close" => site.close(n(0)),
+            "list" => {
+                let all = site.list().into_iter();
+                return Ok(all.flat_map(|(n, v)| [n.into(), v.into()]).collect());
+            }
+            _ => {}
+        }
+        Ok(Vec::new())
     }
 
     /// Do what the scripts asked for; what isn't for the crew comes back.
@@ -430,8 +510,11 @@ impl Worker {
             up.tell(id, kind, values.collect());
             None
         };
+        let keeper = crew.clone();
+        let db = move |kind: &str, values| keeper.borrow_mut().database(kind, values);
         let env = Env {
             ask: Some(Now(Rc::new(ask))),
+            db: Some(Db(Rc::new(db))),
             url: here.clone(),
             base: own.then(|| page.to_string()),
             looks: Some(LooksOf(Rc::new(Plain(Rc::new(FontSet::new()))))),

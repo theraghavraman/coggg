@@ -3,7 +3,7 @@
 use super::*;
 use crate::crew::{part_of, Crew};
 use crate::mail::{Address, Letter, Mailbox, What};
-use cognet_script::Now;
+use cognet_script::{Db, Now};
 use std::cell::RefCell;
 
 impl BrowserApp {
@@ -33,6 +33,13 @@ impl BrowserApp {
     pub(crate) fn hands(&self) -> Option<Now> {
         let crew = self.crew.clone()?;
         Some(Now(Rc::new(move |a| crew.borrow_mut().take(a))))
+    }
+
+    /// The databases of the page's site.
+    pub(crate) fn keeper(&self) -> Option<Db> {
+        let crew = self.crew.clone()?;
+        let run = move |kind: &str, values| crew.borrow_mut().database(kind, values);
+        Some(Db(Rc::new(run)))
     }
 
     /// Tell the pages what was left for them.

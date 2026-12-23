@@ -24,6 +24,7 @@ macro_rules! native {
 mod bytes;
 mod canvas;
 mod geometry;
+mod keys;
 mod modules;
 mod rendered;
 
@@ -51,7 +52,7 @@ pub use geometry::{Geometry, Measure};
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 7] = [
+const PARTS: [&str; 8] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
@@ -59,6 +60,7 @@ const PARTS: [&str; 7] = [
     include_str!("dom.js"),
     include_str!("canvas.js"),
     include_str!("workers.js"),
+    include_str!("idb.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -201,6 +203,8 @@ pub struct Env {
     pub load: Option<Load>,
     /// Does what scripts want done in the background.
     pub ask: Option<Now>,
+    /// The site's databases.
+    pub db: Option<Db>,
     /// `document.cookie` as the page may read it.
     pub cookie: String,
     /// Milliseconds since the page's scripts started.
@@ -249,6 +253,20 @@ pub struct Now(pub Rc<Asks>);
 impl std::fmt::Debug for Now {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Now")
+    }
+}
+
+/// An answer, or an error's name and words.
+pub type Answer = Result<Vec<Datum>, (String, String)>;
+type Dbs = dyn Fn(&str, Vec<Datum>) -> Answer;
+
+/// Does what `idb.js` asks of the site's databases.
+#[derive(Clone)]
+pub struct Db(pub Rc<Dbs>);
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Db")
     }
 }
 
@@ -1601,15 +1619,7 @@ fn register_natives(vm: &mut Vm) {
         let id = vm.arg(a, 1).num().unwrap_or(0.0) as u64;
         let mut values = Vec::new();
         for v in vm.args_from(a, 2) {
-            values.push(match &v {
-                Value::Undefined | Value::Null => Datum::None,
-                Value::Bool(b) => Datum::Flag(*b),
-                Value::Num(n) => Datum::Number(*n),
-                _ => match vm.source_bytes(&v) {
-                    Some(b) => Datum::Bytes(b),
-                    None => Datum::Text(vm.to_str(&v)?.to_rust()),
-                },
-            });
+            values.push(keys::datum(vm, &v)?);
         }
         // Most is done at once: a worker may tell how far it is while it
         // goes on.
@@ -1628,6 +1638,11 @@ fn register_natives(vm: &mut Vm) {
             h.out.asks.push(ask);
             Ok(Value::Undefined)
         })
+    });
+    // What promises wait for, now.
+    native!(vm, "__c_drain", 0, |vm, _a| {
+        vm.run_jobs()?;
+        Ok(Value::Undefined)
     });
     native!(vm, "__c_unique", 0, |_vm, _a| Ok(Value::from(unique() as f64)));
     native!(vm, "__c_load", 1, |vm, a| {
@@ -1666,6 +1681,7 @@ fn register_natives(vm: &mut Vm) {
     });
     bytes::install(vm);
     canvas::install(vm);
+    keys::install(vm);
     native!(vm, "__c_out", 3, |vm, a| {
         // Requests from the page to the shell.
         let kind = arg_str(vm, a, 0)?;
@@ -2391,13 +2407,7 @@ impl PageScript {
         self.enter(doc, env, |vm| {
             let mut args = vec![Value::from(id as f64), s(kind)];
             for v in values {
-                let v = match v {
-                    Datum::None => Value::Null,
-                    Datum::Flag(b) => Value::from(*b),
-                    Datum::Number(n) => Value::from(*n),
-                    Datum::Text(t) => s(t),
-                    Datum::Bytes(b) => vm.bytes_value(b)?,
-                };
+                let v = keys::value(vm, v)?;
                 vm.keep(&v);
                 args.push(v);
             }
@@ -2426,6 +2436,11 @@ impl PageScript {
         let v = v.ok()?;
         let n = v.num()?;
         (n >= 0.0).then_some(n)
+    }
+
+    /// Whether there is more to do at once, not at a time.
+    pub fn busy(&mut self) -> bool {
+        !self.stopped && self.ask("__cognet_busy", &[]).is_ok_and(|v| v.truthy())
     }
 
     /// Whether the page wants to know when the window scrolls (`scroll`)

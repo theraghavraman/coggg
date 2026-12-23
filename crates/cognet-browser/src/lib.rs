@@ -11,6 +11,7 @@ pub mod cache;
 pub mod charset;
 pub mod cookies;
 pub mod crash;
+pub mod databases;
 pub mod downloads;
 pub mod fonts;
 pub mod images;

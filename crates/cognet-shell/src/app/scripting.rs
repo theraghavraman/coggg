@@ -169,6 +169,7 @@ impl BrowserApp {
             looks: None,
             load: None,
             ask: self.hands(),
+            db: self.keeper(),
             base: None,
             cookie: page.map_or(String::new(), |p| self.fetcher.script_cookies(&p.url)),
             now_ms: self.script_now_ms(),
@@ -447,6 +448,11 @@ impl BrowserApp {
         if let Some(out) = self.with_scripts(|ps, doc, env| ps.run_timers(doc, env)) {
             self.apply_script_outcome(out);
         }
+    }
+
+    /// Whether the page's scripts have more to do at once, not at a time.
+    pub fn scripts_busy(&mut self) -> bool {
+        self.script.as_mut().is_some_and(|s| s.busy())
     }
 
     /// When the page's next timer is due.

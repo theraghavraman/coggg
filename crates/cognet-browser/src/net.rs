@@ -6,6 +6,7 @@
 use crate::bundled;
 use crate::cache::{self, CachedResponse, HttpCache};
 use crate::charset;
+use crate::databases::Databases;
 use crate::cookies::{same_site, CookieJar, SentBy};
 use crate::profile::{self, ProfileData};
 use crate::settings::Settings;
@@ -282,6 +283,7 @@ pub struct NetState {
     active: Mutex<Vec<crate::downloads::Active>>,
     settings: Mutex<Settings>,
     storage: Mutex<crate::sitedata::SiteStorage>,
+    databases: Databases,
     /// Whether page scripts run, so loading a page fetches them (2.0.1:
     /// with scripts off they aren't downloaded at all).
     scripts: std::sync::atomic::AtomicBool,
@@ -319,6 +321,7 @@ impl Fetcher {
             active: Mutex::new(Vec::new()),
             settings: Mutex::new(Settings::default()),
             storage: Default::default(),
+            databases: Default::default(),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -343,6 +346,7 @@ impl Fetcher {
             active: Mutex::new(Vec::new()),
             settings: Mutex::new(Settings::load(dir)),
             storage: Default::default(),
+            databases: Databases::new(Some(dir.join("databases"))),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -499,12 +503,18 @@ impl Fetcher {
         self.state.storage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What sites keep with IndexedDB.
+    pub fn databases(&self) -> &Databases {
+        &self.state.databases
+    }
+
     /// Forget history, cookies and the cache (bookmarks are kept).
     pub fn clear_browsing_data(&self) {
         self.profile().clear_history();
         self.cookies().clear();
         self.cache().clear();
         self.storage().clear();
+        self.databases().clear();
         self.save_cookies();
         self.clear_download_list();
         if let Some(dir) = &self.state.profile_dir {

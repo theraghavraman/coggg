@@ -401,3 +401,147 @@ fn pages_share_a_worker() {
     );
     p.becomes("l.join()", "x2 of 2");
 }
+
+/// Databases with promises.
+const DB: &str = "<script>
+    const l = []; const say = (t) => { l.push(t); };
+    const done = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = (e) => { e.preventDefault(); no(r.error); }; });
+    const over = (t) => new Promise((ok) => { t.oncomplete = () => ok('complete'); t.onabort = () => ok('abort ' + (t.error && t.error.name)); });
+    const open = (name, version, up) => { const r = indexedDB.open(name, version); r.onupgradeneeded = (e) => up && up(r.result, e, r.transaction); r.onblocked = () => say('blocked'); return done(r); };
+    const run = (f) => { globalThis.r = '-'; (async () => { try { r = String(await f()); } catch (e) { r = 'failed ' + e.name + ': ' + e.message; } })(); };
+    </script>";
+
+#[test]
+fn a_database_keeps_and_finds() {
+    let (mut p, _) = open(DB);
+    p.eval("run(async () => {
+        const db = await open('shop', 3, (db, e) => {
+            say(e.oldVersion + '>' + e.newVersion);
+            const s = db.createObjectStore('things', { keyPath: 'id', autoIncrement: true });
+            s.createIndex('name', 'name'); s.createIndex('tags', 'tags', { multiEntry: true }); s.createIndex('code', 'code', { unique: true });
+            db.createObjectStore('plain');
+            s.add({ name: 'early', tags: ['a'] });
+        });
+        const t = db.transaction(['things', 'plain'], 'readwrite'), s = t.objectStore('things');
+        const keys = [];
+        for (const v of [{ name: 'pear', tags: ['a', 'b', 'b'], code: 1 }, { name: 'apple', tags: ['b'], code: 2 }, { id: 10, name: 'fig', n: { m: 1 } }, { name: 'pear' }]) keys.push(await done(s.add(v)));
+        t.objectStore('plain').put(new Date(5), [1, 'two', new Uint8Array([3])]);
+        const end = await over(t);
+        return [keys, end, [...db.objectStoreNames], db.version].join(' ');
+    })");
+    p.becomes("r + ' ' + l", "2,3,10,11 complete plain,things 3 0>3");
+    let cases = [
+        ("(await done(s.get(10))).n.m", "1"),
+        ("await done(s.get(99))", "undefined"),
+        ("(await done(s.getAll())).map((v) => v.id + v.name)", "1early,2pear,3apple,10fig,11pear"),
+        ("await done(s.getAllKeys(IDBKeyRange.bound(2, 10, true)))", "3,10"),
+        ("await done(s.count(IDBKeyRange.lowerBound(3)))", "3"),
+        ("(await done(s.index('name').getAll('pear'))).map((v) => v.id)", "2,11"),
+        ("await done(s.index('tags').getAllKeys('b'))", "2,3"),
+        ("await done(s.index('name').getKey(IDBKeyRange.lowerBound('b')))", "1"),
+        ("(await done(db.transaction('plain').objectStore('plain').get([1, 'two', new Uint8Array([3])]))).getTime()", "5"),
+        ("await walk(s.index('name').openCursor(null, 'prev'))", "pear11 pear2 fig10 early1 apple3"),
+        ("await walk(s.index('name').openCursor(null, 'nextunique'))", "apple3 early1 fig10 pear2"),
+        ("await walk(s.index('name').openCursor(null, 'prevunique'))", "pear2 fig10 early1 apple3"),
+        ("await walk(s.index('name').openKeyCursor('pear'))", "pear2 pear11"),
+        ("await walk(s.openCursor(), (c) => c.advance(2))", "1 3 11"),
+        ("await walk(s.openCursor(), (c) => c.key === 1 ? c.continue(4) : c.continue())", "1 10 11"),
+        ("[indexedDB.cmp(1, 'a'), indexedDB.cmp([1], [1, 0]), indexedDB.cmp(new Date(1), 5), indexedDB.cmp('a', 'a')]", "-1,-1,1,0"),
+        ("(await indexedDB.databases()).map((d) => d.name + d.version)", "shop3"),
+    ];
+    p.eval("const walk = async (r, on = (c) => c.continue()) => { const out = []; for (;;) { const c = await done(r); if (!c) return out.join(' '); out.push((c.source instanceof IDBIndex ? c.key : '') + String(c.primaryKey)); on(c); } }");
+    for (code, want) in cases {
+        p.eval(&format!("run(async () => {{ const db = await open('shop'), s = db.transaction('things').objectStore('things'); const x = {code}; db.close(); return x; }})"));
+        p.becomes("r", want);
+    }
+    p.eval("run(async () => {
+        const db = await open('shop'), t = db.transaction('things', 'readwrite'), s = t.objectStore('things');
+        let c = await done(s.index('name').openCursor('pear'));
+        const u = done(c.update({ ...c.value, name: 'plum' })); await u;
+        c.continue(); c = await done(c.request); await done(c.delete());
+        s.delete(1);
+        const e = await over(t), all = await done(db.transaction('things').objectStore('things').index('name').getAll());
+        db.close();
+        return e + ' ' + all.map((v) => v.name + v.id);
+    })");
+    p.becomes("r", "complete apple3,fig10,plum2");
+}
+
+#[test]
+fn a_database_takes_back_what_fails() {
+    let (mut p, _) = open(DB);
+    p.eval("run(async () => {
+        const db = await open('d', 1, (db) => { db.createObjectStore('s', { keyPath: 'k' }).createIndex('u', 'u', { unique: true }); });
+        const put = (...l) => { const t = db.transaction('s', 'readwrite'), s = t.objectStore('s'); for (const v of l) s.add(v); return over(t); };
+        say(await put({ k: 1, u: 'a' }));
+        say(await put({ k: 2, u: 'b' }, { k: 1, u: 'c' }));
+        say(await put({ k: 3, u: 'c' }, { k: 4, u: 'a' }));
+        const t = db.transaction('s', 'readwrite'); t.objectStore('s').clear(); t.abort(); say(await over(t));
+        const n = db.transaction('s', 'readwrite'); n.objectStore('s').add({ k: 1 }).onerror = (e) => e.preventDefault(); n.objectStore('s').add({ k: 9 }); say(await over(n));
+        return await done(db.transaction('s').objectStore('s').getAllKeys());
+    })");
+    p.becomes("r + ' | ' + l.join()", "1,9 | complete,abort ConstraintError,abort ConstraintError,abort null,complete");
+    let wrong = [
+        ("db.transaction('no')", "NotFoundError"),
+        ("db.transaction('s').objectStore('s').put({ k: 1 })", "ReadOnlyError"),
+        ("db.transaction('s', 'readwrite').objectStore('s').put({})", "DataError"),
+        ("db.transaction('s', 'readwrite').objectStore('s').put({ k: () => 1 })", "DataCloneError"),
+        ("db.transaction('s').objectStore('s').get({})", "DataError"),
+        ("db.createObjectStore('x')", "InvalidStateError"),
+        ("IDBKeyRange.bound(2, 1)", "DataError"),
+        ("await (async () => { const s = db.transaction('s').objectStore('s'); await new Promise((ok) => setTimeout(ok, 20)); s.get(1); })()", "TransactionInactiveError"),
+        ("indexedDB.open('d', 0)", "TypeError"),
+        ("await open('d', 0.5)", "TypeError"),
+    ];
+    for (code, name) in wrong {
+        p.eval(&format!("run(async () => {{ const db = await open('d'); try {{ {code}; return 'nothing'; }} catch (e) {{ return e.name; }} finally {{ db.close(); }} }})"));
+        p.becomes("r", name);
+    }
+}
+
+#[test]
+fn pages_and_workers_share_a_database() {
+    let (mut p, port) = open(DB);
+    p.eval("let mine; run(async () => { mine = await open('d', 1, (db) => { db.createObjectStore('s').put('here', 1); }); mine.onversionchange = (e) => { say('change ' + e.newVersion); if (e.newVersion !== 2) mine.close(); }; return mine.version; })");
+    p.becomes("r", "1");
+    p.eval("l.length = 0; const w = new Worker(URL.createObjectURL(new Blob([`
+        const r = indexedDB.open('d', 2);
+        r.onblocked = () => postMessage('blocked');
+        r.onupgradeneeded = () => { r.transaction.objectStore('s').put('there', 2); postMessage('up'); };
+        r.onsuccess = () => { r.result.transaction('s').objectStore('s').getAll().onsuccess = (e) => postMessage(e.target.result.join()); };
+    `]))); w.onmessage = (e) => say(e.data)");
+    p.becomes("l.join('; ')", "change 2; blocked");
+    p.eval("mine.close()");
+    p.becomes("l.join('; ')", "change 2; blocked; up; here,there");
+    p.eval("w.terminate(); run(() => done(indexedDB.deleteDatabase('d')))");
+    p.becomes("r", "undefined");
+    // Another page of the site sees what is there; other sites don't.
+    p.eval("run(async () => { const db = await open('e', 1, (db) => db.createObjectStore('s').put('x', 'k')); return 1; })");
+    p.becomes("r", "1");
+    p.app.open_new_tab();
+    headless::type_address(&mut p.app, &p.fetcher, &format!("http://127.0.0.1:{port}/other"));
+    p.eval("run(async () => { const db = await open('e'); return done(db.transaction('s').objectStore('s').get('k')); })");
+    p.becomes("r", "x");
+    headless::type_address(&mut p.app, &p.fetcher, &format!("http://localhost:{port}/other"));
+    p.eval("run(async () => (await indexedDB.databases()).length)");
+    p.becomes("r", "0");
+}
+
+#[test]
+fn turns_of_scripts_are_as_in_other_browsers() {
+    let (mut p, _) = open("<p id=p>x</p><script>const l = []; const say = (t) => l.push(t);
+        setTimeout(() => { say('t1'); Promise.resolve().then(() => say('m1')); }, 0);
+        setTimeout(() => say('t2'), 0);
+        p.addEventListener('click', () => { say('a'); Promise.resolve().then(() => say('ma')); });
+        p.addEventListener('click', () => { say('b'); Promise.resolve().then(() => say('mb')); });
+        addEventListener('unhandledrejection', (e) => { say('un ' + e.reason); e.preventDefault(); });
+        window.onerror = (m) => { say(m); return true; };
+        </script><script>throw new Error('oh')</script>");
+    p.becomes("l.join(' ')", "Uncaught Error: oh t1 m1 t2");
+    p.eval("l.length = 0");
+    let r = p.app.page_rect();
+    headless::click(&mut p.app, &p.fetcher, r.x + 10.0, r.y + 25.0);
+    p.eval("p.click(); Promise.reject(7)");
+    p.becomes("l.join(' ')", "a ma b mb a b ma mb un 7");
+    assert_eq!(p.app.script_console().1.len(), 0);
+}

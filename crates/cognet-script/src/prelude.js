@@ -12,12 +12,16 @@
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers"]) delete G["__c_" + k];
+  // Pages put things of their own in place of `Promise` and its methods.
+  const { then } = Promise.prototype, { apply } = Reflect;
+  const settled = Object.defineProperty(Promise.resolve(), "constructor", { value: undefined });
+  const microtask = (f) => { apply(then, settled, [() => { try { f(); } catch (e) { reportError(e); } }]); };
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null;
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
@@ -321,6 +325,14 @@
     return f;
   }
 
+  // Whether the browser itself is telling an event: then what promises wait
+  // for is done after each listener, not at the end.
+  let direct = false;
+  function heed(fn, target, ev) {
+    const outside = direct;
+    direct = false;
+    try { return fn.call(target, ev); } finally { direct = outside; if (outside) nat.drain(); }
+  }
   function invoke(target, ev, capture) {
     const entry = listeners.get(keyOf(target));
     const arr = entry && entry[ev.type];
@@ -334,7 +346,7 @@
         if (l.once) target.removeEventListener(ev.type, l.fn, l.capture);
         try {
           const fn = typeof l.fn === "function" ? l.fn : l.fn && l.fn.handleEvent && l.fn.handleEvent.bind(l.fn);
-          if (fn) fn.call(target, ev);
+          if (fn) heed(fn, target, ev);
         } catch (e) { reportError(e); }
         if (ev._stopNow) return;
       }
@@ -344,10 +356,10 @@
       if (typeof fn === "function") {
         // `window.onerror` is told in words.
         if (target === G && ev.type === "error" && ev.lineno !== undefined) {
-          try { fn.call(G, ev.message, ev.filename, ev.lineno, ev.colno, ev.error); } catch (e) { out("error", String(e)); }
+          try { if (fn.call(G, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) === true) ev.preventDefault(); } catch (e) { out("error", String(e)); }
           return;
         }
-        try { if (fn.call(target, ev) === false) ev.preventDefault(); } catch (e) { reportError(e); }
+        try { if (heed(fn, target, ev) === false) ev.preventDefault(); } catch (e) { reportError(e); }
       }
     }
   }
@@ -359,15 +371,15 @@
     told = ev;
     try { return send(target, ev); } finally { told = outer; }
   }
-  function send(target, ev) {
+  function send(target, ev, given) {
     ev.target = target;
-    const path = [];
-    if (target !== G) {
+    const path = given || [];
+    if (given) ; else if (target !== G) {
       let n = target;
       while (n) { path.push(n); n = n === document || !(n instanceof Node) ? null : n.parentNode; }
       if (path[path.length - 1] === document) path.push(G);
     } else path.push(G);
-    if (target !== G && !(target instanceof Node)) path.length = 1;
+    if (!given && target !== G && !(target instanceof Node)) path.length = 1;
     ev._path = path;
     for (let i = path.length - 1; i > 0 && !ev._stop; i--) { ev.eventPhase = 1; invoke(path[i], ev, true); }
     if (!ev._stop) { ev.eventPhase = 2; invoke(path[0], ev, null); }
@@ -1605,7 +1617,7 @@
       if (at < 0 || (at > 0 && !o.subtree) || !o[record.type]) continue;
       if (record.type === "attributes" && o.attributeFilter && !o.attributeFilter.includes(record.attributeName)) continue;
       w._records.push({ addedNodes: list([]), removedNodes: list([]), previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, target: wrap(id), ...record, oldValue: o[record.type === "attributes" ? "attributeOldValue" : "characterDataOldValue"] ? record.oldValue : null });
-      if (!flushing) { flushing = true; Promise.resolve().then(flush); }
+      if (!flushing) { flushing = true; microtask(flush); }
       break;
     }
   };
@@ -1829,6 +1841,12 @@
     plan({ id, due: nat.env("now") + delay, fn, args, repeat: repeat ? Math.max(4, delay) : 0 });
     return id;
   };
+  // Things to do as soon as may be, each on its own; and what to do once the
+  // scripts that are running now are done.
+  let ready = [], begunAt = 0, later = [];
+  const soon = (f) => { ready.push(f); };
+  const after = (f) => { later.push(f); };
+  const endTurn = () => { if (later.length) { const l = later; later = []; for (const f of l) f(); } };
   const clearTimer = (id) => {
     const t = byNumber.get(id);
     if (!t) return;
@@ -1849,7 +1867,9 @@
       return ev.defaultPrevented;
     } catch (x) { return false; }
   }
-  function reportError(e) { tellError(e, true); }
+  // While a database tells its events, whether a listener failed.
+  let eavesdrop = null;
+  function reportError(e) { if (eavesdrop) eavesdrop(e); tellError(e, true); }
 
   const fmt = (args) => args.map((a) => {
     if (typeof a === "string") return a;
@@ -2033,6 +2053,8 @@
     classes: { ...plainClasses, HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLAnchorElement, HTMLImageElement, HTMLScriptElement } });
   const art = makeCanvas(nat, { ID, HTMLCanvasElement, HTMLImageElement, DOMException, DOMMatrix: dom.api.DOMMatrix, ImageData: more.api.ImageData, Blob, bytesOf: net.bytesOf, EventTarget, addTimer,
     rightToLeft: (el) => nat.computed(el[ID], "direction") === "rtl" });
+  const idb = makeIdb(nat, { EventTarget, Event, DOMException, dispatchEvent, handlersOf: net.handlersOf, background, begin, pack: crew.pack, unpack: crew.unpack, addTimer, reportError, Blob, soon, after,
+    settle: () => nat.drain(), watchErrors: (f, run) => { const outer = eavesdrop; eavesdrop = f; try { run(); } finally { eavesdrop = outer; } }, dispatchAlong: (path, ev) => { const outer = direct; ev.isTrusted = true; direct = true; try { send(path[0], ev, path); } finally { direct = outer; } } });
 
   // What `structuredClone` and messages make of a value.
   function copyOf(v, o) {
@@ -2257,7 +2279,7 @@
     SVGElement, ...svgClasses, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentType, DocumentFragment, ShadowRoot: class ShadowRoot extends DocumentFragment {}, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, HashChangeEvent, PopStateEvent, MessageEvent, StorageEvent,
     ErrorEvent, CloseEvent, PromiseRejectionEvent, ...more.api,
-    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...art.api, TreeWalker, NodeIterator, NodeFilter,
+    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...art.api, ...idb.api, TreeWalker, NodeIterator, NodeFilter,
     CSS: { escape: cssIdent, supports: (p, v) => v === undefined ? nat.supports("", String(p)) : nat.supports(String(p), String(v)) },
     DOMTokenList, Storage, URL, URLSearchParams, AbortController, AbortSignal, ...streams.api, ...net.api, ...xpath, WebSocket,
     MutationObserver, WebKitMutationObserver: MutationObserver, PerformanceObserver: Observer,
@@ -2268,7 +2290,7 @@
     cancelAnimationFrame: clearTimer,
     requestIdleCallback: (f) => addTimer(() => f({ didTimeout: false, timeRemaining: () => 10 }), 1, [], false),
     cancelIdleCallback: clearTimer,
-    queueMicrotask: (f) => { Promise.resolve().then(f); },
+    queueMicrotask: (f) => { if (typeof f !== "function") throw new TypeError("queueMicrotask needs a function"); microtask(f); },
     console, alert: (m) => out("alert", m === undefined ? "" : String(m)), confirm: () => false, prompt: () => null,
     status: "", length: 0, frameElement: null, crossOriginIsolated: false, originAgentCluster: false, external: { AddSearchProvider() {}, IsSearchProviderInstalled() {} },
     ...Object.fromEntries(["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"].map((k) => [k, { visible: true }])),
@@ -2322,6 +2344,7 @@
 
   // ------------------------------------------------------ shell entry points
   const hidden = (name, f) => Object.defineProperty(G, name, { value: f, writable: false, enumerable: false, configurable: false });
+  const telling = (name, f) => hidden(name, (...a) => { endTurn(); direct = true; try { return f(...a); } finally { direct = false; } });
   // An element with an id is reachable by that name: `<p id=total>` as
   // `total`, unless a script or the browser uses the name.
   Object.setPrototypeOf(G, new Proxy(Object.getPrototypeOf(G), {
@@ -2349,18 +2372,18 @@
     written = null;
     startScripts(w.nodes, w.ran);
   });
-  hidden("__cognet_ready", () => {
+  telling("__cognet_ready", () => {
     document.readyState = "interactive";
     dispatchEvent(document, new Event("readystatechange"));
     dispatchEvent(document, new Event("DOMContentLoaded", { bubbles: true }));
   });
-  hidden("__cognet_loaded", () => {
+  telling("__cognet_loaded", () => {
     document.readyState = "complete";
     dispatchEvent(document, new Event("readystatechange"));
     dispatchEvent(G, new Event("load"));
     dispatchEvent(G, new Event("pageshow"));
   });
-  hidden("__cognet_dispatch", (id, type, key, x, y, mods, button, buttons, dx, dy, code, repeat, detail) => {
+  telling("__cognet_dispatch", (id, type, key, x, y, mods, button, buttons, dx, dy, code, repeat, detail) => {
     version++;
     let target = wrap(id);
     if (!target) return false;
@@ -2391,7 +2414,7 @@
   });
   // The mouse is over an element now (or over none): what it left and came
   // to are told first.
-  hidden("__cognet_pointer", (id, x, y, mods, buttons, dx, dy) => {
+  telling("__cognet_pointer", (id, x, y, mods, buttons, dx, dy) => {
     const now = held || wrap(id);
     const init = { bubbles: true, cancelable: true, clientX: x, clientY: y, shiftKey: !!(mods & 1), ctrlKey: !!(mods & 2), altKey: !!(mods & 4), metaKey: !!(mods & 8), buttons, movementX: dx, movementY: dy };
     const both = (el, type, more) => {
@@ -2420,8 +2443,17 @@
     if (unread) { unread = false; for (const n of nat.handlers()) interest.add(n.slice(2)); }
     return types.split(" ").some((t) => interest.has(t));
   });
-  hidden("__cognet_opened", (l) => { version++; dom.tell(l); });
+  telling("__cognet_opened", (l) => { version++; dom.tell(l); });
   hidden("__cognet_runTimers", (now) => {
+    endTurn();
+    const until = nat.env("now") + 8;
+    while (begunAt < ready.length && nat.env("now") < until) {
+      const f = ready[begunAt++];
+      try { f(); } catch (e) { reportError(e); }
+      nat.drain();
+      endTurn();
+    }
+    if (begunAt >= ready.length) { ready = []; begunAt = 0; } else if (begunAt > 1000) { ready.splice(0, begunAt); begunAt = 0; }
     let ran = 0;
     for (;;) {
       const t = timers[0];
@@ -2430,10 +2462,13 @@
       if (t.repeat) { t.due = Math.max(t.due + t.repeat, now); plan(t); } else byNumber.delete(t.id);
       ran++;
       try { t.fn.apply(G, t.args || []); } catch (e) { reportError(e); }
+      nat.drain();
+      endTurn();
     }
   });
+  hidden("__cognet_busy", () => ready.length > 0 || later.length > 0);
   hidden("__cognet_nextTimer", () => {
-    return timers.length ? timers[0].due : -1;
+    return ready.length || later.length ? 0 : timers.length ? timers[0].due : -1;
   });
   // `onclick` and the like: there on every element, so that pages can ask
   // whether an event exists.
@@ -2466,12 +2501,12 @@
     return !!(entry && entry[type] && entry[type].length) || typeof t["on" + type] === "function";
   }));
   // The address changed without a new page: a link to `#…`, Back, Forward.
-  hidden("__cognet_moved", (oldURL) => {
+  telling("__cognet_moved", (oldURL) => {
     state = undefined;
     current();
     movedWithin(oldURL, nat.env("url"));
   });
-  hidden("__cognet_windowEvent", (type) => {
+  telling("__cognet_windowEvent", (type) => {
     more.moved(type);
     dispatchEvent(windowTargets(type)[0], new Event(type, { bubbles: type === "scroll" }));
   });
@@ -2481,9 +2516,9 @@
     return !!(entry && entry[type] && entry[type].length) || typeof el["on" + type] === "function";
   });
   hidden("__cognet_hasListeners", () => listenerCount > 0);
-  hidden("__cognet_fetchPart", net.arrived);
+  telling("__cognet_fetchPart", net.arrived);
   hidden("__cognet_uncaught", (e) => tellError(e, false));
   hidden("__cognet_unhandled", (promise, reason) => !dispatchEvent(G, new PromiseRejectionEvent("unhandledrejection", { cancelable: true, promise, reason })));
   hidden("__cognet_worker", (shared, name) => { crew.become(shared, name); });
-  hidden("__cognet_news", (id, kind, ...values) => { const f = background.get(id); if (f) f(kind, ...values); });
+  telling("__cognet_news", (id, kind, ...values) => { const f = background.get(id); if (f) f(kind, ...values); });
 })();
