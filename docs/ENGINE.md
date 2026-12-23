@@ -218,7 +218,8 @@ start page as "Images (v0.3)").
 - **Margins** of a block and its first and last child come together
   (CSS 2.2, 8.3.1), and floats obey `clear`.
 - Known gaps: workers, IndexedDB, shadow trees (see 2.3), `mousemove` and the
-  other events of a moving mouse, selections in text, `<canvas>`.
+  other events of a moving mouse, selections in text, `<canvas>`, and keeping
+  the place on the screen when something above it grows (scroll anchoring).
 
 **New in 2.3: fonts, modules and frameworks.**
 - **Web fonts.** `@font-face` with `src` lists, `format()`, `unicode-range`,
