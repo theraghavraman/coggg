@@ -41,6 +41,19 @@ When a page looks wrong, `cognet --explain ELEMENT_ID ADDRESS` (or Inspect
 in the window) shows which rule won each property and how the box was
 sized, which is usually enough to see which missing feature is to blame.
 
+## Checked for 3.1
+
+Only the engine changed, so it was the engine that was tested: the official
+JavaScript suite with machine code made at once, on x86-64 and in an emulator
+on ARM, with the same result as without (82,129 right, 1 wrong); some 4,000
+random programs against Node and against the interpreter; Octane and the
+engine's own tests also on Windows, under Wine. Then once more the 13
+frameworks and the 45 to-do apps below, with the same results as for 3.0, and 54
+pages that try to hang or crash a browser. Nothing ran on a real Mac.
+
+Pages open as fast as with 3.0: opening a page runs most code once or twice,
+which is too seldom for machine code.
+
 ## Checked for 3.0
 
 The JavaScript engine is new, so the scripts were looked at most. All of this
