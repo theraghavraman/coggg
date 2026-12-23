@@ -220,6 +220,7 @@
   // Kinds of events that something in the page waits for. Those written in
   // the page as attributes are looked for when first asked.
   const interest = new Set();
+  const wait = (type) => { interest.add(type); if (type === "storage") soon(hearStorage); };
   let unread = true;
   // Listeners of nodes are kept by number, those of other objects by object.
   const keyOf = (t) => {
@@ -302,7 +303,7 @@
   class HashChangeEvent extends Event { constructor(t, i) { super(t, i); this.oldURL = (i && i.oldURL) || ""; this.newURL = (i && i.newURL) || ""; } }
   class PopStateEvent extends Event { constructor(t, i) { super(t, i); this.state = (i && i.state) || null; } }
   class MessageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.data = i.data; this.origin = i.origin || ""; this.source = i.source || null; this.ports = i.ports || []; } }
-  class StorageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.key = i.key || null; this.newValue = i.newValue || null; this.oldValue = i.oldValue || null; } }
+  class StorageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.key = i.key ?? null; this.newValue = i.newValue ?? null; this.oldValue = i.oldValue ?? null; this.url = i.url || ""; this.storageArea = i.storageArea || null; } }
   class InputEvent extends UIEvent { constructor(t, i) { super(t, i); this.data = (i && i.data) || null; this.inputType = (i && i.inputType) || "insertText"; } }
   class FocusEvent extends UIEvent { constructor(t, i) { super(t, i); this.relatedTarget = null; } }
   class SubmitEvent extends Event { constructor(t, i) { super(t, i); this.submitter = (i && i.submitter) || null; } }
@@ -403,7 +404,7 @@
       if (arr.some((l) => l.fn === fn && l.capture === capture)) return;
       arr.push({ fn, capture, once });
       listenerCount++;
-      interest.add(type);
+      wait(type);
     }
     removeEventListener(type, fn, opts) {
       const capture = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
@@ -1810,9 +1811,14 @@
     get length() { return nat.store("keys", this._a).length; }
     key(i) { const k = nat.store("keys", this._a)[i]; return k === undefined ? null : k; }
     getItem(k) { return nat.store("get", this._a, String(k)); }
-    setItem(k, v) { if (!nat.store("set", this._a, String(k), String(v))) throw new DOMException("The storage is full", "QuotaExceededError"); }
-    removeItem(k) { nat.store("remove", this._a, String(k)); }
-    clear() { nat.store("clear", this._a); }
+    setItem(k, v) {
+      k = String(k); v = String(v);
+      const old = this.getItem(k);
+      if (!nat.store("set", this._a, k, v)) throw new DOMException("The storage is full", "QuotaExceededError");
+      stored(this._a, k, old, v);
+    }
+    removeItem(k) { k = String(k); const old = this.getItem(k); nat.store("remove", this._a, k); stored(this._a, k, old, null); }
+    clear() { const had = this.length; nat.store("clear", this._a); if (had) stored(this._a, null, null, undefined); }
   }
   // `localStorage.name` is the same as `getItem("name")`.
   const storage = (area) => new Proxy(new Storage(area), {
@@ -1982,6 +1988,18 @@
     art: () => art, isOfPage: (v) => v instanceof Node || v instanceof EventTarget || v instanceof Event, usual,
     handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); }, onError: (f) => { uncaught = f; } });
   const { MessagePort } = crew;
+  // Other pages of the site hear when `localStorage` changes.
+  const STORED = "\0storage";
+  let hears = 0;
+  const hearStorage = () => {
+    hears ||= begin("channel", (kind, text) => {
+      const [key, oldValue, newValue, url] = JSON.parse(text), ev = new StorageEvent("storage", { key, oldValue, newValue, url });
+      ev.isTrusted = true; ev.storageArea = G.localStorage;
+      dispatchEvent(G, ev);
+    }, STORED);
+  };
+  if (interest.has("storage")) hearStorage();
+  const stored = (area, key, old, now) => { if (area === "local" && old !== now) nat.ask("channel-post", hears, STORED, JSON.stringify([key, old, now, nat.env("url")])); };
 
   const formatter = (format, name) => class {
     constructor(l, o) { this._o = o || {}; this.format = (v) => format(v, this._o); }
@@ -2486,7 +2504,7 @@
       let h = handlers.get(on);
       if (!h) handlers.set(on, (h = {}));
       h[type] = typeof f === "function" || (f && typeof f === "object") ? f : null;
-      if (f) { listenerCount++; interest.add(type); }
+      if (f) { listenerCount++; wait(type); }
     },
     enumerable: true, configurable: true,
   });

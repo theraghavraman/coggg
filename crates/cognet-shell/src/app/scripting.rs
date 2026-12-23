@@ -799,6 +799,9 @@ impl BrowserApp {
             self.plan_page();
             self.images_news = true;
         }
+        if out.stored {
+            self.fetcher.storage_changed(&page_url);
+        }
         if out.painted {
             let wants = |p: &Page| p.styled.canvas_wants_fonts();
             if self.page.as_ref().is_some_and(wants) {

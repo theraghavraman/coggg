@@ -10,6 +10,7 @@ use crate::databases::Databases;
 use crate::cookies::{same_site, CookieJar, SentBy};
 use crate::profile::{self, ProfileData};
 use crate::settings::Settings;
+use crate::sitedata::SiteStorage;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -282,7 +283,7 @@ pub struct NetState {
     /// Downloads still arriving.
     active: Mutex<Vec<crate::downloads::Active>>,
     settings: Mutex<Settings>,
-    storage: Mutex<crate::sitedata::SiteStorage>,
+    storage: Mutex<SiteStorage>,
     databases: Databases,
     /// Whether page scripts run, so loading a page fetches them (2.0.1:
     /// with scripts off they aren't downloaded at all).
@@ -345,7 +346,7 @@ impl Fetcher {
             downloads: Mutex::new(crate::downloads::load_list(dir)),
             active: Mutex::new(Vec::new()),
             settings: Mutex::new(Settings::load(dir)),
-            storage: Default::default(),
+            storage: Mutex::new(SiteStorage::in_dir(dir.join("storage"))),
             databases: Databases::new(Some(dir.join("databases"))),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
@@ -499,8 +500,20 @@ impl Fetcher {
     }
 
     /// What sites keep with `localStorage` and `sessionStorage`.
-    pub fn storage(&self) -> MutexGuard<'_, crate::sitedata::SiteStorage> {
+    pub fn storage(&self) -> MutexGuard<'_, SiteStorage> {
         self.state.storage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The page at `url` changed its `localStorage`: it is written a moment
+    /// later, with all that changes until then.
+    pub fn storage_changed(&self, url: &Url) {
+        if self.storage().note_change(url) {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                me.storage().save();
+            });
+        }
     }
 
     /// What sites keep with IndexedDB.

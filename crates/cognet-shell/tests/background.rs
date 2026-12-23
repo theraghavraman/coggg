@@ -545,3 +545,44 @@ fn turns_of_scripts_are_as_in_other_browsers() {
     p.becomes("l.join(' ')", "a ma b mb a b ma mb un 7");
     assert_eq!(p.app.script_console().1.len(), 0);
 }
+
+#[test]
+fn what_a_site_keeps_is_told_to_its_other_pages_and_lasts() {
+    let html = "<script>const l = []; addEventListener('storage', (e) => l.push([e.key, e.oldValue, e.newValue, e.url.slice(-6)].join()));</script>";
+    let port = server(html, Vec::new());
+    let dir = std::env::temp_dir().join(format!("cognet-keeps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let start = |path: &str| {
+        let fetcher = Fetcher::with_profile(&dir);
+        let mut app = BrowserApp::with_fetcher(fetcher.clone());
+        app.set_size(800.0, 600.0);
+        headless::type_address(
+            &mut app,
+            &fetcher,
+            &format!("http://127.0.0.1:{port}{path}"),
+        );
+        Page { app, fetcher }
+    };
+    {
+        let mut p = start("/");
+        p.eval("localStorage.setItem('a', '1')");
+        p.app.open_new_tab();
+        let other = format!("http://127.0.0.1:{port}/other");
+        headless::type_address(&mut p.app, &p.fetcher, &other);
+        p.eval("localStorage.setItem('a', '2'); localStorage.setItem('a', '2'); localStorage.b = 'x'; delete localStorage.b; sessionStorage.setItem('s', 1); indexedDB.open('kept', 7)");
+        assert_eq!(p.eval("l.join(' ')"), "", "not told to itself");
+        p.app.close_tab(1);
+        p.becomes("l.join(' ')", "a,1,2,/other b,,x,/other b,x,,/other");
+        p.fetcher.storage().save();
+    }
+    let mut p = start("/");
+    assert_eq!(
+        p.eval("localStorage.getItem('a') + sessionStorage.getItem('s')"),
+        "2null"
+    );
+    p.eval("let r; indexedDB.databases().then((d) => { r = d[0].name + d[0].version; })");
+    p.becomes("r", "kept7");
+    p.fetcher.clear_browsing_data();
+    assert_eq!(p.eval("localStorage.length"), "0");
+    let _ = std::fs::remove_dir_all(&dir);
+}

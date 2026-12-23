@@ -947,6 +947,7 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         let session = self.app.session_text();
         self.fetcher.save_session(&session);
+        self.fetcher.storage().save();
         // An unfinished download is removed rather than left half written.
         let active = self.fetcher.active_downloads();
         for d in &active {

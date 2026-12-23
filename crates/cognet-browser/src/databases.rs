@@ -203,7 +203,7 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A name for a file that says nothing to others.
-fn file_name(text: &str) -> String {
+pub(crate) fn file_name(text: &str) -> String {
     let sum = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     sum.as_ref()[..16]
         .iter()

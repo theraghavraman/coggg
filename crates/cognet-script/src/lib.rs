@@ -408,6 +408,8 @@ pub struct Outcome {
     pub new_rules: bool,
     /// It is as it was when [`Env::measure`] was last used.
     pub laid_out: bool,
+    /// `localStorage` has changed.
+    pub stored: bool,
     /// Something was drawn on a canvas: show the page again.
     pub painted: bool,
     /// `<img>` elements whose `src` was set: load them, and tell them when
@@ -454,6 +456,7 @@ impl Outcome {
         self.mutated |= o.mutated;
         self.new_rules |= o.new_rules;
         self.painted |= o.painted;
+        self.stored |= o.stored;
         self.images.extend(o.images);
         self.fetches.extend(o.fetches);
         self.aborted.extend(o.aborted);
@@ -1559,27 +1562,38 @@ fn register_natives(vm: &mut Vm) {
             return Ok(strings_array(vm, &keys));
         }
         let name = arg_str(vm, a, 2)?;
-        Ok(match what.as_str() {
+        let mut stored = false;
+        let answer = match what.as_str() {
             "get" => area.get(&name).map_or(Value::Null, |v| s(v)),
             "set" => {
                 let value = arg_str(vm, a, 3)?;
                 let others = area.iter().filter(|(k, _)| **k != name);
                 let used: usize = others.map(|(k, v)| k.len() + v.len()).sum();
                 let fits = used + name.len() + value.len() <= MAX_STORAGE;
-                if fits {
+                if fits && area.get(&name) != Some(&value) {
                     area.insert(name, value);
+                    stored = !session;
                 }
                 Value::from(fits)
             }
             "remove" => {
-                area.remove(&name);
+                stored = area.remove(&name).is_some() && !session;
                 Value::Undefined
             }
             _ => {
+                stored = !area.is_empty() && !session;
                 area.clear();
                 Value::Undefined
             }
-        })
+        };
+        drop(area);
+        if stored {
+            host(vm, |h| {
+                h.out.stored = true;
+                Ok(())
+            })?;
+        }
+        Ok(answer)
     });
     native!(vm, "__c_fetch", 6, |vm, a| {
         // fetch(id, url, method, [k, v, k, v…], body | null)
