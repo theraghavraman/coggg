@@ -2,7 +2,7 @@
 //! of these, and what becomes of what was there. The picture is cut into
 //! strips that all of the processor's cores work through.
 
-use crate::exec::run;
+use crate::exec::{run, Patience};
 use crate::ir::*;
 use crate::tex::{compares, srgb_table, to_srgb, Bound, Texels};
 use std::sync::Mutex;
@@ -106,6 +106,7 @@ pub struct Job<'a> {
     pub ready: &'a [Column],
     pub textures: &'a [Option<Bound<'a>>],
     pub inputs: &'a Inputs,
+    pub left: Patience,
 }
 
 /// Cut a triangle where it leaves what can be seen, and note what is left.
@@ -186,12 +187,16 @@ pub fn triangles(
             r: job.ready.to_vec(),
             quads: Vec::with_capacity(16),
             drawn: false,
+            left: job.left,
         };
         loop {
             let Some((mut strip, list)) = next.lock().unwrap_or_else(|e| e.into_inner()).next()
             else {
                 return w.drawn;
             };
+            if w.left.look() {
+                return w.drawn;
+            }
             w.samples = strip.samples;
             w.strip(&list, &mut strip);
         }
@@ -458,6 +463,7 @@ struct Work<'a> {
     r: Vec<Column>,
     quads: Vec<Quad>,
     drawn: bool,
+    left: Patience,
 }
 
 impl Work<'_> {
@@ -691,7 +697,7 @@ impl Work<'_> {
         if let Some(c) = code.front {
             self.r[c as usize] = each(&|t, _, _| if t.front { !0 } else { 0 });
         }
-        run(&code.ops, code, &mut self.r, self.job.textures);
+        run(&code.ops, code, &mut self.r, self.job.textures, &mut self.left);
         self.write(&quads, strip);
         self.quads = quads;
         self.quads.clear();

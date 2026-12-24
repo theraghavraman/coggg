@@ -1,6 +1,6 @@
 //! Shaders, compiled and run for 64 pixels, against what they should give.
 
-use cognet_gl::exec::run;
+use cognet_gl::exec::{run, Patience};
 use cognet_gl::ir::{Column, N};
 use cognet_gl::{compile, Stage};
 
@@ -18,13 +18,14 @@ fn colors(text: &str) -> Vec<[f32; 4]> {
         let v = u + 1;
         r[*at as usize] = [if int { v } else { (v as f32).to_bits() }; N];
     }
-    run(&code.before, &code, &mut r, &[]);
+    let mut left = Patience::new();
+    run(&code.before, &code, &mut r, &[], &mut left);
     for i in &code.inputs {
         let int = i.ty.to_string().contains("int");
         r[i.cols[0] as usize] =
             std::array::from_fn(|k| if int { k as u32 } else { (k as f32).to_bits() });
     }
-    run(&code.ops, &code, &mut r, &[]);
+    run(&code.ops, &code, &mut r, &[], &mut left);
     let killed = code.killed.map(|k| r[k as usize]);
     let o = &code.outputs[0].cols;
     (0..N)

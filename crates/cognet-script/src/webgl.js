@@ -62,7 +62,7 @@ globalThis.__c_webgl = (nat, page) => {
 
     const methods = {
       getContextAttributes() { return { ...this[S].o }; },
-      isContextLost() { return this[S].lost; },
+      isContextLost() { return this[S].lost || !!call(this, "tired"); },
       getError() { return call(this, "getError"); },
       finish() {}, flush() {}, hint() {}, validateProgram() {}, sampleCoverage() {},
       activeTexture(t) { this[S].unit = t - 0x84c0; call(this, "activeTexture", t); },

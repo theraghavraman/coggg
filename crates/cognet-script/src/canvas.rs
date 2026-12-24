@@ -678,6 +678,9 @@ fn ink(vm: &mut Vm, a: Args) -> Res<Value> {
                     return Ok(Value::Undefined);
                 }
                 // Another canvas is drawn from as it is, not from a copy.
+                if kind == 1.0 {
+                    h.store.show(from as u32);
+                }
                 let other = match h.store.items.get(&(from as u32)) {
                     Some(Item::Canvas(c)) if kind == 1.0 && from != id => {
                         Some((c.live.clone(), c.clean))

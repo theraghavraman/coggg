@@ -1,7 +1,7 @@
 //! What WebGL remembers between calls, and the calls. Things that scripts
 //! hold (buffers, textures …) go by numbers; 0 is none.
 
-use crate::exec::{run, slot};
+use crate::exec::{run, slot, Patience};
 use crate::format::*;
 use crate::ir::*;
 use crate::raster::*;
@@ -16,12 +16,16 @@ pub const INVALID_ENUM: u32 = 0x500;
 pub const INVALID_VALUE: u32 = 0x501;
 pub const INVALID_OPERATION: u32 = 0x502;
 pub const INVALID_FRAMEBUFFER: u32 = 0x506;
+pub const CONTEXT_LOST: u32 = 0x9242;
+pub const OUT_OF_MEMORY: u32 = 0x505;
 
 pub const ATTRIBS: usize = 16;
 pub const UNITS: usize = 32;
 pub const TARGETS: usize = 8;
 /// Longest side of anything.
 pub const LARGEST: u32 = 8192;
+/// Most corners worked on at once.
+const MOST_CORNERS: usize = 1 << 22;
 /// Most bytes one context may keep.
 const MOST_BYTES: usize = 1 << 30;
 
@@ -223,6 +227,8 @@ pub struct Context {
     line: f32,
     /// Whether anything was drawn, for those who asked.
     pub any_drawn: bool,
+    /// Something took far too long; nothing is drawn any more.
+    tired: bool,
 }
 
 fn screen(w: u32, h: u32, how: &Wishes) -> Target {
@@ -304,6 +310,7 @@ impl Context {
             faces: [face; 2],
             line: 1.0,
             any_drawn: false,
+            tired: false,
             wishes,
         }
     }
@@ -379,7 +386,7 @@ impl Context {
     /// Room for so many bytes more.
     fn room(&mut self, n: usize) -> Does {
         if self.bytes + n > MOST_BYTES {
-            return Err(0x505);
+            return Err(OUT_OF_MEMORY);
         }
         self.bytes += n;
         Ok(())
@@ -1320,42 +1327,52 @@ impl Context {
         if self.status(self.draw_frame).0 != 0x8cd5 {
             return Err(INVALID_FRAMEBUFFER);
         }
+        if self.tired {
+            return Err(CONTEXT_LOST);
+        }
+        if count == 0 || instances == 0 {
+            return Ok(());
+        }
         let arrays = self.arrays.get(&self.array).cloned().unwrap_or_default();
-        // Which corners, by number.
-        let list: Vec<u32> = match elements {
-            None => (first as u32..(first + count) as u32).collect(),
+        // Not too many corners at once, where one shape has nothing to do
+        // with the one before.
+        let apart = matches!(mode, 0 | 1 | 4);
+        let mut each = if apart { 6 << 16 } else { count };
+        let data = match elements {
+            None => None,
             Some((ty, from)) => {
-                let b = self
-                    .buffers
-                    .get(&arrays.elements)
-                    .ok_or(INVALID_OPERATION)?;
+                let b = self.buffers.get(&arrays.elements);
                 let size = match ty {
                     BYTE => 1,
                     0x1403 => 2,
                     0x1405 => 4,
                     _ => return Err(INVALID_ENUM),
                 };
-                let d = b
-                    .data
-                    .get(from..from + count * size)
-                    .ok_or(INVALID_OPERATION)?;
-                let one = |p: &[u8]| p.iter().rev().fold(0u32, |a, b| a << 8 | *b as u32);
-                // The highest number begins a new strip.
-                let end = if size == 4 {
-                    u32::MAX
-                } else {
-                    (1 << (8 * size)) - 1
-                };
-                let cut = self.wishes.newer;
-                d.chunks_exact(size)
-                    .map(one)
-                    .map(|i| if cut && i == end { u32::MAX } else { i })
-                    .collect()
+                let all = &b.ok_or(INVALID_OPERATION)?.data;
+                let end = count.checked_mul(size).and_then(|n| n.checked_add(from));
+                let d = all.get(from..end.ok_or(INVALID_OPERATION)?);
+                Some((d.ok_or(INVALID_OPERATION)?, size))
             }
         };
-        if list.is_empty() || instances == 0 {
-            return Ok(());
+        // The highest number begins a new strip.
+        let newer = self.wishes.newer;
+        let cut = |size: usize| (newer && size < 4).then(|| (1u32 << (8 * size)) - 1);
+        let read = |(d, size): (&[u8], usize)| -> Vec<u32> {
+            let one = |p: &[u8]| p.iter().rev().fold(0u32, |a, b| a << 8 | *b as u32);
+            let cut = cut(size);
+            let all = d.chunks_exact(size).map(one);
+            all.map(|i| if Some(i) == cut { u32::MAX } else { i }).collect()
+        };
+        if let Some((d, size)) = data.filter(|_| newer && apart) {
+            if d.chunks_exact(size).any(|c| c.iter().all(|b| *b == 255)) {
+                each = count;
+            }
         }
+        if count.min(each) > MOST_CORNERS || first + count > u32::MAX as usize {
+            return Err(OUT_OF_MEMORY);
+        }
+        // Its own copy, as the rest changes the context.
+        let data = data.map(|(d, size)| (d.to_vec(), size));
         self.prepare()?;
         let program = self.program;
         let Some(mut p) = self
@@ -1365,9 +1382,29 @@ impl Context {
         else {
             return Err(INVALID_OPERATION);
         };
-        let r = self.draw_with(&mut p, mode, &list, &arrays, instances);
+        let mut left = Patience::new();
+        let whole = count <= each;
+        let mut r = Ok(());
+        for k in 0..if whole { 1 } else { instances } {
+            for from in (0..count).step_by(each) {
+                let to = (from + each).min(count);
+                let list: Vec<u32> = match &data {
+                    None => ((first + from) as u32..(first + to) as u32).collect(),
+                    Some((d, size)) => read((&d[from * size..to * size], *size)),
+                };
+                let which = if whole { 0..instances } else { k..k + 1 };
+                r = r.and_then(|_| self.draw_with(&mut p, mode, &list, &arrays, which, &mut left));
+            }
+            if r.is_err() {
+                break;
+            }
+        }
         if let Some(x) = self.programs.get_mut(&program) {
             x.linked = Some(p);
+        }
+        if left.over {
+            self.tired = true;
+            return Err(CONTEXT_LOST);
         }
         r
     }
@@ -1443,7 +1480,7 @@ impl Context {
                     r[*col as usize] = [*v; N];
                 }
             }
-            run(&code.before, code, r, &[]);
+            run(&code.before, code, r, &[], &mut Patience::new());
         }
         p.changed = false;
         Ok(())
@@ -1455,10 +1492,10 @@ impl Context {
         mode: u32,
         list: &[u32],
         arrays: &Arrays,
-        instances: usize,
+        instances: std::ops::Range<usize>,
+        left: &mut Patience,
     ) -> Does {
         let state = self.state();
-        let points = mode == 0;
         // Each corner once, however often it is used.
         let used = || list.iter().copied().filter(|i| *i != u32::MAX);
         let (low, high) = used().fold((u32::MAX, 0), |(a, b), i| (a.min(i), b.max(i)));
@@ -1495,8 +1532,11 @@ impl Context {
                 }
             }
         }
-        for instance in 0..instances {
-            let corners = self.corners(p, arrays, &numbers, instance, &wanted)?;
+        for instance in instances {
+            if left.look() {
+                return Ok(());
+            }
+            let corners = self.corners(p, arrays, &numbers, instance, &wanted, left)?;
             let r = self.drawing(|gl, target| {
                 let textures = gl.pictures(&wanted);
                 let job = Job {
@@ -1505,6 +1545,7 @@ impl Context {
                     ready: &p.ready[1],
                     textures: &textures,
                     inputs: &p.inputs,
+                    left: *left,
                 };
                 let [_, _, vw, vh] = state.viewport;
                 let wide = Wide {
@@ -1526,7 +1567,6 @@ impl Context {
             })?;
             self.any_drawn |= r;
         }
-        let _ = points;
         Ok(())
     }
 
@@ -1552,6 +1592,7 @@ impl Context {
         numbers: &[u32],
         instance: usize,
         wanted: &[bool],
+        left: &Patience,
     ) -> Does<Corners> {
         let code = &p.code[0];
         let size_at = 4;
@@ -1598,7 +1639,7 @@ impl Context {
             }
         }
         let textures = self.pictures(wanted);
-        let one = |chunk: &[u32], out: &mut Vec<f32>, r: &mut Vec<Column>| {
+        let one = |chunk: &[u32], out: &mut Vec<f32>, r: &mut Vec<Column>, left: &mut Patience| {
             for (cols, feed, constant) in &feeds {
                 for (k, col) in cols.iter().enumerate() {
                     let c = &mut r[*col as usize];
@@ -1633,7 +1674,7 @@ impl Context {
             if let Some(c) = code.instance_id {
                 r[c as usize] = [instance as u32; N];
             }
-            run(&code.ops, code, r, &textures);
+            run(&code.ops, code, r, &textures, left);
             for i in 0..chunk.len() {
                 for c in &code.position {
                     out.push(f32::from_bits(r[*c as usize][i]));
@@ -1650,9 +1691,9 @@ impl Context {
         let threads = cores.min(numbers.len() * code.ops.len().max(20) / 2_000_000 + 1);
         let mut data = Vec::with_capacity(numbers.len() * stride);
         if threads <= 1 {
-            let mut r = p.ready[0].clone();
+            let (mut r, mut left) = (p.ready[0].clone(), *left);
             for chunk in numbers.chunks(N) {
-                one(chunk, &mut data, &mut r);
+                one(chunk, &mut data, &mut r, &mut left);
             }
         } else {
             let share = numbers.len().div_ceil(threads).div_ceil(N) * N;
@@ -1663,8 +1704,8 @@ impl Context {
                     .map(|part| {
                         scope.spawn(move || {
                             let mut out = Vec::with_capacity(part.len() * stride);
-                            let mut r = p.ready[0].clone();
-                            part.chunks(N).for_each(|c| one(c, &mut out, &mut r));
+                            let (mut r, mut left) = (p.ready[0].clone(), *left);
+                            part.chunks(N).for_each(|c| one(c, &mut out, &mut r, &mut left));
                             out
                         })
                     })
@@ -2270,6 +2311,7 @@ pub const CALLS: &[(&str, Call)] = &[
     ("drawElements", |c, n| { if n[1] < 0.0 || n[3] < 0.0 || n[4] < 0.0 { c.fail(INVALID_VALUE) } else { c.draw(n[0] as u32, 0, n[1] as usize, Some((n[2] as u32, n[3] as usize)), n[4] as usize) } 0.0 }),
     ("getError", |c, _| c.take_error() as f64),
     ("pixelStore", |c, n| { let v = n[1] as usize; match n[0] as u32 { 0xcf5 => c.rows.align = v.max(1), 0xcf2 => c.rows.length = v, 0xcf3 => c.rows.skip_rows = v, 0xcf4 => c.rows.skip_pixels = v, 0x806d => c.rows.skip_images = v, 0x806e => c.rows.image_height = v, 0x9240 => c.rows.flip = v != 0, 0x9241 => c.rows.multiply = v != 0, 0xd05 => c.pack.align = v.max(1), 0xd02 => c.pack.length = v, 0xd03 => c.pack.skip_rows = v, 0xd04 => c.pack.skip_pixels = v, 0x9243 => {}, _ => c.fail(INVALID_ENUM) } 0.0 }),
+    ("tired", |c, _| c.tired as u32 as f64),
     ("anyDrawn", |c, _| std::mem::take(&mut c.any_drawn) as u32 as f64),
     ("fail", |c, n| { c.fail(n[0] as u32); 0.0 }),
     // One number of the state: what, and which of several.

@@ -3,10 +3,48 @@
 use crate::build::one;
 use crate::ir::*;
 use crate::tex::{Bound, Look};
+use std::time::{Duration, Instant};
 
 /// Most rounds all loops of a shader go for 64 pixels, so that one that
 /// never ends does.
 const MOST_ROUNDS: usize = 1 << 20;
+
+/// How long one drawing may still take.
+#[derive(Clone, Copy, Debug)]
+pub struct Patience {
+    until: Instant,
+    rounds: u32,
+    /// It took too long.
+    pub over: bool,
+}
+
+impl Patience {
+    pub fn new() -> Patience {
+        Patience {
+            until: Instant::now() + Duration::from_secs(10),
+            rounds: 0,
+            over: false,
+        }
+    }
+
+    pub fn look(&mut self) -> bool {
+        self.over = self.over || Instant::now() > self.until;
+        self.over
+    }
+
+    /// Once more around a loop. Whether to stop.
+    #[inline(always)]
+    fn round(&mut self) -> bool {
+        self.rounds = self.rounds.wrapping_add(1);
+        self.over || self.rounds & 0xfff == 0 && self.look()
+    }
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Patience::new()
+    }
+}
 
 /// A step's result and the three it reads.
 #[inline(always)]
@@ -49,23 +87,23 @@ pub fn slot(unit: usize, dim: crate::ty::Dim) -> usize {
 
 /// Run `ops` on the columns `r`. `textures` are by [`slot`].
 #[inline]
-pub fn run(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>]) {
+pub fn run(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>], left: &mut Patience) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         /// The same steps, eight values at once instead of four.
         #[target_feature(enable = "avx2")]
-        fn eight(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>]) {
-            steps(ops, code, r, textures);
+        fn eight(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>], left: &mut Patience) {
+            steps(ops, code, r, textures, left);
         }
         // SAFETY: only for processors that have been asked.
         #[allow(unsafe_code)]
-        return unsafe { eight(ops, code, r, textures) };
+        return unsafe { eight(ops, code, r, textures, left) };
     }
-    steps(ops, code, r, textures);
+    steps(ops, code, r, textures, left);
 }
 
 #[inline(always)]
-fn steps(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>]) {
+fn steps(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>], left: &mut Patience) {
     let (mut at, mut rounds) = (0, 0);
     while let Some(&o) = ops.get(at) {
         at += 1;
@@ -73,7 +111,7 @@ fn steps(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>]) 
             K::Jump => {
                 if (o.a as usize) < at {
                     rounds += 1;
-                    if rounds > MOST_ROUNDS {
+                    if rounds > MOST_ROUNDS || left.round() {
                         return;
                     }
                 }
