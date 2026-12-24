@@ -924,6 +924,9 @@ impl Extensions {
     /// Put in what is at `path`: a folder, or a `.zip` or `.crx` file.
     pub fn add(&self, path: &str) -> Result<Arc<Extension>, String> {
         let path = path.trim().trim_matches('"');
+        if path.is_empty() {
+            return Err("write where the folder or file is".into());
+        }
         let path = match path.strip_prefix("~/") {
             Some(rest) => std::env::var_os("HOME").map(|h| Path::new(&h).join(rest)),
             None => None,

@@ -1743,8 +1743,7 @@ impl BrowserApp {
             .into_iter()
             .partition(|f| frames::is_special(f.node));
         (self.carried, self.frames) = (carried, own);
-        let own = |n: Option<NodeId>| n.filter(|n| !frames::is_special(*n));
-        self.frame_focus = own(self.frame_focus);
+        self.frame_focus = self.frame_focus.filter(|n| !frames::is_special(*n));
         TabState {
             tab_id: self.tab_id,
             window: self.window.clone(),

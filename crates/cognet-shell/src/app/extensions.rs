@@ -863,10 +863,12 @@ impl BrowserApp {
     /// How large the page of a button wants to be.
     fn size_of_popup(&mut self, most: (f32, f32)) -> (f32, f32) {
         let serial = (self.page_serial, self.layout_serial);
-        if let Some((_, size)) = self.popup_size.filter(|p| p.0 == serial) {
+        self.catch_up();
+        // What was measured before stands as long as nothing changes.
+        let fresh = self.rendering.is_some();
+        if let Some((_, size)) = self.popup_size.filter(|p| fresh && p.0 == serial) {
             return size;
         }
-        self.catch_up();
         let fonts = self.fonts.clone();
         let Some(p) = self.page.as_mut().filter(|_| self.loading.is_none()) else {
             return (0.0, 0.0);
