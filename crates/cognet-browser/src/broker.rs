@@ -1044,6 +1044,62 @@ impl Desk<'_> {
     }
 }
 
+/// A site's folder of a store, kept by the window for a room.
+pub struct RoomFiles {
+    pub link: Arc<dyn Broker>,
+    pub store: &'static str,
+    pub key: String,
+}
+
+impl RoomFiles {
+    fn ask(&self, op: u8, name: &str, at: u64, bytes: &[u8]) -> Answer {
+        self.link.ask(Ask::Files {
+            store: self.store.into(),
+            key: self.key.clone(),
+            op,
+            name: name.into(),
+            at,
+            bytes: Bytes(bytes.to_vec()),
+        })
+    }
+    fn done(a: Answer) -> std::io::Result<()> {
+        match a {
+            Answer::Ok {} => Ok(()),
+            Answer::Text { text } | Answer::Refused { why: text } => {
+                Err(std::io::Error::other(text))
+            }
+            _ => Err(std::io::Error::other("no answer")),
+        }
+    }
+}
+
+impl crate::sitefiles::SiteFiles for RoomFiles {
+    fn list(&self) -> Vec<(String, u64)> {
+        match self.ask(file_op::LIST, "", 0, &[]) {
+            Answer::Listing { files } => files,
+            _ => Vec::new(),
+        }
+    }
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        match self.ask(file_op::READ, name, 0, &[]) {
+            Answer::File { bytes } => Some(bytes.0),
+            _ => None,
+        }
+    }
+    fn replace(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        Self::done(self.ask(file_op::REPLACE, name, 0, bytes))
+    }
+    fn append_at(&self, name: &str, at: u64, bytes: &[u8]) -> std::io::Result<()> {
+        Self::done(self.ask(file_op::APPEND_AT, name, at, bytes))
+    }
+    fn remove(&self, name: &str) {
+        self.ask(file_op::REMOVE, name, 0, &[]);
+    }
+    fn remove_all(&self) {
+        self.ask(file_op::REMOVE_ALL, "", 0, &[]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,61 +1298,5 @@ mod tests {
             assert!(no(&ask(a.clone())), "{a:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// A site's folder of a store, kept by the window for a room.
-pub struct RoomFiles {
-    pub link: Arc<dyn Broker>,
-    pub store: &'static str,
-    pub key: String,
-}
-
-impl RoomFiles {
-    fn ask(&self, op: u8, name: &str, at: u64, bytes: &[u8]) -> Answer {
-        self.link.ask(Ask::Files {
-            store: self.store.into(),
-            key: self.key.clone(),
-            op,
-            name: name.into(),
-            at,
-            bytes: Bytes(bytes.to_vec()),
-        })
-    }
-    fn done(a: Answer) -> std::io::Result<()> {
-        match a {
-            Answer::Ok {} => Ok(()),
-            Answer::Text { text } | Answer::Refused { why: text } => {
-                Err(std::io::Error::other(text))
-            }
-            _ => Err(std::io::Error::other("no answer")),
-        }
-    }
-}
-
-impl crate::sitefiles::SiteFiles for RoomFiles {
-    fn list(&self) -> Vec<(String, u64)> {
-        match self.ask(file_op::LIST, "", 0, &[]) {
-            Answer::Listing { files } => files,
-            _ => Vec::new(),
-        }
-    }
-    fn read(&self, name: &str) -> Option<Vec<u8>> {
-        match self.ask(file_op::READ, name, 0, &[]) {
-            Answer::File { bytes } => Some(bytes.0),
-            _ => None,
-        }
-    }
-    fn replace(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        Self::done(self.ask(file_op::REPLACE, name, 0, bytes))
-    }
-    fn append_at(&self, name: &str, at: u64, bytes: &[u8]) -> std::io::Result<()> {
-        Self::done(self.ask(file_op::APPEND_AT, name, at, bytes))
-    }
-    fn remove(&self, name: &str) {
-        self.ask(file_op::REMOVE, name, 0, &[]);
-    }
-    fn remove_all(&self) {
-        self.ask(file_op::REMOVE_ALL, "", 0, &[]);
     }
 }

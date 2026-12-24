@@ -23,7 +23,7 @@ const PASTE_WINDOW: Duration = Duration::from_secs(2);
 /// What the window hears from its rooms, in the order it came.
 #[derive(Debug)]
 pub enum News {
-    From(u64, FromRoom),
+    From(u64, Box<FromRoom>),
     /// The room's process ended: by itself, or it crashed.
     Gone(u64, String),
 }
@@ -477,7 +477,7 @@ impl Reader {
                     match ask {
                         // The clipboard is the window's thread's.
                         Ask::ClipboardText {} | Ask::SetClipboardText { .. } => {
-                            self.tell(News::From(self.id, FromRoom::Ask { id, ask }))
+                            self.tell(News::From(self.id, Box::new(FromRoom::Ask { id, ask })))
                         }
                         ask => self.serve(id, ask, open.clone()),
                     }
@@ -499,7 +499,7 @@ impl Reader {
                         }
                     }
                 }
-                m => self.tell(News::From(self.id, m)),
+                m => self.tell(News::From(self.id, Box::new(m))),
             }
         };
         self.alive.store(false, Ordering::Relaxed);

@@ -276,11 +276,7 @@ pub fn run() -> i32 {
             .name("from the window".into())
             .spawn(move || {
                 let mut input = std::io::stdin();
-                loop {
-                    let frame = match read_frame(&mut input) {
-                        Ok(Some(f)) => f,
-                        _ => break,
-                    };
+                while let Ok(Some(frame)) = read_frame(&mut input) {
                     match from_bytes::<ToRoom>(&frame) {
                         Ok(ToRoom::Answer { id, answer }) => link.deliver(id, answer),
                         Ok(m) => {

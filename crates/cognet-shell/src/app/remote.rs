@@ -270,14 +270,14 @@ impl BrowserApp {
         let any = !news.is_empty();
         for n in news {
             match n {
-                News::From(room, m) => self.from_room(room, m),
+                News::From(room, m) => self.room_said(room, *m),
                 News::Gone(room, why) => self.room_gone(room, &why),
             }
         }
         any
     }
 
-    fn from_room(&mut self, room: u64, m: FromRoom) {
+    fn room_said(&mut self, room: u64, m: FromRoom) {
         let Some(rooms) = self.rooms.clone() else {
             return;
         };

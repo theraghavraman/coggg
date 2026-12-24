@@ -41,7 +41,7 @@ impl Writer {
     pub fn new() -> Writer {
         Writer::default()
     }
-    pub fn put<T: Wire + ?Sized>(&mut self, v: &T) -> &mut Self {
+    pub fn put<T: Wire>(&mut self, v: &T) -> &mut Self {
         v.put(self);
         self
     }

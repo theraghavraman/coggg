@@ -203,6 +203,7 @@ pub mod command {
 
 /// What a room tells the window.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum FromRoom {
     Ready {
         pid: u32,
