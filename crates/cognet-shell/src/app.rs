@@ -10,6 +10,7 @@ mod frames;
 pub mod menu;
 pub mod omnibox;
 mod remote;
+mod room_extensions;
 pub mod room_mode;
 mod scripting;
 mod view;
@@ -616,6 +617,7 @@ pub struct BrowserApp {
     /// that opened it; and the tab that it went to.
     pending_opener: Option<u64>,
     opened_tab: Option<u64>,
+    room_extensions: room_extensions::RoomExtensions,
 }
 
 impl Default for BrowserApp {
@@ -881,6 +883,7 @@ impl BrowserApp {
             last_eval: None,
             pending_opener: None,
             opened_tab: None,
+            room_extensions: Default::default(),
         }
     }
 

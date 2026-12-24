@@ -145,6 +145,30 @@ pub enum ToRoom {
         window: u64,
         far: u64,
     },
+    /// The extensions that are switched on: `(id, scripts, more)` (see
+    /// `Extension::far_state`), and the entries they put in menus:
+    /// `(extension, id, what it says)` as JSON.
+    Extensions {
+        list: Vec<(String, Vec<String>, Vec<String>)>,
+        menus: Vec<(String, String, String)>,
+    },
+    /// Word for the extension scripts of the room's page `page`.
+    Letter {
+        page: u64,
+        id: u64,
+        kind: String,
+        values: Vec<WireDatum>,
+    },
+    /// An extension's background asks for something in one of the room's
+    /// tabs (`css` or `execute`); `granted`: the user let it use the tab.
+    Wish {
+        id: u64,
+        tab: u64,
+        ext: String,
+        what: String,
+        args: String,
+        granted: bool,
+    },
 }
 
 wire_enum!(ToRoom {
@@ -167,6 +191,9 @@ wire_enum!(ToRoom {
     Adopt { tab, room_tab },
     Word { tab, window, from, origin, meant, values },
     Far { window, far },
+    Extensions { list, menus },
+    Letter { page, id, kind, values },
+    Wish { id, tab, ext, what, args, granted },
 });
 
 /// Kinds of [`ToRoom::Mouse`].
@@ -292,6 +319,33 @@ pub enum FromRoom {
         meant: String,
         values: Vec<WireDatum>,
     },
+    /// An extension's script beside the room's page `page` asks something
+    /// (see `crate::extensions::FarCall`).
+    ExtAsk {
+        ext: String,
+        tab: u64,
+        frame: u64,
+        url: String,
+        page: u64,
+        what: String,
+        id: u64,
+        kind: String,
+        values: Vec<WireDatum>,
+    },
+    ExtGone {
+        page: u64,
+    },
+    MenuClick {
+        ext: String,
+        tab: u64,
+        info: String,
+    },
+    /// The answer to [`ToRoom::Wish`]: JSON, or why not.
+    WishDone {
+        id: u64,
+        ok: bool,
+        value: String,
+    },
 }
 
 wire_enum!(FromRoom {
@@ -307,6 +361,10 @@ wire_enum!(FromRoom {
     SocketOrder { id, order },
     Evaluated { tab, value },
     Word { far, from, origin, meant, values },
+    ExtAsk { ext, tab, frame, url, page, what, id, kind, values },
+    ExtGone { page },
+    MenuClick { ext, tab, info },
+    WishDone { id, ok, value },
 });
 
 /// Kinds of [`FromRoom::Order`].

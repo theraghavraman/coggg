@@ -142,6 +142,13 @@ fn a_page_runs_and_draws_in_its_own_process() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].1, "file:");
     assert_ne!(list[0].2, std::process::id(), "another process");
+    if cfg!(target_os = "linux") && rooms.sandbox {
+        assert!(
+            list[0].3.contains("self-test passed"),
+            "the sandbox: {}",
+            list[0].3
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -413,4 +420,197 @@ fn window_open_and_post_message_between_sites() {
         "A heard from B: {:?}",
         app.remote_page()
     );
+}
+
+#[test]
+fn extensions_work_beside_pages_in_rooms() {
+    let dir = std::env::temp_dir().join(format!("cognet-room-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [
+        (
+            "manifest.json",
+            r#"{ "manifest_version": 3, "name": "Room test", "version": "1",
+                "permissions": ["scripting", "storage", "contextMenus"],
+                "host_permissions": ["http://localhost/*"],
+                "background": { "service_worker": "bg.js" },
+                "content_scripts": [{ "matches": ["http://localhost/*"], "js": ["content.js"], "css": ["style.css"] }] }"#,
+        ),
+        ("style.css", "body { background: rgb(0, 255, 0) !important }"),
+        (
+            "content.js",
+            "chrome.runtime.sendMessage({ host: location.host }, (r) => {
+               document.title = 'answer ' + r.back;
+               chrome.runtime.sendMessage({ run: true });
+             });",
+        ),
+        (
+            "bg.js",
+            "chrome.runtime.onInstalled.addListener(() => {
+               chrome.contextMenus.create({ id: 'tell', title: 'Tell the page', contexts: ['page'] });
+             });
+             chrome.contextMenus.onClicked.addListener((info, tab) => {
+               chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['clicked.js'] });
+             });
+             chrome.runtime.onMessage.addListener((m, sender, reply) => {
+               if (m.run) {
+                 chrome.scripting.executeScript({ target: { tabId: sender.tab.id }, files: ['inject.js'] });
+                 chrome.scripting.insertCSS({ target: { tabId: sender.tab.id }, css: 'body { background: rgb(0, 0, 255) !important }' });
+                 return;
+               }
+               reply({ back: 'from the background for ' + new URL(sender.url).hostname + ' in tab ' + (sender.tab.id > 0) });
+             });",
+        ),
+        ("inject.js", "document.title = 'injected after ' + document.title;"),
+        ("clicked.js", "document.title = 'clicked';"),
+    ];
+    for (n, t) in files {
+        std::fs::write(dir.join(n), t).unwrap();
+    }
+    let (port, _) = serve(|_| html("<title>Page</title><body style='margin:0;height:400px'>x"));
+    let (mut app, f) = window();
+    f.extensions().add(dir.to_str().unwrap()).unwrap();
+    app.navigate_to(Url::parse(&format!("http://localhost:{port}/")).unwrap());
+    assert!(app.remote_room().is_some());
+    let want = "injected after answer from the background for localhost in tab true";
+    assert!(
+        wait(&mut app, &f, title_is(want)),
+        "the content script ran in the room and talked to the background: {:?}",
+        app.remote_page()
+    );
+    assert!(
+        wait(&mut app, &f, |a| pixel(a, 300, 100) == Some([0, 0, 255])),
+        "insertCSS reached the room: {:?}",
+        pixel(&app, 300, 100)
+    );
+    // The extension's entry in the page's right-click menu.
+    let top = app.chrome_height();
+    app.context_menu(300.0, top + 100.0);
+    assert!(
+        wait(&mut app, &f, |a| a
+            .menu()
+            .is_some_and(|m| m.items.iter().any(|i| i.label == "Tell the page"))),
+        "the menu has the extension's entry"
+    );
+    let item = app
+        .menu()
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.label == "Tell the page")
+        .and_then(|i| i.command.clone())
+        .unwrap();
+    app.close_menu();
+    app.run_command(item);
+    assert!(
+        wait(&mut app, &f, title_is("clicked")),
+        "the click reached the background and back: {:?}",
+        app.remote_page()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What uBlock Origin Lite leans on: rules that block requests, and scripts
+/// for pages that an extension registers while it runs.
+#[test]
+fn blocking_rules_and_registered_scripts_reach_rooms() {
+    let dir = std::env::temp_dir().join(format!("cognet-room-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [
+        (
+            "manifest.json",
+            r#"{ "manifest_version": 3, "name": "Rules", "version": "1",
+                "permissions": ["declarativeNetRequest", "scripting"],
+                "host_permissions": ["http://localhost/*"],
+                "background": { "service_worker": "bg.js" },
+                "declarative_net_request": { "rule_resources": [{ "id": "r", "enabled": true, "path": "rules.json" }] } }"#,
+        ),
+        (
+            "rules.json",
+            r#"[{ "id": 1, "priority": 1, "action": { "type": "block" },
+                  "condition": { "urlFilter": "blocked.js", "resourceTypes": ["script"] } }]"#,
+        ),
+        (
+            "bg.js",
+            "chrome.scripting.registerContentScripts([{ id: 'dyn', matches: ['http://localhost/*'], js: ['dyn.js'], runAt: 'document_end' }]);",
+        ),
+        ("dyn.js", "document.title = 'registered ' + (document.documentElement.dataset.ran || 'none');"),
+    ];
+    for (n, t) in files {
+        std::fs::write(dir.join(n), t).unwrap();
+    }
+    let (port, seen) = serve(|path| match path {
+        "/blocked.js" => (
+            "text/javascript".into(),
+            "document.documentElement.dataset.ran = 'blocked';".into(),
+        ),
+        "/ok.js" => (
+            "text/javascript".into(),
+            "document.documentElement.dataset.ran = (document.documentElement.dataset.ran || '') + 'ok';".into(),
+        ),
+        _ => html("<title>Page</title><script src=/blocked.js></script><script src=/ok.js></script>"),
+    });
+    let (mut app, f) = window();
+    f.extensions().add(dir.to_str().unwrap()).unwrap();
+    // The background script registers its script for pages.
+    let registered = |f: &Fetcher| !f.extensions().list()[0].far_state().0.is_empty();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !registered(&f) && Instant::now() < until {
+        headless::settle(&mut app, &f);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(registered(&f), "the script was registered");
+    app.navigate_to(Url::parse(&format!("http://localhost:{port}/")).unwrap());
+    assert!(app.remote_room().is_some());
+    assert!(
+        wait(&mut app, &f, title_is("registered ok")),
+        "the registered script ran in the room, after the page's: {:?}",
+        app.remote_page()
+    );
+    let asked = seen.lock().unwrap();
+    assert!(asked.iter().any(|h| h.starts_with("GET /ok.js")));
+    assert!(
+        !asked.iter().any(|h| h.starts_with("GET /blocked.js")),
+        "the rule blocked the request in the window"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How fast a room's pictures reach the window: a box that moves on every
+/// frame, and a page that changes all over. Prints what it measured.
+#[test]
+fn drawing_speed() {
+    let (port, _) = serve(|path| match path {
+        "/all" => html(
+            "<title>All</title><body style='margin:0'><div id=d style='width:100%;height:600px'></div><script>
+             let n = 0; function f() { n++; d.style.background = n % 2 ? 'rgb(200,0,0)' : 'rgb(0,0,200)'; requestAnimationFrame(f) } f();
+             </script>",
+        ),
+        _ => html(
+            "<title>Box</title><body style='margin:0'><div id=d style='position:absolute;top:100px;width:40px;height:40px;background:red'></div><script>
+             let n = 0; function f() { n++; d.style.left = (n % 400) + 'px'; requestAnimationFrame(f) } f();
+             </script>",
+        ),
+    });
+    for (path, name) in [("/", "a moving box"), ("/all", "the whole page")] {
+        let (mut app, f) = window();
+        app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap());
+        assert!(wait(&mut app, &f, |a| a.remote_counts().is_some_and(|c| c.0 > 3)));
+        let (p0, b0) = app.remote_counts().unwrap();
+        let start = Instant::now();
+        let mut canvas = cognet_shell::canvas::Canvas::new(900, 600, 1.0);
+        while start.elapsed() < Duration::from_secs(3) {
+            app.room_news();
+            headless::settle(&mut app, &f);
+            app.draw(&mut canvas);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (p1, b1) = app.remote_counts().unwrap();
+        let secs = start.elapsed().as_secs_f64();
+        let pictures = (p1 - p0) as f64 / secs;
+        let kb = (b1 - b0) as f64 / (p1 - p0).max(1) as f64 / 1024.0;
+        eprintln!("drawing speed, {name} at 900 x 600: {pictures:.0} pictures a second, {kb:.0} KB each");
+        assert!(pictures > 5.0, "{name}: {pictures} pictures a second");
+    }
 }

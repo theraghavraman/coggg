@@ -360,24 +360,33 @@ impl BrowserApp {
         let size = (self.width, self.height);
         let mut all = Vec::new();
         for (i, slot) in self.tabs.iter().enumerate() {
-            let (id, window, page, loading) = match slot {
-                Some(t) => (t.tab_id, t.window.0, &t.page, &t.loading),
-                None => (self.tab_id, self.window.0, &self.page, &self.loading),
+            let (id, window, page, loading, remote) = match slot {
+                Some(t) => (t.tab_id, t.window.0, &t.page, &t.loading, &t.remote),
+                None => (self.tab_id, self.window.0, &self.page, &self.loading, &self.remote),
             };
             let there = page.as_ref().map(|p| (p.url.to_string(), p.title.clone()));
             let coming = loading.as_ref().map(|l| l.url.to_string());
-            let (url, title) = there.unwrap_or_else(|| (coming.unwrap_or_default(), String::new()));
+            let (mut url, mut title) =
+                there.unwrap_or_else(|| (coming.unwrap_or_default(), String::new()));
+            let mut loading = loading.is_some();
+            // A page in a room: as the room last said.
+            if let Some(r) = remote {
+                url = r.url.as_ref().map(Url::to_string).unwrap_or_default();
+                title = r.title.clone();
+                loading = r.loading;
+            }
             all.push(Tab {
                 id,
                 window,
                 url,
                 title,
                 active: i == self.active,
-                loading: loading.is_some(),
+                loading,
                 size,
             });
         }
         m.tabs_are(all);
+        self.tell_rooms_extensions();
         self.hidden_here();
         if !self.signing.is_empty() {
             self.signed_in();
@@ -414,6 +423,10 @@ impl BrowserApp {
         if w.what == "hidden-open" {
             return self.wish_hidden(w);
         }
+        let w = match self.wish_for_room(w) {
+            Ok(()) => return,
+            Err(w) => w,
+        };
         if let Some(r) = self.wish_beside(&w, &w.side.ext.clone()) {
             self.sync_extensions();
             return w.answer(r);
@@ -1083,6 +1096,13 @@ impl BrowserApp {
         let (Some(e), Some(m)) = (e, self.manager()) else {
             return;
         };
+        if crate::extensions::is_far() {
+            return crate::extensions::far(crate::extensions::FarCall::MenuClick {
+                ext: e.id.clone(),
+                tab: self.tab_id,
+                info: info.to_string(),
+            });
+        }
         self.sync_extensions();
         m.grant(&e, self.tab_id);
         let info = Json::parse(info).unwrap_or_default();

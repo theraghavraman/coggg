@@ -76,6 +76,11 @@ pub struct Rooms {
     pub javascript: std::cell::Cell<bool>,
     /// Windows of one room that a page of another holds.
     far: RefCell<Vec<Far>>,
+    /// The extensions as the rooms were last told of them.
+    extensions: RefCell<Option<ToRoom>>,
+    /// For each room, where extensions' word for its pages goes: on to the
+    /// room.
+    relays: RefCell<HashMap<u64, Arc<crate::mail::Mailbox>>>,
 }
 
 /// What a far window is, as the window knows it.
@@ -125,6 +130,9 @@ pub struct Remote {
     pub told: (f32, f32, f32),
     /// A mouse button went down over the page.
     pub pressed: bool,
+    /// Pictures and bytes of pixels that came, for measuring.
+    pub pictures: u64,
+    pub bytes: u64,
 }
 
 impl Rooms {
@@ -140,6 +148,8 @@ impl Rooms {
             sandbox: true,
             javascript: std::cell::Cell::new(true),
             far: RefCell::new(Vec::new()),
+            extensions: RefCell::new(None),
+            relays: RefCell::new(HashMap::new()),
         }
     }
 
@@ -233,6 +243,9 @@ impl Rooms {
             sandbox: self.sandbox,
             keeps: self.fetcher.profile_dir().is_some(),
         });
+        if let Some(e) = &*self.extensions.borrow() {
+            room.send(e);
+        }
         self.inner.borrow_mut().rooms.insert(id, room);
         let reader = Reader {
             id,
@@ -315,7 +328,45 @@ impl Rooms {
         }
     }
 
+    /// Tell the rooms about the extensions, if anything changed since.
+    pub fn tell_extensions(&self, m: ToRoom) {
+        if self.extensions.borrow().as_ref() == Some(&m) {
+            return;
+        }
+        for r in self.inner.borrow().rooms.values() {
+            r.send(&m);
+        }
+        *self.extensions.borrow_mut() = Some(m);
+    }
+
+    /// Where extensions' word for room `room`'s pages goes.
+    pub fn relay(&self, room: u64) -> Option<Arc<crate::mail::Mailbox>> {
+        if let Some(m) = self.relays.borrow().get(&room) {
+            return Some(m.clone());
+        }
+        let input = self.with_room(room, |r| r.input.clone())?;
+        let mail = Arc::new(crate::mail::Mailbox::default());
+        let weak = Arc::downgrade(&mail);
+        mail.set_wake(Box::new(move || {
+            let Some(mail) = weak.upgrade() else { return };
+            for l in mail.take() {
+                if let crate::mail::What::News(kind, values) = l.what {
+                    let m = ToRoom::Letter {
+                        page: l.page,
+                        id: l.id,
+                        kind: kind.to_string(),
+                        values: values.into_iter().map(super::WireDatum).collect(),
+                    };
+                    send_to(&input, &m);
+                }
+            }
+        }));
+        self.relays.borrow_mut().insert(room, mail.clone());
+        Some(mail)
+    }
+
     fn forget_far(&self, room: u64) {
+        self.relays.borrow_mut().remove(&room);
         self.far.borrow_mut().retain(|f| {
             let of = matches!(f.target, FarTarget::Window { room: r, .. } if r == room);
             f.holder != Some(room) && !of
@@ -580,7 +631,9 @@ pub fn apply_strips(r: &mut Remote, width: u32, height: u32, strips: Vec<(u32, u
         r.height = height;
         r.pixels = vec![255; row * height as usize];
     }
+    r.pictures += 1;
     for (y, rows, px) in strips {
+        r.bytes += px.len() as u64;
         let start = y as usize * row;
         let end = start + rows as usize * row;
         if end <= r.pixels.len() && px.len() == end - start {

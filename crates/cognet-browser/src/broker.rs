@@ -126,6 +126,12 @@ pub enum Ask {
         at: u64,
         bytes: Bytes,
     },
+    /// A file of an extension that is switched on (its scripts run beside
+    /// the room's pages).
+    ExtensionFile {
+        id: String,
+        path: String,
+    },
 }
 
 /// Kinds of [`Ask::Files`].
@@ -151,6 +157,7 @@ wire_enum!(Ask {
     ClipboardText {},
     SetClipboardText { text },
     Files { store, key, op, name, at, bytes },
+    ExtensionFile { id, path },
 });
 
 /// An answer from the window.
@@ -893,6 +900,13 @@ impl Desk<'_> {
                 match std::fs::read(&path) {
                     Ok(b) => out(Answer::File { bytes: Bytes(b) }),
                     Err(e) => out(refused(e.to_string())),
+                };
+            }
+            Ask::ExtensionFile { id, path } => {
+                let e = self.fetcher.extensions().get(&id);
+                let _ = match e.and_then(|e| e.file(&path)) {
+                    Some(b) => out(Answer::File { bytes: Bytes(b) }),
+                    None => out(refused("no such file")),
                 };
             }
             Ask::ClipboardText {} => {

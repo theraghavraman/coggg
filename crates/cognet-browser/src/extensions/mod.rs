@@ -86,11 +86,25 @@ impl Content {
     }
 }
 
-#[derive(Debug)]
+/// Reads a file of an extension kept by another process.
+pub type FarFiles = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
 enum Files {
     /// In a folder, where they may change.
     Folder(PathBuf),
     Memory(HashMap<String, Vec<u8>>),
+    /// Kept by the window, for a room (see `crate::broker`).
+    Far(FarFiles),
+}
+
+impl std::fmt::Debug for Files {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Files::Folder(d) => write!(f, "Folder({d:?})"),
+            Files::Memory(m) => write!(f, "Memory({} files)", m.len()),
+            Files::Far(_) => write!(f, "Far"),
+        }
+    }
 }
 
 impl Files {
@@ -98,6 +112,7 @@ impl Files {
         let path = path.trim_start_matches('/');
         match self {
             Files::Memory(m) => m.get(path).cloned(),
+            Files::Far(read) => read(path),
             Files::Folder(dir) => {
                 let whole = std::fs::canonicalize(dir.join(path)).ok()?;
                 let dir = std::fs::canonicalize(dir).ok()?;
@@ -388,7 +403,10 @@ impl Extension {
             manifest,
         };
         e.remember();
-        e.sort_rules()?;
+        if !matches!(e.files, Files::Far(_)) {
+            // A room's copy blocks nothing: the window does.
+            e.sort_rules()?;
+        }
         Ok(e)
     }
 
@@ -469,6 +487,20 @@ impl Extension {
         }
         let more = |p: &String| Pattern::parse(p).is_ok_and(|p| p.is_of(u));
         self.hosts.iter().any(|p| p.is_of(u)) || guard(&self.kept).more.iter().any(more)
+    }
+
+    /// What a room needs to know of it besides its files: the scripts for
+    /// pages it made, and the sites the user let it use later.
+    pub fn far_state(&self) -> (Vec<String>, Vec<String>) {
+        let k = guard(&self.kept);
+        let scripts = k.scripts.iter().map(Json::to_string).collect();
+        (scripts, k.more.clone())
+    }
+
+    fn set_far_state(&self, scripts: &[String], more: &[String]) {
+        let mut k = guard(&self.kept);
+        k.scripts = scripts.iter().filter_map(|t| Json::parse(t).ok()).collect();
+        k.more = more.to_vec();
     }
 
     /// Whether it has a permission: something it may do, or sites.
@@ -868,6 +900,45 @@ impl Extensions {
         all.push(e.clone());
         self.serial.fetch_add(1, Ordering::Relaxed);
         e
+    }
+
+    /// In a room: the extensions are the window's, with their files read
+    /// through `read(id, path)`. Each is `(id, scripts, more)` as
+    /// [`Extension::far_state`] gives them.
+    pub fn set_far(
+        &self,
+        list: &[(String, Vec<String>, Vec<String>)],
+        read: Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>,
+    ) {
+        let mut changed = false;
+        {
+            let mut all = self.all.write().unwrap_or_else(|e| e.into_inner());
+            let before = all.len();
+            all.retain(|e| list.iter().any(|l| l.0 == e.id));
+            changed |= all.len() != before;
+        }
+        for (id, scripts, more) in list {
+            if let Some(e) = self.list().into_iter().find(|e| e.id == *id) {
+                if e.far_state() != (scripts.clone(), more.clone()) {
+                    e.set_far_state(scripts, more);
+                    changed = true;
+                }
+                continue;
+            }
+            let (r, who) = (read.clone(), id.clone());
+            let files = Files::Far(Arc::new(move |p: &str| r(&who, p)));
+            match Extension::new(files, None, None) {
+                Ok(mut e) => {
+                    e.id = id.clone();
+                    e.set_far_state(scripts, more);
+                    self.put(e);
+                }
+                Err(why) => guard(&self.broken).push(format!("{id}: {why}")),
+            }
+        }
+        if changed {
+            self.serial.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn serial(&self) -> u64 {

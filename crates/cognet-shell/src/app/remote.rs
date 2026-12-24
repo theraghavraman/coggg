@@ -114,6 +114,7 @@ impl BrowserApp {
                     .unwrap_or(false);
                 if same {
                     // The room adds it to its history and tells us.
+                    self.tell_rooms_extensions_if(true);
                     let r = self.remote.as_ref().map(|r| r.room).unwrap_or(0);
                     rooms.send(
                         r,
@@ -161,6 +162,8 @@ impl BrowserApp {
             return;
         };
         let size = self.room_size();
+        // The room knows the extensions' scripts before the page comes.
+        self.tell_rooms_extensions_if(true);
         let room = match rooms.room_for(site, size, self.zoom) {
             Ok(r) => r,
             Err(e) => {
@@ -266,6 +269,7 @@ impl BrowserApp {
         let Some(rooms) = self.rooms.clone() else {
             return false;
         };
+        self.tell_rooms_extensions();
         let news = rooms.take_news();
         let any = !news.is_empty();
         for n in news {
@@ -281,6 +285,11 @@ impl BrowserApp {
         let Some(rooms) = self.rooms.clone() else {
             return;
         };
+        let mut m = Some(m);
+        if self.room_extension_news(room, &mut m) {
+            return;
+        }
+        let Some(m) = m else { return };
         match m {
             FromRoom::Ready { pid, sandbox } => {
                 rooms.with_room(room, |r| {
@@ -476,6 +485,11 @@ impl BrowserApp {
                 self.last_eval = Some(value);
             }
             FromRoom::SocketOrder { .. } => {}
+            // Taken in by `room_extension_news`.
+            FromRoom::ExtAsk { .. }
+            | FromRoom::ExtGone { .. }
+            | FromRoom::MenuClick { .. }
+            | FromRoom::WishDone { .. } => {}
         }
     }
 
@@ -540,6 +554,7 @@ impl BrowserApp {
 
     /// A room's process ended: its tabs show what happened, the rest go on.
     fn room_gone(&mut self, room: u64, why: &str) {
+        self.room_extensions_gone(room);
         let tabs: Vec<usize> = (0..self.tabs.len())
             .filter(|&i| {
                 if i == self.active {
@@ -767,6 +782,12 @@ impl BrowserApp {
         self.remote
             .as_ref()
             .map(|r| (r.width, r.height, r.pixels.as_slice()))
+    }
+
+    /// How many pictures of the page shown came from its room, with how
+    /// many bytes of pixels.
+    pub fn remote_counts(&self) -> Option<(u64, u64)> {
+        self.remote.as_ref().map(|r| (r.pictures, r.bytes))
     }
 
     /// The room of the tab shown, if its page is in one.

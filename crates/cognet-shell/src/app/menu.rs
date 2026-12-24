@@ -330,6 +330,10 @@ impl BrowserApp {
         self.mouse = (x, y);
         self.menu = None;
         self.page_press = None;
+        if self.remote.is_some() {
+            // The room's menu has the extensions' newest entries.
+            self.tell_rooms_extensions_if(true);
+        }
         if self.tab_hit((x, y)).is_none() && self.remote_mouse(crate::room::mouse::RIGHT, x, y) {
             return;
         }

@@ -27,6 +27,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
+/// The kinds of word extensions' scripts get, as the scripts want them.
+fn intern(kind: &str) -> Option<&'static str> {
+    static ALL: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = all.iter().find(|k| **k == kind) {
+        return Some(k);
+    }
+    if all.len() >= 256 || kind.len() > 64 {
+        return None;
+    }
+    let k: &'static str = Box::leak(kind.to_string().into_boxed_str());
+    all.push(k);
+    Some(k)
+}
+
 /// Parsing and styling recurse into nested elements.
 const PAGE_STACK: usize = 64 << 20;
 
@@ -297,6 +312,37 @@ pub fn run() -> i32 {
             })
             .expect("thread");
     }
+    // What extensions' scripts in the room's pages ask is for the window.
+    {
+        let out = out.clone();
+        crate::extensions::go_far(Box::new(move |c| {
+            use crate::extensions::FarCall;
+            let m = match c {
+                FarCall::Ask {
+                    ext,
+                    tab,
+                    frame,
+                    url,
+                    page,
+                    what,
+                    ask,
+                } => FromRoom::ExtAsk {
+                    ext,
+                    tab,
+                    frame,
+                    url,
+                    page,
+                    what,
+                    id: ask.id,
+                    kind: ask.kind,
+                    values: ask.values.into_iter().map(super::WireDatum).collect(),
+                },
+                FarCall::Gone { page } => FromRoom::ExtGone { page },
+                FarCall::MenuClick { ext, tab, info } => FromRoom::MenuClick { ext, tab, info },
+            };
+            out.send(&m);
+        }));
+    }
     let mut room = Room::new(
         fetcher,
         &site,
@@ -329,7 +375,7 @@ struct Room {
     live: Arc<Mutex<Vec<u64>>>,
     dirty: bool,
     drawn_at: Instant,
-    _link: Arc<Link>,
+    link: Arc<Link>,
 }
 
 impl Room {
@@ -379,7 +425,7 @@ impl Room {
             live: Default::default(),
             dirty: true,
             drawn_at: Instant::now(),
-            _link: link,
+            link,
         }
     }
 
@@ -551,6 +597,82 @@ impl Room {
                 let mut office = crate::mail::office();
                 let stub = office.far_window(from, &origin);
                 office.say(to, &meant, stub, values.into_iter().map(|v| v.0).collect());
+            }
+            ToRoom::Extensions { list, menus } => {
+                let link = self.link.clone();
+                let read = Arc::new(move |id: &str, path: &str| {
+                    let ask = Ask::ExtensionFile {
+                        id: id.into(),
+                        path: path.into(),
+                    };
+                    match link.ask(ask) {
+                        Answer::File { bytes } => Some(bytes.0),
+                        _ => None,
+                    }
+                });
+                self.fetcher.extensions().set_far(&list, read);
+                if let Some(m) = self.app.manager() {
+                    use cognet_browser::extensions::Json;
+                    let one = |(ext, id, says): (String, String, String)| {
+                        Some(crate::extensions::MenuItem {
+                            ext,
+                            id: Json::parse(&id).ok()?,
+                            says: Json::parse(&says).ok()?,
+                        })
+                    };
+                    m.set_far_menus(menus.into_iter().filter_map(one).collect());
+                }
+            }
+            ToRoom::Letter {
+                page,
+                id,
+                kind,
+                values,
+            } => {
+                if let Some(kind) = intern(&kind) {
+                    self.app.mail().put(crate::mail::Letter {
+                        page,
+                        id,
+                        what: crate::mail::What::News(kind, values.into_iter().map(|v| v.0).collect()),
+                    });
+                }
+            }
+            ToRoom::Wish {
+                id,
+                tab,
+                ext,
+                what,
+                args,
+                granted,
+            } => {
+                let out = self.out.clone();
+                let done = move |r: Result<cognet_browser::extensions::Json, String>| {
+                    let (ok, value) = match r {
+                        Ok(v) => (true, v.to_string()),
+                        Err(e) => (false, e),
+                    };
+                    out.send(&FromRoom::WishDone { id, ok, value });
+                };
+                let e = self.fetcher.extensions().get(&ext);
+                let (Some(e), Some(m)) = (e, self.app.manager()) else {
+                    done(Err("The extension is gone.".into()));
+                    return false;
+                };
+                if granted {
+                    m.grant(&e, tab);
+                }
+                let side = Arc::new(crate::extensions::Side {
+                    all: m,
+                    url: e.base(),
+                    ext: e,
+                    kind: crate::extensions::Kind::Behind,
+                    shown: "",
+                    tab: None,
+                    frame: 0,
+                });
+                let args = cognet_browser::extensions::Json::parse(&args).unwrap_or_default();
+                let w = crate::extensions::Wish::far(side, what, args, Box::new(done));
+                self.app.do_wish(w);
             }
             ToRoom::Far { window, far } => {
                 if let Some(w) = crate::mail::office().window_mut(window) {

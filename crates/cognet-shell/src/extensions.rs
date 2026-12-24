@@ -156,6 +156,8 @@ pub struct Wish {
     home: Address,
     id: u64,
     all: Arc<Manager>,
+    /// Who gets the answer instead (in a room: the window).
+    then: Option<Box<dyn FnOnce(Result<Json, String>) + Send>>,
 }
 
 impl std::fmt::Debug for Wish {
@@ -166,7 +168,31 @@ impl std::fmt::Debug for Wish {
 
 impl Wish {
     pub fn answer(self, r: Result<Json, String>) {
-        reply(&self.home, self.id, r);
+        match self.then {
+            Some(then) => then(r),
+            None => reply(&self.home, self.id, r),
+        }
+    }
+
+    /// A wish the window hands to a room, answered by `then`.
+    pub fn far(
+        side: Arc<Side>,
+        what: String,
+        args: Json,
+        then: Box<dyn FnOnce(Result<Json, String>) + Send>,
+    ) -> Wish {
+        Wish {
+            all: side.all.clone(),
+            side,
+            what,
+            args,
+            home: Address {
+                mail: Arc::new(Mailbox::default()),
+                page: 0,
+            },
+            id: 0,
+            then: Some(then),
+        }
     }
 
     pub fn arg(&self, i: usize) -> &Json {
@@ -187,6 +213,44 @@ impl Wish {
             }
             None => self.all.front().ok_or("there is no tab".into()),
         }
+    }
+}
+
+/// In a room, what the extensions' scripts in its pages ask, and what
+/// their menus are used for, goes to the window: their background scripts
+/// and what they keep are there.
+#[derive(Debug)]
+pub enum FarCall {
+    Ask {
+        ext: String,
+        tab: u64,
+        frame: u64,
+        url: String,
+        /// The page of the room the scripts are in.
+        page: u64,
+        what: String,
+        ask: Ask,
+    },
+    /// The scripts of that page are gone.
+    Gone { page: u64 },
+    MenuClick { ext: String, tab: u64, info: String },
+}
+
+type FarHook = Box<dyn Fn(FarCall) + Send + Sync>;
+static FAR: std::sync::OnceLock<FarHook> = std::sync::OnceLock::new();
+
+/// This process is a room: extensions' calls go to `f`.
+pub fn go_far(f: FarHook) {
+    let _ = FAR.set(f);
+}
+
+pub fn is_far() -> bool {
+    FAR.get().is_some()
+}
+
+pub fn far(c: FarCall) {
+    if let Some(f) = FAR.get() {
+        f(c);
     }
 }
 
@@ -281,6 +345,10 @@ impl Manager {
 
     /// Start those that are new and end those that are gone.
     pub fn look(self: &Arc<Self>) {
+        if is_far() {
+            // The window runs them.
+            return;
+        }
         let Some(f) = self.fetcher() else { return };
         let active = f.extensions().active();
         let mut gone = Vec::new();
@@ -465,6 +533,9 @@ impl Manager {
 
     /// Scripts are gone.
     pub fn moved_out(&self, home: &Address) {
+        if is_far() {
+            return far(FarCall::Gone { page: home.page });
+        }
         let mut i = guard(&self.inside);
         let known = i.contexts.iter().any(|c| c.home.is(home));
         if !known {
@@ -509,6 +580,20 @@ impl Manager {
     /// Something for a background script, or for the browser, from scripts
     /// of an extension.
     pub fn heard(self: &Arc<Self>, side: &Arc<Side>, home: &Address, what: &str, a: Ask) {
+        if is_far() {
+            if side.kind != Kind::Content {
+                return reply(home, a.id, Err("not in a room".into()));
+            }
+            return far(FarCall::Ask {
+                ext: side.ext.id.clone(),
+                tab: side.tab.unwrap_or(0),
+                frame: side.frame,
+                url: side.url.clone(),
+                page: home.page,
+                what: what.to_string(),
+                ask: a,
+            });
+        }
         let v = |i: usize| a.values.get(i).map_or("", |v| v.text());
         match what {
             "hello" => self.hello(side, home, a.id),
@@ -838,6 +923,11 @@ impl Manager {
         }
     }
 
+    /// The user let the extension use the tab (by its button or a menu).
+    pub fn is_granted(&self, e: &Extension, tab: u64) -> bool {
+        guard(&self.inside).granted.contains(&(e.id.clone(), tab))
+    }
+
     pub fn may_use_tab(&self, e: &Extension, tab: u64, u: &Url) -> bool {
         e.may_use(u)
             || guard(&self.inside).granted.contains(&(e.id.clone(), tab))
@@ -882,6 +972,9 @@ impl Manager {
 
     /// The tabs there are now; those that listen are told what is new.
     pub fn tabs_are(self: &Arc<Self>, new: Vec<Tab>) {
+        if is_far() {
+            return;
+        }
         let old = {
             let mut i = guard(&self.inside);
             if i.tabs == new {
@@ -947,6 +1040,9 @@ impl Manager {
 
     /// A page came to a frame of a tab.
     pub fn navigated(self: &Arc<Self>, stage: &str, tab: u64, frame: u64, url: &str) {
+        if is_far() {
+            return;
+        }
         let info = map([
             ("tabId", number(tab)),
             ("frameId", number(frame)),
@@ -1001,6 +1097,16 @@ impl Manager {
 
     /// The menu items extensions have for what was clicked: `kinds` are the
     /// words for it, such as `link`.
+    /// In a room: the menu entries extensions made, as the window has them.
+    pub fn set_far_menus(&self, menus: Vec<MenuItem>) {
+        guard(&self.inside).menus = menus;
+    }
+
+    /// The menu entries extensions made.
+    pub fn menu_items(&self) -> Vec<MenuItem> {
+        guard(&self.inside).menus.clone()
+    }
+
     pub fn menus(&self, kinds: &[&str], page: &Url) -> Vec<(Arc<Extension>, MenuItem)> {
         let Some(f) = self.fetcher() else {
             return Vec::new();
@@ -1644,6 +1750,7 @@ impl Manager {
                     home: home.clone(),
                     id,
                     all: self.clone(),
+                    then: None,
                 };
                 let window = Address {
                     mail: guard(&self.ui).clone(),
