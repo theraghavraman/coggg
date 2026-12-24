@@ -30,6 +30,9 @@ pub struct Entry {
     pub vary: String,
 }
 
+/// A request that is looked for: method, address and headers.
+pub type Asked<'a> = (&'a str, &'a str, &'a [(String, String)]);
+
 #[derive(Debug)]
 struct Kept {
     entry: Entry,
@@ -387,7 +390,7 @@ impl SiteCaches {
     pub fn find(
         &self,
         cache: Option<u64>,
-        request: Option<(&str, &str, &[(String, String)])>,
+        request: Option<Asked>,
         how: Loosely,
         most: usize,
     ) -> Vec<(u64, Entry)> {
@@ -417,7 +420,7 @@ impl SiteCaches {
     pub fn delete(
         &self,
         cache: u64,
-        request: (&str, &str, &[(String, String)]),
+        request: Asked,
         how: Loosely,
     ) -> bool {
         let mut i = self.open();
