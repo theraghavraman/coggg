@@ -37,10 +37,12 @@ pub mod headless {
                 break;
             };
             app.advance_script_clock(step);
+            // What waiting for workers took has gone by for the page too.
+            let begun = Instant::now();
             settle(app, fetcher);
-            left -= step;
+            left -= step + begun.elapsed().as_secs_f64() * 1000.0;
         }
-        app.advance_script_clock(left);
+        app.advance_script_clock(left.max(0.0));
     }
 
     /// Run pending page and image loads synchronously until the app is
