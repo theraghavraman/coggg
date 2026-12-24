@@ -288,7 +288,12 @@ pub fn run() -> i32 {
                                 break;
                             }
                         }
-                        Err(_) => break,
+                        Err(e) => {
+                            eprintln!(
+                                "cognet room: a message from the window makes no sense ({e})"
+                            );
+                            break;
+                        }
                     }
                 }
                 link.hang_up();
@@ -493,6 +498,7 @@ impl Room {
                 kind,
                 post,
                 initiator,
+                opener,
             } => {
                 if kind == load::HISTORY {
                     // A fresh start for the tab in this room: its history
@@ -505,8 +511,12 @@ impl Room {
                 match self.index_of(tab) {
                     Some(i) => self.app.select_tab(i),
                     None => {
-                        let id = self.app.fresh_tab();
-                        self.windows.insert(id, tab);
+                        self.app.fresh_tab();
+                        self.app.set_tab_id(tab);
+                        self.windows.insert(tab, tab);
+                        if opener != 0 {
+                            self.app.set_opener(opener);
+                        }
                     }
                 }
                 let req = match kind {
@@ -526,6 +536,30 @@ impl Room {
             }
             ToRoom::Adopt { tab, room_tab } => {
                 self.windows.insert(room_tab, tab);
+            }
+            ToRoom::Word {
+                tab,
+                window,
+                from,
+                origin,
+                meant,
+                values,
+            } => {
+                let to = match window {
+                    0 => match self.index_of(tab).and_then(|i| self.app.tab_window(i)) {
+                        Some(w) => w,
+                        None => return false,
+                    },
+                    w => w,
+                };
+                let mut office = crate::mail::office();
+                let stub = office.far_window(from, &origin);
+                office.say(to, &meant, stub, values.into_iter().map(|v| v.0).collect());
+            }
+            ToRoom::Far { window, far } => {
+                if let Some(w) = crate::mail::office().window_mut(window) {
+                    w.far = Some(far);
+                }
             }
             ToRoom::Show { tab } => {
                 if self.shown != Some(tab) {
@@ -658,6 +692,15 @@ impl Room {
         for o in self.app.take_room_out() {
             self.hand_over(o);
         }
+        for w in crate::mail::take_far_words() {
+            self.out.send(&FromRoom::Word {
+                far: w.far,
+                from: w.from,
+                origin: w.origin,
+                meant: w.meant,
+                values: w.values.into_iter().map(crate::room::WireDatum).collect(),
+            });
+        }
         self.report();
         if self.dirty {
             self.draw();
@@ -696,11 +739,15 @@ impl Room {
                 url,
                 background,
                 initiator,
+                opened,
+                opener,
             } => FromRoom::OpenTab {
                 tab: self.window_of(tab).unwrap_or(0),
                 url,
                 background,
                 initiator,
+                opened,
+                opener,
             },
             RoomOut::Menu {
                 menu,

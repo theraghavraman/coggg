@@ -327,6 +327,11 @@ macro_rules! wire_enum {
                     }
                     tag += 1;
                 )*
+                // Every variant has to be listed: a missing one doesn't
+                // build.
+                match self {
+                    $( $t::$v { .. } => unreachable!(), )*
+                }
             }
             #[allow(unused_assignments)]
             fn get(r: &mut $crate::wire::Reader) -> $crate::wire::WireResult<Self> {

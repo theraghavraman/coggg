@@ -74,7 +74,28 @@ pub struct Rooms {
     pub sandbox: bool,
     /// Settings the rooms start with.
     pub javascript: std::cell::Cell<bool>,
+    /// Windows of one room that a page of another holds.
+    far: RefCell<Vec<Far>>,
 }
+
+/// What a far window is, as the window knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FarTarget {
+    /// The room's window by the room's own number.
+    Window { room: u64, window: u64 },
+    /// The top window of the window's tab (wherever its page is).
+    Tab(u64),
+}
+
+struct Far {
+    id: u64,
+    /// The room that may use it.
+    holder: Option<u64>,
+    target: FarTarget,
+}
+
+/// Most far windows at once.
+const MOST_FAR: usize = 10_000;
 
 #[derive(Default)]
 struct Inner {
@@ -118,6 +139,7 @@ impl Rooms {
             exe,
             sandbox: true,
             javascript: std::cell::Cell::new(true),
+            far: RefCell::new(Vec::new()),
         }
     }
 
@@ -273,6 +295,7 @@ impl Rooms {
 
     /// End a room's process.
     pub fn end(&self, room: u64) {
+        self.forget_far(room);
         let r = self.inner.borrow_mut().rooms.remove(&room);
         if let Some(mut r) = r {
             r.send(&ToRoom::Bye {});
@@ -292,8 +315,57 @@ impl Rooms {
         }
     }
 
+    fn forget_far(&self, room: u64) {
+        self.far.borrow_mut().retain(|f| {
+            let of = matches!(f.target, FarTarget::Window { room: r, .. } if r == room);
+            f.holder != Some(room) && !of
+        });
+    }
+
+    /// The number for `target` that room `holder` may use.
+    pub fn far_id(&self, holder: Option<u64>, target: FarTarget) -> u64 {
+        let mut far = self.far.borrow_mut();
+        if let Some(f) = far
+            .iter()
+            .find(|f| f.holder == holder && f.target == target)
+        {
+            return f.id;
+        }
+        if far.len() >= MOST_FAR {
+            far.remove(0);
+        }
+        let id = cognet_script::unique();
+        far.push(Far { id, holder, target });
+        id
+    }
+
+    /// The room that shows tab `tab` may use the far window `id` (it had
+    /// nobody before).
+    pub fn give_far(&self, id: u64, tab: u64) {
+        let room = self
+            .inner
+            .borrow()
+            .rooms
+            .values()
+            .find(|r| r.tabs.contains(&tab))
+            .map(|r| r.id);
+        if let Some(f) = self.far.borrow_mut().iter_mut().find(|f| f.id == id) {
+            f.holder = room;
+        }
+    }
+
+    /// What the far window `id` that room `holder` speaks of is.
+    pub fn far_target(&self, holder: u64, id: u64) -> Option<FarTarget> {
+        let far = self.far.borrow();
+        let f = far
+            .iter()
+            .find(|f| f.id == id && f.holder == Some(holder))?;
+        Some(f.target)
+    }
+
     /// The room is gone: forget it.
     pub fn forget(&self, room: u64) {
+        self.forget_far(room);
         let r = self.inner.borrow_mut().rooms.remove(&room);
         if let Some(mut r) = r {
             let _ = r.child.kill();
@@ -431,6 +503,9 @@ impl Reader {
             }
         };
         self.alive.store(false, Ordering::Relaxed);
+        if std::env::var_os("COGNET_DEBUG_ROOMS").is_some() {
+            eprintln!("room {} ({}) is gone: {why}", self.id, self.site);
+        }
         self.tell(News::Gone(self.id, why));
     }
 

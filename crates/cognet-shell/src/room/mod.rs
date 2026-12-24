@@ -60,6 +60,9 @@ pub enum ToRoom {
         kind: u8,
         post: Option<(String, Bytes)>,
         initiator: Option<Url>,
+        /// The window's number for the window whose page opened this tab,
+        /// if one did (0 if not).
+        opener: u64,
     },
     /// Draw tab `tab` from now on.
     Show {
@@ -125,11 +128,28 @@ pub enum ToRoom {
         tab: u64,
         room_tab: u64,
     },
+    /// A `postMessage` from a page of another room: for the window
+    /// `window`, or the top window of tab `tab` when that is 0. `from` is
+    /// the window's number for the window it came from.
+    Word {
+        tab: u64,
+        window: u64,
+        from: u64,
+        origin: String,
+        meant: String,
+        values: Vec<WireDatum>,
+    },
+    /// The room's window `window` (one its page opened) stands for the
+    /// window's far window `far` from now on.
+    Far {
+        window: u64,
+        far: u64,
+    },
 }
 
 wire_enum!(ToRoom {
     Hello { site, width, height, scale, javascript, zoom, sandbox, keeps },
-    Load { tab, url, kind, post, initiator },
+    Load { tab, url, kind, post, initiator, opener },
     Show { tab },
     Close { tab },
     Size { width, height, scale },
@@ -145,6 +165,8 @@ wire_enum!(ToRoom {
     Redraw {},
     Bye {},
     Adopt { tab, room_tab },
+    Word { tab, window, from, origin, meant, values },
+    Far { window, far },
 });
 
 /// Kinds of [`ToRoom::Mouse`].
@@ -227,6 +249,10 @@ pub enum FromRoom {
         url: Url,
         background: bool,
         initiator: Option<Url>,
+        /// The room's window for it that the opening page holds, and the
+        /// window of that page (0 if none).
+        opened: u64,
+        opener: u64,
     },
     /// Show a menu (a right click) at a point of the room; the window
     /// answers with [`ToRoom::Picked`].
@@ -257,6 +283,14 @@ pub enum FromRoom {
         tab: u64,
         value: String,
     },
+    /// A `postMessage` for the window's far window `far`.
+    Word {
+        far: u64,
+        from: u64,
+        origin: String,
+        meant: String,
+        values: Vec<WireDatum>,
+    },
 }
 
 wire_enum!(FromRoom {
@@ -265,12 +299,13 @@ wire_enum!(FromRoom {
     State { tab, url, title, loading, entries, index, cursor, error },
     Navigate { tab, url, replace, post, initiator },
     HistoryStep { tab, step },
-    OpenTab { tab, url, background, initiator },
+    OpenTab { tab, url, background, initiator, opened, opener },
     Menu { menu, x, y, items, link, selection },
     Order { what, arg },
     Ask { id, ask },
     SocketOrder { id, order },
     Evaluated { tab, value },
+    Word { far, from, origin, meant, values },
 });
 
 /// Kinds of [`FromRoom::Order`].
@@ -283,6 +318,46 @@ pub mod order {
     pub const POST: u8 = 3;
     /// The room no longer wants the answers to the question numbered `arg`.
     pub const CANCEL: u8 = 4;
+}
+
+/// A script's value as it travels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WireDatum(pub cognet_script::Datum);
+
+impl Wire for WireDatum {
+    fn put(&self, w: &mut Writer) {
+        use cognet_script::Datum as D;
+        match &self.0 {
+            D::None => 0u8.put(w),
+            D::Flag(b) => {
+                1u8.put(w);
+                b.put(w)
+            }
+            D::Number(n) => {
+                2u8.put(w);
+                n.put(w)
+            }
+            D::Text(t) => {
+                3u8.put(w);
+                t.put(w)
+            }
+            D::Bytes(b) => {
+                4u8.put(w);
+                Bytes(b.clone()).put(w)
+            }
+        }
+    }
+    fn get(r: &mut Reader) -> WireResult<Self> {
+        use cognet_script::Datum as D;
+        Ok(WireDatum(match r.get::<u8>()? {
+            0 => D::None,
+            1 => D::Flag(r.get()?),
+            2 => D::Number(r.get()?),
+            3 => D::Text(r.get()?),
+            4 => D::Bytes(r.get::<Bytes>()?.0),
+            _ => return Err(WireError("datum".into())),
+        }))
+    }
 }
 
 /// [`Mods`] as they travel.

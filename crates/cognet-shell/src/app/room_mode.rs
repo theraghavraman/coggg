@@ -24,6 +24,10 @@ pub enum RoomOut {
         url: Url,
         background: bool,
         initiator: Option<Url>,
+        /// The window the opening page holds for it, and that page's own
+        /// window (0 if none).
+        opened: u64,
+        opener: u64,
     },
     Menu {
         menu: u64,
@@ -133,6 +137,34 @@ impl BrowserApp {
         true
     }
 
+    /// A page of this room was redirected to another site: the window sends
+    /// the tab there. True if it did.
+    pub(crate) fn room_redirected(&mut self, page: &Page) -> bool {
+        if self.room.is_none() || self.within.is_some() {
+            return false;
+        }
+        let Some(cognet_browser::NavError::OtherSite(next)) = &page.error else {
+            return false;
+        };
+        let Ok(url) = Url::parse(next) else {
+            return false;
+        };
+        let replace = self
+            .loading
+            .as_ref()
+            .is_some_and(|l| matches!(l.request, NavRequest::Replace(_)));
+        self.loading = None;
+        let tab = self.tab_id;
+        self.room_out(RoomOut::Navigate {
+            tab,
+            url,
+            replace,
+            post: None,
+            initiator: Some(page.url.clone()),
+        });
+        true
+    }
+
     /// In a room, a new tab is the window's to open. True if it was handed
     /// over.
     pub(crate) fn room_open_tab(
@@ -140,18 +172,49 @@ impl BrowserApp {
         url: &Url,
         background: bool,
         initiator: Option<Url>,
+        opened: Option<u64>,
     ) -> bool {
         if self.room.is_none() {
             return false;
         }
         let tab = self.tab_id;
+        let opened = opened.unwrap_or(0);
+        let opener = crate::mail::office()
+            .window(opened)
+            .and_then(|w| w.opener)
+            .unwrap_or(0);
         self.room_out(RoomOut::OpenTab {
             tab,
             url: url.clone(),
             background,
             initiator,
+            opened,
+            opener,
         });
         true
+    }
+
+    /// The active tab goes by the window's number for it (so that
+    /// `sessionStorage` is the window's tab's).
+    pub fn set_tab_id(&mut self, id: u64) {
+        self.tab_id = id;
+    }
+
+    /// The window (for scripts) of tab `i`.
+    pub fn tab_window(&self, i: usize) -> Option<u64> {
+        if i == self.active {
+            return Some(self.window.0);
+        }
+        self.tabs.get(i)?.as_ref().map(|t| t.window.0)
+    }
+
+    /// The page in the active tab was opened by the far window `far`.
+    pub fn set_opener(&mut self, far: u64) {
+        let mut office = crate::mail::office();
+        let stub = office.far_window(far, "null");
+        if let Some(w) = office.window_mut(self.window.0) {
+            w.opener = Some(stub);
+        }
     }
 
     /// In a room, Cognet's own pages open in the window.

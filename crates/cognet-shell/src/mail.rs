@@ -182,6 +182,28 @@ pub struct Window {
     /// The scripts of the page in it, and that page's origin.
     home: Option<Address>,
     pub origin: String,
+    /// It stands for a window in another process, by the window's number
+    /// for it (see [`take_far_words`]).
+    pub far: Option<u64>,
+}
+
+/// Word for a window in another process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FarWord {
+    pub far: u64,
+    /// The origin it is meant for (`*` for any).
+    pub meant: String,
+    /// The window it is from, and that window's origin.
+    pub from: u64,
+    pub origin: String,
+    pub values: Vec<Datum>,
+}
+
+static FAR: Mutex<Vec<FarWord>> = Mutex::new(Vec::new());
+
+/// Word that pages left for windows in other processes.
+pub fn take_far_words() -> Vec<FarWord> {
+    std::mem::take(&mut *FAR.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 struct Port {
@@ -304,7 +326,27 @@ impl Office {
             told: false,
             home: None,
             origin: "null".into(),
+            far: None,
         });
+        number
+    }
+
+    /// The window here that stands for the far one `far`, last heard of
+    /// with `origin`.
+    pub fn far_window(&mut self, far: u64, origin: &str) -> u64 {
+        let number = match self.windows.iter().find(|w| w.far == Some(far)) {
+            Some(w) => w.number,
+            None => {
+                let n = self.new_window(None, 0, None);
+                if let Some(w) = self.window_mut(n) {
+                    w.far = Some(far);
+                }
+                n
+            }
+        };
+        if let Some(w) = self.window_mut(number) {
+            w.origin = origin.into();
+        }
         number
     }
 
@@ -380,6 +422,20 @@ impl Office {
         let origin = self.window(from).map_or("null", |w| w.origin.as_str());
         let Some(w) = self.window(to) else { return };
         let meant = if meant == "/" { origin } else { meant };
+        if let Some(far) = w.far {
+            // The process with that window looks at the origin.
+            let mut all = FAR.lock().unwrap_or_else(|e| e.into_inner());
+            if all.len() < MOST {
+                all.push(FarWord {
+                    far,
+                    meant: meant.into(),
+                    from,
+                    origin: origin.into(),
+                    values,
+                });
+            }
+            return;
+        }
         if meant != "*" && (meant != w.origin || meant == "null") {
             return;
         }

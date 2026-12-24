@@ -612,6 +612,10 @@ pub struct BrowserApp {
     remote: Option<crate::room::host::Remote>,
     /// What the last script run in a room's page came to (tests).
     pub last_eval: Option<String>,
+    /// For the next tab that opens in a room: the far window of the page
+    /// that opened it; and the tab that it went to.
+    pending_opener: Option<u64>,
+    opened_tab: Option<u64>,
 }
 
 impl Default for BrowserApp {
@@ -875,6 +879,8 @@ impl BrowserApp {
             rooms: None,
             remote: None,
             last_eval: None,
+            pending_opener: None,
+            opened_tab: None,
         }
     }
 
@@ -1467,6 +1473,9 @@ impl BrowserApp {
             }
             return;
         }
+        if self.room_redirected(&page) {
+            return;
+        }
         // A link that turned out to be a file: it was saved to the
         // downloads folder. Stay on the page and say so in the status bar.
         let showing_page = self
@@ -1969,7 +1978,7 @@ impl BrowserApp {
 
     /// Open a tab next to the active one and show it, loading `url`.
     pub fn open_tab(&mut self, url: Url) {
-        if self.room_open_tab(&url, false, None) {
+        if self.room_open_tab(&url, false, None, None) {
             return;
         }
         self.remember_scroll();

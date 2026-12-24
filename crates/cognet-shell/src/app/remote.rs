@@ -2,7 +2,7 @@
 //! go, what they show, and what is sent to them.
 
 use super::*;
-use crate::room::host::{apply_strips, News, Remote};
+use crate::room::host::{apply_strips, FarTarget, News, Remote, Rooms};
 use crate::room::{command, load, mouse, FromRoom, ToRoom, WireKey};
 use cognet_browser::broker::Answer;
 use cognet_browser::wire::Bytes;
@@ -123,6 +123,7 @@ impl BrowserApp {
                             kind: if replace { load::REPLACE } else { load::GO },
                             post: post.clone().map(|p| (p.content_type, Bytes(p.body))),
                             initiator: initiator.clone(),
+                            opener: 0,
                         },
                     );
                     return true;
@@ -201,6 +202,13 @@ impl BrowserApp {
                 },
                 post: post.map(|p| (p.content_type, Bytes(p.body))),
                 initiator,
+                opener: match self.pending_opener.take() {
+                    Some(far) => {
+                        self.opened_tab = Some(tab);
+                        far
+                    }
+                    None => 0,
+                },
             },
         );
         rooms.send(room, &ToRoom::Show { tab });
@@ -366,13 +374,49 @@ impl BrowserApp {
                 url,
                 background,
                 initiator,
+                opened,
+                opener,
             } => {
+                // The new tab's page gets a window for its opener, and the
+                // opener's page one for the new tab, both through here.
+                let opener_far = (opener != 0).then(|| {
+                    rooms.far_id(
+                        None,
+                        FarTarget::Window {
+                            room,
+                            window: opener,
+                        },
+                    )
+                });
+                self.pending_opener = opener_far;
+                self.opened_tab = None;
                 if background {
                     self.open_behind(url, None, initiator);
                 } else {
                     self.open_tab(url);
                 }
+                self.pending_opener = None;
+                if let (Some(far), Some(tab)) = (opener_far, self.opened_tab) {
+                    rooms.give_far(far, tab);
+                }
+                if let Some(tab) = self.opened_tab.take().filter(|_| opened != 0) {
+                    let far = rooms.far_id(Some(room), FarTarget::Tab(tab));
+                    rooms.send(
+                        room,
+                        &ToRoom::Far {
+                            window: opened,
+                            far,
+                        },
+                    );
+                }
             }
+            FromRoom::Word {
+                far,
+                from,
+                origin,
+                meant,
+                values,
+            } => self.room_word(&rooms, room, far, from, origin, meant, values),
             FromRoom::Menu {
                 menu,
                 x,
@@ -433,6 +477,65 @@ impl BrowserApp {
             }
             FromRoom::SocketOrder { .. } => {}
         }
+    }
+
+    /// A page of room `room` posts a message to the far window `far`.
+    #[allow(clippy::too_many_arguments)]
+    fn room_word(
+        &mut self,
+        rooms: &Rooms,
+        room: u64,
+        far: u64,
+        from: u64,
+        origin: String,
+        meant: String,
+        values: Vec<crate::room::WireDatum>,
+    ) {
+        // A room says only what its own pages say, and only to windows the
+        // window told it about.
+        let Some(site) = rooms.with_room(room, |r| r.site.clone()) else {
+            return;
+        };
+        let honest = match Url::parse(&origin) {
+            Ok(u) => cognet_browser::broker::site_owns(&site, &u),
+            Err(_) => origin == "null",
+        };
+        let Some(target) = rooms.far_target(room, far).filter(|_| honest) else {
+            return;
+        };
+        let (to_room, tab, window) = match target {
+            FarTarget::Window { room, window } => (room, 0, window),
+            FarTarget::Tab(tab) => {
+                let Some(r) = self.remote_room_of(tab) else {
+                    return;
+                };
+                (r, tab, 0)
+            }
+        };
+        let from = rooms.far_id(Some(to_room), FarTarget::Window { room, window: from });
+        rooms.send(
+            to_room,
+            &ToRoom::Word {
+                tab,
+                window,
+                from,
+                origin,
+                meant,
+                values,
+            },
+        );
+    }
+
+    /// The room that tab `tab` (by its number) shows a page of.
+    fn remote_room_of(&self, tab: u64) -> Option<u64> {
+        if self.tab_id == tab {
+            return self.remote.as_ref().map(|r| r.room);
+        }
+        self.tabs
+            .iter()
+            .flatten()
+            .find(|t| t.tab_id == tab)
+            .and_then(|t| t.remote.as_ref().map(|r| r.room))
     }
 
     /// A room's process ended: its tabs show what happened, the rest go on.

@@ -220,7 +220,7 @@ impl BrowserApp {
 
     fn settle_in(&self, ps: &PageScript, key: Option<String>) {
         ps.move_in(self.window.0);
-        ps.set_storage(self.fetcher.storage().of(key, self.tab_id));
+        ps.set_storage(self.fetcher.storage_of(key, self.tab_id));
     }
 
     /// A page of the site `key` wants to use this one. True if it may, and

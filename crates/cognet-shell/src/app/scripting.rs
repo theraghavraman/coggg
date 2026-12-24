@@ -921,7 +921,7 @@ impl BrowserApp {
             self.images_news = true;
         }
         if out.stored {
-            self.fetcher.storage_changed(&page_url);
+            self.fetcher.storage_changed_in(&page_url, self.tab_id);
         }
         if out.painted {
             let wants = |p: &Page| p.styled.canvas_wants_fonts();

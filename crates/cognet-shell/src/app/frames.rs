@@ -568,7 +568,7 @@ impl BrowserApp {
             }
             return;
         }
-        if self.room_open_tab(&o.url, !o.front, o.from.clone()) {
+        if self.room_open_tab(&o.url, !o.front, o.from.clone(), o.window) {
             return;
         }
         let at = self.active + 1;

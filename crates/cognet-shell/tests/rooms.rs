@@ -46,6 +46,13 @@ fn wait(app: &mut BrowserApp, f: &Fetcher, done: impl Fn(&BrowserApp) -> bool) -
 fn serve(
     f: impl Fn(&str) -> (String, String) + Send + Sync + 'static,
 ) -> (u16, Arc<Mutex<Vec<String>>>) {
+    serve_with_body(move |path, _| f(path))
+}
+
+/// Like [`serve`], with what a request sends: `f(path, body)`.
+fn serve_with_body(
+    f: impl Fn(&str, &str) -> (String, String) + Send + Sync + 'static,
+) -> (u16, Arc<Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -64,8 +71,19 @@ fn serve(
                 }
                 let head = String::from_utf8_lossy(&head).into_owned();
                 let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut sent = vec![0u8; length.min(1 << 20)];
+                let _ = s.read_exact(&mut sent);
+                let sent = String::from_utf8_lossy(&sent).into_owned();
                 log.lock().unwrap().push(head.clone());
-                let (kind, body) = f(&path);
+                let (kind, body) = f(&path, &sent);
                 let reply = if let Some(to) = kind.strip_prefix("redirect:") {
                     format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 } else {
@@ -229,4 +247,170 @@ fn a_crashed_room_loses_only_its_own_pages() {
         a.remote_picture().is_some_and(|p| p.0 > 0)
     }));
     assert_eq!(rooms.list().len(), 1);
+}
+
+/// Click in the room's part of the window.
+fn click(app: &mut BrowserApp, x: f32, y: f32) {
+    let top = app.chrome_height();
+    app.mouse_move(x, top + y);
+    app.mouse_down(x, top + y);
+    app.mouse_up();
+}
+
+fn title_is(want: &str) -> impl Fn(&BrowserApp) -> bool + '_ {
+    move |a| a.remote_page().is_some_and(|p| p.1 == want && !p.2)
+}
+
+#[test]
+fn a_redirect_to_another_site_moves_the_tab() {
+    let (b_port, _) = serve(|_| html("<title>B</title>B"));
+    let (a_port, _) = serve(move |path| {
+        if path == "/go" {
+            (
+                format!("redirect:http://localhost:{b_port}/landed"),
+                String::new(),
+            )
+        } else {
+            html("<title>A</title><body style='margin:0'><a href='/go' style='display:block;height:300px'>go</a>")
+        }
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("A")));
+    let room_a = app.remote_room().unwrap();
+    click(&mut app, 50.0, 50.0);
+    assert!(
+        wait(&mut app, &f, title_is("B")),
+        "B after the redirect: {:?}",
+        app.remote_page()
+    );
+    assert_ne!(app.remote_room(), Some(room_a), "B is in another process");
+    let url = app.remote_page().unwrap().0.unwrap();
+    assert_eq!(url.as_str(), format!("http://localhost:{b_port}/landed"));
+    assert_eq!(app.nav.history.entries().len(), 2);
+    app.press(cognet_shell::app::Button::Back);
+    assert!(
+        wait(&mut app, &f, title_is("A")),
+        "back: {:?}",
+        app.remote_page()
+    );
+}
+
+#[test]
+fn a_form_posts_to_its_own_site_and_to_another() {
+    let (b_port, _) = serve_with_body(|_, body| html(&format!("<title>B got {body}</title>")));
+    let (a_port, _) = serve_with_body(move |path, body| {
+        if path == "/same" {
+            return html(&format!("<title>A got {body}</title>"));
+        }
+        let action = if path == "/other" {
+            format!("http://localhost:{b_port}/post")
+        } else {
+            "/same".into()
+        };
+        html(&format!(
+            "<title>Form</title><body style='margin:0'><form method=post action='{action}'>\
+             <input type=hidden name=word value=tea>\
+             <button style='display:block;width:300px;height:200px'>Send</button></form>"
+        ))
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("Form")));
+    click(&mut app, 50.0, 50.0);
+    assert!(
+        wait(&mut app, &f, title_is("A got word=tea")),
+        "same site: {:?}",
+        app.remote_page()
+    );
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}/other")).unwrap());
+    assert!(wait(&mut app, &f, title_is("Form")));
+    let room_a = app.remote_room().unwrap();
+    click(&mut app, 50.0, 50.0);
+    assert!(
+        wait(&mut app, &f, title_is("B got word=tea")),
+        "other site: {:?}",
+        app.remote_page()
+    );
+    assert_ne!(app.remote_room(), Some(room_a));
+}
+
+#[test]
+fn cookies_and_storage_outlive_the_room_and_stay_with_their_site() {
+    let (b_port, _) = serve(|_| {
+        html("<title>B</title><script>document.title = 'B sees [' + document.cookie + '][' + localStorage.length + ']'</script>")
+    });
+    let (a_port, seen) = serve(|path| {
+        if path == "/set" {
+            html("<title>set</title><script>document.cookie = 'tea=green'; localStorage.setItem('cup', 'blue'); document.title = 'set done'</script>")
+        } else {
+            html("<title>A</title><script>document.title = 'A sees [' + document.cookie + '][' + localStorage.getItem('cup') + ']'</script>")
+        }
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}/set")).unwrap());
+    assert!(wait(&mut app, &f, title_is("set done")));
+    let room_a = app.remote_room().unwrap();
+    app.navigate_to(Url::parse(&format!("http://localhost:{b_port}/")).unwrap());
+    assert!(
+        wait(&mut app, &f, title_is("B sees [][0]")),
+        "B sees nothing of A: {:?}",
+        app.remote_page()
+    );
+    let rooms = app.rooms.clone().unwrap();
+    assert!(
+        rooms.list().iter().all(|r| r.0 != room_a),
+        "A's room ended when its last page went"
+    );
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}/read")).unwrap());
+    assert!(
+        wait(&mut app, &f, title_is("A sees [tea=green][blue]")),
+        "a new room for A sees what A kept: {:?}",
+        app.remote_page()
+    );
+    // And the cookie went out with the request, from the window.
+    let log = seen.lock().unwrap();
+    assert!(log
+        .iter()
+        .any(|h| h.starts_with("GET /read") && h.contains("tea=green")));
+}
+
+#[test]
+fn window_open_and_post_message_between_sites() {
+    let (b_port, _) = serve(|_| {
+        html(
+            "<title>B</title><script>\
+              onmessage = e => { document.title = 'B got ' + e.data + ' from ' + e.origin };\
+              opener.postMessage('ping', '*');</script>",
+        )
+    });
+    let (a_port, _) = serve(move |_| {
+        html(&format!(
+            "<title>A</title><body style='margin:0'>\
+             <div id=d style='height:300px' onclick=\"window.open('http://localhost:{b_port}/b')\">open</div><script>\
+             onmessage = e => {{ document.title = 'A got ' + e.data + ' from ' + e.origin; e.source.postMessage('pong', 'http://localhost:{b_port}') }};\
+             </script>"
+        ))
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("A")));
+    let room_a = app.remote_room().unwrap();
+    click(&mut app, 50.0, 50.0);
+    let b_said = format!("B got pong from http://127.0.0.1:{a_port}");
+    assert!(
+        wait(&mut app, &f, title_is(&b_said)),
+        "B heard back from A: {:?}; A: {:?}",
+        app.remote_page(),
+        app.tab_info(0)
+    );
+    assert_eq!(app.tab_count(), 2);
+    assert_ne!(app.remote_room(), Some(room_a), "B is in another process");
+    app.select_tab(0);
+    let a_said = format!("A got ping from http://localhost:{b_port}");
+    assert!(
+        wait(&mut app, &f, title_is(&a_said)),
+        "A heard from B: {:?}",
+        app.remote_page()
+    );
 }
