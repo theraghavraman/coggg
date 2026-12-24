@@ -16,7 +16,7 @@ TypeScript, and works without the browser.
 ## Download
 
 Get the newest version from
-[Releases](https://github.com/theraghavraman/cognet/releases/latest).
+[Releases](https://github.com/theraghavraman/coggg/releases/latest).
 
 | System | File | Needs |
 | --- | --- | --- |
@@ -76,7 +76,7 @@ Press the menu button and choose **Keyboard shortcuts** for the keys.
 You need [Rust](https://rustup.rs) 1.91 or later.
 
 ```sh
-git clone https://github.com/theraghavraman/cognet.git
+git clone https://github.com/theraghavraman/coggg.git
 cd coggg
 cargo run --release
 ```
@@ -92,7 +92,7 @@ rules, [docs/ENGINE.md](docs/ENGINE.md) what the engine supports, and
 ## Help
 
 - Something looks wrong or doesn't work:
-  [open an issue](https://github.com/theraghavraman/cognet/issues)
+  [open an issue](https://github.com/theraghavraman/coggg/issues)
 - A security problem: [SECURITY.md](SECURITY.md), please not in public
 
 ## Licence

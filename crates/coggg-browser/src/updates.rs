@@ -13,7 +13,7 @@ use std::io::Read;
 /// can set it with the `COGGG_UPDATE_REPO` environment variable.
 pub const UPDATE_REPO: &str = match option_env!("COGGG_UPDATE_REPO") {
     Some(r) => r,
-    None => "theraghavraman/cognet",
+    None => "theraghavraman/coggg",
 };
 
 /// The version of this build.

@@ -17,7 +17,7 @@ https://lobste.rs/
 
 # Modern CSS: variables, flexbox, grid, inline-blocks
 https://www.rust-lang.org/
-https://github.com/theraghavraman/cognet
+https://github.com/theraghavraman/coggg
 https://blog.rust-lang.org/
 https://www.python.org/
 https://go.dev/

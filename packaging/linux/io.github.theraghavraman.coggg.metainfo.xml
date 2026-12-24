@@ -11,8 +11,8 @@
     <p>It suits articles, documentation and other pages made of text and pictures. Video, web apps and some sign-in pages don't work yet.</p>
   </description>
   <launchable type="desktop-id">coggg.desktop</launchable>
-  <url type="homepage">https://github.com/theraghavraman/cognet</url>
-  <url type="bugtracker">https://github.com/theraghavraman/cognet/issues</url>
+  <url type="homepage">https://github.com/theraghavraman/coggg</url>
+  <url type="bugtracker">https://github.com/theraghavraman/coggg/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
     <release version="3.4.0" date="2026-12-24"/>

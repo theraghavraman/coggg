@@ -817,7 +817,7 @@ pixels, so a resize re-lays out and repaints without decoding again.
 Install Rust from https://rustup.rs if needed, then clone and run:
 
 ```sh
-git clone https://github.com/theraghavraman/cognet.git
+git clone https://github.com/theraghavraman/coggg.git
 cd coggg
 cargo build --release
 ./target/release/coggg coggg://demo/select.html

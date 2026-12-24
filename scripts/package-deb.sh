@@ -27,7 +27,7 @@ gzip -9n "$doc/THIRD-PARTY-LICENSES.txt"
 cat > "$doc/copyright" <<C
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: CoGgg
-Source: https://github.com/theraghavraman/cognet
+Source: https://github.com/theraghavraman/coggg
 
 Files: *
 Copyright: The CoGgg authors
@@ -49,7 +49,7 @@ Replaces: cognet
 Breaks: cognet
 Section: web
 Priority: optional
-Homepage: https://github.com/theraghavraman/cognet
+Homepage: https://github.com/theraghavraman/coggg
 Description: Small browser that explains how it rendered any page
  CoGgg (until 3.3 called Cognet) is an independent web browser with its own
  rendering engine. Turn on Inspect and click anything on a page to see which

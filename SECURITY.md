@@ -3,7 +3,7 @@
 ## Report a problem
 
 Please don't open a public issue. Use
-[Report a vulnerability](https://github.com/theraghavraman/cognet/security/advisories/new)
+[Report a vulnerability](https://github.com/theraghavraman/coggg/security/advisories/new)
 on GitHub. Say which version and system you use and how to repeat it; a small
 page that shows it helps most. You'll get an answer as soon as possible, and
 credit in the release notes if you'd like it.
