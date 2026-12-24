@@ -19,7 +19,7 @@ mod table;
 
 pub use control::{control_name, ControlPaint, PLACEHOLDER, SELECT_ARROW_W};
 pub use flex::FlexItemInfo;
-pub use replaced::{parse_dimension_attr, ImageLayoutInfo};
+pub use replaced::{parse_dimension_attr, view_box, ImageLayoutInfo};
 
 use crate::css::values::Color;
 use crate::dom::{Document, NodeData, NodeId};

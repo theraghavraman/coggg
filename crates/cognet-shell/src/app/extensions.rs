@@ -342,6 +342,9 @@ impl BrowserApp {
         if self.within.is_some() {
             return;
         }
+        if self.asking.is_some() && !self.menu.as_ref().is_some_and(menu::PopupMenu::is_question) {
+            return self.answer_extension(false);
+        }
         let Some(m) = self.manager() else { return };
         let serial = self.fetcher.extensions().serial();
         if self.extensions_seen != serial {
@@ -395,6 +398,9 @@ impl BrowserApp {
     /// Do what an extension wishes of the browser.
     pub(crate) fn do_wish(&mut self, w: Wish) {
         self.sync_extensions();
+        if w.what == "may-ask" {
+            return self.ask_user(w);
+        }
         let r = self.wished(&w);
         self.sync_extensions();
         // New tabs are only known now.
@@ -407,6 +413,40 @@ impl BrowserApp {
         if let Some(r) = r.transpose_later() {
             w.answer(r);
         }
+    }
+
+    /// An extension asks to be allowed more: the user is asked, below its
+    /// button.
+    fn ask_user(&mut self, w: Wish) {
+        let e = w.side.ext.clone();
+        let o = w.arg(0);
+        let all = [o.get("permissions").texts(), o.get("origins").texts()].concat();
+        if let Some(p) = all.iter().find(|p| !e.has(p) && !e.may_ask(p)) {
+            let why = format!("the extension's manifest doesn't say that it may ask for \"{p}\"");
+            return w.answer(Err(why));
+        }
+        let wants = cognet_browser::extensions::asked(&e, &all);
+        if wants.is_empty() || self.asking.is_some() || self.within.is_some() {
+            return w.answer(Ok(wants.is_empty().into()));
+        }
+        self.show_question(&format!("{} asks to be allowed to:", e.name), &wants);
+        self.asking = Some((w, all));
+    }
+
+    /// What the user says to it. Turning away from the question is a no.
+    pub(crate) fn answer_extension(&mut self, yes: bool) {
+        let Some((w, all)) = self.asking.take() else {
+            return;
+        };
+        let e = w.side.ext.clone();
+        if yes {
+            all.iter().for_each(|p| e.allow(p, true));
+            if let Some(m) = self.manager() {
+                m.fire(&e, "permissions.onAdded", &Json::List(vec![w.arg(0).clone()]));
+            }
+        }
+        w.answer(Ok(yes.into()));
+        self.sync_extensions();
     }
 
     fn address_for(e: &Extension, t: &str) -> Result<Url, String> {
@@ -538,23 +578,6 @@ impl BrowserApp {
                 self.open_in_background(Self::address_for(&e, u)?);
                 id(1)
             })(),
-            "may-ask" => {
-                let all = [
-                    w.arg(0).get("permissions").texts(),
-                    w.arg(0).get("origins").texts(),
-                ]
-                .concat();
-                let (now, _, sites) = e.permissions();
-                let has = |p: &String| now.contains(p) || sites.contains(p);
-                let yes = all.iter().all(has);
-                if !yes {
-                    self.status_message = Some(format!(
-                        "{} asks for more: it can be allowed on the page Extensions, in the menu",
-                        e.name
-                    ));
-                }
-                Ok(yes.into())
-            }
             "css" => (|| {
                 let (o, add) = (w.arg(0), w.arg(1).flag() == Some(true));
                 let texts: Vec<String> = match o.get("css").text() {

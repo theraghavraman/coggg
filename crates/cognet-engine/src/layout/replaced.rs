@@ -13,6 +13,17 @@ use crate::image::{ImageStatus, RgbaImage};
 use crate::style::{format_px as px, Property, Size, Source};
 use std::sync::Arc;
 
+/// `viewBox="x y w h"` of an `<svg>`: its width and height.
+pub fn view_box(el: Option<&crate::dom::ElementData>) -> Option<(f32, f32)> {
+    let v = el?.attr("viewbox")?;
+    let n = v.split([' ', ',', '\t', '\n']).filter(|s| !s.is_empty());
+    let n: Vec<f32> = n.map(|s| s.parse().ok()).collect::<Option<_>>()?;
+    match n[..] {
+        [_, _, w, h] if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() => Some((w, h)),
+        _ => None,
+    }
+}
+
 /// What layout decided for one `<img>`, and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageLayoutInfo {
@@ -312,7 +323,12 @@ pub(crate) fn size_image(
     }
 
     // Aspect ratio: intrinsic, or from both attributes while not loaded.
+    // That of a drawing is the one of its view box. (Its pixels follow from
+    // the layout, not the other way round.)
+    let view = if svg { view_box(el) } else { None };
+    let intrinsic = intrinsic.filter(|_| !svg);
     let ratio: Option<(f32, String)> = match intrinsic {
+        _ if svg => view.map(|(w, h)| (w / h, format!("the view box's aspect ratio {w}:{h}"))),
         Some((iw, ih)) if ih > 0 && iw > 0 => Some((
             iw as f32 / ih as f32,
             format!("intrinsic aspect ratio {iw}:{ih}"),
@@ -339,25 +355,23 @@ pub(crate) fn size_image(
         _ => ratio,
     };
     // A drawing with a view box but no size fills the space there is.
-    if svg && w.is_none() && h_given.is_none() && intrinsic.is_some() {
-        let has_box = el.is_some_and(|e| e.attr("viewbox").is_some());
-        if has_box {
-            w = Some(cb_width.unwrap_or(300.0));
-            w_src = "auto: a drawing without a size fills the space available".into();
-        }
+    if view.is_some() && w.is_none() && h_given.is_none() {
+        w = Some(cb_width.unwrap_or(300.0));
+        w_src = "auto: a drawing without a size fills the space available".into();
     }
 
     let mut h = h_given;
     let mut h_src = h_src_given.clone();
     // Whether the width is set, rather than following from the image.
     let w_given = w.is_some();
-    if frame && w.is_none() && ratio.is_none() {
+    let what = if svg { "drawings" } else { "frames" };
+    if (frame || svg) && w.is_none() && ratio.is_none() {
         w = Some(300.0);
-        w_src = "auto: frames are 300px wide".into();
+        w_src = format!("auto: {what} are 300px wide");
     }
-    if frame && h.is_none() && ratio.is_none() {
+    if (frame || svg) && h.is_none() && ratio.is_none() {
         h = Some(150.0);
-        h_src = "auto: frames are 150px tall".into();
+        h_src = format!("auto: {what} are 150px tall");
     }
     match (w, h, &ratio) {
         (Some(_), Some(_), _) => {

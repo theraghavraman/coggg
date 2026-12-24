@@ -1082,26 +1082,12 @@ fn relative_list(input: &str) -> Option<Vec<(Combinator, Selector)>> {
 /// brackets or quotes).
 fn split_list(input: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut depth = 0;
-    let mut quote: Option<char> = None;
+    let mut place = super::Nest::default();
     let mut cur = String::new();
     for c in input.chars() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth -= 1,
-                ',' if depth == 0 => {
-                    out.push(std::mem::take(&mut cur));
-                    continue;
-                }
-                _ => {}
-            },
+        if place.plain(c) && c == ',' {
+            out.push(std::mem::take(&mut cur));
+            continue;
         }
         cur.push(c);
     }

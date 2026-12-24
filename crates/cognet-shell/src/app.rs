@@ -445,6 +445,8 @@ pub struct BrowserApp {
     /// The extension whose button was pressed, and how large what it shows
     /// is.
     popup_of: Option<String>,
+    /// What an extension wants to be allowed, while the user is asked.
+    asking: Option<(crate::extensions::Wish, Vec<String>)>,
     popup_size: Option<((u64, u64), (f32, f32))>,
     extensions_seen: u64,
     pictures: std::cell::RefCell<HashMap<String, Option<Rc<cognet_engine::image::RgbaImage>>>>,
@@ -742,6 +744,7 @@ impl BrowserApp {
             front: None,
             lent_env: None,
             popup_of: None,
+            asking: None,
             popup_size: None,
             extensions_seen: 0,
             pictures: Default::default(),
@@ -990,13 +993,12 @@ impl BrowserApp {
         if stale {
             let page = self.page.as_mut()?;
             page.styled.viewport_height = h;
-            let page = &*page;
             let url = page.url.clone();
             let fonts = &*self.fonts;
             // A bug in the engine on this page shows Cognet's crash page in
             // its place instead of closing the browser.
             let built = cognet_browser::crash::guard("laying out the page", Some(&url), || {
-                let r = page.render(w, fonts);
+                let r = page.render_to_show(w, fonts);
                 let map = TextMap::build(&r.layout);
                 (r, map)
             });
@@ -1474,10 +1476,7 @@ impl BrowserApp {
             self.status_message = Some(note.clone());
         }
         self.page = Some(page);
-        self.frames.clear();
-        self.frame_hover = None;
-        self.frame_press = None;
-        self.frame_focus = None;
+        self.drop_frames();
         if let Some(w) = self.within.as_mut() {
             w.bar = false;
         }
@@ -1528,9 +1527,7 @@ impl BrowserApp {
             .or_else(|| self.nav.history.current().cloned())
             .unwrap_or_else(|| Url::parse("cognet://newtab/").expect("static url"));
         self.page = Some(cognet_browser::crash::crash_page(&url, crash));
-        self.frames.clear();
-        self.frame_focus = None;
-        self.frame_press = None;
+        self.drop_frames();
         self.script = None;
         self.worlds.clear();
         self.front = None;
@@ -1676,8 +1673,7 @@ impl BrowserApp {
                 self.page_serial += 1;
                 self.clear_page_selection();
                 self.page = Some(page);
-                self.frames.clear();
-                self.frame_focus = None;
+                self.drop_frames();
                 self.rendering = None;
                 self.selected = None;
                 self.explanation = None;

@@ -43,33 +43,14 @@ pub struct Shadow {
 /// Split at top-level commas.
 pub fn split_commas(v: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut depth = 0i32;
+    let mut place = crate::css::Nest::default();
     let mut cur = String::new();
-    let mut quote: Option<char> = None;
     for c in v.chars() {
-        match (quote, c) {
-            (Some(q), _) if c == q => {
-                quote = None;
-                cur.push(c);
-            }
-            (Some(_), _) => cur.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                cur.push(c);
-            }
-            (None, '(') => {
-                depth += 1;
-                cur.push(c);
-            }
-            (None, ')') => {
-                depth -= 1;
-                cur.push(c);
-            }
-            (None, ',') if depth == 0 => {
-                out.push(cur.trim().to_string());
-                cur.clear();
-            }
-            _ => cur.push(c),
+        if place.plain(c) && c == ',' {
+            out.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
         }
     }
     if !cur.trim().is_empty() {

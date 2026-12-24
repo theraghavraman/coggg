@@ -899,10 +899,15 @@ impl BrowserApp {
         // The script measured the page last thing: that layout stands.
         if let Some(r) = self.measured.take().filter(|_| out.laid_out) {
             page.restyle_due = None;
+            let before = page.images.clone();
             self.plan_page();
-            self.text_map = Some(TextMap::build(&r.1.layout));
-            self.rendering = Some(r);
-            self.layout_serial += 1;
+            let page = self.page.as_mut();
+            // New pictures, such as drawings, are not in it yet.
+            if page.is_some_and(|p| p.fits(&r.1) && p.images.shows_the_same(&before)) {
+                self.text_map = Some(TextMap::build(&r.1.layout));
+                self.rendering = Some(r);
+                self.layout_serial += 1;
+            }
         }
         if out.mutated {
             self.sync_frames();

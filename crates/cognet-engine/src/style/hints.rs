@@ -128,6 +128,26 @@ pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
         }
     }
 
+    // What letters in a drawing look like.
+    if matches!(tag, "svg" | "g" | "text" | "tspan" | "symbol" | "textpath") {
+        for name in [
+            "font-size",
+            "font-family",
+            "font-weight",
+            "font-style",
+            "text-anchor",
+            "dominant-baseline",
+            "letter-spacing",
+            "word-spacing",
+        ] {
+            let Some(v) = attr(name) else { continue };
+            // Numbers are in the drawing's units.
+            let plain = name != "font-weight" && v.trim().parse::<f32>().is_ok();
+            let value = format!("{}{}", v.trim(), if plain { "px" } else { "" });
+            push(&shown(name, v), tag, vec![(name, value)]);
+        }
+    }
+
     // bgcolor on body and table elements.
     if matches!(
         tag,

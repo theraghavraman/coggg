@@ -1,14 +1,34 @@
 //! `cognet://extensions`: what is there, and buttons for it.
 
-use super::{guard, Extensions};
+use super::{guard, Extension, Extensions};
 
 fn escape(s: &str) -> String {
     let s = s.replace('&', "&amp;").replace('<', "&lt;");
     s.replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// What it would be able to do with more permissions.
+pub fn asked(e: &Extension, all: &[String]) -> Vec<String> {
+    let new = all.iter().filter(|p| !e.has(p));
+    let one = |p: &String| match (p.contains("://"), words(p)) {
+        _ if p == "<all_urls>" || p.contains("://*/") => {
+            "read and change every page you open".to_string()
+        }
+        (true, _) => {
+            let host = p.split("://").nth(1).unwrap_or_default();
+            let host = host.split('/').next().unwrap_or_default();
+            format!("read and change pages at {}", host.trim_start_matches("*."))
+        }
+        (_, "") => format!("use \"{p}\""),
+        (_, w) => w.to_string(),
+    };
+    let mut all: Vec<String> = new.map(one).collect();
+    all.dedup();
+    all
+}
+
 /// What a permission lets an extension do, in plain words.
-fn words(p: &str) -> &str {
+pub fn words(p: &str) -> &str {
     match p {
         "tabs" => "see the addresses and titles of your tabs",
         "cookies" => "read and change cookies",

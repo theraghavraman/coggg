@@ -241,11 +241,26 @@ pub struct ImageSet {
     /// markup, so equal icons share pixels and a script changing the page
     /// doesn't draw them all again (2.1).
     pub drawings: HashMap<u64, ImageStatus>,
+    /// How large the layout has made each inline `<svg>`, where its style
+    /// alone doesn't say (3.3).
+    pub laid: HashMap<NodeId, (f32, f32)>,
 }
 
 impl ImageSet {
     pub fn get(&self, node: NodeId) -> Option<&ImageEntry> {
         self.entries.get(&node)
+    }
+
+    /// Whether each element shows the very same pictures in both.
+    pub fn shows_the_same(&self, other: &ImageSet) -> bool {
+        let same = |a: &ImageEntry, b: &ImageEntry| match (&a.status, &b.status) {
+            (ImageStatus::Loaded(a), ImageStatus::Loaded(b)) => Arc::ptr_eq(a, b),
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        };
+        let all = |a: &HashMap<NodeId, ImageEntry>, b: &HashMap<NodeId, ImageEntry>| {
+            a.len() == b.len() && a.iter().all(|(n, e)| b.get(n).is_some_and(|o| same(e, o)))
+        };
+        all(&self.entries, &other.entries) && all(&self.backgrounds, &other.backgrounds)
     }
 
     pub fn insert(&mut self, node: NodeId, entry: ImageEntry) {

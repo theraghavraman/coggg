@@ -16,6 +16,7 @@ use crate::css::{
     is_border_style, parse_declaration_block, parse_stylesheet, Declaration, Origin, Stylesheet,
 };
 use crate::dom::{Document, NodeData, NodeId};
+use std::sync::Arc;
 
 pub mod effects;
 pub mod hints;
@@ -150,6 +151,19 @@ properties! {
     Fill => "fill", inherited: true, initial: "black";
     Stroke => "stroke", inherited: true, initial: "none";
     StrokeWidth => "stroke-width", inherited: true, initial: "1px";
+    FillRule => "fill-rule", inherited: true, initial: "nonzero";
+    ClipRule => "clip-rule", inherited: true, initial: "nonzero";
+    StrokeLinecap => "stroke-linecap", inherited: true, initial: "butt";
+    StrokeLinejoin => "stroke-linejoin", inherited: true, initial: "miter";
+    StrokeMiterlimit => "stroke-miterlimit", inherited: true, initial: "4";
+    StrokeDasharray => "stroke-dasharray", inherited: true, initial: "none";
+    StrokeDashoffset => "stroke-dashoffset", inherited: true, initial: "0";
+    FillOpacity => "fill-opacity", inherited: true, initial: "1";
+    StrokeOpacity => "stroke-opacity", inherited: true, initial: "1";
+    StopColor => "stop-color", inherited: false, initial: "black";
+    StopOpacity => "stop-opacity", inherited: false, initial: "1";
+    TextAnchor => "text-anchor", inherited: true, initial: "start";
+    DominantBaseline => "dominant-baseline", inherited: true, initial: "auto";
     Content => "content", inherited: false, initial: "normal";
     BoxShadow => "box-shadow", inherited: false, initial: "none";
     Visibility => "visibility", inherited: true, initial: "visible";
@@ -849,6 +863,8 @@ pub struct ComputedStyle {
     pub stroke: SvgPaint,
     /// `stroke-width`, in the drawing's own units.
     pub stroke_width: f32,
+    /// More that only drawings know, as CSS text (3.3).
+    pub drawn: Option<Arc<Vec<(Property, String)>>>,
     /// `Size::Auto` is `auto`: 0 for blocks, the content's minimum for
     /// flex items.
     pub min_width: Size,
@@ -918,6 +934,22 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// One of the properties in `drawn`, if it isn't the initial value.
+    pub fn drawn_text(&self, prop: Property) -> Option<&str> {
+        let all = self.drawn.as_ref()?;
+        all.iter().find(|d| d.0 == prop).map(|d| d.1.as_str())
+    }
+
+    fn set_drawn(&mut self, prop: Property, v: Option<String>) {
+        if self.drawn_text(prop) == v.as_deref() {
+            return;
+        }
+        let mut all = self.drawn.as_deref().cloned().unwrap_or_default();
+        all.retain(|d| d.0 != prop);
+        all.extend(v.map(|v| (prop, v)));
+        self.drawn = (!all.is_empty()).then(|| Arc::new(all));
+    }
+
     /// The `z-index` it is painted by. What is fixed to the window comes
     /// with the fixed box it is in.
     pub fn level(&self) -> i32 {
@@ -978,6 +1010,7 @@ impl ComputedStyle {
             fill: SvgPaint::Color(Color::BLACK),
             stroke: SvgPaint::None,
             stroke_width: 1.0,
+            drawn: None,
             min_width: Size::Auto,
             min_height: Size::Auto,
             max_height: Size::Auto,
@@ -2405,6 +2438,19 @@ const COMPUTE_ORDER: &[Property] = &[
     Property::Fill,
     Property::Stroke,
     Property::StrokeWidth,
+    Property::FillRule,
+    Property::ClipRule,
+    Property::StrokeLinecap,
+    Property::StrokeLinejoin,
+    Property::StrokeMiterlimit,
+    Property::StrokeDasharray,
+    Property::StrokeDashoffset,
+    Property::FillOpacity,
+    Property::StrokeOpacity,
+    Property::StopColor,
+    Property::StopOpacity,
+    Property::TextAnchor,
+    Property::DominantBaseline,
     Property::MinWidth,
     Property::MinHeight,
     Property::MaxHeight,
@@ -2551,6 +2597,10 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         Fill => cs.fill = from.fill,
         Stroke => cs.stroke = from.stroke,
         StrokeWidth => cs.stroke_width = from.stroke_width,
+        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor | StopOpacity | TextAnchor | DominantBaseline => {
+            let v = from.drawn_text(p).map(str::to_string);
+            cs.set_drawn(p, v);
+        }
         MinWidth => cs.min_width = from.min_width,
         MinHeight => cs.min_height = from.min_height,
         MaxHeight => cs.max_height = from.max_height,
@@ -3354,6 +3404,39 @@ fn apply_value(
                 cs.stroke = p;
             }
         }
+        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor | StopOpacity | TextAnchor | DominantBaseline => {
+            let words: &[&str] = match prop {
+                FillRule | ClipRule => &["nonzero", "evenodd"],
+                StrokeLinecap => &["butt", "round", "square"],
+                StrokeLinejoin => &["miter", "round", "bevel", "arcs", "miter-clip"],
+                TextAnchor => &["start", "middle", "end"],
+                DominantBaseline => &[
+                    "auto", "middle", "central", "hanging", "alphabetic", "ideographic",
+                    "mathematical", "text-top", "text-bottom", "text-before-edge", "text-after-edge",
+                ],
+                _ => &[],
+            };
+            let number = |t: &str| {
+                let n = t.trim_end_matches("px").trim_end_matches('%');
+                n.parse::<f32>().is_ok_and(f32::is_finite)
+            };
+            let text = match prop {
+                _ if !words.is_empty() => words.contains(&v.as_str()).then(|| v.clone()),
+                StopColor if v == "currentcolor" => Some(v.clone()),
+                StopColor => parse_color(&v).map(fmt_color),
+                StrokeDasharray if v == "none" => Some(v.clone()),
+                StrokeDasharray => {
+                    let all: Vec<&str> = v.split([',', ' ']).filter(|t| !t.is_empty()).collect();
+                    let fits = !all.is_empty() && all.iter().all(|t| number(t));
+                    fits.then(|| all.join(", "))
+                }
+                _ => number(&v).then(|| v.trim_end_matches("px").to_string()),
+            };
+            match text {
+                Some(t) => cs.set_drawn(prop, Some(t)),
+                None => return false,
+            }
+        }
         BoxSizing => match v.as_str() {
             "border-box" => cs.border_box = true,
             "content-box" => cs.border_box = false,
@@ -3912,6 +3995,9 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             format!("translate({}, {})", fmt_size(x, "0"), fmt_size(y, "0"))
         }),
         StrokeWidth => format_px(cs.stroke_width),
+        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor | StopOpacity | TextAnchor | DominantBaseline => {
+            cs.drawn_text(prop).unwrap_or(prop.initial_text()).to_string()
+        }
         Fill | Stroke => match if prop == Fill { cs.fill } else { cs.stroke } {
             SvgPaint::None => "none".into(),
             SvgPaint::CurrentColor => "currentcolor".into(),

@@ -33,6 +33,16 @@ pub mod headless {
     /// other, without waiting for them.
     pub fn wait(app: &mut BrowserApp, fetcher: &Fetcher, ms: f64) {
         let mut left = ms;
+        // The background scripts of extensions have clocks of their own.
+        if !fetcher.extensions().active().is_empty() {
+            let end = Instant::now() + Duration::from_secs_f64(ms / 1000.0);
+            while Instant::now() < end {
+                settle(app, fetcher);
+                app.run_script_timers();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            left = 0.0;
+        }
         for _ in 0..MAX_WAITS {
             let next = app.next_script_timer_in().map(|d| d.as_millis() as f64);
             let Some(step) = next.map(|t| t.max(1.0)).filter(|t| *t < left) else {

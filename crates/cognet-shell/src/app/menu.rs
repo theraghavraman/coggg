@@ -32,6 +32,8 @@ pub enum Command {
     RestoreSession,
     /// An item of an extension: whose it is, and what it is told, as JSON.
     Extension(String, String),
+    /// To what an extension asks.
+    Answer(bool),
     Quit,
 }
 
@@ -112,6 +114,11 @@ impl PopupMenu {
             .collect()
     }
 
+    pub fn is_question(&self) -> bool {
+        let answer = |i: &MenuItem| matches!(i.command, Some(Command::Answer(_)));
+        self.items.iter().any(answer)
+    }
+
     fn at(&self, p: (f32, f32)) -> Option<usize> {
         self.rows()
             .iter()
@@ -165,6 +172,18 @@ impl BrowserApp {
             rect,
             hover: None,
         });
+    }
+
+    /// Something to say yes or no to, below the toolbar.
+    pub(crate) fn show_question(&mut self, what: &str, points: &[String]) {
+        let mut items = vec![item(what, "", false, Command::Answer(false))];
+        let point = |p: &String| item(&format!("  \u{2022} {p}"), "", false, Command::Answer(false));
+        items.extend(points.iter().map(point));
+        items.push(line());
+        items.push(item("Allow", "", true, Command::Answer(true)));
+        items.push(item("Don't allow", "Esc", true, Command::Answer(false)));
+        let r = self.button_rect(Button::Inspect);
+        self.show_menu(items, (r.x - 40.0, r.bottom() + 4.0), true);
     }
 
     pub fn close_menu(&mut self) {
@@ -473,6 +492,7 @@ impl BrowserApp {
                 self.select(Some(n));
             }
             Command::RestoreSession => self.restore_last_session(),
+            Command::Answer(yes) => self.answer_extension(yes),
             Command::Quit => self.quit_requested = true,
         }
     }

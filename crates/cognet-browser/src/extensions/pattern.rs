@@ -83,6 +83,19 @@ impl Pattern {
         })
     }
 
+    /// Whether all sites the other one means are among this one's.
+    pub fn covers(&self, other: &Pattern) -> bool {
+        let web = |s: &Option<String>| matches!(s.as_deref(), None | Some("http" | "https"));
+        let scheme = match self.scheme.as_deref() {
+            None => web(&other.scheme),
+            Some("*") => web(&other.scheme) || matches!(other.scheme.as_deref(), Some("*" | "file" | "ftp")),
+            Some(s) => other.scheme.as_deref() == Some(s),
+        };
+        let host = self.all
+            || !other.all && self.host_fits(&other.host) && (self.below || !other.below);
+        scheme && host
+    }
+
     pub fn is_for_all(&self) -> bool {
         self.all
     }

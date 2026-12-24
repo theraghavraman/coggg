@@ -204,23 +204,15 @@ fn css_address(t: &str) -> Option<String> {
 /// Split at `sep` (or at white space, for a space), but not inside quotes
 /// and parentheses.
 fn split_outside(s: &str, sep: char) -> Vec<String> {
-    let (mut out, mut cur, mut depth, mut quote) = (Vec::new(), String::new(), 0, None);
+    let (mut out, mut cur, mut place) = (Vec::new(), String::new(), Nest::default());
     for c in s.chars() {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '(') => depth += 1,
-            (None, ')') => depth -= 1,
-            _ => {}
-        }
-        let at = c == sep || (sep == ' ' && c.is_whitespace());
-        if at && depth <= 0 && quote.is_none() {
+        let plain = place.plain(c);
+        if plain && (c == sep || (sep == ' ' && c.is_whitespace())) {
             out.push(std::mem::take(&mut cur));
         } else {
             cur.push(c);
             // `url(a.woff2)format("woff2")` needs no space.
-            if sep == ' ' && c == ')' && depth == 0 && quote.is_none() {
+            if sep == ' ' && c == ')' && place.is_out() {
                 out.push(std::mem::take(&mut cur));
             }
         }
@@ -922,6 +914,47 @@ impl Stylesheet {
     }
 }
 
+/// Follows the quotes, brackets and escapes of a text, letter by letter.
+#[derive(Default)]
+pub struct Nest {
+    depth: i32,
+    quote: Option<char>,
+    escaped: bool,
+}
+
+impl Nest {
+    /// Go on by a letter. Whether it is one that stands outside of all, and
+    /// means itself.
+    pub fn plain(&mut self, c: char) -> bool {
+        if std::mem::take(&mut self.escaped) {
+            return false;
+        }
+        if c == '\\' {
+            self.escaped = true;
+            return false;
+        }
+        if let Some(q) = self.quote {
+            // A string ends with its line at the latest.
+            if c == q || c == '\n' {
+                self.quote = None;
+            }
+            return false;
+        }
+        match c {
+            '"' | '\'' => self.quote = Some(c),
+            '(' | '[' => self.depth += 1,
+            ')' | ']' => self.depth = (self.depth - 1).max(0),
+            _ => return self.depth == 0,
+        }
+        false
+    }
+
+    /// Whether all that was opened is closed.
+    pub fn is_out(&self) -> bool {
+        self.depth == 0 && self.quote.is_none()
+    }
+}
+
 /// Replace comments with spaces, keeping newlines so line numbers survive.
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -955,6 +988,9 @@ fn strip_comments(text: &str) -> String {
             }
         } else {
             out.push(c);
+            if c == '\\' {
+                out.extend(chars.next());
+            }
         }
     }
     out
@@ -988,25 +1024,10 @@ impl Cursor<'_> {
     /// brackets). The stop char is not consumed.
     fn read_until(&mut self, stops: &[char]) -> String {
         let mut out = String::new();
-        let mut depth = 0i32;
-        let mut quote: Option<char> = None;
+        let mut place = Nest::default();
         while let Some(c) = self.peek() {
-            if let Some(q) = quote {
-                out.push(c);
-                self.bump();
-                if c == q {
-                    quote = None;
-                }
-                continue;
-            }
-            if depth == 0 && stops.contains(&c) {
+            if place.plain(c) && stops.contains(&c) {
                 break;
-            }
-            match c {
-                '"' | '\'' => quote = Some(c),
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth = (depth - 1).max(0),
-                _ => {}
             }
             out.push(c);
             self.bump();
@@ -1021,9 +1042,14 @@ impl Cursor<'_> {
         let mut depth = 1;
         let mut quote: Option<char> = None;
         while let Some(c) = self.bump() {
+            if c == '\\' {
+                out.push(c);
+                out.extend(self.bump());
+                continue;
+            }
             if let Some(q) = quote {
                 out.push(c);
-                if c == q {
+                if c == q || c == '\n' {
                     quote = None;
                 }
                 continue;
@@ -1811,19 +1837,11 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
 /// Split at the slashes outside brackets and quotes.
 fn split_slash(v: &str) -> Vec<String> {
     let mut out = vec![String::new()];
-    let (mut depth, mut quote) = (0i32, None);
+    let mut place = Nest::default();
     for c in v.chars() {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '(' | '[') => depth += 1,
-            (None, ')' | ']') => depth -= 1,
-            (None, '/') if depth == 0 => {
-                out.push(String::new());
-                continue;
-            }
-            _ => {}
+        if place.plain(c) && c == '/' {
+            out.push(String::new());
+            continue;
         }
         out.last_mut().expect("never empty").push(c);
     }

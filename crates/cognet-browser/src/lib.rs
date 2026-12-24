@@ -22,6 +22,7 @@ pub mod fonts;
 pub mod framed;
 pub mod images;
 mod inline_svg;
+mod svg_text;
 pub mod net;
 pub mod profile;
 pub mod scriptnet;
@@ -522,6 +523,34 @@ impl Page {
     ) -> cognet_engine::Rendering {
         self.styled
             .render_with_images(viewport_width, measurer, &self.images)
+    }
+
+    /// Draw the inline drawings again that a layout has given another size
+    /// than was thought. Returns whether none was: the layout stands.
+    pub fn fits(&mut self, r: &cognet_engine::Rendering) -> bool {
+        let styled = &self.styled;
+        let (doc, styles) = (&styled.doc, &styled.styles);
+        if !inline_svg::fit_inline_svgs(doc, styles, r, &mut self.images) {
+            return true;
+        }
+        let mut set = self.images.clone();
+        inline_svg::add_inline_svgs(doc, styles, &self.images, &mut set);
+        self.images = set;
+        false
+    }
+
+    /// [`Page::render`], and inline drawings are drawn in the size that the
+    /// layout gives them.
+    pub fn render_to_show(
+        &mut self,
+        viewport_width: f32,
+        measurer: &dyn cognet_engine::TextMeasurer,
+    ) -> cognet_engine::Rendering {
+        let r = self.render(viewport_width, measurer);
+        if self.fits(&r) {
+            return r;
+        }
+        self.render(viewport_width, measurer)
     }
 
     /// Record a finished image load for every `<img>` and background image

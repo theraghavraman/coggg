@@ -43,7 +43,8 @@ const HELP: &str = concat!(
     " - a browser with an independently written rendering engine
 
 USAGE:
-    cognet [--profile DIR | --private] [--download-dir DIR] [--no-js] [ADDRESS]
+    cognet [--profile DIR | --private] [--download-dir DIR] [--no-js]
+         [--extension FOLDER] [ADDRESS]
     cognet --screenshot OUT.png [--size WxH] [--inspect] [--click X,Y] [--hover X,Y]
          [--click-on SELECTOR] [--double-click-on SELECTOR]
          [--hover-on SELECTOR]
@@ -53,6 +54,7 @@ USAGE:
          [--zoom PERCENT] [--menu] [--right-click X,Y] [--type-address TEXT]
          [--type TEXT] [--key Enter|Tab|Shift+Tab|Space|Up|Down|...]
          [--eval JS] [--wait MS] [--no-js] [--timing]
+         [--extension FOLDER] [--extension-button NUMBER]
          [--profile DIR] [--download-dir DIR] [ADDRESS]
     cognet --explain ELEMENT_ID [--width PX] [ADDRESS]
     cognet --dump-tree [ADDRESS]
@@ -76,6 +78,10 @@ Page JavaScript runs in Cognet's script engine against Cognet's own document
 tree; --no-js (or COGNET_NO_JS=1) turns it off, and --no-jit only its machine
 code. Headless: --eval JS prints the value of JS on the page, --wait MS moves
 the page's timers forward.
+
+--extension adds an extension made for Chrome from its folder or its .zip or
+.crx file; cognet://extensions lists what was added. COGNET_EXTENSION_LOG=1
+prints what their scripts write.
 
 --timing prints where the load's time went (page request, parsing, each
 style sheet and script, style, layout, paint and images) to standard error.
@@ -118,6 +124,7 @@ enum Action {
     Key(String),
     Eval(String),
     Wait(f64),
+    ExtensionButton(u8),
 }
 
 fn parse_xy(s: &str) -> Result<(f32, f32), String> {
@@ -205,6 +212,7 @@ fn run() -> Result<(), String> {
     let mut download_dir: Option<std::path::PathBuf> = None;
     let mut no_js = std::env::var_os("COGNET_NO_JS").is_some();
     let mut timing = false;
+    let mut extensions: Vec<String> = Vec::new();
     let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -226,6 +234,12 @@ fn run() -> Result<(), String> {
             "--profile" => profile_dir = Some(next(&mut i)?.into()),
             "--private" => private = true,
             "--download-dir" => download_dir = Some(next(&mut i)?.into()),
+            "--extension" => extensions.push(next(&mut i)?),
+            "--extension-button" => actions.push(Action::ExtensionButton(
+                next(&mut i)?
+                    .parse()
+                    .map_err(|_| "--extension-button wants a number, from 0")?,
+            )),
             "--no-js" => no_js = true,
             // Before any page is loaded, so before any engine looks.
             "--no-jit" => std::env::set_var("COGNET_JS_NO_JIT", "1"),
@@ -372,6 +386,9 @@ fn run() -> Result<(), String> {
 
     if let Some(out) = screenshot {
         let fetcher = headless_fetcher();
+        for dir in &extensions {
+            fetcher.extensions().add(dir)?;
+        }
         let mut app = BrowserApp::with_fetcher(fetcher.clone());
         if no_js {
             app.force_no_javascript();
@@ -434,6 +451,9 @@ fn run() -> Result<(), String> {
                 Action::Type(t) => headless::type_text(&mut app, &fetcher, &t),
                 Action::Key(k) => headless::press_key(&mut app, &fetcher, &k)?,
                 Action::Eval(code) => println!("eval: {}", app.eval_script(&code)),
+                Action::ExtensionButton(n) => {
+                    app.press(cognet_shell::app::Button::Extension(n));
+                }
                 Action::Wait(ms) => headless::wait(&mut app, &fetcher, ms),
             }
             headless::settle(&mut app, &fetcher);
@@ -492,6 +512,9 @@ fn run() -> Result<(), String> {
             None => Fetcher::new(),
         }
     };
+    for dir in &extensions {
+        fetcher.extensions().add(dir)?;
+    }
     // A bug in the engine stops one page, not the browser (see
     // cognet_browser::crash). Reports go to the profile, never in private
     // mode.

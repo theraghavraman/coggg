@@ -150,7 +150,7 @@ globalThis.__c_extension = function (nat, page) {
       set: does("store-set", ([o]) => [name, o]), remove: does("store-remove", ([k]) => [name, [].concat(k)]),
       clear: does("store-clear", () => [name]), getKeys: does("store-keys", () => [name]),
       getBytesInUse: does("store-size", ([k]) => [name, k === undefined || k === null ? null : [].concat(k)]),
-      setAccessLevel: gives(undefined), QUOTA_BYTES: name === "sync" ? 102400 : 10485760, ...(name === "sync" ? { QUOTA_BYTES_PER_ITEM: 8192, MAX_ITEMS: 512, MAX_WRITE_OPERATIONS_PER_MINUTE: 120, MAX_WRITE_OPERATIONS_PER_HOUR: 1800 } : {}),
+      setAccessLevel: does("store-level", ([o]) => [name, String(Object(o).accessLevel)]), QUOTA_BYTES: name === "sync" ? 102400 : 10485760, ...(name === "sync" ? { QUOTA_BYTES_PER_ITEM: 8192, MAX_ITEMS: 512, MAX_WRITE_OPERATIONS_PER_MINUTE: 120, MAX_WRITE_OPERATIONS_PER_HOUR: 1800 } : {}),
     }, "storage." + name, "onChanged");
     const storage = on({ local: area("local"), sync: area("sync"), session: area("session"), managed: { get: gives({}), onChanged: new Listeners("storage.managed.onChanged") }, AccessLevel: { TRUSTED_CONTEXTS: "TRUSTED_CONTEXTS", TRUSTED_AND_UNTRUSTED_CONTEXTS: "TRUSTED_AND_UNTRUSTED_CONTEXTS" } }, "storage", "onChanged");
 

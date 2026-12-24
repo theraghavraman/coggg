@@ -738,15 +738,23 @@ fn decode_webp(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> 
 pub const SVG_DENSITY: u32 = 2;
 
 /// Rasterize an SVG with `resvg`. Scripts, external files and embedded
-/// raster images are never loaded, and text is not drawn (no fonts are
-/// given to the SVG renderer).
+/// raster images are never loaded.
 fn decode_svg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
     use resvg::{tiny_skia, usvg};
     let mut opt = usvg::Options::default();
     // By default usvg opens files named by <image href>: never here.
     opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    let tree = usvg::Tree::from_data(bytes, &opt)
+    let mut tree = usvg::Tree::from_data(bytes, &opt)
         .map_err(|e| format!("the SVG could not be read ({e})"))?;
+    // Its text is written as shapes first: the renderer has no fonts.
+    if bytes.windows(5).any(|w| w == b"<text") {
+        let size = (tree.size().width(), tree.size().height());
+        let text = String::from_utf8_lossy(bytes);
+        let more = crate::inline_svg::with_letters(&text, size);
+        if let Some(t) = more.and_then(|t| usvg::Tree::from_str(&t, &opt).ok()) {
+            tree = t;
+        }
+    }
     let size = tree.size();
     let (cw, ch) = (size.width().ceil(), size.height().ceil());
     if !(cw >= 1.0 && ch >= 1.0) {

@@ -133,6 +133,17 @@ struct Inside {
     /// Tabs an extension may use since the user clicked its button there.
     granted: HashSet<(String, u64)>,
     known: HashMap<String, Weak<Extension>>,
+    /// Stores an extension has opened to its scripts in pages, or shut.
+    opened: HashMap<(String, usize), bool>,
+}
+
+impl Inside {
+    /// Whether scripts in pages may use a store: not the one of the
+    /// session, if nothing else was said.
+    fn open_to_pages(&self, ext: &str, store: usize) -> bool {
+        let said = self.opened.get(&(ext.to_string(), store));
+        said.copied().unwrap_or(store < 2)
+    }
 }
 
 /// Something that only the window can do.
@@ -204,7 +215,19 @@ fn text(j: &Json) -> Datum {
     Datum::Text(j.to_string())
 }
 
+/// What is asked to be written of extensions, to the terminal: what their
+/// scripts write, or with "calls" what they ask for as well.
+fn logged() -> Option<&'static std::ffi::OsStr> {
+    static ON: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var_os("COGNET_EXTENSION_LOG"))
+        .as_deref()
+}
+
 fn reply(home: &Address, id: u64, r: Result<Json, String>) {
+    if logged().is_some_and(|v| v == "calls") {
+        let r: String = format!("{r:?}").chars().take(200).collect();
+        eprintln!("[answer] {id} {r}");
+    }
     match r {
         Ok(Json::Null) => home.tell(id, "done", vec!["".into()]),
         Ok(v) => home.tell(id, "done", vec![text(&v)]),
@@ -425,7 +448,7 @@ impl Manager {
 
     /// What a background script writes to its console.
     pub fn said(&self, e: &Extension, line: &str) {
-        if std::env::var_os("COGNET_EXTENSION_LOG").is_some() {
+        if logged().is_some() {
             eprintln!("[{}] {line}", e.name);
         }
         let mut all = e.note("log").texts();
@@ -544,6 +567,10 @@ impl Manager {
             }
             _ => {
                 let args = Json::parse(v(1)).unwrap_or_default();
+                if logged().is_some_and(|v| v == "calls") {
+                    let args: String = v(1).chars().take(300).collect();
+                    eprintln!("[{}] {} {what} {args}", side.ext.name, a.id);
+                }
                 match self.call(side, home, a.id, what, &args) {
                     Ok(Some(r)) => reply(home, a.id, Ok(r)),
                     Ok(None) => {}
@@ -599,7 +626,7 @@ impl Manager {
                     .find(|x| x.id == t)
                     .map(|x| self.tab_json(&i, &side.ext, x))
             };
-            if let Some(t) = tab.filter(|_| side.kind == Kind::Content || side.frame == 0) {
+            if let Some(t) = tab {
                 m.push(("tab".into(), t));
                 m.push(("frameId".into(), number(side.frame)));
                 m.push(("documentLifecycle".into(), "active".into()));
@@ -1074,8 +1101,16 @@ impl Manager {
         if let Some(what) = what.strip_prefix("store-") {
             let n = STORES.iter().position(|s| arg(0).text() == Some(s));
             let n = n.ok_or("there is no such store")?;
-            if n == 2 && !inside {
+            if !inside && !guard(&self.inside).open_to_pages(&e.id, n) {
                 return Err("Access to storage is not allowed from this context.".into());
+            }
+            if what == "level" {
+                if !inside {
+                    return Err("only the extension's own pages may say that".into());
+                }
+                let open = arg(1).text() == Some("TRUSTED_AND_UNTRUSTED_CONTEXTS");
+                guard(&self.inside).opened.insert((e.id.clone(), n), open);
+                return Ok(Some(Json::Null));
             }
             return self.store(e, n, what, arg(1)).map(Some);
         }
@@ -1451,19 +1486,7 @@ impl Manager {
             }
             "rulesets-get" => Json::List(e.rulesets().iter().map(|t| Json::from(&**t)).collect()),
             "may" => {
-                let has = |p: &String| match Pattern::parse(p) {
-                    Ok(_) => {
-                        let (now, _, sites) = e.permissions();
-                        now.contains(p) || sites.contains(p) || {
-                            let u = p
-                                .replace("://*.", "://")
-                                .replace("*://", "https://")
-                                .replace('*', "x");
-                            Url::parse(&u).is_ok_and(|u| e.may_use(&u))
-                        }
-                    }
-                    Err(_) => e.may(p),
-                };
+                let has = |p: &String| e.has(p);
                 (arg(0).get("permissions").texts().iter().all(has)
                     && arg(0).get("origins").texts().iter().all(has))
                 .into()
@@ -1486,6 +1509,7 @@ impl Manager {
                 ]
                 .concat();
                 all.iter().for_each(|p| e.allow(p, false));
+                self.fire(e, "permissions.onRemoved", &Json::List(vec![arg(0).clone()]));
                 true.into()
             }
             "cookies" | "cookie-get" | "cookie-set" | "cookie-remove" => {
@@ -1680,7 +1704,7 @@ impl Manager {
                 .iter()
                 .filter(|c| c.side.ext.id == e.id && hears(&c.listens))
             {
-                if n < 2 || c.side.kind != Kind::Content {
+                if c.side.kind != Kind::Content || i.open_to_pages(&e.id, n) {
                     c.home.tell(c.hub, "stores", what.clone());
                 }
             }

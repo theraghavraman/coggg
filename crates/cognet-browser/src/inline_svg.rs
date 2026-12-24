@@ -11,9 +11,11 @@ use crate::images::{decode, ImageLimits};
 use cognet_engine::css::values::Color;
 use cognet_engine::dom::{Document, NodeData, NodeId};
 use cognet_engine::image::{ImageEntry, ImageSet, ImageStatus};
+use cognet_engine::layout::view_box;
+use cognet_engine::Rendering;
 use cognet_engine::style::{Property, Size, Source, Styles, SvgPaint};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -22,13 +24,30 @@ const MAX_DRAWINGS: usize = 400;
 /// Most pixels all of a page's drawings may take.
 const MAX_PIXELS: u64 = 16_000_000;
 /// Longest markup accepted for one drawing.
-const MAX_MARKUP: usize = 512 * 1024;
+const MAX_MARKUP: usize = 4 * 1024 * 1024;
 /// Deepest nesting written out.
 const MAX_NESTING: usize = 60;
 /// Most definitions pulled in from elsewhere in the page.
 const MAX_REFERENCES: usize = 64;
 /// Longest side a drawing without a size of its own is rasterized at.
 const UNSIZED: (f32, f32) = (128.0, 1024.0);
+
+/// Of the page's CSS, what is written out as an attribute of the same name.
+const DRAWN: &[Property] = &[
+    Property::FillRule,
+    Property::ClipRule,
+    Property::StrokeLinecap,
+    Property::StrokeLinejoin,
+    Property::StrokeMiterlimit,
+    Property::StrokeDasharray,
+    Property::StrokeDashoffset,
+    Property::FillOpacity,
+    Property::StrokeOpacity,
+    Property::StopColor,
+    Property::StopOpacity,
+    Property::TextAnchor,
+    Property::DominantBaseline,
+];
 
 /// Left out of the written file.
 const SKIPPED: &[&str] = &[
@@ -138,24 +157,16 @@ fn paint_text(p: SvgPaint) -> String {
     }
 }
 
-/// `viewBox="x y w h"`: its width and height.
-fn view_box(doc: &Document, node: NodeId) -> Option<(f32, f32)> {
-    let v = doc.element(node)?.attr("viewbox")?;
-    let n: Vec<f32> = v
-        .split([' ', ',', '\t', '\n'])
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse().ok())
-        .collect::<Option<_>>()?;
-    match n[..] {
-        [_, _, w, h] if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() => Some((w, h)),
-        _ => None,
-    }
-}
-
 /// The size to rasterize at, in CSS pixels: the CSS or attribute size when
-/// it is a fixed one, else the view box within reason (layout scales it).
-fn raster_size(doc: &Document, styles: &Styles, node: NodeId) -> (f32, f32) {
-    let vb = view_box(doc, node);
+/// it is a fixed one, else what the layout has made of it, and before there
+/// is one, the view box within reason.
+fn raster_size(
+    doc: &Document,
+    styles: &Styles,
+    node: NodeId,
+    laid: Option<&(f32, f32)>,
+) -> (f32, f32) {
+    let vb = view_box(doc.element(node));
     let st = styles.get(node);
     let px = |s: Option<Size>| match s {
         Some(Size::Px(v)) if v > 0.0 => Some(v),
@@ -163,6 +174,7 @@ fn raster_size(doc: &Document, styles: &Styles, node: NodeId) -> (f32, f32) {
     };
     let (w, h) = (px(st.map(|s| s.width)), px(st.map(|s| s.height)));
     match (w, h, vb) {
+        _ if laid.is_some() => *laid.unwrap_or(&(300.0, 150.0)),
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some((vw, vh))) => (w, w * vh / vw),
         (None, Some(h), Some((vw, vh))) => (h * vw / vh, h),
@@ -184,6 +196,8 @@ struct Writer<'a> {
     /// Ids written so far, and ids something referred to.
     written: HashSet<String>,
     wanted: Vec<String>,
+    /// The shapes of the letters of each text.
+    letters: HashMap<NodeId, String>,
 }
 
 impl Writer<'_> {
@@ -228,7 +242,11 @@ impl Writer<'_> {
         {
             return;
         }
-        let name = element_name(tag);
+        let written = matches!(tag, "text" | "tspan" | "textpath");
+        if tag == "text" {
+            self.letters = crate::svg_text::shapes(self.doc, self.styles, node);
+        }
+        let name = if written { "g" } else { element_name(tag) };
         self.out.push('<');
         self.out.push_str(name);
         // What the page's CSS sets beats the presentation attributes.
@@ -236,6 +254,25 @@ impl Writer<'_> {
         if let Some(n) = ns {
             let declared = |p| matches!(n.source(p), Source::Declared(_));
             let c = &n.computed;
+            for prop in DRAWN {
+                if declared(*prop) {
+                    let v = c.drawn_text(*prop).unwrap_or(prop.initial_text());
+                    over.push((prop.name(), v.to_string()));
+                }
+            }
+            if root_size.is_none() && declared(Property::Opacity) {
+                over.push(("opacity", c.opacity.to_string()));
+            }
+            if declared(Property::Visibility) {
+                let v = if c.invisible { "hidden" } else { "visible" };
+                over.push(("visibility", v.into()));
+            }
+            if declared(Property::FontSize) {
+                over.push(("font-size", c.font_size.to_string()));
+            }
+            if declared(Property::FontWeight) {
+                over.push(("font-weight", c.font_weight.to_string()));
+            }
             for (attr, prop, value) in [
                 ("fill", Property::Fill, paint_text(c.fill)),
                 ("stroke", Property::Stroke, paint_text(c.stroke)),
@@ -278,6 +315,9 @@ impl Writer<'_> {
             {
                 continue;
             }
+            if written && matches!(key, "x" | "y" | "dx" | "dy" | "rotate" | "textlength") {
+                continue;
+            }
             if key == "href" {
                 // Only references inside the page.
                 let Some(id) = value.trim().strip_prefix('#') else {
@@ -310,6 +350,13 @@ impl Writer<'_> {
         self.out.push('>');
         for &c in &self.doc.node(node).children {
             match &self.doc.node(c).data {
+                NodeData::Text(_) if written => {
+                    if let Some(d) = self.letters.remove(&c) {
+                        self.out.push_str("<path d=\"");
+                        self.out.push_str(&d);
+                        self.out.push_str("\"/>");
+                    }
+                }
                 NodeData::Text(t) => escape(t, &mut self.out),
                 NodeData::Element(_) => self.element(c, None, depth + 1),
                 _ => {}
@@ -337,6 +384,7 @@ fn markup(doc: &Document, styles: &Styles, node: NodeId, size: (f32, f32)) -> Op
         out: String::new(),
         written: HashSet::new(),
         wanted: Vec::new(),
+        letters: HashMap::new(),
     };
     w.element(node, Some(size), 0);
     // Definitions from other drawings in the page, and what they refer to.
@@ -365,8 +413,27 @@ fn markup(doc: &Document, styles: &Styles, node: NodeId, size: (f32, f32)) -> Op
     (w.out.len() <= MAX_MARKUP).then_some(w.out)
 }
 
+/// A drawing that is a file of its own, with its text as shapes. `None` when
+/// it can't be read this way.
+pub(crate) fn with_letters(text: &str, size: (f32, f32)) -> Option<String> {
+    let doc = cognet_engine::html::xml::parse(text).ok()?.doc;
+    let sheets = doc.find_all("style").into_iter().map(|n| {
+        let css = doc.text_content(n);
+        cognet_engine::css::parse_stylesheet(&css, cognet_engine::css::Origin::Author, "svg", None)
+    });
+    let sheets = sheets.collect();
+    let s = cognet_engine::StyledDocument::new(doc, sheets);
+    let root = s.doc.find_first("svg")?;
+    // What was written stands, whatever this makes of it.
+    let out = markup(&s.doc, &s.styles, root, size)?;
+    out.contains("<path").then_some(out)
+}
+
 /// Rasterize every outermost inline `<svg>` of the page into `set`.
 /// Drawings already in `old` (same markup and size) are reused.
+///
+/// Sizes that only the layout knows come from the set before, too: see
+/// [`fit_inline_svgs`].
 pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, set: &mut ImageSet) {
     let limits = ImageLimits::default();
     let mut pixels = 0u64;
@@ -383,7 +450,11 @@ pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, s
         if nested {
             continue;
         }
-        let size = raster_size(doc, styles, node);
+        let laid = old.laid.get(&node);
+        if let Some(l) = laid {
+            set.laid.insert(node, *l);
+        }
+        let size = raster_size(doc, styles, node, laid);
         let status = match markup(doc, styles, node, size) {
             None => ImageStatus::Failed("the drawing is too large".into()),
             Some(text) => {
@@ -431,5 +502,56 @@ pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, s
                 status,
             },
         );
+    }
+}
+
+/// After a layout: drawings whose size was only a guess, and a wrong one,
+/// are to be drawn again. Returns whether there are any.
+pub(crate) fn fit_inline_svgs(doc: &Document, styles: &Styles, r: &Rendering, set: &mut ImageSet) -> bool {
+    if set.drawings.is_empty() {
+        return false;
+    }
+    let mut again = false;
+    let mut all: Vec<(NodeId, (f32, f32))> = Vec::new();
+    let mut note = |b: &cognet_engine::layout::LayoutBox| {
+        if let Some(n) = b.node.filter(|n| doc.tag(*n) == Some("svg")) {
+            all.push((n, (b.dims.content.width, b.dims.content.height)));
+        }
+        for f in b.lines.iter().flat_map(|l| &l.fragments) {
+            let svg = doc.tag(f.source) == Some("svg");
+            if let Some(r) = f.image_content.filter(|_| svg) {
+                all.push((f.source, (r.width, r.height)));
+            }
+        }
+    };
+    if let Some(root) = &r.layout.root {
+        root.walk(&mut note);
+    }
+    for (n, (w, h)) in all {
+        let was = raster_size(doc, styles, n, set.laid.get(&n));
+        let off = |a: f32, b: f32| (a - b).abs() > 0.5;
+        if w < 1.0 || h < 1.0 || !off(was.0, w) && !off(was.1, h) {
+            continue;
+        }
+        // A picture of the right shape that is large enough will do.
+        let shape = (was.0 / was.1) / (w / h);
+        let known = view_box(doc.element(n)).is_some() && (0.99..1.01).contains(&shape);
+        if known && was.0 >= w && was.0 <= 4.0 * w.max(32.0) {
+            continue;
+        }
+        set.laid.insert(n, (w, h));
+        again = true;
+    }
+    again
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_file_with_text() {
+        let t = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"20\"><title>b: p</title><g fill=\"#fff\" text-anchor=\"middle\" font-size=\"110\"><text x=\"195\" y=\"150\" fill=\"#010101\" transform=\"scale(.1)\">hi</text></g></svg>";
+        let out = super::with_letters(t, (96.0, 20.0)).expect("it can be read");
+        assert!(out.contains("<g") && out.contains("<path d=\"M"), "{out}");
+        assert!(resvg::usvg::Tree::from_str(&out, &Default::default()).is_ok(), "{out}");
     }
 }

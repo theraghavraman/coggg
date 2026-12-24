@@ -101,3 +101,19 @@ fn form_pseudo_classes() {
     assert!(m(&d, ":read-only", "v"));
     assert!(m(&d, ":read-write", "q"));
 }
+
+#[test]
+fn quotes_and_brackets_that_mean_nothing() {
+    use cognet_engine::css::{parse_stylesheet, selector::parse_selector_list, Origin};
+    let list = parse_selector_list(
+        r#"[style^="a: url(\"data:image/gif;base64,"], .w-\[1px\,2px\], .q\"x, .\(, #end"#,
+    );
+    assert_eq!(list.map(|l| l.len()), Some(5));
+    let sheet = parse_stylesheet(
+        "[a=\"\\\"(\"] { color: red }\n.x\\{ { color: red }\n.y { content: \"open\n; color: red }\n.z\\:b, .z { color: red }",
+        Origin::Author,
+        "t",
+        None,
+    );
+    assert_eq!(sheet.rules.len(), 4);
+}

@@ -317,6 +317,16 @@ impl BrowserApp {
         })
     }
 
+    /// The page is another: its frames go. What the button of an extension
+    /// shows stays.
+    pub(crate) fn drop_frames(&mut self) {
+        let own = |n: Option<NodeId>| n.filter(|n| *n == POPUP);
+        self.frames.retain(|f| f.node == POPUP);
+        self.frame_hover = own(self.frame_hover);
+        self.frame_press = own(self.frame_press);
+        self.frame_focus = own(self.frame_focus);
+    }
+
     /// The frames of the page shown, for tests and tools.
     pub fn frame_count(&self) -> usize {
         self.frames.len()
@@ -563,7 +573,12 @@ impl BrowserApp {
     /// another tab.
     pub(crate) fn go_window(&mut self, g: Going) {
         if g.window == self.window.0 {
-            let go = if g.replace {
+            // The empty page a frame has at first is no place to go back to.
+            let empty = |p: &Page| p.url.as_str() == "about:blank";
+            let first = self.within.is_some()
+                && self.nav.history.entries().len() < 2
+                && self.page.as_ref().is_none_or(empty);
+            let go = if g.replace || first {
                 NavRequest::Replace(g.url)
             } else {
                 NavRequest::Go(g.url)
@@ -603,7 +618,13 @@ impl BrowserApp {
         if let Some(w) = self.within.as_mut() {
             return w.up.push(Up::Close(window));
         }
-        let opened = office().window(window).is_some_and(|w| w.opener.is_some());
+        let shown = |f: &Frame| f.node == POPUP && f.app.window.0 == window;
+        if self.frames.iter().any(shown) {
+            return self.close_popup();
+        }
+        let of_extension = |p: &Page| p.url.scheme() == cognet_browser::extensions::SCHEME;
+        let opened = office().window(window).is_some_and(|w| w.opener.is_some())
+            || self.window.0 == window && self.page.as_ref().is_some_and(of_extension);
         if !opened || self.tabs.len() < 2 {
             return;
         }

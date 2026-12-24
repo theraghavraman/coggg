@@ -8,7 +8,7 @@ pub mod rules;
 pub mod zip;
 
 pub use json::Json;
-pub use page::list_html;
+pub use page::{asked, list_html};
 pub use pattern::Pattern;
 
 use rules::{Question, Rule, Rules, Verdict};
@@ -471,6 +471,24 @@ impl Extension {
         self.hosts.iter().any(|p| p.is_of(u)) || guard(&self.kept).more.iter().any(more)
     }
 
+    /// Whether it has a permission: something it may do, or sites.
+    pub fn has(&self, what: &str) -> bool {
+        let Ok(p) = Pattern::parse(what) else {
+            return self.may(what);
+        };
+        let more = |m: &String| Pattern::parse(m).is_ok_and(|m| m.covers(&p));
+        self.hosts.iter().any(|h| h.covers(&p)) || guard(&self.kept).more.iter().any(more)
+    }
+
+    /// Whether its package says that it may ask for it.
+    pub fn may_ask(&self, what: &str) -> bool {
+        let covers = |o: &String| {
+            let (o, w) = (Pattern::parse(o), Pattern::parse(what));
+            matches!((o, w), (Ok(o), Ok(w)) if o.covers(&w))
+        };
+        self.optional.iter().any(|o| o == what || covers(o))
+    }
+
     /// All it may do, those things it may ask for, and all sites it has
     /// something to do with.
     pub fn permissions(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -491,7 +509,7 @@ impl Extension {
 
     /// The user lets it do one more of the things it may ask for, or not.
     pub fn allow(&self, what: &str, yes: bool) {
-        if !self.optional.iter().any(|o| o == what) {
+        if !self.may_ask(what) {
             return;
         }
         {
