@@ -23,7 +23,7 @@ fn dim(v: &str, ignore_zero: bool) -> Option<String> {
         Size::Px(p) => Some(format!("{p}px")),
         Size::Percent(p) if ignore_zero && p == 0.0 => None,
         Size::Percent(p) => Some(format!("{p}%")),
-        Size::Calc(..) | Size::Auto => None,
+        Size::Calc(..) | Size::Math(_) | Size::Auto => None,
     }
 }
 

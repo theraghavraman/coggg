@@ -168,11 +168,11 @@ fn raster_size(
 ) -> (f32, f32) {
     let vb = view_box(doc.element(node));
     let st = styles.get(node);
-    let px = |s: Option<Size>| match s {
-        Some(Size::Px(v)) if v > 0.0 => Some(v),
+    let px = |s: Option<&Size>| match s {
+        Some(Size::Px(v)) if *v > 0.0 => Some(*v),
         _ => None,
     };
-    let (w, h) = (px(st.map(|s| s.width)), px(st.map(|s| s.height)));
+    let (w, h) = (px(st.map(|s| &s.width)), px(st.map(|s| &s.height)));
     match (w, h, vb) {
         _ if laid.is_some() => *laid.unwrap_or(&(300.0, 150.0)),
         (Some(w), Some(h), _) => (w, h),

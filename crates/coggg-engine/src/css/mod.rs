@@ -6,6 +6,7 @@
 //! line it came from so the inspector can point at it.
 
 pub mod color;
+pub mod math;
 pub mod selector;
 pub mod values;
 

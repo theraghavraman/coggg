@@ -24,8 +24,8 @@ pub use replaced::{parse_dimension_attr, view_box, ImageLayoutInfo};
 use crate::css::values::Color;
 use crate::dom::{Document, NodeData, NodeId};
 use crate::style::{
-    format_px as px, Clear, ComputedStyle, Display, ListStyle, Overflow, Position, Size, Styles,
-    TextDecoration,
+    fmt_size, format_px as px, Clear, ComputedStyle, Display, ListStyle, Overflow, Position, Size,
+    Styles, TextDecoration,
 };
 use crate::text::{FontSpec, TextMeasurer};
 
@@ -969,21 +969,21 @@ impl Ctx<'_> {
 
     /// A height property as content pixels: percentages need a containing
     /// block whose height is known.
-    pub(crate) fn known_height(&self, s: Size) -> Option<f32> {
+    pub(crate) fn known_height(&self, s: &Size) -> Option<f32> {
         match s {
             Size::Auto => None,
-            Size::Px(h) => Some(h),
-            Size::Percent(_) | Size::Calc(..) => {
+            Size::Px(h) => Some(*h),
+            Size::Percent(_) | Size::Calc(..) | Size::Math(_) => {
                 let around = self.heights.borrow().last().copied().flatten()?;
-                s.resolve(around).map(|h| h.max(0.0))
+                s.resolve_size(around)
             }
         }
     }
 
     /// `h` within `min-height` and `max-height`.
     pub(crate) fn clamp_height(&self, st: &ComputedStyle, h: f32) -> f32 {
-        let h = self.known_height(st.max_height).map_or(h, |m| h.min(m));
-        self.known_height(st.min_height).map_or(h, |m| h.max(m))
+        let h = self.known_height(&st.max_height).map_or(h, |m| h.min(m));
+        self.known_height(&st.min_height).map_or(h, |m| h.max(m))
     }
 
     /// The inline-blocks placed since `mark`.
@@ -1233,7 +1233,7 @@ fn keeps_margins(ctx: &Ctx, b: &BuildBlock, st: &ComputedStyle) -> bool {
 /// Whether nothing (padding or a border) is between a box's edge on this
 /// side (0 the top, 2 the bottom) and what is in it.
 fn is_open(st: &ComputedStyle, side: usize, cb_w: f32) -> bool {
-    st.used_border()[side] == 0.0 && st.padding[side].resolve(cb_w).unwrap_or(0.0) == 0.0
+    st.used_border()[side] == 0.0 && st.padding[side].resolve_size(cb_w).unwrap_or(0.0) == 0.0
 }
 
 fn only_marks(items: &[InlineItem]) -> bool {
@@ -1296,8 +1296,8 @@ fn is_button(ctx: &Ctx, node: NodeId) -> bool {
 /// Horizontal padding + border + non-auto margins of a block at a given
 /// containing-block width.
 pub(crate) fn horizontal_extras(st: &ComputedStyle, cb_w: f32) -> (f32, f32) {
-    let pad =
-        st.padding[1].resolve(cb_w).unwrap_or(0.0) + st.padding[3].resolve(cb_w).unwrap_or(0.0);
+    let pad = st.padding[1].resolve_size(cb_w).unwrap_or(0.0)
+        + st.padding[3].resolve_size(cb_w).unwrap_or(0.0);
     let b = st.used_border();
     let margins =
         st.margin[1].resolve(cb_w).unwrap_or(0.0) + st.margin[3].resolve(cb_w).unwrap_or(0.0);
@@ -1349,7 +1349,8 @@ pub(crate) fn layout_block(
     let (mut notes, pad, border, margin, replaced, content_w) = (|| {
         let mut notes = Vec::new();
 
-        let pad: [f32; 4] = std::array::from_fn(|i| st.padding[i].resolve(cb_w).unwrap_or(0.0));
+        let pad: [f32; 4] =
+            std::array::from_fn(|i| st.padding[i].resolve_size(cb_w).unwrap_or(0.0));
         let border = st.used_border();
         let mut margin: [Option<f32>; 4] = std::array::from_fn(|i| st.margin[i].resolve(cb_w));
         let horiz_extra = pad[1] + pad[3] + border[1] + border[3];
@@ -1372,7 +1373,7 @@ pub(crate) fn layout_block(
         } else if forced_width.is_some() {
             None
         } else {
-            st.width.resolve(cb_w).or_else(|| width_from_ratio(st))
+            st.width.resolve_size(cb_w).or_else(|| width_from_ratio(st))
         };
         let mut content_w;
         match (explicit_w, &forced_width) {
@@ -1391,7 +1392,7 @@ pub(crate) fn layout_block(
             }
             (Some(w), None) => {
                 content_w = w;
-                notes.push(match st.width {
+                notes.push(match &st.width {
                     Size::Percent(p) => format!(
                         "Width {}: width is {p}% of the containing block ({})",
                         px(w),
@@ -1400,9 +1401,15 @@ pub(crate) fn layout_block(
                     Size::Auto => format!(
                         "Width {}: the height ({}) times the aspect-ratio",
                         px(w),
-                        fmt_auto(st.height)
+                        fmt_size(&st.height, "auto")
                     ),
-                    _ => format!("Width {}: set by the width property", px(w)),
+                    s @ (Size::Calc(..) | Size::Math(_)) => format!(
+                        "Width {}: width is {}, where 100% is the containing block's {}",
+                        px(w),
+                        fmt_size(s, "auto"),
+                        px(cb_w)
+                    ),
+                    Size::Px(_) => format!("Width {}: set by the width property", px(w)),
                 });
             }
             (None, None) if st.width_keyword.is_some() || is_button(ctx, b.node) => {
@@ -1432,7 +1439,7 @@ pub(crate) fn layout_block(
         let mut clamped = false;
         if let Some(mx) = st
             .max_width
-            .resolve(cb_w)
+            .resolve_size(cb_w)
             .filter(|_| forced_width.is_none())
         {
             if content_w > mx {
@@ -1447,7 +1454,7 @@ pub(crate) fn layout_block(
         }
         if let Some(mn) = st
             .min_width
-            .resolve(cb_w)
+            .resolve_size(cb_w)
             .filter(|_| forced_width.is_none() && replaced.is_none())
         {
             if content_w < mn {
@@ -1501,8 +1508,10 @@ pub(crate) fn layout_block(
     let x = cb_x + margin[3] + border[3] + pad[3];
     let content_y = y + margin[0] + border[0] + pad[0];
     // The content height, when it doesn't depend on the content.
-    let definite_h =
-        given_h.or_else(|| ctx.known_height(st.height).map(|h| ctx.clamp_height(st, h)));
+    let definite_h = given_h.or_else(|| {
+        ctx.known_height(&st.height)
+            .map(|h| ctx.clamp_height(st, h))
+    });
 
     // A block formatting context keeps its own floats; a positioned box is
     // the containing block of the absolutely positioned boxes inside it.
@@ -1774,7 +1783,7 @@ pub(crate) fn layout_block(
     });
     let below = below.filter(|m| {
         // Unless `min-height` makes room for it.
-        let least = ctx.known_height(st.min_height).unwrap_or(0.0);
+        let least = ctx.known_height(&st.min_height).unwrap_or(0.0);
         cursor - m.total() - content_y >= least
     });
     if let Some(m) = below {
@@ -1830,8 +1839,8 @@ pub(crate) fn layout_block(
                     ));
                     content_h = h;
                 }
-                Size::Percent(_) | Size::Calc(..) if ctx.known_height(st.height).is_some() => {
-                    let h = ctx.known_height(st.height).unwrap_or(content_h);
+                Size::Percent(_) | Size::Calc(..) | Size::Math(_) if ctx.known_height(&st.height).is_some() => {
+                    let h = ctx.known_height(&st.height).unwrap_or(content_h);
                     notes.push(format!(
                         "Height {}: the height property's percentage of the containing block's height (content needs {})",
                         px(h),
@@ -1839,7 +1848,7 @@ pub(crate) fn layout_block(
                     ));
                     content_h = h;
                 }
-                Size::Percent(_) | Size::Calc(..) => notes.push(format!(
+                Size::Percent(_) | Size::Calc(..) | Size::Math(_) => notes.push(format!(
                 "Height {}: percentage height ignored because the containing block's height is auto",
                 px(content_h)
             )),
@@ -1860,7 +1869,7 @@ pub(crate) fn layout_block(
                     )),
                 },
             }
-            if let Some(mx) = ctx.known_height(st.max_height) {
+            if let Some(mx) = ctx.known_height(&st.max_height) {
                 if content_h > mx {
                     notes.push(format!(
                         "max-height clamps the height from {} to {}",
@@ -1870,7 +1879,7 @@ pub(crate) fn layout_block(
                     content_h = mx;
                 }
             }
-            if let Some(mn) = ctx.known_height(st.min_height) {
+            if let Some(mn) = ctx.known_height(&st.min_height) {
                 if content_h < mn {
                     notes.push(format!(
                         "min-height raises the height from {} to {}",
@@ -2089,13 +2098,13 @@ fn fit_children(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, h: f32, depth: us
             c.translate(0.0, moved);
         }
         let Some((cb, st)) = block else { continue };
-        let relative = [st.height, st.min_height, st.max_height]
+        let relative = [&st.height, &st.min_height, &st.max_height]
             .iter()
             .any(|s| s.is_relative());
         if !relative || ctx.is_image(cb.node) || c.node != Some(cb.node) {
             continue;
         }
-        let wanted = st.height.resolve(h).unwrap_or(c.fit.own);
+        let wanted = st.height.resolve_size(h).unwrap_or(c.fit.own);
         let wanted = ctx.clamp_height(st, wanted.max(0.0));
         let was = c.dims.content.height;
         fit_height(ctx, cb, c, wanted, depth + 1);
@@ -2105,16 +2114,9 @@ fn fit_children(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, h: f32, depth: us
     }
 }
 
-fn fmt_auto(s: Size) -> String {
-    match s {
-        Size::Px(v) => px(v),
-        _ => "auto".into(),
-    }
-}
-
 /// `aspect-ratio` with a fixed height and `width: auto`: the content width.
 fn width_from_ratio(st: &ComputedStyle) -> Option<f32> {
-    match (st.aspect_ratio, st.width, st.height) {
+    match (st.aspect_ratio, &st.width, &st.height) {
         (Some(r), Size::Auto, Size::Px(h)) => Some(h * r.ratio),
         _ => None,
     }
@@ -2158,7 +2160,11 @@ fn place_positioned_item(ctx: &Ctx, lb: &mut LayoutBox, cb_w: f32) {
 /// layout, without changing the space they take. Percentages are of the
 /// box itself.
 fn apply_translate(styles: &Styles, b: &mut LayoutBox) {
-    if let Some(t) = b.node.and_then(|n| styles.get(n)).and_then(|s| s.translate) {
+    if let Some(t) = b
+        .node
+        .and_then(|n| styles.get(n))
+        .and_then(|s| s.translate.as_ref())
+    {
         let bb = b.dims.border_box();
         let dx = t.0.resolve(bb.width).unwrap_or(0.0);
         let dy = t.1.resolve(bb.height).unwrap_or(0.0);
@@ -2187,7 +2193,7 @@ fn relative_offset(ctx: &Ctx, st: &ComputedStyle, cb_w: f32) -> (f32, f32) {
         (None, Some(r)) => -r,
         _ => 0.0,
     };
-    let dy = match (ctx.known_height(st.top), ctx.known_height(st.bottom)) {
+    let dy = match (ctx.known_height(&st.top), ctx.known_height(&st.bottom)) {
         (Some(t), _) => t,
         (None, Some(b)) => -b,
         _ => 0.0,
@@ -2210,8 +2216,8 @@ pub(crate) fn shrink_to_fit(ctx: &Ctx, b: &BuildBlock, avail: f32, depth: usize)
     if b.anon_table {
         return w;
     }
-    let w = st.max_width.resolve(avail).map_or(w, |m| w.min(m));
-    st.min_width.resolve(avail).map_or(w, |m| w.max(m))
+    let w = st.max_width.resolve_size(avail).map_or(w, |m| w.min(m));
+    st.min_width.resolve_size(avail).map_or(w, |m| w.max(m))
 }
 
 /// The content width of a box with `width: min-content`, `max-content` or
@@ -2255,7 +2261,7 @@ fn layout_float(
     let cursor = below.map_or(cursor, |y| y.max(cursor));
     let forced = if ctx.is_image(b.node)
         || st.display == Display::Table
-        || st.width.resolve(cb_w).is_some()
+        || st.width.resolve_size(cb_w).is_some()
     {
         None
     } else {
@@ -2310,7 +2316,7 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
     let (extras, margins) = horizontal_extras(st, cb.width);
     let forced = if ctx.is_image(b.node)
         || st.display == Display::Table
-        || st.width.resolve(cb.width).is_some()
+        || st.width.resolve_size(cb.width).is_some()
     {
         None
     } else if let Some(k) = st.width_keyword {
@@ -2331,13 +2337,13 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
     };
     ctx.heights.borrow_mut().push(Some(cb.height));
     let as_is = ctx.is_image(b.node) || st.height_of_content;
-    if let (Some(t), Some(bo), Size::Auto, false) = (top, bottom, st.height, as_is) {
-        let part = |s: Size| s.resolve(cb.width).unwrap_or(0.0);
+    if let (Some(t), Some(bo), Size::Auto, false) = (top, bottom, &st.height, as_is) {
+        let part = |s: &Size| s.resolve(cb.width).unwrap_or(0.0);
         let border = st.used_border();
-        let v_extra = part(st.padding[0])
-            + part(st.padding[2])
-            + part(st.margin[0])
-            + part(st.margin[2])
+        let v_extra = part(&st.padding[0]).max(0.0)
+            + part(&st.padding[2]).max(0.0)
+            + part(&st.margin[0])
+            + part(&st.margin[2])
             + border[0]
             + border[2];
         let h = (cb.height - t - bo - v_extra).max(0.0);
@@ -2349,20 +2355,20 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
     // them, unlike a picture.
     if crate::forms::is_rendered_control(ctx.doc, b.node) {
         let bb = lb.dims.border_box();
-        let part = |s: Size| s.resolve(cb.width).unwrap_or(0.0);
-        if let (Some(l), Some(r), Size::Auto) = (left, right, st.width) {
-            let w = cb.width - l - r - part(st.margin[1]) - part(st.margin[3]);
+        let part = |s: &Size| s.resolve(cb.width).unwrap_or(0.0);
+        if let (Some(l), Some(r), Size::Auto) = (left, right, &st.width) {
+            let w = cb.width - l - r - part(&st.margin[1]) - part(&st.margin[3]);
             lb.dims.content.width = (lb.dims.content.width + w - bb.width).max(0.0);
         }
-        if let (Some(t), Some(bo), Size::Auto) = (top, bottom, st.height) {
-            let h = cb.height - t - bo - part(st.margin[0]) - part(st.margin[2]);
+        if let (Some(t), Some(bo), Size::Auto) = (top, bottom, &st.height) {
+            let h = cb.height - t - bo - part(&st.margin[0]) - part(&st.margin[2]);
             lb.dims.content.height = (lb.dims.content.height + h - bb.height).max(0.0);
         }
     }
     // `margin: auto` between two given sides takes the room that is left.
-    let share = |before: Size, after: Size, free: f32, below_zero: bool| {
+    let share = |before: &Size, after: &Size, free: f32, below_zero: bool| {
         let free = if below_zero { free } else { free.max(0.0) };
-        let part = |s: Size| s.resolve(cb.width);
+        let part = |s: &Size| s.resolve(cb.width);
         match (part(before), part(after)) {
             (None, None) => (free / 2.0, free / 2.0),
             (None, Some(a)) => (free - a, a),
@@ -2373,12 +2379,12 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
     let bb = lb.dims.border_box();
     if let (Some(l), Some(r)) = (left, right) {
         let free = cb.width - l - r - bb.width;
-        let (before, after) = share(st.margin[3], st.margin[1], free, false);
+        let (before, after) = share(&st.margin[3], &st.margin[1], free, false);
         (lb.dims.margin.left, lb.dims.margin.right) = (before, after);
     }
     if let (Some(t), Some(bo)) = (top, bottom) {
         let free = cb.height - t - bo - bb.height;
-        let (before, after) = share(st.margin[0], st.margin[2], free, true);
+        let (before, after) = share(&st.margin[0], &st.margin[2], free, true);
         (lb.dims.margin.top, lb.dims.margin.bottom) = (before, after);
     }
     let mb = lb.dims.margin_box();
@@ -2496,7 +2502,7 @@ fn measure_min_content(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 {
         && st.flex_wrap == crate::style::FlexWrap::NoWrap
     {
         // A single-line flex row can't wrap: its minimum is its items side by side.
-        let gaps = st.column_gap * widths.len().saturating_sub(1) as f32;
+        let gaps = st.gaps(0.0, None).1 * widths.len().saturating_sub(1) as f32;
         return clamp_px(st, widths.iter().sum::<f32>() + gaps);
     } else {
         0.0

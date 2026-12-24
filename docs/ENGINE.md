@@ -371,9 +371,10 @@ start page as "Images (v0.3)").
 - **Custom properties and `var()`**, with fallbacks, inherited like any
   inherited property, in shorthands too (`padding: var(--pad)`). A
   variable that isn't set makes its declaration unset, as CSS says.
-- **`calc()`, `min()`, `max()` and `clamp()`** in any length. A `calc()`
-  that mixes a percentage with lengths (`calc(100% - 40px)`) is resolved
-  by layout against the containing block.
+- **`calc()`, `min()`, `max()` and `clamp()`** in any length, also inside
+  each other. One that mixes a percentage with lengths (`calc(100% - 40px)`,
+  `min(600px, 100% - 40px)`) is resolved by layout against the containing
+  block.
 - **Viewport units:** `vw`, `vh`, `vmin`, `vmax` (and `svh`, `lvh`, `dvh`).
   Styles are worked out per window width, so `vh` uses an 800px tall
   viewport.
@@ -1073,7 +1074,7 @@ inspector names the source and line of every declaration.
 | `align-items`, `align-self` | `stretch`/`normal`, `flex-start`/`start`, `flex-end`/`end`, `center`, `baseline`; `align-self` also `auto` | no |
 | `align-content` | as `justify-content`, plus `stretch` (the default) | no |
 | `place-content`, `place-items`, `place-self` | shorthands (the `justify-*` half of `place-items`/`place-self` applies in grids) | no |
-| `gap`, `row-gap`, `column-gap` | fixed lengths (px, em, rem) and `normal`; percentages are invalid | no |
+| `gap`, `row-gap`, `column-gap` | length, % of the container's content box (of a height that isn't known: 0), `normal` | no |
 | `color` | named colors, `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`, `color-mix()`, `light-dark()`, `transparent`, `currentcolor` | yes |
 | `background-color`, `background` (color, first image, repeat, position, size) | colors | no |
 | `font-size` | px, em, rem, %, pt, keywords, `smaller`, `larger` | yes |
@@ -1136,9 +1137,8 @@ container, for one line in a fixed-size container) and are spread by
 `align-items`, with `stretch` growing items whose cross size is `auto`.
 The inside of each item is laid out by the normal block and inline code.
 
-Not supported in flex layout: percentage gaps, `last baseline`, and
-`safe`/`unsafe` overflow alignment (both are accepted and treated as the
-plain keyword).
+Not supported in flex layout: `last baseline` and `safe`/`unsafe` overflow
+alignment (both are accepted and treated as the plain keyword).
 
 ## Tables (v0.6)
 

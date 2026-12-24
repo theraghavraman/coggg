@@ -79,7 +79,8 @@ fn length(t: &str, width: f32) -> Option<f32> {
         crate::css::values::Length::Px(v) => Some(v),
         crate::css::values::Length::Em(e) | crate::css::values::Length::Rem(e) => Some(e * 16.0),
         crate::css::values::Length::Percent(p) => Some(p / 100.0 * width),
-        crate::css::values::Length::Calc(p, n) => Some(p / 100.0 * width + n),
+        crate::css::values::Length::Calc(p, n) => Some((p / 100.0 * width + n).max(0.0)),
+        crate::css::values::Length::Math(m) => Some(m.resolve(width).max(0.0)),
     }
 }
 
@@ -420,6 +421,7 @@ struct Arranged<'a> {
 fn arrange<'a>(ctx: &Ctx, b: &'a BuildBlock, width: f32, height: Option<f32>) -> Arranged<'a> {
     let st = ctx.style(b.node);
     let g = &st.grid;
+    let (row_gap, column_gap) = st.gaps(width, height);
     let mut note = None;
     let mut read = |name: &str, value: &str, size: f32, gap: f32| {
         axis(value, size, gap).unwrap_or_else(|| {
@@ -438,13 +440,13 @@ fn arrange<'a>(ctx: &Ctx, b: &'a BuildBlock, width: f32, height: Option<f32>) ->
         "grid-template-columns",
         &g.template_columns,
         width,
-        st.column_gap,
+        column_gap,
     );
     let mut rows = read(
         "grid-template-rows",
         &g.template_rows,
         height.unwrap_or(0.0),
-        st.row_gap,
+        row_gap,
     );
     if height.is_none() && g.template_rows.contains('%') {
         // Percentages of an unknown height count as auto.
@@ -611,7 +613,7 @@ pub(crate) fn intrinsic_width(ctx: &Ctx, b: &BuildBlock, depth: usize, max: bool
     let st = ctx.style(b.node);
     let a = arrange(ctx, b, 0.0, None);
     let n = a.cols.tracks.len();
-    let gap = st.column_gap;
+    let (_, gap) = st.gaps(0.0, None);
     let mut sizes: Vec<f32> = a
         .cols
         .tracks
@@ -644,7 +646,7 @@ fn column_sizes(
     stretch: bool,
 ) -> Vec<f32> {
     let st = ctx.style(b.node);
-    let gap = st.column_gap;
+    let (_, gap) = st.gaps(width, None);
     let tracks = &a.cols.tracks;
     let n = tracks.len();
     // Fixed tracks first, then auto tracks at their content, then the fr
@@ -912,6 +914,7 @@ pub(crate) fn layout_grid(
         _ => None,
     };
     let a = arrange(ctx, b, width, fixed_h);
+    let (row_gap, column_gap) = st.gaps(width, fixed_h);
     let mut notes: Vec<String> = a.note.iter().cloned().collect();
     let n = a.cols.tracks.len();
     let col_stretch = matches!(
@@ -919,7 +922,7 @@ pub(crate) fn layout_grid(
         ContentAlign::Start | ContentAlign::Stretch
     );
     let sizes = column_sizes(ctx, b, &a, width, depth, col_stretch);
-    let col_x = offsets(&sizes, st.column_gap, Some(width), st.justify_content);
+    let col_x = offsets(&sizes, column_gap, Some(width), st.justify_content);
     notes.push(format!(
         "Grid with {n} column{}: {}",
         if n == 1 { "" } else { "s" },
@@ -957,18 +960,18 @@ pub(crate) fn layout_grid(
         .map(|(lb, ..)| lb.dims.margin_box().height)
         .collect();
     let row_stretch = st.align_content == ContentAlign::Stretch;
-    let mut row_h = row_sizes(&a, &heights, st.row_gap, fixed_h, row_stretch);
-    let gaps = st.row_gap * (row_h.len() as f32 - 1.0).max(0.0);
+    let mut row_h = row_sizes(&a, &heights, row_gap, fixed_h, row_stretch);
+    let gaps = row_gap * (row_h.len() as f32 - 1.0).max(0.0);
     let mut total = row_h.iter().sum::<f32>() + gaps;
     let mut room = fixed_h;
     if let (None, Some(m)) = (fixed_h, min_h) {
         if total < m {
-            row_h = row_sizes(&a, &heights, st.row_gap, min_h, row_stretch);
+            row_h = row_sizes(&a, &heights, row_gap, min_h, row_stretch);
             total = row_h.iter().sum::<f32>() + gaps;
             room = min_h;
         }
     }
-    let row_y = offsets(&row_h, st.row_gap, room, st.align_content);
+    let row_y = offsets(&row_h, row_gap, room, st.align_content);
     let mut children = Vec::new();
     for (((mut lb, left, _), c), item) in boxes.into_iter().zip(&a.cells).zip(&a.items) {
         let last = c.row + c.rows - 1;
@@ -978,12 +981,12 @@ pub(crate) fn layout_grid(
         if let Some(n) = lb.node {
             let ist = ctx.style(n);
             if let BuildChild::Block(cb) = item {
-                let sizes = [ist.height, ist.min_height, ist.max_height];
+                let sizes = [&ist.height, &ist.min_height, &ist.max_height];
                 if !cb.anon_table && sizes.iter().any(|s| s.is_relative()) {
                     // Percentages of the cell's height.
                     ctx.heights.borrow_mut().push(Some(h));
                     let own = lb.fit.own;
-                    let wanted = ctx.known_height(ist.height).unwrap_or(own);
+                    let wanted = ctx.known_height(&ist.height).unwrap_or(own);
                     let wanted = ctx.clamp_height(ist, wanted);
                     ctx.heights.borrow_mut().pop();
                     super::fit_height(ctx, cb, &mut lb, wanted, depth + 1);
@@ -1058,16 +1061,16 @@ fn layout_item(
     }
     let (ex, mg) = horizontal_extras(ist, w);
     let fill = (w - ex - mg).max(0.0);
-    let mut content = match ist.width.resolve(w) {
+    let mut content = match ist.width.resolve_size(w) {
         Some(cw) => cw,
         None if ist.width_keyword.is_some() => super::content_width(ctx, cb, w, depth + 1),
         None if justify == ItemAlign::Stretch && auto == (false, false) => fill,
         None => shrink_to_fit(ctx, cb, w, depth + 1),
     };
-    if let Some(m) = ist.max_width.resolve(w) {
+    if let Some(m) = ist.max_width.resolve_size(w) {
         content = content.min(m);
     }
-    if let Some(m) = ist.min_width.resolve(w) {
+    if let Some(m) = ist.min_width.resolve_size(w) {
         content = content.max(m);
     }
     let lb = layout_block(

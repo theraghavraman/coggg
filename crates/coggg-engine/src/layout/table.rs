@@ -246,7 +246,7 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
                         let span = span_attr(ctx, b.node, "span", 1, 1000).max(1);
                         for _ in 0..span {
                             columns.push(Column {
-                                width: Some(ctx.style(b.node).width),
+                                width: Some(ctx.style(b.node).width.clone()),
                             });
                         }
                     }
@@ -267,18 +267,20 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
                             let span = span_attr(ctx, b.node, "span", 1, 1000).max(1);
                             for _ in 0..span {
                                 columns.push(Column {
-                                    width: Some(ctx.style(b.node).width),
+                                    width: Some(ctx.style(b.node).width.clone()),
                                 });
                             }
                         } else {
                             for c in cols {
                                 let span = span_attr(ctx, c.node, "span", 1, 1000).max(1);
-                                let w = match ctx.style(c.node).width {
-                                    Size::Auto => ctx.style(b.node).width,
+                                let w = match &ctx.style(c.node).width {
+                                    Size::Auto => &ctx.style(b.node).width,
                                     w => w,
                                 };
                                 for _ in 0..span {
-                                    columns.push(Column { width: Some(w) });
+                                    columns.push(Column {
+                                        width: Some(w.clone()),
+                                    });
                                 }
                             }
                         }
@@ -490,14 +492,14 @@ fn cell_intrinsic(
     match cell.src {
         CellSrc::Element(b) => {
             let st = ctx.style(b.node);
-            let pad = st.padding[1].resolve(0.0).unwrap_or(0.0)
-                + st.padding[3].resolve(0.0).unwrap_or(0.0);
+            let pad = st.padding[1].resolve_size(0.0).unwrap_or(0.0)
+                + st.padding[3].resolve_size(0.0).unwrap_or(0.0);
             let extras = pad + borders[1] + borders[3];
             let min = min_content_width(ctx, b, depth + 1) + extras;
             let mut max = max_content_width(ctx, b, depth + 1).max(min - extras) + extras;
-            let spec = match st.width {
+            let spec = match &st.width {
                 Size::Auto => None,
-                w => Some(w),
+                w => Some(w.clone()),
             };
             if let Size::Px(w) = st.width {
                 max = max.max(min).max(w + extras);
@@ -678,8 +680,8 @@ pub(crate) fn table_intrinsic(ctx: &Ctx, src: &TableSrc, depth: usize) -> (f32, 
     };
     let min = m.min.iter().sum::<f32>() + gaps + extras;
     let max = m.max.iter().sum::<f32>() + gaps + extras;
-    if let (TableSrc::Element(_), Size::Px(w)) = (src, st.width) {
-        return (min.max(w), max.max(w).max(min));
+    if let (TableSrc::Element(_), Size::Px(w)) = (src, &st.width) {
+        return (min.max(*w), max.max(*w).max(min));
     }
     (min, max)
 }
@@ -733,7 +735,7 @@ pub(crate) fn layout_table(
     let snode = src.style_node();
     let st = ctx.style(snode);
     let is_element = matches!(src, TableSrc::Element(_));
-    let table_h = ctx.known_height(st.height).filter(|_| is_element);
+    let table_h = ctx.known_height(&st.height).filter(|_| is_element);
     // A cell's own height depends on its row: percentages inside don't count.
     ctx.heights.borrow_mut().push(None);
     let mut table = layout_table_boxes(ctx, src, cb_x, cb_w, y, depth, forced_width, table_h);
@@ -909,7 +911,7 @@ fn layout_table_boxes(
         let pad: [f32; 4] = if collapse {
             [0.0; 4]
         } else {
-            std::array::from_fn(|i| st.padding[i].resolve(cb_w).unwrap_or(0.0))
+            std::array::from_fn(|i| st.padding[i].resolve_size(cb_w).unwrap_or(0.0))
         };
         let border = if collapse {
             table_outer
@@ -936,7 +938,7 @@ fn layout_table_boxes(
     } else {
         // The table's width is its border box (HTML's `box-sizing:
         // border-box` for tables), so subtract padding and borders.
-        st.width.resolve(cb_w)
+        st.width.resolve_size(cb_w)
     };
     let fixed_layout = is_element && st.table_layout_fixed && specified.is_some();
     // Content width of the grid (columns plus spacing).
@@ -975,9 +977,9 @@ fn layout_table_boxes(
         for c in grid.cells.iter().filter(|c| c.row == 0) {
             if let CellSrc::Element(b) = c.src {
                 let cst = ctx.style(b.node);
-                let ex = cst.padding[1].resolve(target).unwrap_or(0.0)
-                    + cst.padding[3].resolve(target).unwrap_or(0.0);
-                let w = cst.width.resolve(target).map(|w| w + ex);
+                let ex = cst.padding[1].resolve_size(target).unwrap_or(0.0)
+                    + cst.padding[3].resolve_size(target).unwrap_or(0.0);
+                let w = cst.width.resolve_size(target).map(|w| w + ex);
                 if let Some(w) = w {
                     let per = w / c.colspan as f32;
                     for s in set.iter_mut().skip(c.col).take(c.colspan) {
@@ -1177,8 +1179,8 @@ fn layout_table_boxes(
         let lb = match c.src {
             CellSrc::Element(bb) => {
                 let cst = ctx.style(bb.node);
-                let padh = cst.padding[1].resolve(grid_w).unwrap_or(0.0)
-                    + cst.padding[3].resolve(grid_w).unwrap_or(0.0);
+                let padh = cst.padding[1].resolve_size(grid_w).unwrap_or(0.0)
+                    + cst.padding[3].resolve_size(grid_w).unwrap_or(0.0);
                 let content_w = (w - padh - b[1] - b[3]).max(0.0);
                 let sb = cst.used_border();
                 let ml = cst.margin[3].resolve(grid_w).unwrap_or(0.0);

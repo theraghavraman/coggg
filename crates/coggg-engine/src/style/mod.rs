@@ -10,6 +10,7 @@
 //! list of matched declarations, so the inspector can show the winner, the
 //! declarations it beat, and where an inherited value came from.
 
+use crate::css::math::Math;
 use crate::css::selector::Specificity;
 use crate::css::values::{is_color, parse_color, parse_length, split_components, Color, Length};
 use crate::css::{
@@ -457,7 +458,7 @@ fn parse_bg_size(v: &str, fs: f32, root: f32) -> Option<BgSize> {
 /// Rotation, scaling and skewing are not drawn.
 fn parse_translate(v: &str, fs: f32, root: f32) -> Option<(Size, Size)> {
     let len = |s: &str| parse_length(s.trim()).map(|l| resolve_len(l, fs, root));
-    let zero = Size::Px(0.0);
+    let zero = || Size::Px(0.0);
     let mut found = None;
     let mut rest = v;
     while let Some(open) = rest.find('(') {
@@ -474,16 +475,16 @@ fn parse_translate(v: &str, fs: f32, root: f32) -> Option<(Size, Size)> {
         let args = effects::split_commas(&rest[open + 1..close]);
         let arg = |i: usize| args.get(i).and_then(|a| len(a));
         let t = match name {
-            "translate" | "translate3d" => Some((arg(0)?, arg(1).unwrap_or(zero))),
-            "translatex" => Some((arg(0)?, zero)),
-            "translatey" => Some((zero, arg(0)?)),
+            "translate" | "translate3d" => Some((arg(0)?, arg(1).unwrap_or_else(zero))),
+            "translatex" => Some((arg(0)?, zero())),
+            "translatey" => Some((zero(), arg(0)?)),
             _ => None,
         };
         // Only the first one: adding lengths and percentages up is rare.
         found = found.or(t);
         rest = &rest[close + 1..];
     }
-    found.filter(|t| *t != (zero, zero))
+    found.filter(|t| *t != (zero(), zero()))
 }
 
 /// One axis of `background-position`.
@@ -495,7 +496,7 @@ pub enum BgPos {
 }
 
 /// `background-size`
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BgSize {
     Auto,
     Cover,
@@ -764,28 +765,50 @@ impl BorderStyle {
 }
 
 /// A size that may depend on the containing block.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Size {
     Auto,
     Px(f32),
     Percent(f32),
     /// `calc(P% + Npx)`.
     Calc(f32, f32),
+    /// `min()`, `max()` or `clamp()` with a percentage in it.
+    Math(Arc<Math>),
 }
 
 impl Size {
-    pub fn resolve(self, containing: f32) -> Option<f32> {
+    pub fn resolve(&self, containing: f32) -> Option<f32> {
         match self {
             Size::Auto => None,
-            Size::Px(v) => Some(v),
+            Size::Px(v) => Some(*v),
             Size::Percent(p) => Some(containing * p / 100.0),
             Size::Calc(p, n) => Some(containing * p / 100.0 + n),
+            // Of a size that isn't known: no limit, as a percentage alone.
+            Size::Math(_) if containing.is_infinite() => Some(containing),
+            Size::Math(m) => Some(m.resolve(containing)),
         }
     }
 
+    /// `resolve` for what can't be less than nothing (widths, padding,
+    /// gaps): there, `calc(50% - 600px)` is at least 0.
+    pub fn resolve_size(&self, containing: f32) -> Option<f32> {
+        self.resolve(containing).map(|v| v.max(0.0))
+    }
+
     /// Depends on the containing block's size.
-    pub fn is_relative(self) -> bool {
-        matches!(self, Size::Percent(_) | Size::Calc(..))
+    pub fn is_relative(&self) -> bool {
+        matches!(self, Size::Percent(_) | Size::Calc(..) | Size::Math(_))
+    }
+
+    /// For arithmetic; `auto` counts as nothing.
+    fn to_math(&self) -> Math {
+        match self {
+            Size::Auto => Math::px(0.0),
+            Size::Px(v) => Math::px(*v),
+            Size::Percent(p) => Math::Line(*p, 0.0),
+            Size::Calc(p, n) => Math::Line(*p, *n),
+            Size::Math(m) => (**m).clone(),
+        }
     }
 }
 
@@ -832,8 +855,9 @@ pub struct ComputedStyle {
     /// `Size::Auto` means `auto`.
     pub flex_basis: Size,
     /// Fixed gaps in px (`normal` computes to 0 in flex containers).
-    pub row_gap: f32,
-    pub column_gap: f32,
+    /// Percentages are of the container's content box.
+    pub row_gap: Size,
+    pub column_gap: Size,
     pub flex_shrink: f32,
     pub flex_wrap: FlexWrap,
     pub justify_content: ContentAlign,
@@ -980,16 +1004,16 @@ impl ComputedStyle {
             width: Size::Auto,
             max_width: Size::Auto,
             height: Size::Auto,
-            margin: [Size::Px(0.0); 4],
-            padding: [Size::Px(0.0); 4],
+            margin: [const { Size::Px(0.0) }; 4],
+            padding: [const { Size::Px(0.0) }; 4],
             border_width: [3.0; 4],
             border_style: [BorderStyle::None; 4],
             border_color: [Color::BLACK; 4],
             flex_direction: FlexDirection::Row,
             flex_grow: 0.0,
             flex_basis: Size::Auto,
-            row_gap: 0.0,
-            column_gap: 0.0,
+            row_gap: Size::Px(0.0),
+            column_gap: Size::Px(0.0),
             flex_shrink: 1.0,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: ContentAlign::Start,
@@ -1031,7 +1055,7 @@ impl ComputedStyle {
             float: Float::None,
             clear: Clear::None,
             overflow: Overflow::Visible,
-            border_radius: [Size::Px(0.0); 4],
+            border_radius: [const { Size::Px(0.0) }; 4],
             background_image: None,
             mask_image: None,
             mask_repeat: BgRepeat::Repeat,
@@ -1073,8 +1097,8 @@ impl ComputedStyle {
         if !matches!(self.position, Position::Absolute | Position::Fixed) {
             return None;
         }
-        let tiny = |s: Size| matches!(s, Size::Px(v) if v <= 1.0);
-        if tiny(self.width) && tiny(self.height) {
+        let tiny = |s: &Size| matches!(s, Size::Px(v) if *v <= 1.0);
+        if tiny(&self.width) && tiny(&self.height) {
             return Some(format!(
                 "position: {} with a {}×{} box",
                 if self.position == Position::Fixed {
@@ -1082,18 +1106,31 @@ impl ComputedStyle {
                 } else {
                     "absolute"
                 },
-                fmt_size(self.width, "auto"),
-                fmt_size(self.height, "auto")
+                fmt_size(&self.width, "auto"),
+                fmt_size(&self.height, "auto")
             ));
         }
-        for (name, v) in [("left", self.left), ("top", self.top)] {
+        for (name, v) in [("left", &self.left), ("top", &self.top)] {
             if let Size::Px(px) = v {
-                if px <= -999.0 {
-                    return Some(format!("position: absolute with {name}: {}", format_px(px)));
+                if *px <= -999.0 {
+                    return Some(format!(
+                        "position: absolute with {name}: {}",
+                        format_px(*px)
+                    ));
                 }
             }
         }
         None
+    }
+
+    /// `row-gap` and `column-gap` in a content box this large. Percentages
+    /// of a height that isn't known come to nothing.
+    pub fn gaps(&self, width: f32, height: Option<f32>) -> (f32, f32) {
+        let gap = |s: &Size, of: f32| s.resolve_size(of).unwrap_or(0.0);
+        (
+            gap(&self.row_gap, height.unwrap_or(0.0)),
+            gap(&self.column_gap, width),
+        )
     }
 
     /// Taken out of normal flow: `position: absolute` or `fixed`.
@@ -2270,47 +2307,46 @@ impl RuleIndex {
 /// padding and border, so take those off to get the content box that
 /// layout works with (a percentage padding stays a percentage).
 fn apply_border_box(cs: &mut ComputedStyle, notes: &mut Vec<String>) {
-    let split = |s: Size| match s {
-        Size::Px(v) => (0.0, v),
-        Size::Percent(p) => (p, 0.0),
-        Size::Calc(p, n) => (p, n),
-        Size::Auto => (0.0, 0.0),
+    let nothing = Math::px(0.0);
+    let (right, left) = (&cs.padding[1], &cs.padding[3]);
+    let padding = if right == left {
+        left.to_math().times(2.0)
+    } else {
+        left.to_math().plus(right.to_math())
     };
-    let (hp1, hn1) = split(cs.padding[1]);
-    let (hp3, hn3) = split(cs.padding[3]);
-    let h_pct = hp1 + hp3;
-    let h_px = hn1 + hn3 + cs.border_width[1] + cs.border_width[3];
+    let across = padding.plus(Math::px(cs.border_width[1] + cs.border_width[3]));
     // Vertical percentages refer to the containing block's width, which
     // a height can't express, so only fixed padding counts.
-    let v_px =
-        split(cs.padding[0]).1 + split(cs.padding[2]).1 + cs.border_width[0] + cs.border_width[2];
-    let shrink = |s: Size, pct: f32, px: f32| -> Size {
-        match s {
-            Size::Auto => Size::Auto,
-            Size::Px(v) if pct == 0.0 => Size::Px((v - px).max(0.0)),
-            Size::Px(v) => Size::Calc(-pct, v - px),
-            Size::Percent(p) if pct == 0.0 && px == 0.0 => Size::Percent(p),
-            Size::Percent(p) => Size::Calc(p - pct, -px),
-            Size::Calc(p, n) => Size::Calc(p - pct, n - px),
-        }
-    };
-    if h_pct == 0.0 && h_px == 0.0 && v_px == 0.0 {
+    let fixed = |s: &Size| s.resolve(0.0).unwrap_or(0.0);
+    let down = Math::px(
+        fixed(&cs.padding[0]) + fixed(&cs.padding[2]) + cs.border_width[0] + cs.border_width[2],
+    );
+    if across == nothing && down == nothing {
         return;
     }
-    let before = cs.width;
-    cs.width = shrink(cs.width, h_pct, h_px);
-    cs.min_width = shrink(cs.min_width, h_pct, h_px);
-    cs.max_width = shrink(cs.max_width, h_pct, h_px);
+    let shrink = |s: &mut Size, by: &Math| {
+        if *s != Size::Auto {
+            let left = s.to_math().plus(by.clone().times(-1.0));
+            *s = match resolve_len(left.into(), 0.0, 0.0) {
+                Size::Px(v) => Size::Px(v.max(0.0)),
+                s => s,
+            };
+        }
+    };
+    let before = cs.width.clone();
+    shrink(&mut cs.width, &across);
+    shrink(&mut cs.min_width, &across);
+    shrink(&mut cs.max_width, &across);
     // flex-basis is taken as a width (row containers are the common case).
-    cs.flex_basis = shrink(cs.flex_basis, h_pct, h_px);
-    cs.height = shrink(cs.height, 0.0, v_px);
-    cs.min_height = shrink(cs.min_height, 0.0, v_px);
-    cs.max_height = shrink(cs.max_height, 0.0, v_px);
+    shrink(&mut cs.flex_basis, &across);
+    shrink(&mut cs.height, &down);
+    shrink(&mut cs.min_height, &down);
+    shrink(&mut cs.max_height, &down);
     if before != Size::Auto {
         notes.push(format!(
             "box-sizing: border-box: width {} includes padding and border, so the content box is {}",
-            fmt_size(before, "auto"),
-            fmt_size(cs.width, "auto")
+            fmt_size(&before, "auto"),
+            fmt_size(&cs.width, "auto")
         ));
     }
 }
@@ -2535,16 +2571,20 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         ListStyleType => cs.list_style_type = from.list_style_type,
         ListStylePosition => cs.list_style_inside = from.list_style_inside,
         Width => {
-            cs.width = from.width;
+            cs.width.clone_from(&from.width);
             cs.width_keyword = from.width_keyword;
         }
-        MaxWidth => cs.max_width = from.max_width,
+        MaxWidth => cs.max_width.clone_from(&from.max_width),
         Height => {
-            cs.height = from.height;
+            cs.height.clone_from(&from.height);
             cs.height_of_content = from.height_of_content;
         }
-        MarginTop | MarginRight | MarginBottom | MarginLeft => cs.margin[i] = from.margin[i],
-        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => cs.padding[i] = from.padding[i],
+        MarginTop | MarginRight | MarginBottom | MarginLeft => {
+            cs.margin[i].clone_from(&from.margin[i])
+        }
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
+            cs.padding[i].clone_from(&from.padding[i])
+        }
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
             cs.border_width[i] = from.border_width[i]
         }
@@ -2556,7 +2596,7 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         }
         FlexDirection => cs.flex_direction = from.flex_direction,
         FlexGrow => cs.flex_grow = from.flex_grow,
-        FlexBasis => cs.flex_basis = from.flex_basis,
+        FlexBasis => cs.flex_basis.clone_from(&from.flex_basis),
         FlexShrink => cs.flex_shrink = from.flex_shrink,
         FlexWrap => cs.flex_wrap = from.flex_wrap,
         JustifyContent => cs.justify_content = from.justify_content,
@@ -2593,7 +2633,7 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         AspectRatio => cs.aspect_ratio = from.aspect_ratio,
         ObjectFit => cs.object_fit = from.object_fit,
         ObjectPosition => cs.object_position = from.object_position,
-        Transform => cs.translate = from.translate,
+        Transform => cs.translate.clone_from(&from.translate),
         Fill => cs.fill = from.fill,
         Stroke => cs.stroke = from.stroke,
         StrokeWidth => cs.stroke_width = from.stroke_width,
@@ -2603,30 +2643,30 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
             let v = from.drawn_text(p).map(str::to_string);
             cs.set_drawn(p, v);
         }
-        MinWidth => cs.min_width = from.min_width,
-        MinHeight => cs.min_height = from.min_height,
-        MaxHeight => cs.max_height = from.max_height,
-        RowGap => cs.row_gap = from.row_gap,
-        ColumnGap => cs.column_gap = from.column_gap,
+        MinWidth => cs.min_width.clone_from(&from.min_width),
+        MinHeight => cs.min_height.clone_from(&from.min_height),
+        MaxHeight => cs.max_height.clone_from(&from.max_height),
+        RowGap => cs.row_gap.clone_from(&from.row_gap),
+        ColumnGap => cs.column_gap.clone_from(&from.column_gap),
         Position => cs.position = from.position,
-        Left => cs.left = from.left,
-        Top => cs.top = from.top,
+        Left => cs.left.clone_from(&from.left),
+        Top => cs.top.clone_from(&from.top),
         FontStyle => cs.font_style = from.font_style,
         BorderCollapse => cs.border_collapse = from.border_collapse,
         BorderSpacing => cs.border_spacing = from.border_spacing,
         CaptionSide => cs.caption_bottom = from.caption_bottom,
         VerticalAlign => cs.vertical_align = from.vertical_align,
         TableLayout => cs.table_layout_fixed = from.table_layout_fixed,
-        Right => cs.right = from.right,
-        Bottom => cs.bottom = from.bottom,
+        Right => cs.right.clone_from(&from.right),
+        Bottom => cs.bottom.clone_from(&from.bottom),
         ZIndex => cs.z_index = from.z_index,
         Float => cs.float = from.float,
         Clear => cs.clear = from.clear,
         Overflow => cs.overflow = from.overflow,
-        BorderTopLeftRadius => cs.border_radius[0] = from.border_radius[0],
-        BorderTopRightRadius => cs.border_radius[1] = from.border_radius[1],
-        BorderBottomRightRadius => cs.border_radius[2] = from.border_radius[2],
-        BorderBottomLeftRadius => cs.border_radius[3] = from.border_radius[3],
+        BorderTopLeftRadius => cs.border_radius[0].clone_from(&from.border_radius[0]),
+        BorderTopRightRadius => cs.border_radius[1].clone_from(&from.border_radius[1]),
+        BorderBottomRightRadius => cs.border_radius[2].clone_from(&from.border_radius[2]),
+        BorderBottomLeftRadius => cs.border_radius[3].clone_from(&from.border_radius[3]),
         BackgroundImage => {
             cs.background_image = from.background_image.clone();
             cs.background_gradient = from.background_gradient.clone();
@@ -2637,17 +2677,17 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         TextTransform => cs.text_transform = from.text_transform,
         LetterSpacing => cs.letter_spacing = from.letter_spacing,
         WordSpacing => cs.word_spacing = from.word_spacing,
-        TextIndent => cs.text_indent = from.text_indent,
+        TextIndent => cs.text_indent.clone_from(&from.text_indent),
         TextOverflow => cs.ellipsis = from.ellipsis,
         PointerEvents => cs.untouchable = from.untouchable,
         Opacity => cs.opacity = from.opacity,
         BackgroundRepeat => cs.background_repeat = from.background_repeat,
         BackgroundPosition => cs.background_position = from.background_position,
-        BackgroundSize => cs.background_size = from.background_size,
+        BackgroundSize => cs.background_size.clone_from(&from.background_size),
         MaskImage => cs.mask_image = from.mask_image.clone(),
         MaskRepeat => cs.mask_repeat = from.mask_repeat,
         MaskPosition => cs.mask_position = from.mask_position,
-        MaskSize => cs.mask_size = from.mask_size,
+        MaskSize => cs.mask_size.clone_from(&from.mask_size),
     }
 }
 
@@ -2676,6 +2716,7 @@ fn resolve_len(l: Length, font_size: f32, root: f32) -> Size {
         Length::Rem(v) => Size::Px(v * root),
         Length::Percent(p) => Size::Percent(p),
         Length::Calc(p, n) => Size::Calc(p, n),
+        Length::Math(m) => Size::Math(m),
     }
 }
 
@@ -2801,7 +2842,10 @@ fn apply_value(
                     Some(Length::Em(e)) => e * pfs,
                     Some(Length::Rem(r)) => r * ctx.root_font_size,
                     Some(Length::Percent(p)) => p / 100.0 * pfs,
-                    Some(Length::Calc(p, n)) => p / 100.0 * pfs + n,
+                    Some(l) => {
+                        let size = resolve_len(l, pfs, ctx.root_font_size).resolve_size(pfs);
+                        size.unwrap_or(pfs)
+                    }
                     None => return false,
                 },
             };
@@ -2916,6 +2960,10 @@ fn apply_value(
                         self::LineHeight::Px(r * ctx.root_font_size)
                     }
                     Some(Length::Percent(p)) if p >= 0.0 => self::LineHeight::Px(p / 100.0 * fs),
+                    Some(l @ (Length::Calc(..) | Length::Math(_))) => {
+                        let size = resolve_len(l, fs, ctx.root_font_size).resolve_size(fs);
+                        self::LineHeight::Px(size.unwrap_or(fs))
+                    }
                     _ => return false,
                 }
             };
@@ -3491,23 +3539,20 @@ fn apply_value(
             cs.flex_basis = s;
         }
         RowGap | ColumnGap => {
-            // Fixed lengths only; percentage gaps are not supported.
-            let px = match v.as_str() {
-                "normal" => 0.0,
+            let s = match v.as_str() {
+                "normal" => Size::Px(0.0),
                 _ => match parse_length(&v) {
-                    Some(Length::Px(p)) => p,
-                    Some(Length::Em(e)) => e * fs,
-                    Some(Length::Rem(r)) => r * ctx.root_font_size,
-                    _ => return false,
+                    Some(l) => resolve_len(l, fs, ctx.root_font_size),
+                    None => return false,
                 },
             };
-            if px < 0.0 {
+            if matches!(s, Size::Px(p) | Size::Percent(p) if p < 0.0) {
                 return false;
             }
             if prop == RowGap {
-                cs.row_gap = px;
+                cs.row_gap = s;
             } else {
-                cs.column_gap = px;
+                cs.column_gap = s;
             }
         }
         FontStyle => {
@@ -3612,7 +3657,7 @@ fn apply_value(
             }
         }
         TextIndent => {
-            let len = v.split_whitespace().next().and_then(parse_length);
+            let len = split_components(&v).first().and_then(|t| parse_length(t));
             cs.text_indent = match len {
                 Some(l) => resolve_len(l, fs, ctx.root_font_size),
                 None => return false,
@@ -3705,12 +3750,13 @@ pub fn format_px(v: f32) -> String {
     }
 }
 
-fn fmt_size(s: Size, auto: &str) -> String {
+pub(crate) fn fmt_size(s: &Size, auto: &str) -> String {
     match s {
         Size::Auto => auto.to_string(),
-        Size::Px(v) => format_px(v),
+        Size::Px(v) => format_px(*v),
         Size::Percent(p) => format!("{p}%"),
-        Size::Calc(p, n) => format!("calc({p}% + {})", format_px(n)),
+        Size::Calc(p, n) => Math::Line(*p, *n).to_string(),
+        Size::Math(m) => m.to_string(),
     }
 }
 
@@ -3934,7 +3980,7 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             0.0 => "normal".to_string(),
             v => format!("{v}px"),
         },
-        TextIndent => fmt_size(cs.text_indent, "0"),
+        TextIndent => fmt_size(&cs.text_indent, "0"),
         PointerEvents => if cs.untouchable { "none" } else { "auto" }.to_string(),
         TextOverflow => if cs.ellipsis { "ellipsis" } else { "clip" }.to_string(),
         WhiteSpace => match cs.white_space {
@@ -3955,10 +4001,10 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         Width if cs.width_keyword.is_some() => {
             cs.width_keyword.map_or("auto", |k| k.css()).to_string()
         }
-        Width | Height => fmt_size(if prop == Width { cs.width } else { cs.height }, "auto"),
-        MaxWidth => fmt_size(cs.max_width, "none"),
-        MarginTop | MarginRight | MarginBottom | MarginLeft => fmt_size(cs.margin[i], "auto"),
-        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => fmt_size(cs.padding[i], "0px"),
+        Width | Height => fmt_size(if prop == Width { &cs.width } else { &cs.height }, "auto"),
+        MaxWidth => fmt_size(&cs.max_width, "none"),
+        MarginTop | MarginRight | MarginBottom | MarginLeft => fmt_size(&cs.margin[i], "auto"),
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => fmt_size(&cs.padding[i], "0px"),
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
             format_px(cs.border_width[i])
         }
@@ -4004,7 +4050,7 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         JustifySelf => cs.justify_self.map_or("auto", ItemAlign::css).into(),
         AspectRatio => cs.aspect_ratio.map_or("auto".into(), |r| r.css()),
         ObjectFit => cs.object_fit.css().into(),
-        Transform => cs.translate.map_or("none".into(), |(x, y)| {
+        Transform => cs.translate.as_ref().map_or("none".into(), |(x, y)| {
             format!("translate({}, {})", fmt_size(x, "0"), fmt_size(y, "0"))
         }),
         StrokeWidth => format_px(cs.stroke_width),
@@ -4019,13 +4065,13 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             SvgPaint::CurrentColor => "currentcolor".into(),
             SvgPaint::Color(c) => fmt_color(c),
         },
-        MinWidth => fmt_size(cs.min_width, "auto"),
-        MinHeight => fmt_size(cs.min_height, "auto"),
-        MaxHeight => fmt_size(cs.max_height, "none"),
+        MinWidth => fmt_size(&cs.min_width, "auto"),
+        MinHeight => fmt_size(&cs.min_height, "auto"),
+        MaxHeight => fmt_size(&cs.max_height, "none"),
         FlexGrow => format!("{}", cs.flex_grow),
-        FlexBasis => fmt_size(cs.flex_basis, "auto"),
-        RowGap => format_px(cs.row_gap),
-        ColumnGap => format_px(cs.column_gap),
+        FlexBasis => fmt_size(&cs.flex_basis, "auto"),
+        RowGap => fmt_size(&cs.row_gap, "normal"),
+        ColumnGap => fmt_size(&cs.column_gap, "normal"),
         Position => match cs.position {
             self::Position::Static => "static",
             self::Position::Relative => "relative",
@@ -4034,8 +4080,8 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             self::Position::Sticky => "sticky",
         }
         .into(),
-        Left => fmt_size(cs.left, "auto"),
-        Top => fmt_size(cs.top, "auto"),
+        Left => fmt_size(&cs.left, "auto"),
+        Top => fmt_size(&cs.top, "auto"),
         FontStyle => match cs.font_style {
             self::FontStyle::Normal => "normal",
             self::FontStyle::Italic => "italic",
@@ -4075,8 +4121,8 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             "auto"
         }
         .into(),
-        Right => fmt_size(cs.right, "auto"),
-        Bottom => fmt_size(cs.bottom, "auto"),
+        Right => fmt_size(&cs.right, "auto"),
+        Bottom => fmt_size(&cs.bottom, "auto"),
         ZIndex => cs.z_index.map_or("auto".into(), |z| z.to_string()),
         Float => format!("{:?}", cs.float).to_ascii_lowercase(),
         Clear => format!("{:?}", cs.clear).to_ascii_lowercase(),
@@ -4087,10 +4133,10 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             self::Overflow::Scroll => "auto",
         }
         .into(),
-        BorderTopLeftRadius => fmt_size(cs.border_radius[0], "0px"),
-        BorderTopRightRadius => fmt_size(cs.border_radius[1], "0px"),
-        BorderBottomRightRadius => fmt_size(cs.border_radius[2], "0px"),
-        BorderBottomLeftRadius => fmt_size(cs.border_radius[3], "0px"),
+        BorderTopLeftRadius => fmt_size(&cs.border_radius[0], "0px"),
+        BorderTopRightRadius => fmt_size(&cs.border_radius[1], "0px"),
+        BorderBottomRightRadius => fmt_size(&cs.border_radius[2], "0px"),
+        BorderBottomLeftRadius => fmt_size(&cs.border_radius[3], "0px"),
         BackgroundImage => match (&cs.background_image, &cs.background_gradient) {
             (Some(b), _) => format!("url(\"{}\")", b.url),
             (None, Some(g)) => g.css(),
@@ -4136,8 +4182,8 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
         BackgroundPosition => fmt_bg_position(cs.background_position),
         MaskPosition => fmt_bg_position(cs.mask_position),
         ObjectPosition => fmt_bg_position(cs.object_position),
-        BackgroundSize => fmt_bg_size(cs.background_size),
-        MaskSize => fmt_bg_size(cs.mask_size),
+        BackgroundSize => fmt_bg_size(&cs.background_size),
+        MaskSize => fmt_bg_size(&cs.mask_size),
     }
 }
 
@@ -4159,15 +4205,15 @@ fn fmt_bg_position(p: (BgPos, BgPos)) -> String {
     format!("{} {}", one(p.0), one(p.1))
 }
 
-fn fmt_bg_size(s: BgSize) -> String {
+fn fmt_bg_size(s: &BgSize) -> String {
     match s {
         BgSize::Auto => "auto".into(),
         BgSize::Cover => "cover".into(),
         BgSize::Contain => "contain".into(),
         BgSize::Explicit(w, h) => format!(
             "{} {}",
-            w.map_or("auto".into(), |s| fmt_size(s, "auto")),
-            h.map_or("auto".into(), |s| fmt_size(s, "auto"))
+            fmt_size(w.as_ref().unwrap_or(&Size::Auto), "auto"),
+            fmt_size(h.as_ref().unwrap_or(&Size::Auto), "auto")
         ),
     }
 }

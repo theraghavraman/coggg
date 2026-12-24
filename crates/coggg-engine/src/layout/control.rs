@@ -10,7 +10,7 @@ use super::Ctx;
 use crate::css::values::Color;
 use crate::dom::NodeId;
 use crate::forms::{self, ControlType};
-use crate::style::{format_px as px, Size};
+use crate::style::{fmt_size, format_px as px, Size};
 use crate::text::FontSpec;
 
 /// What to draw inside a form control's content box.
@@ -216,10 +216,11 @@ pub(crate) fn size_control(
                     format!("CSS width {p}% of the containing block's {}", px(cb)),
                 )
             }),
-            Size::Calc(..) => cb_width.and_then(|cb| {
+            Size::Calc(..) | Size::Math(_) => cb_width.and_then(|cb| {
+                let css = fmt_size(&st.width, "auto");
                 st.width
-                    .resolve(cb)
-                    .map(|w| (w, format!("CSS width {} (calc)", px(w))))
+                    .resolve_size(cb)
+                    .map(|w| (w, format!("CSS width {css} of {}", px(cb))))
             }),
             Size::Auto => None,
         });
@@ -228,7 +229,7 @@ pub(crate) fn size_control(
         None => (iw, format!("intrinsic: {why}")),
     };
     let cbw = cb_width.unwrap_or(f32::INFINITY);
-    if let Some(mx) = st.max_width.resolve(cbw).filter(|m| m.is_finite()) {
+    if let Some(mx) = st.max_width.resolve_size(cbw).filter(|m| m.is_finite()) {
         if width > mx {
             steps.push(format!(
                 "max-width clamps the width from {} to {}",
@@ -239,7 +240,7 @@ pub(crate) fn size_control(
             w_src = format!("max-width ({})", px(mx));
         }
     }
-    if let Some(mn) = st.min_width.resolve(cb_width.unwrap_or(0.0)) {
+    if let Some(mn) = st.min_width.resolve_size(cb_width.unwrap_or(0.0)) {
         if width < mn {
             steps.push(format!(
                 "min-width raises the width from {} to {}",
@@ -256,7 +257,7 @@ pub(crate) fn size_control(
     };
     if let Some(mx) = st
         .max_height
-        .resolve(f32::INFINITY)
+        .resolve_size(f32::INFINITY)
         .filter(|m| m.is_finite())
     {
         if height > mx {
@@ -264,7 +265,7 @@ pub(crate) fn size_control(
             h_src = format!("max-height ({})", px(mx));
         }
     }
-    if let Some(mn) = st.min_height.resolve(0.0) {
+    if let Some(mn) = st.min_height.resolve_size(0.0) {
         if height < mn {
             height = mn;
             h_src = format!("min-height ({})", px(mn));

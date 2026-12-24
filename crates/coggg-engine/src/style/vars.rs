@@ -5,11 +5,13 @@
 //!
 //! These run on the declaration's text, so every property parser gets
 //! them for free: `var(--gap)` becomes the custom property's value, `50vw`
-//! becomes pixels, and `calc(2em + 4px)` becomes `36px`. A `calc()` that
+//! becomes pixels, and `calc(2em + 4px)` becomes `36px`. A function that
 //! mixes a percentage with lengths can't be finished before layout, so it
-//! is left as `calc(P% + Npx)`, which the length parser turns into a size
-//! that layout resolves against the containing block.
+//! is left with only percentages and pixels in it, such as
+//! `min(600px, 100% - 40px)`: the length parser turns that into a size that
+//! layout resolves against the containing block (see [`crate::css::math`]).
 
+use crate::css::math::{number, Math};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -166,26 +168,16 @@ pub struct UnitCtx {
     pub vh: f32,
 }
 
-/// A length while evaluating math: percent part and pixel part.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Val {
-    pct: f32,
-    px: f32,
+/// What a part of a math expression comes to.
+#[derive(Clone, Debug, PartialEq)]
+enum Val {
     /// A plain number (for `*` and `/`).
-    number: bool,
+    Number(f32),
+    Length(Math),
 }
 
-impl Val {
-    fn px(v: f32) -> Val {
-        Val {
-            pct: 0.0,
-            px: v,
-            number: false,
-        }
-    }
-}
-
-fn parse_term(t: &str, u: &UnitCtx) -> Option<Val> {
+/// Units other than `px`, `%` and the like need a `UnitCtx`.
+fn parse_term(t: &str, u: Option<&UnitCtx>) -> Option<Val> {
     let t = t.trim();
     if t.is_empty() {
         return None;
@@ -202,26 +194,18 @@ fn parse_term(t: &str, u: &UnitCtx) -> Option<Val> {
     let (num, unit) = t.split_at(split);
     let n: f32 = num.parse().ok()?;
     let unit = unit.to_ascii_lowercase();
-    let px = |v: f32| Some(Val::px(v));
+    let px = |v: f32| Some(Val::Length(Math::px(v)));
     match unit.as_str() {
-        "" => Some(Val {
-            pct: 0.0,
-            px: n,
-            number: true,
-        }),
-        "%" => Some(Val {
-            pct: n,
-            px: 0.0,
-            number: false,
-        }),
+        "" => Some(Val::Number(n)),
+        "%" => Some(Val::Length(Math::Line(n, 0.0))),
         "px" => px(n),
-        "em" => px(n * u.em),
-        "rem" => px(n * u.rem),
-        "ex" | "ch" => px(n * u.em * 0.5),
-        "vw" => px(n * u.vw / 100.0),
-        "vh" | "svh" | "lvh" | "dvh" => px(n * u.vh / 100.0),
-        "vmin" => px(n * u.vw.min(u.vh) / 100.0),
-        "vmax" => px(n * u.vw.max(u.vh) / 100.0),
+        "em" => px(n * u?.em),
+        "rem" => px(n * u?.rem),
+        "ex" | "ch" => px(n * u?.em * 0.5),
+        "vw" => px(n * u?.vw / 100.0),
+        "vh" | "svh" | "lvh" | "dvh" => px(n * u?.vh / 100.0),
+        "vmin" => px(n * u?.vw.min(u?.vh) / 100.0),
+        "vmax" => px(n * u?.vw.max(u?.vh) / 100.0),
         "pt" => px(n * 96.0 / 72.0),
         "pc" => px(n * 16.0),
         "in" => px(n * 96.0),
@@ -233,7 +217,7 @@ fn parse_term(t: &str, u: &UnitCtx) -> Option<Val> {
 
 /// Evaluate a math expression: `+ - * /`, parentheses and nested
 /// functions.
-fn eval(expr: &str, u: &UnitCtx) -> Option<Val> {
+fn eval(expr: &str, u: Option<&UnitCtx>) -> Option<Val> {
     let tokens = tokenize(expr)?;
     let mut p = 0;
     let v = eval_sum(&tokens, &mut p, u)?;
@@ -308,54 +292,42 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
     Some(out)
 }
 
-fn eval_sum(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
+fn eval_sum(t: &[Tok], p: &mut usize, u: Option<&UnitCtx>) -> Option<Val> {
     let mut acc = eval_product(t, p, u)?;
     while let Some(Tok::Op(op @ ('+' | '-'))) = t.get(*p) {
         let op = *op;
         *p += 1;
         let r = eval_product(t, p, u)?;
-        if acc.number != r.number {
-            return None;
-        }
         let s = if op == '+' { 1.0 } else { -1.0 };
-        acc = Val {
-            pct: acc.pct + s * r.pct,
-            px: acc.px + s * r.px,
-            number: acc.number,
-        };
-    }
-    Some(acc)
-}
-
-fn eval_product(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
-    let mut acc = eval_atom(t, p, u)?;
-    while let Some(Tok::Op(op @ ('*' | '/'))) = t.get(*p) {
-        let op = *op;
-        *p += 1;
-        let r = eval_atom(t, p, u)?;
-        acc = match (op, acc.number, r.number) {
-            ('*', true, _) => Val {
-                pct: r.pct * acc.px,
-                px: r.px * acc.px,
-                number: r.number,
-            },
-            ('*', false, true) => Val {
-                pct: acc.pct * r.px,
-                px: acc.px * r.px,
-                number: false,
-            },
-            ('/', _, true) if r.px != 0.0 => Val {
-                pct: acc.pct / r.px,
-                px: acc.px / r.px,
-                number: acc.number,
-            },
+        acc = match (acc, r) {
+            (Val::Number(a), Val::Number(b)) => Val::Number(a + s * b),
+            (Val::Length(a), Val::Length(b)) => Val::Length(a.plus(b.times(s))),
             _ => return None,
         };
     }
     Some(acc)
 }
 
-fn eval_atom(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
+fn eval_product(t: &[Tok], p: &mut usize, u: Option<&UnitCtx>) -> Option<Val> {
+    let mut acc = eval_atom(t, p, u)?;
+    while let Some(Tok::Op(op @ ('*' | '/'))) = t.get(*p) {
+        let op = *op;
+        *p += 1;
+        let r = eval_atom(t, p, u)?;
+        acc = match (op, acc, r) {
+            ('*', Val::Number(a), Val::Number(b)) => Val::Number(a * b),
+            ('*', Val::Number(k), Val::Length(m)) | ('*', Val::Length(m), Val::Number(k)) => {
+                Val::Length(m.times(k))
+            }
+            ('/', Val::Number(a), Val::Number(b)) if b != 0.0 => Val::Number(a / b),
+            ('/', Val::Length(m), Val::Number(k)) if k != 0.0 => Val::Length(m.times(1.0 / k)),
+            _ => return None,
+        };
+    }
+    Some(acc)
+}
+
+fn eval_atom(t: &[Tok], p: &mut usize, u: Option<&UnitCtx>) -> Option<Val> {
     match t.get(*p)? {
         Tok::Open => {
             *p += 1;
@@ -379,7 +351,7 @@ fn eval_atom(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
 }
 
 /// `calc(...)`, `min(...)`, `max(...)`, `clamp(a, b, c)`.
-fn eval_func(f: &str, u: &UnitCtx) -> Option<Val> {
+fn eval_func(f: &str, u: Option<&UnitCtx>) -> Option<Val> {
     let open = f.find('(')?;
     let name = f[..open].trim().to_ascii_lowercase();
     let inner = &f[open + 1..f.len() - 1];
@@ -390,66 +362,44 @@ fn eval_func(f: &str, u: &UnitCtx) -> Option<Val> {
                 .into_iter()
                 .map(|a| eval(a, u))
                 .collect::<Option<_>>()?;
-            if vals.is_empty() || (name == "clamp" && vals.len() != 3) {
-                return None;
-            }
-            // Comparing a percentage with a length needs the containing
-            // block, which isn't known yet.
-            if vals.iter().any(|v| v.pct != 0.0) {
-                if vals.iter().all(|v| v.px == 0.0 && !v.number) {
-                    let pick = |a: f32, b: f32| if name == "min" { a.min(b) } else { a.max(b) };
-                    if name == "clamp" {
-                        let x = vals[1].pct.clamp(vals[0].pct, vals[2].pct.max(vals[0].pct));
-                        return Some(Val {
-                            pct: x,
-                            px: 0.0,
-                            number: false,
-                        });
-                    }
-                    let x = vals.iter().map(|v| v.pct).reduce(pick)?;
-                    return Some(Val {
-                        pct: x,
-                        px: 0.0,
-                        number: false,
-                    });
-                }
-                return None;
-            }
-            let number = vals[0].number;
-            let xs: Vec<f32> = vals.iter().map(|v| v.px).collect();
-            let x = match name.as_str() {
-                "min" => xs.iter().cloned().fold(f32::INFINITY, f32::min),
-                "max" => xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
-                _ => xs[1].clamp(xs[0], xs[2].max(xs[0])),
-            };
-            Some(Val {
-                pct: 0.0,
-                px: x,
-                number,
+            let numbers = matches!(vals.first(), Some(Val::Number(_)));
+            let args = vals
+                .into_iter()
+                .map(|v| match v {
+                    // Pixels stand in for plain numbers.
+                    Val::Number(n) if numbers => Some(Math::px(n)),
+                    Val::Length(m) if !numbers => Some(m),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            let m = Math::function(&name, args)?;
+            Some(match m {
+                Math::Line(_, n) if numbers => Val::Number(n),
+                m => Val::Length(m),
             })
         }
         _ => None,
     }
 }
 
-fn fmt_num(v: f32) -> String {
-    let r = (v * 10000.0).round() / 10000.0;
-    if r.fract() == 0.0 {
-        format!("{}", r as i64)
-    } else {
-        format!("{r}")
+/// Read back what [`resolve_units`] left of a math function: one with
+/// nothing but pixels and percentages in it.
+pub fn parse_math(f: &str) -> Option<Math> {
+    let open = f.find('(')?;
+    let known = ["calc", "-webkit-calc", "min", "max", "clamp"].contains(&&f[..open]);
+    if !known || crate::css::nested_too_deeply(f) || closing(f, open + 1)? != f.len() - 1 {
+        return None;
+    }
+    match eval_func(f, None)? {
+        Val::Length(m) => Some(m),
+        Val::Number(_) => None,
     }
 }
 
-fn render(v: Val) -> String {
-    if v.number {
-        fmt_num(v.px)
-    } else if v.pct == 0.0 {
-        format!("{}px", fmt_num(v.px))
-    } else if v.px == 0.0 {
-        format!("{}%", fmt_num(v.pct))
-    } else {
-        format!("calc({}% + {}px)", fmt_num(v.pct), fmt_num(v.px))
+fn render(v: &Val) -> String {
+    match v {
+        Val::Number(n) => number(*n),
+        Val::Length(m) => m.to_string(),
     }
 }
 
@@ -508,8 +458,8 @@ pub fn resolve_units(value: &str, u: &UnitCtx) -> String {
             let open = i + f.len();
             if let Some(close) = closing(value, open) {
                 let whole = &value[i..=close];
-                match eval_func(whole, u) {
-                    Some(v) => out.push_str(&render(v)),
+                match eval_func(whole, Some(u)) {
+                    Some(v) => out.push_str(&render(&v)),
                     None => out.push_str(whole),
                 }
                 i = close + 1;
@@ -528,8 +478,8 @@ pub fn resolve_units(value: &str, u: &UnitCtx) -> String {
                 .iter()
                 .any(|s| wl.ends_with(s))
             {
-                if let Some(v) = parse_term(word, u) {
-                    out.push_str(&render(v));
+                if let Some(v) = parse_term(word, Some(u)) {
+                    out.push_str(&render(&v));
                     i = end;
                     continue;
                 }
@@ -577,7 +527,7 @@ mod tests {
         assert_eq!(resolve_units("calc(2em + 4px)", &u()), "36px");
         assert_eq!(
             resolve_units("calc(100% - 40px)", &u()),
-            "calc(100% + -40px)"
+            "calc(100% - 40px)"
         );
         assert_eq!(resolve_units("50vw", &u()), "500px");
         assert_eq!(resolve_units("0 10vh", &u()), "0 80px");
@@ -589,7 +539,7 @@ mod tests {
         );
         assert_eq!(
             resolve_units("calc((100% - 20px) / 2)", &u()),
-            "calc(50% + -10px)"
+            "calc(50% - 10px)"
         );
         assert_eq!(resolve_units("red", &u()), "red");
         assert_eq!(resolve_units("calc(3 * 1.5)", &u()), "4.5");

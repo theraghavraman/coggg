@@ -5,6 +5,15 @@
 - The JavaScript engine is no longer copied into this repository. It comes
   from [its own](https://github.com/theraghavraman/coggg-js), at a fixed
   version, 0.3.2: the same code as in 3.4.0.
+- **`min()`, `max()` and `clamp()` with percentages** work, sums and nested
+  functions included: `width: min(1180px, 100% - 40px)`, which many sites
+  use for their main column, was ignored, so the page lost its side margins.
+  The same goes for the other lengths that take percentages (`max-width`,
+  margins, padding, `flex-basis`, grid tracks), and the inspector says what
+  the percentage is of.
+- `gap`, `row-gap` and `column-gap` take percentages.
+- A width or padding that comes out below zero, as `calc(50% - 600px)` does
+  in a small window, is zero.
 
 ## 3.4.0
 

@@ -69,7 +69,8 @@ impl BrowserApp {
         };
         let st = r.styles.get(node)?;
         let bw = st.used_border();
-        let pad: [f32; 4] = std::array::from_fn(|i| st.padding[i].resolve(bb.width).unwrap_or(0.0));
+        let pad: [f32; 4] =
+            std::array::from_fn(|i| st.padding[i].resolve_size(bb.width).unwrap_or(0.0));
         let content = Rect::new(
             bb.x + bw[3] + pad[3],
             bb.y + bw[0] + pad[0],
@@ -1115,7 +1116,8 @@ impl BrowserApp {
             return;
         };
         let bw = st.used_border();
-        let pad: [f32; 4] = std::array::from_fn(|i| st.padding[i].resolve(bb.width).unwrap_or(0.0));
+        let pad: [f32; 4] =
+            std::array::from_fn(|i| st.padding[i].resolve_size(bb.width).unwrap_or(0.0));
         let content = Rect::new(
             bb.x + bw[3] + pad[3] + ox,
             bb.y + bw[0] + pad[0] + oy,
