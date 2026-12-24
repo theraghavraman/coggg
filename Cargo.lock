@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-browser"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "cognet-engine",
  "cognet-js",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-canvas"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "cognet-engine",
  "png",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-engine"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "cognet-js",
  "fontdue",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-gl"
-version = "3.2.0"
+version = "3.3.0"
 
 [[package]]
 name = "cognet-js"
@@ -329,7 +329,7 @@ version = "0.3.0"
 
 [[package]]
 name = "cognet-script"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "chrono",
  "cognet-canvas",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "cognet-shell"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "arboard",
  "cognet-browser",

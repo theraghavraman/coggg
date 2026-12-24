@@ -42,14 +42,16 @@ what is listed below, and anyone learning or debugging CSS.
 It isn't a replacement for your main browser yet. These don't work:
 
 - video, audio and calls
-- 3D graphics (WebGL), service workers (apps that work offline), and components
-  with styles of their own (shadow trees); so many of the largest web apps
-  (maps, office suites) don't work, or only in part
+- components with styles of their own (shadow trees), moving styles (CSS
+  animations) and turned or scaled boxes; so many of the largest web apps
+  (maps, office suites) work only in part
+- 3D graphics at the speed of a graphics card: Cognet draws WebGL with the
+  processor
 - long calculations at Chrome's speed: since 3.1 Cognet turns busy scripts into
   machine code, but in the Octane tests it is still 3 to 20 times slower than
   Chrome's engine; WebAssembly isn't turned into machine code yet
 - uploading files, printing
-- extensions, and sync between computers
+- sync between computers
 - screen readers: Cognet doesn't describe its window to them yet
 
 Please keep using your usual browser for banking and anything important.
@@ -58,6 +60,7 @@ Please keep using your usual browser for banking and anything important.
 
 - Tabs, bookmarks, history, downloads, find in page, zoom, private windows and
   your last session back
+- Extensions made for Chrome, from a file or folder (menu > **Extensions**)
 - Search or type an address in one bar, with suggestions from your own history
 - Third-party cookies always blocked, no tracking, nothing sent to us:
   see [PRIVACY.md](PRIVACY.md)

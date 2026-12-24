@@ -8,8 +8,9 @@ advertising, and it sends nothing to the people who make it.
 Cognet keeps these in its own folder, so it can show them to you again:
 
 - history and bookmarks
-- cookies that sites set, what they keep with `localStorage` and IndexedDB, and
-  a cache of pages and pictures
+- cookies that sites set, what they keep with `localStorage`, IndexedDB,
+  `caches` and service workers, and a cache of pages and pictures
+- extensions you have added, and what they keep
 - your settings, the list of downloads and the tabs you had open
 - crash reports: the page's address without the part after `?`, the error and
   the version. They are never sent; attach one to an issue if you want to.
@@ -19,7 +20,7 @@ The folder is `~/Library/Application Support/Cognet` on macOS,
 and Linux only your user account can read it. The files are not encrypted.
 
 **Settings > Clear browsing data** removes all of it except bookmarks,
-settings and the files you downloaded. Deleting the folder removes everything.
+settings, extensions and the files you downloaded. Deleting the folder removes everything.
 
 A **private window** keeps nothing on disk. Files you download in it stay.
 Your network and the sites you visit can still see your visits.
@@ -41,6 +42,9 @@ Your network and the sites you visit can still see your visits.
   type.
 - **Checking for updates** asks GitHub for the newest version number, only when
   you press Check now.
+
+- **Extensions** you add may ask servers of their own, as their makers have
+  decided. The page Extensions says what each one may do.
 
 Nothing else. In particular, Cognet does not check addresses against a list of
 dangerous sites, because that would mean telling someone what you visit; it

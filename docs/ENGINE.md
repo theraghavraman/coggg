@@ -190,6 +190,31 @@ start page as "Images (v0.3)").
   their callbacks (no shadow trees, no `is=`); elements by their `id` as
   names; `<meta http-equiv="refresh">`.
 
+**New in 3.3: extensions, 3D graphics and apps that work offline.**
+- **Extensions** (`cognet-browser/src/extensions/`, `cognet-shell/src/extensions.rs`,
+  `cognet-script/src/extension.js`). Manifest version 3 only. Content scripts have
+  a world of their own: a second global object on the page's memory, with the
+  page's document lent to it (`worlds.rs`), so nodes are shared and objects are
+  not. Events, `postMessage` and records of changes cross as plain values.
+  There are `runtime`, `tabs`, `windows`, `storage`, `scripting`, `action`,
+  `sidePanel`, `offscreen`, `declarativeNetRequest`, `contextMenus`, `commands`,
+  `omnibox`, `alarms`, `cookies`, `permissions`, `webNavigation`, `history`,
+  `bookmarks`, `notifications`, `identity.launchWebAuthFlow` and `i18n`. Not there:
+  events of `webRequest`, `debugger`, `devtools`, `userScripts`, `tabCapture`,
+  other programs (`nativeMessaging`), and manifest version 2.
+  `COGNET_EXTENSION_LOG=1` prints what their scripts write to the terminal, `calls`
+  what they ask for too; `--extension FOLDER` adds one on the command line.
+- **WebGL 1 and 2** (`crates/cognet-gl`): the whole of the shader language, instances,
+  uniform blocks, float and depth textures, several targets, antialiasing.
+  Not there: transform feedback, compressed textures. A drawing that takes
+  longer than ten seconds is given up, and the context with it.
+- **Service workers** and `caches`: install, activate, `fetch`, `clients`,
+  `skipWaiting` and streams. No push and no background sync.
+- **Drawings** (`svg_text.rs`): text is written into them as shapes, with
+  `text-anchor`, `dominant-baseline`, `textLength` and places for single letters;
+  not along a path. Fill rules, line caps and joins, dashes and opacities may
+  come from the page's CSS.
+
 **New in 3.2: pages that draw, stay connected and hold other pages.**
 - **Frames.** A page in a page (`<iframe>`) has
   an app of its own (`app/frames.rs`), drawn straight into the page around it.
@@ -208,11 +233,11 @@ start page as "Images (v0.3)").
 - **Canvas** (`crates/cognet-canvas`): the whole of `CanvasRenderingContext2D`
   but `filter`, `OffscreenCanvas`, `ImageBitmap`, `ImageData`. Up to 16,384 pixels
   a side. Pictures come out as PNG, whatever kind was asked for. The processor
-  draws, not the graphics card. No WebGL or WebGPU.
+  draws, not the graphics card.
 - **WebSockets** (`socket.rs`), messages up to 64 MB, without compression.
 - **Workers**, dedicated and shared, classic and modules, on threads of their
   own; `MessageChannel`, `BroadcastChannel`, `structuredClone` with transfers. No
-  memory shared between them, no service workers, no worklets.
+  memory shared between them, no worklets.
 - **IndexedDB** (`databases.rs`): all of it; 512 MB for a site. `localStorage`
   is on disk too, 5 million characters for a site.
 - **Mouse, pointer, wheel and key events** come as the standards say, also
@@ -752,6 +777,8 @@ work everywhere); "Option" means Option on macOS and Ctrl elsewhere.
 crates/
   cognet-engine/   rendering engine, no window or network code, runs headless
   cognet-js/       JavaScript engine: no page, no network, no dependencies
+  cognet-canvas/   2D drawing for scripts
+  cognet-gl/       WebGL: shaders and triangles, on the processor
   cognet-script/   the page as scripts see it, on that engine
   cognet-browser/  networking, bundled demo, page loading, history
   cognet-shell/    the window, custom-drawn controls and the inspector panel (binary: cognet)
@@ -1224,9 +1251,9 @@ restarts.
 
 ## Not in this release
 
-WebGL, service workers, shadow
+WebGPU, shadow
 trees, container queries, CSS nesting inside unusual rules, sync between devices, importing from other browsers,
-extensions, media playback, uploading files from forms, AVIF and other image formats beyond
+media playback, uploading files from forms, AVIF and other image formats beyond
 PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, `subgrid`,
 multiple background layers,
 the few flexbox details listed above as unsupported, table column

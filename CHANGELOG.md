@@ -1,5 +1,34 @@
 # Changelog
 
+## 3.3.0
+
+Extensions made for Chrome, 3D graphics, and apps that work offline.
+
+- **Extensions.** Those made for Chrome (manifest version 3) can be added on the
+  new page **Extensions**, from a folder or a `.zip` or `.crx` file. Their
+  scripts run in the pages they are made for, apart from the page's own; they
+  have background scripts, a button with its page, a panel at the side, items
+  in the menu of a right click, keyboard shortcuts, a word in the address bar,
+  and rules that block and change requests. uBlock Origin Lite works, with its
+  settings and its tool for removing parts of a page; of the 103 sample
+  extensions that Google publishes, 9 in 10 start without an error. The page says what each one may do,
+  and one that asks for more has to be allowed it first.
+- **3D graphics (WebGL 1 and 2)**, by a compiler for shaders and a rasterizer
+  written for Cognet. The processor draws, on all of its cores, not the
+  graphics card: models, charts and simple scenes run well, large games
+  don't. Three.js, Babylon.js, PixiJS and p5 work.
+- **Apps that work offline.** Service workers answer for their pages, and
+  `caches` keeps files for them. Clear browsing data removes both.
+- **Text in drawings.** Letters in SVG are drawn, in pages and in picture files:
+  the labels of charts and the badges on project pages were missing until now.
+  Drawings follow more of a page's CSS, and are drawn anew in the size they
+  are shown in.
+- Style sheets and selectors with escaped quotes or brackets are read
+  correctly.
+- `console.log` fills in `%s` and the like; `console.time` and
+  `console.count` count.
+- Very large scripts (up to 32 MB) are read.
+
 ## 3.2.0
 
 Bigger web apps: pages that draw, stay connected, work in the background, keep

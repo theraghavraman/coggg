@@ -32,6 +32,9 @@ Only the newest release gets fixes.
   anyway.
 - A page's scripts are stopped when they take too long, use too much memory or
   nest too deeply. A crash while drawing a page stops that page only.
+- An extension's scripts can use what its manifest says and the user has
+  allowed, and nothing else. They see a page but not the page's own objects,
+  and the page doesn't see theirs; web pages can't use what extensions can.
 - Downloaded files are never opened or run, and are marked as coming from the
   internet so macOS and Windows check them.
 
@@ -48,6 +51,9 @@ Know these before you rely on it:
   writes. Cognet's is tested with the official suite and with random programs,
   but it is new. `cognet --no-jit` runs without it: slower, and with one thing
   less to go wrong.
+- **Extensions are not checked by anybody.** There is no shop that looks at
+  them first, and one that may "read and change every page you open" can read
+  what you type there. Add only those you trust.
 - No warnings about known dangerous sites, and no memory of which sites
   insist on `https` (HSTS).
 - A public name that points at a private address (DNS rebinding) is not
