@@ -12,8 +12,8 @@ use cognet_engine::css::values::Color;
 use cognet_engine::dom::{Document, NodeData, NodeId};
 use cognet_engine::image::{ImageEntry, ImageSet, ImageStatus};
 use cognet_engine::layout::view_box;
-use cognet_engine::Rendering;
 use cognet_engine::style::{Property, Size, Source, Styles, SvgPaint};
+use cognet_engine::Rendering;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -507,7 +507,12 @@ pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, s
 
 /// After a layout: drawings whose size was only a guess, and a wrong one,
 /// are to be drawn again. Returns whether there are any.
-pub(crate) fn fit_inline_svgs(doc: &Document, styles: &Styles, r: &Rendering, set: &mut ImageSet) -> bool {
+pub(crate) fn fit_inline_svgs(
+    doc: &Document,
+    styles: &Styles,
+    r: &Rendering,
+    set: &mut ImageSet,
+) -> bool {
     if set.drawings.is_empty() {
         return false;
     }
@@ -552,6 +557,9 @@ mod tests {
         let t = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"20\"><title>b: p</title><g fill=\"#fff\" text-anchor=\"middle\" font-size=\"110\"><text x=\"195\" y=\"150\" fill=\"#010101\" transform=\"scale(.1)\">hi</text></g></svg>";
         let out = super::with_letters(t, (96.0, 20.0)).expect("it can be read");
         assert!(out.contains("<g") && out.contains("<path d=\"M"), "{out}");
-        assert!(resvg::usvg::Tree::from_str(&out, &Default::default()).is_ok(), "{out}");
+        assert!(
+            resvg::usvg::Tree::from_str(&out, &Default::default()).is_ok(),
+            "{out}"
+        );
     }
 }

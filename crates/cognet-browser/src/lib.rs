@@ -22,7 +22,6 @@ pub mod fonts;
 pub mod framed;
 pub mod images;
 mod inline_svg;
-mod svg_text;
 pub mod net;
 pub mod profile;
 pub mod scriptnet;
@@ -30,6 +29,7 @@ pub mod settings;
 pub mod sitedata;
 pub mod socket;
 pub mod submit;
+mod svg_text;
 pub mod updates;
 
 use cognet_engine::css::Stylesheet;

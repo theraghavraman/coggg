@@ -2,6 +2,7 @@
 //! windowing library so it can be driven headlessly in tests.
 
 mod background;
+mod beside;
 mod extensions;
 mod family;
 mod forms;
@@ -447,6 +448,15 @@ pub struct BrowserApp {
     popup_of: Option<String>,
     /// What an extension wants to be allowed, while the user is asked.
     asking: Option<(crate::extensions::Wish, Vec<String>)>,
+    /// Extensions that have a panel or a page nobody sees.
+    side_of: Option<String>,
+    /// What this page is to its extension, if not a tab.
+    shown_as: &'static str,
+    hidden_of: Vec<(String, NodeId)>,
+    /// Such pages, while another tab is looked after.
+    carried: Vec<frames::Frame>,
+    signing: Vec<beside::Signing>,
+    opening: Vec<(crate::extensions::Wish, NodeId)>,
     popup_size: Option<((u64, u64), (f32, f32))>,
     extensions_seen: u64,
     pictures: std::cell::RefCell<HashMap<String, Option<Rc<cognet_engine::image::RgbaImage>>>>,
@@ -745,6 +755,12 @@ impl BrowserApp {
             lent_env: None,
             popup_of: None,
             asking: None,
+            side_of: None,
+            shown_as: "TAB",
+            hidden_of: Vec::new(),
+            carried: Vec::new(),
+            signing: Vec::new(),
+            opening: Vec::new(),
             popup_size: None,
             extensions_seen: 0,
             pictures: Default::default(),
@@ -882,7 +898,7 @@ impl BrowserApp {
         if self.inspect {
             PANEL_W.min(self.width * 0.45)
         } else {
-            0.0
+            self.side_width()
         }
     }
 
@@ -1648,6 +1664,9 @@ impl BrowserApp {
 
     fn go_address(&mut self) {
         self.suggestions = None;
+        if self.extension_word() {
+            return;
+        }
         match self.fetcher.settings().resolve_input(&self.address.text) {
             Ok(url) => {
                 self.address.blur();
@@ -1720,7 +1739,12 @@ impl BrowserApp {
     /// Move the active tab's state out of the app's fields.
     fn stash(&mut self) -> TabState {
         self.own_scripts();
-        self.close_popup();
+        let (carried, own) = std::mem::take(&mut self.frames)
+            .into_iter()
+            .partition(|f| frames::is_special(f.node));
+        (self.carried, self.frames) = (carried, own);
+        let own = |n: Option<NodeId>| n.filter(|n| !frames::is_special(*n));
+        self.frame_focus = own(self.frame_focus);
         TabState {
             tab_id: self.tab_id,
             window: self.window.clone(),
@@ -1783,6 +1807,7 @@ impl BrowserApp {
         self.window = t.window;
         self.family = t.family;
         self.frames = t.frames;
+        self.frames.append(&mut self.carried);
         self.frames_placed = None;
         self.frame_focus = t.frame_focus;
         self.frame_hover = None;
@@ -1868,6 +1893,7 @@ impl BrowserApp {
         self.remember_scroll();
         self.suggestions = None;
         self.menu = None;
+        self.close_popup();
         let current = self.stash();
         self.tabs[self.active] = Some(current);
         let next = self.tabs[i].take().expect("tab state");
@@ -2497,6 +2523,9 @@ impl BrowserApp {
         if !own && self.popup_rect().is_some_and(|r| !r.contains(x, y)) {
             self.close_popup();
         }
+        if self.side_press(x, y) {
+            return;
+        }
         self.suggestions = None;
         // The list over the page may cover the toolbar.
         if self.dropdown.is_some() && self.dropdown_press(x / self.zoom, y / self.zoom) {
@@ -3034,6 +3063,9 @@ impl BrowserApp {
             return;
         }
         let in_control = self.focused_app().control_has_text_focus();
+        if self.extension_key(&key, mods) {
+            return;
+        }
         // Global shortcuts.
         if let Key::Char(c) = &key {
             if mods.primary() {
@@ -3535,6 +3567,7 @@ impl BrowserApp {
         if self.inspect {
             self.draw_panel(canvas);
         }
+        self.draw_side(canvas);
         self.draw_status(canvas);
         self.draw_popup(canvas);
         self.draw_preedit(canvas);

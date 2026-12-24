@@ -43,6 +43,8 @@ pub struct Side {
     pub all: Arc<Manager>,
     pub ext: Arc<Extension>,
     pub kind: Kind,
+    /// What their page is, in the words extensions have for it.
+    pub shown: &'static str,
     /// The tab they are in, and the frame there: 0 for the page itself.
     pub tab: Option<u64>,
     pub frame: u64,
@@ -386,6 +388,7 @@ impl Manager {
             all: self.clone(),
             ext: e.clone(),
             kind: Kind::Behind,
+            shown: "BACKGROUND",
             tab: None,
             frame: 0,
             url: url.to_string(),
@@ -991,6 +994,7 @@ impl Manager {
                 None => Json::from(&*e.name),
             },
             "Popup" => e.manifest.at(&["action", "default_popup"]).clone(),
+            "SideOpens" => e.note("side-opens"),
             _ => Json::Null,
         }
     }
@@ -1250,13 +1254,8 @@ impl Manager {
                     .iter()
                     .filter(|c| c.side.ext.id == e.id && c.side.kind != Kind::Content);
                 let of = of.map(|c| {
-                    let kind = match (c.side.kind, c.side.tab) {
-                        (Kind::Behind, _) => "BACKGROUND",
-                        (_, Some(_)) => "TAB",
-                        _ => "POPUP",
-                    };
                     map([
-                        ("contextType", kind.into()),
+                        ("contextType", c.side.shown.into()),
                         ("contextId", Json::from(&*c.hub.to_string())),
                         ("documentUrl", Json::from(&*c.side.url)),
                         ("tabId", c.side.tab.map_or(Json::Number(-1.0), number)),
@@ -1366,6 +1365,37 @@ impl Manager {
                 self.buttons.store(true, Ordering::Relaxed);
                 guard(&self.ui).nudge_window();
                 Json::Null
+            }
+            "side-set" => {
+                let o = arg(0);
+                let tab = o.get("tabId").number().map(|t| t as u64);
+                let key = (e.id.clone(), tab, "Side".to_string());
+                let mut i = i();
+                let was = i.actions.get(&key).cloned().unwrap_or_default();
+                let or = |k: &str| match o.get(k) {
+                    Json::Null => was.get(k).clone(),
+                    v => v.clone(),
+                };
+                let new = map([("path", or("path")), ("enabled", or("enabled"))]);
+                i.actions.insert(key, new);
+                Json::Null
+            }
+            "side-get" => {
+                let tab = arg(0).get("tabId").number().map(|t| t as u64);
+                let o = self.action(e, tab, "Side");
+                let path = match o.get("path") {
+                    Json::Null => e.manifest.at(&["side_panel", "default_path"]).clone(),
+                    p => p.clone(),
+                };
+                let on = o.get("enabled").flag() != Some(false);
+                map([("path", path), ("enabled", on.into())])
+            }
+            "side-behave" => {
+                if let Some(on) = arg(0).get("openPanelOnActionClick").flag() {
+                    e.set_note("side-opens", on.into());
+                }
+                let on = e.note("side-opens").flag() == Some(true);
+                map([("openPanelOnActionClick", on.into())])
             }
             "action-get" => {
                 let name = arg(0).text().unwrap_or_default();
@@ -1509,7 +1539,11 @@ impl Manager {
                 ]
                 .concat();
                 all.iter().for_each(|p| e.allow(p, false));
-                self.fire(e, "permissions.onRemoved", &Json::List(vec![arg(0).clone()]));
+                self.fire(
+                    e,
+                    "permissions.onRemoved",
+                    &Json::List(vec![arg(0).clone()]),
+                );
                 true.into()
             }
             "cookies" | "cookie-get" | "cookie-set" | "cookie-remove" => {

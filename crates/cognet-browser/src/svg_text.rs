@@ -211,7 +211,11 @@ pub fn shapes(doc: &Document, styles: &Styles, text: NodeId) -> HashMap<NodeId, 
             let font = st.font();
             let (segs, lean) = known.entry((l.c, l.owner)).or_insert_with(|| {
                 let face = fonts.face_id_for(&font, l.c);
-                let lean = if fonts.slants(face, &font) { 0.249 } else { 0.0 };
+                let lean = if fonts.slants(face, &font) {
+                    0.249
+                } else {
+                    0.0
+                };
                 (fonts.outline(face, l.c), lean)
             });
             let (s, lean) = (font.size, *lean);

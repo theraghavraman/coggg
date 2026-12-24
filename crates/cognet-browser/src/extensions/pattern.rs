@@ -88,11 +88,13 @@ impl Pattern {
         let web = |s: &Option<String>| matches!(s.as_deref(), None | Some("http" | "https"));
         let scheme = match self.scheme.as_deref() {
             None => web(&other.scheme),
-            Some("*") => web(&other.scheme) || matches!(other.scheme.as_deref(), Some("*" | "file" | "ftp")),
+            Some("*") => {
+                web(&other.scheme) || matches!(other.scheme.as_deref(), Some("*" | "file" | "ftp"))
+            }
             Some(s) => other.scheme.as_deref() == Some(s),
         };
-        let host = self.all
-            || !other.all && self.host_fits(&other.host) && (self.below || !other.below);
+        let host =
+            self.all || !other.all && self.host_fits(&other.host) && (self.below || !other.below);
         scheme && host
     }
 
@@ -112,8 +114,8 @@ impl Pattern {
     pub fn is_of(&self, u: &Url) -> bool {
         let s = u.scheme();
         let scheme = match self.scheme.as_deref() {
-            None => matches!(s, "http" | "https"),
-            Some("*") => matches!(s, "http" | "https" | "file" | "ftp"),
+            None => matches!(s, "http" | "https" | "ws" | "wss"),
+            Some("*") => matches!(s, "http" | "https" | "ws" | "wss" | "file" | "ftp"),
             Some(x) => x == s,
         };
         scheme && self.host_fits(u.host_str().unwrap_or_default())

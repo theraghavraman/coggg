@@ -358,3 +358,106 @@ fn pages_do_not_get_at_extensions() {
     b.eval(&format!("window.file = ''; fetch('chrome-extension://{id}/secret.txt').then((r) => r.text()).then((t) => {{ file = t; }}, () => {{ file = 'no'; }})"));
     b.wait("file", "no");
 }
+
+#[test]
+fn a_panel_a_hidden_page_and_a_question() {
+    let manifest = r#"{ "manifest_version": 3, "name": "Beside", "version": "1", "permissions": ["sidePanel", "offscreen", "storage"], "optional_permissions": ["cookies"], "optional_host_permissions": ["https://*/*"],
+        "side_panel": { "default_path": "side.html" }, "action": {}, "background": { "service_worker": "sw.js" }, "omnibox": { "keyword": "ask" },
+        "commands": { "greet": { "suggested_key": { "default": "Ctrl+Shift+Y", "mac": "Command+Shift+Y" }, "description": "Greet" } } }"#;
+    let mut b = browser(
+        "beside",
+        &[
+            ("manifest.json", manifest),
+            ("sw.js", "chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+              const keep = (o) => chrome.storage.local.set(o);
+              chrome.commands.onCommand.addListener((c, tab) => keep({ command: c + typeof tab.id }));
+              chrome.omnibox.onInputEntered.addListener((t, how) => keep({ word: t + how }));
+              chrome.runtime.onMessage.addListener((m) => {
+                if (m === 'hidden') (async () => {
+                  await chrome.offscreen.createDocument({ url: 'hidden.html', reasons: ['DOM_PARSER'], justification: 'x' });
+                  const n = await chrome.runtime.sendMessage({ to: 'hidden', html: '<b>1</b><b>2</b>' });
+                  const all = (await chrome.runtime.getContexts({})).map((c) => c.contextType).sort().join();
+                  await chrome.offscreen.closeDocument();
+                  keep({ hidden: n, all, left: await chrome.offscreen.hasDocument() });
+                })();
+              });"),
+            ("hidden.html", "<!DOCTYPE html><script src=hidden.js></script>"),
+            ("hidden.js", "chrome.runtime.onMessage.addListener((m, s, reply) => { if (m.to === 'hidden') reply(new DOMParser().parseFromString(m.html, 'text/html').querySelectorAll('b').length); });"),
+            ("side.html", "<!DOCTYPE html><style>body { background: rgb(200, 0, 0); margin: 0 }</style><button id=b style='width:100px;height:40px'>go</button><script src=side.js></script>"),
+            ("side.js", "chrome.runtime.sendMessage('hidden');
+              document.getElementById('b').onclick = async () => { const yes = await chrome.permissions.request({ permissions: ['cookies'], origins: ['https://a.example/*'] }); chrome.storage.local.set({ yes, has: await chrome.permissions.contains({ origins: ['https://a.example/x'] }).catch(String) }); };"),
+        ],
+        &[("index.html", PAGE)],
+    );
+    let kept = |b: &mut Browser, k: &str| {
+        let begun = Instant::now();
+        loop {
+            let f = b.fetcher.clone();
+            headless::settle(&mut b.app, &f);
+            let e = f.extensions().list()[0].clone();
+            let v = e.store(0, |s| s.get(k).cloned());
+            if v.is_some() || begun.elapsed() > Duration::from_secs(15) {
+                return v.unwrap_or_default();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Its worker says first that the button opens the panel.
+    let begun = Instant::now();
+    while b.fetcher.extensions().list()[0]
+        .note("side-opens")
+        .is_null()
+    {
+        assert!(begun.elapsed() < Duration::from_secs(15));
+        let f = b.fetcher.clone();
+        headless::settle(&mut b.app, &f);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(b.eval("innerWidth"), "988");
+    b.app.press(Button::Extension(0));
+    assert_eq!(kept(&mut b, "hidden"), "2");
+    assert_eq!(
+        kept(&mut b, "all"),
+        "\"BACKGROUND,OFFSCREEN_DOCUMENT,SIDE_PANEL\""
+    );
+    assert_eq!(kept(&mut b, "left"), "false");
+    assert_eq!(b.eval("innerWidth"), "628");
+    assert_eq!(b.pixel(900, 400), [200, 0, 0]);
+    // It asks for more; the user is asked and says yes.
+    b.app.mouse_down(680.0, 100.0);
+    b.app.mouse_up();
+    let f = b.fetcher.clone();
+    let begun = Instant::now();
+    while b.app.menu().is_none() && begun.elapsed() < Duration::from_secs(10) {
+        headless::settle(&mut b.app, &f);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let m = b.app.menu().expect("a question");
+    let said: Vec<&str> = m.items.iter().map(|i| i.label.trim()).collect();
+    assert_eq!(
+        said,
+        [
+            "Beside asks to be allowed to:",
+            "\u{2022} read and change cookies",
+            "\u{2022} read and change pages at a.example",
+            "",
+            "Allow",
+            "Don't allow"
+        ]
+    );
+    let r = m.rows()[4];
+    b.app.mouse_down(r.x + 5.0, r.y + 5.0);
+    b.app.mouse_up();
+    assert_eq!(kept(&mut b, "yes"), "true");
+    // The keyboard and the address bar.
+    let mods = cognet_shell::app::Mods {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
+        shift: true,
+        alt: false,
+    };
+    b.app.key(cognet_shell::app::Key::Char("y".into()), mods);
+    assert_eq!(kept(&mut b, "command"), "\"greetnumber\"");
+    headless::type_address(&mut b.app, &f, "ask me this");
+    assert_eq!(kept(&mut b, "word"), "\"me thiscurrentTab\"");
+}

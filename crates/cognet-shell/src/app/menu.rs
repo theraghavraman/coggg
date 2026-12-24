@@ -177,7 +177,14 @@ impl BrowserApp {
     /// Something to say yes or no to, below the toolbar.
     pub(crate) fn show_question(&mut self, what: &str, points: &[String]) {
         let mut items = vec![item(what, "", false, Command::Answer(false))];
-        let point = |p: &String| item(&format!("  \u{2022} {p}"), "", false, Command::Answer(false));
+        let point = |p: &String| {
+            item(
+                &format!("  \u{2022} {p}"),
+                "",
+                false,
+                Command::Answer(false),
+            )
+        };
         items.extend(points.iter().map(point));
         items.push(line());
         items.push(item("Allow", "", true, Command::Answer(true)));

@@ -2038,9 +2038,27 @@
     try { return JSON.stringify(a); } catch (e) { return String(a); }
   }).join(" ");
   const console = {};
-  for (const k of ["log", "info", "debug", "trace", "dir", "table", "group", "groupCollapsed", "time", "timeEnd", "count"]) console[k] = (...a) => out("log", fmt(a));
-  console.warn = (...a) => out("log", "warning: " + fmt(a));
-  console.error = (...a) => out("log", "error: " + fmt(a));
+  // `%s`, `%d` and the like in the first text take the values after it.
+  const filled = (a) => {
+    if (a.length < 2 || typeof a[0] !== "string" || !a[0].includes("%")) return fmt(a);
+    let i = 1;
+    const t = a[0].replace(/%([sdifoOc%])/g, (m, k) => {
+      if (k === "%") return "%";
+      if (i >= a.length) return m;
+      const v = a[i++];
+      return k === "c" ? "" : k === "d" || k === "i" ? String(Math.trunc(Number(v))) : k === "f" ? String(Number(v)) : k === "s" && typeof v !== "object" ? String(v) : fmt([v]);
+    });
+    return fmt([t, ...a.slice(i)]);
+  };
+  const clocks = new Map(), counts = new Map();
+  for (const k of ["log", "info", "debug", "trace", "dir", "table", "group", "groupCollapsed"]) console[k] = (...a) => out("log", filled(a));
+  console.time = (k = "default") => { clocks.set(String(k), performance.now()); };
+  console.timeLog = console.timeEnd = (k = "default") => { const t = clocks.get(String(k)); if (t !== undefined) out("log", `${k}: ${(performance.now() - t).toFixed(3)} ms`); };
+  console.count = (k = "default") => { const n = (counts.get(String(k)) || 0) + 1; counts.set(String(k), n); out("log", `${k}: ${n}`); };
+  console.countReset = (k = "default") => { counts.delete(String(k)); };
+  console.dirxml = console.log; console.clear = () => {}; console.profile = console.profileEnd = console.timeStamp = () => {};
+  console.warn = (...a) => out("log", "warning: " + filled(a));
+  console.error = (...a) => out("log", "error: " + filled(a));
   console.assert = (c, ...a) => { if (!c) out("log", "assertion failed: " + fmt(a)); };
   console.groupEnd = () => {};
 

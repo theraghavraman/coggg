@@ -352,6 +352,17 @@ impl Fetcher {
             "ws" => false,
             s => return Err(format!("\"{s}:\" is no address for a WebSocket")),
         };
+        let judged = self
+            .extensions()
+            .judge(&crate::extensions::rules::Question {
+                url: &url,
+                kind: "websocket",
+                method: "GET",
+                by: Some(page),
+            });
+        if judged.block {
+            return Err("an extension has blocked it".into());
+        }
         // The same address as a page would have it.
         let web = url.as_str().replacen("ws", "http", 1);
         let web = Url::parse(&web).map_err(|e| e.to_string())?;

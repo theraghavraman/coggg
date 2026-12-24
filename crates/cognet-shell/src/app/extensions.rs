@@ -233,6 +233,7 @@ impl BrowserApp {
             all,
             ext: e.clone(),
             kind: Kind::Content,
+            shown: "TAB",
             tab: Some(self.tab_id),
             frame: self.frame_number(),
             url: url.to_string(),
@@ -309,6 +310,7 @@ impl BrowserApp {
             all,
             ext,
             kind: Kind::Page,
+            shown: self.shown_as,
             tab: (!self.is_popup()).then_some(self.tab_id),
             frame: self.frame_number(),
             url: url.to_string(),
@@ -350,6 +352,7 @@ impl BrowserApp {
         if self.extensions_seen != serial {
             self.extensions_seen = serial;
             m.look();
+            self.drop_beside();
         }
         if serial == 0 {
             return;
@@ -375,10 +378,14 @@ impl BrowserApp {
             });
         }
         m.tabs_are(all);
+        self.hidden_here();
+        if !self.signing.is_empty() {
+            self.signed_in();
+        }
         self.fetcher.extensions().save();
     }
 
-    fn tab_index(&self, id: u64) -> Option<usize> {
+    pub(crate) fn tab_index(&self, id: u64) -> Option<usize> {
         let of = |(i, t): (usize, &Option<TabState>)| match t {
             Some(t) => (t.tab_id == id).then_some(i),
             None => (self.tab_id == id).then_some(i),
@@ -400,6 +407,16 @@ impl BrowserApp {
         self.sync_extensions();
         if w.what == "may-ask" {
             return self.ask_user(w);
+        }
+        if w.what == "auth-flow" {
+            return self.sign_in(w);
+        }
+        if w.what == "hidden-open" {
+            return self.wish_hidden(w);
+        }
+        if let Some(r) = self.wish_beside(&w, &w.side.ext.clone()) {
+            self.sync_extensions();
+            return w.answer(r);
         }
         let r = self.wished(&w);
         self.sync_extensions();
@@ -442,7 +459,11 @@ impl BrowserApp {
         if yes {
             all.iter().for_each(|p| e.allow(p, true));
             if let Some(m) = self.manager() {
-                m.fire(&e, "permissions.onAdded", &Json::List(vec![w.arg(0).clone()]));
+                m.fire(
+                    &e,
+                    "permissions.onAdded",
+                    &Json::List(vec![w.arg(0).clone()]),
+                );
             }
         }
         w.answer(Ok(yes.into()));
@@ -666,7 +687,7 @@ impl BrowserApp {
                 .frames
                 .iter()
                 .map(|f| f.node)
-                .filter(|n| *n != POPUP)
+                .filter(|n| !super::frames::is_special(*n))
                 .collect();
             for n in inside {
                 app.with_frame(n, |app| go(app, f, meant));
@@ -779,6 +800,13 @@ impl BrowserApp {
         if self.popup_of.as_deref() == Some(&*e.id) {
             return self.close_popup();
         }
+        let side = m.action(&e, None, "SideOpens").flag() == Some(true);
+        if side && self.side_of.as_deref() == Some(&*e.id) {
+            return self.close_side();
+        }
+        if side && self.open_side(&e).is_ok() {
+            return;
+        }
         if !self.open_popup(&e) {
             let tab = m.tab_for(&e, self.tab_id);
             m.fire(&e, "action.onClicked", &Json::List(vec![tab]));
@@ -795,7 +823,7 @@ impl BrowserApp {
         let page = m.action(e, Some(self.tab_id), "Popup");
         let url = page.text().filter(|t| !t.is_empty()).and_then(|t| e.url(t));
         let Some(url) = url else { return false };
-        if !self.add_popup(url) {
+        if !self.add_special(POPUP, url) {
             return false;
         }
         self.popup_of = Some(e.id.clone());
@@ -804,12 +832,7 @@ impl BrowserApp {
 
     pub(crate) fn close_popup(&mut self) {
         if self.popup_of.take().is_some() {
-            if self.frame_focus == Some(POPUP) {
-                self.frame_focus = None;
-            }
-            self.frame_hover = self.frame_hover.filter(|n| *n != POPUP);
-            self.frame_press = self.frame_press.filter(|n| *n != POPUP);
-            self.frames.retain(|f| f.node != POPUP);
+            self.drop_special(POPUP);
         }
     }
 

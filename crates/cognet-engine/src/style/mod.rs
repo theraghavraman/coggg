@@ -2597,7 +2597,9 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         Fill => cs.fill = from.fill,
         Stroke => cs.stroke = from.stroke,
         StrokeWidth => cs.stroke_width = from.stroke_width,
-        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor | StopOpacity | TextAnchor | DominantBaseline => {
+        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit
+        | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor
+        | StopOpacity | TextAnchor | DominantBaseline => {
             let v = from.drawn_text(p).map(str::to_string);
             cs.set_drawn(p, v);
         }
@@ -3404,15 +3406,26 @@ fn apply_value(
                 cs.stroke = p;
             }
         }
-        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor | StopOpacity | TextAnchor | DominantBaseline => {
+        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit
+        | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor
+        | StopOpacity | TextAnchor | DominantBaseline => {
             let words: &[&str] = match prop {
                 FillRule | ClipRule => &["nonzero", "evenodd"],
                 StrokeLinecap => &["butt", "round", "square"],
                 StrokeLinejoin => &["miter", "round", "bevel", "arcs", "miter-clip"],
                 TextAnchor => &["start", "middle", "end"],
                 DominantBaseline => &[
-                    "auto", "middle", "central", "hanging", "alphabetic", "ideographic",
-                    "mathematical", "text-top", "text-bottom", "text-before-edge", "text-after-edge",
+                    "auto",
+                    "middle",
+                    "central",
+                    "hanging",
+                    "alphabetic",
+                    "ideographic",
+                    "mathematical",
+                    "text-top",
+                    "text-bottom",
+                    "text-before-edge",
+                    "text-after-edge",
                 ],
                 _ => &[],
             };
@@ -3995,9 +4008,12 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             format!("translate({}, {})", fmt_size(x, "0"), fmt_size(y, "0"))
         }),
         StrokeWidth => format_px(cs.stroke_width),
-        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor | StopOpacity | TextAnchor | DominantBaseline => {
-            cs.drawn_text(prop).unwrap_or(prop.initial_text()).to_string()
-        }
+        FillRule | ClipRule | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit
+        | StrokeDasharray | StrokeDashoffset | FillOpacity | StrokeOpacity | StopColor
+        | StopOpacity | TextAnchor | DominantBaseline => cs
+            .drawn_text(prop)
+            .unwrap_or(prop.initial_text())
+            .to_string(),
         Fill | Stroke => match if prop == Fill { cs.fill } else { cs.stroke } {
             SvgPaint::None => "none".into(),
             SvgPaint::CurrentColor => "currentcolor".into(),

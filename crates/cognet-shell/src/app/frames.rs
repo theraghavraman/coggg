@@ -20,6 +20,14 @@ const NEAR: f32 = 1200.0;
 
 /// The place of an extension's page over the others, which no element has.
 pub(crate) const POPUP: NodeId = NodeId(usize::MAX);
+/// The panel at the side of the window, and pages nobody sees.
+pub(crate) const BESIDE: NodeId = NodeId(usize::MAX - 1);
+pub(crate) const HIDDEN: NodeId = NodeId(usize::MAX - 2);
+
+/// Whether a frame isn't the page's, but an extension's.
+pub(crate) fn is_special(n: NodeId) -> bool {
+    n.0 > usize::MAX - 64
+}
 
 /// A frame in a page.
 pub(crate) struct Frame {
@@ -164,6 +172,12 @@ impl Whose {
     }
 }
 
+impl Frame {
+    pub(crate) fn is_here(&self) -> bool {
+        self.app.is_here()
+    }
+}
+
 fn frame_with(frames: &[Frame], w: Whose) -> Option<usize> {
     let has = |f: &Frame| f.app.has(w) || frame_with(&f.app.frames, w).is_some();
     frames.iter().position(has)
@@ -290,7 +304,7 @@ impl Maker {
 
 impl BrowserApp {
     /// The address of the page shown, also while it is lent.
-    fn page_url(&self) -> Option<Url> {
+    pub(crate) fn page_url(&self) -> Option<Url> {
         let own = self.page.as_ref().map(|p| p.url.clone());
         own.or_else(|| Some(self.bench.as_ref()?.borrow().0.url.clone()))
     }
@@ -320,8 +334,8 @@ impl BrowserApp {
     /// The page is another: its frames go. What the button of an extension
     /// shows stays.
     pub(crate) fn drop_frames(&mut self) {
-        let own = |n: Option<NodeId>| n.filter(|n| *n == POPUP);
-        self.frames.retain(|f| f.node == POPUP);
+        let own = |n: Option<NodeId>| n.filter(|n| is_special(*n));
+        self.frames.retain(|f| is_special(f.node));
         self.frame_hover = own(self.frame_hover);
         self.frame_press = own(self.frame_press);
         self.frame_focus = own(self.frame_focus);
@@ -399,6 +413,7 @@ impl BrowserApp {
 
     /// Tell the page of frames whose pages are here, all of them.
     pub(crate) fn tell_frames(&mut self) {
+        self.hidden_here();
         loop {
             let new = |f: &&mut Frame| !f.told && !f.waits && f.app.is_here();
             let Some(f) = self.frames.iter_mut().find(new) else {
@@ -419,7 +434,7 @@ impl BrowserApp {
 
     /// Whether the page's own `load` has to wait for a frame.
     pub(crate) fn frames_pending(&self) -> bool {
-        let own = |f: &&Frame| f.node != POPUP;
+        let own = |f: &&Frame| !is_special(f.node);
         let mut own = self.frames.iter().filter(own);
         own.any(|f| !f.told && !f.waits)
     }
@@ -641,12 +656,10 @@ impl BrowserApp {
     /// the page it asks for.
     pub(crate) fn sync_frames(&mut self) {
         let Some(page) = &self.page else {
-            self.popup_of = None;
-            return self.frames.clear();
+            return self.drop_frames();
         };
         let doc = &page.styled.doc;
-        let popup = self.popup_of.is_some() as usize;
-        if !doc.framed && self.frames.len() == popup {
+        if !doc.framed && self.frames.iter().all(|f| is_special(f.node)) {
             return;
         }
         let mut nodes = doc.find_all("iframe");
@@ -657,8 +670,10 @@ impl BrowserApp {
         }
         let asked: Vec<Asked> = nodes.iter().map(|n| Asked::of(doc, *n)).collect();
         let Some(maker) = self.maker() else { return };
-        let over = self.frames.iter().position(|f| f.node == POPUP);
-        let over = over.map(|i| self.frames.remove(i));
+        let (over, own) = std::mem::take(&mut self.frames)
+            .into_iter()
+            .partition::<Vec<_>, _>(|f| is_special(f.node));
+        self.frames = own;
         let before: Vec<NodeId> = self.frames.iter().map(|f| f.node).collect();
         self.frames.retain(|f| nodes.contains(&f.node));
         for (node, asked) in nodes.iter().zip(asked) {
@@ -824,7 +839,7 @@ impl BrowserApp {
         }
         let (width, height) = (self.width, self.height);
         let mut near = Vec::new();
-        let own = |f: &(usize, &mut Frame)| f.1.node != POPUP;
+        let own = |f: &(usize, &mut Frame)| !is_special(f.1.node);
         for (i, f) in self.frames.iter_mut().enumerate().filter(own) {
             let at = places.iter().find(|p| p.0 == f.node);
             let (place, seen) = at.map_or((Rect::default(), Rect::default()), |p| (p.1, p.2));
@@ -855,8 +870,9 @@ impl BrowserApp {
         self.tell_frames();
     }
 
-    /// The page of an extension's button is over the others.
-    pub(crate) fn add_popup(&mut self, url: Url) -> bool {
+    /// A page of an extension beside the others: what its button shows, a
+    /// panel or a page nobody sees.
+    pub(crate) fn add_special(&mut self, node: NodeId, url: Url) -> bool {
         if self.page.is_none() {
             return false;
         }
@@ -868,7 +884,7 @@ impl BrowserApp {
             bars: true,
             ..Default::default()
         };
-        let Some(mut f) = maker.frame(POPUP, asked) else {
+        let Some(mut f) = maker.frame(node, asked) else {
             return false;
         };
         // Nothing around it, and all it may.
@@ -880,6 +896,11 @@ impl BrowserApp {
         f.app.fetcher = self.fetcher.framed(None);
         f.app.javascript = self.javascript;
         f.app.zoom = 1.0;
+        f.app.shown_as = match node {
+            POPUP => "POPUP",
+            BESIDE => "SIDE_PANEL",
+            _ => "OFFSCREEN_DOCUMENT",
+        };
         if let Some(w) = f.app.within.as_mut() {
             w.framed = framed;
             w.may = ALL;
@@ -891,12 +912,28 @@ impl BrowserApp {
         true
     }
 
+    /// Away with such a page.
+    pub(crate) fn drop_special(&mut self, node: NodeId) {
+        let not = |n: Option<NodeId>| n.filter(|n| *n != node);
+        self.frame_focus = not(self.frame_focus);
+        self.frame_hover = not(self.frame_hover);
+        self.frame_press = not(self.frame_press);
+        self.frames.retain(|f| f.node != node);
+    }
+
     fn place_popup(&mut self) {
-        let Some(place) = self.popup_place() else {
-            return;
-        };
+        let places = [
+            self.popup_place().map(|p| (POPUP, p)),
+            self.side_place().map(|p| (BESIDE, p)),
+        ];
+        for (node, place) in places.into_iter().flatten() {
+            self.place_special(node, place);
+        }
+    }
+
+    fn place_special(&mut self, node: NodeId, place: Rect) {
         let (width, height, scale) = (self.width, self.height, self.scale);
-        let Some(f) = self.frames.iter_mut().find(|f| f.node == POPUP) else {
+        let Some(f) = self.frames.iter_mut().find(|f| f.node == node) else {
             return;
         };
         (f.app.width, f.app.height, f.app.scale) = (width, height, scale);
@@ -953,6 +990,9 @@ impl BrowserApp {
     pub(crate) fn frame_at(&mut self, p: (f32, f32)) -> Option<NodeId> {
         if self.popup_rect().is_some_and(|r| r.contains(p.0, p.1)) {
             return Some(POPUP);
+        }
+        if self.side_place().is_some_and(|r| r.contains(p.0, p.1)) {
+            return Some(BESIDE);
         }
         if self.frames.is_empty() || self.inspect || !self.page_rect().contains(p.0, p.1) {
             return None;

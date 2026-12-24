@@ -206,6 +206,20 @@ globalThis.__c_extension = function (nat, page) {
         setIcon: does("action-set", ([o]) => ["Icon", o && o.imageData ? { tabId: o.tabId } : o || {}]), enable: does("action-set", ([t]) => ["Off", { tabId: t, off: false }]), disable: does("action-set", ([t]) => ["Off", { tabId: t, off: true }]),
         isEnabled: does("action-get", ([o]) => ["On", typeof o === "number" ? { tabId: o } : o || {}, true]), openPopup: does("action-open"), getUserSettings: gives({ isOnToolbar: true }),
       }, "action", "onClicked", "onUserSettingsChanged");
+      if (may("sidePanel")) chrome.sidePanel = on({
+        Side: { LEFT: "left", RIGHT: "right" }, setOptions: does("side-set", ([o]) => [o || {}]), getOptions: does("side-get", ([o]) => [o || {}]), setPanelBehavior: does("side-behave", ([o]) => [o || {}]), getPanelBehavior: does("side-behave", () => [{}]),
+        open: does("side-open", ([o]) => [o || {}]), close: does("side-close"), getLayout: gives({ side: "right" }),
+      }, "sidePanel", "onOpened", "onClosed");
+      if (may("offscreen")) chrome.offscreen = {
+        Reason: Object.fromEntries("TESTING AUDIO_PLAYBACK IFRAME_SCRIPTING DOM_SCRAPING BLOBS DOM_PARSER USER_MEDIA DISPLAY_MEDIA WEB_RTC CLIPBOARD LOCAL_STORAGE WORKERS BATTERY_STATUS MATCH_MEDIA GEOLOCATION".split(" ").map((k) => [k, k])),
+        createDocument: does("hidden-open", ([o]) => [o || {}]), closeDocument: does("hidden-close"), hasDocument: does("hidden-is"),
+      };
+      if (may("identity")) chrome.identity = on({
+        getRedirectURL: (p) => `https://${I.id}.chromiumapp.org/${String(p ?? "").replace(/^\/+/, "")}`, launchWebAuthFlow: does("auth-flow", ([o]) => [o || {}]),
+        getAuthToken: () => Promise.reject(new Error("Cognet has no Google account to sign in with")), getProfileUserInfo: gives({ email: "", id: "" }), removeCachedAuthToken: gives(undefined), clearAllCachedAuthTokens: gives(undefined),
+      }, "identity", "onSignInChanged");
+      if (may("power")) chrome.power = { Level: { SYSTEM: "system", DISPLAY: "display" }, requestKeepAwake() {}, releaseKeepAwake() {}, reportActivity: gives(undefined) };
+      if (I.manifest.omnibox) chrome.omnibox = on({ setDefaultSuggestion: gives(undefined) }, "omnibox", "onInputStarted", "onInputChanged", "onInputEntered", "onInputCancelled", "onDeleteSuggestion");
       if (may("alarms")) chrome.alarms = on({
         create: does("alarm-add", (a) => (typeof a[0] === "string" ? [a[0], a[1] || {}] : ["", a[0] || {}])), get: does("alarm-get", ([n]) => [typeof n === "string" ? n : ""]), getAll: does("alarm-all"),
         clear: does("alarm-remove", ([n]) => [typeof n === "string" ? n : ""]), clearAll: does("alarm-remove", () => [null]),
@@ -234,7 +248,7 @@ globalThis.__c_extension = function (nat, page) {
       if (may("cookies")) chrome.cookies = on({ get: does("cookie-get"), getAll: does("cookies"), set: does("cookie-set"), remove: does("cookie-remove"), getAllCookieStores: gives([{ id: "0", tabIds: [] }]), SameSiteStatus: { NO_RESTRICTION: "no_restriction", LAX: "lax", STRICT: "strict", UNSPECIFIED: "unspecified" } }, "cookies", "onChanged");
       if (may("webNavigation")) chrome.webNavigation = on({ getFrame: does("frame"), getAllFrames: does("frames") }, "webNavigation", "onBeforeNavigate", "onCommitted", "onDOMContentLoaded", "onCompleted", "onErrorOccurred", "onCreatedNavigationTarget", "onReferenceFragmentUpdated", "onHistoryStateUpdated", "onTabReplaced");
       if (may("webRequest")) chrome.webRequest = on({ handlerBehaviorChanged: gives(undefined), MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20 }, "webRequest", "onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onAuthRequired", "onResponseStarted", "onBeforeRedirect", "onCompleted", "onErrorOccurred");
-      if (may("downloads")) chrome.downloads = on({ download: does("download"), search: gives([]), open() {}, show() {}, showDefaultFolder() {}, erase: gives([]), cancel: gives(undefined) }, "downloads", "onCreated", "onChanged", "onErased", "onDeterminingFilename");
+      if (may("downloads")) chrome.downloads = on({ download: does("download"), search: gives([]), open() {}, show() {}, showDefaultFolder() {}, erase: gives([]), cancel: gives(undefined), pause: gives(undefined), resume: gives(undefined), setUiOptions: gives(undefined), setShelfEnabled() {}, getFileIcon: gives("") }, "downloads", "onCreated", "onChanged", "onErased", "onDeterminingFilename");
       if (may("history")) chrome.history = on({ search: does("history"), getVisits: gives([]), addUrl: gives(undefined), deleteUrl: does("history-forget"), deleteAll: gives(undefined), deleteRange: gives(undefined) }, "history", "onVisited", "onVisitRemoved");
       if (may("bookmarks")) chrome.bookmarks = on({ getTree: does("bookmarks"), search: does("bookmarks-find", ([q]) => [typeof q === "string" ? q : q?.query || q?.url || q?.title || ""]), create: does("bookmark-add"), remove: does("bookmark-remove") }, "bookmarks", "onCreated", "onRemoved", "onChanged", "onMoved", "onChildrenReordered");
       if (may("notifications")) chrome.notifications = on({
