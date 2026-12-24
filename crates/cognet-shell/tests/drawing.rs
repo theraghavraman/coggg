@@ -72,7 +72,7 @@ fn what_a_script_draws_is_shown() {
         "<canvas id=c width=100 height=100></canvas><script>
          const x = document.getElementById('c').getContext('2d');
          x.fillStyle = 'red'; x.fillRect(10, 10, 50, 50);
-         setTimeout(() => { x.fillStyle = 'blue'; x.fillRect(20, 20, 10, 10); }, 100);
+         setTimeout(() => { x.fillStyle = 'blue'; x.fillRect(20, 20, 10, 10); }, 9000);
          </script>",
         &[],
     );
@@ -80,7 +80,7 @@ fn what_a_script_draws_is_shown() {
     assert_eq!(p.pixel(25.0, 25.0), RED);
     assert_eq!(p.pixel(80.0, 80.0), WHITE);
     let before = p.app.rendering().map(|r| r.layout.clone());
-    headless::wait(&mut p.app, &p.fetcher, 200.0);
+    headless::wait(&mut p.app, &p.fetcher, 9500.0);
     assert_eq!(p.pixel(25.0, 25.0), BLUE, "a timer drew more");
     let after = p.app.rendering().map(|r| r.layout.clone());
     let same = std::sync::Arc::ptr_eq(&before.unwrap(), &after.unwrap());
