@@ -87,12 +87,24 @@ pub fn slot(unit: usize, dim: crate::ty::Dim) -> usize {
 
 /// Run `ops` on the columns `r`. `textures` are by [`slot`].
 #[inline]
-pub fn run(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>], left: &mut Patience) {
+pub fn run(
+    ops: &[Op],
+    code: &Code,
+    r: &mut [Column],
+    textures: &[Option<Bound>],
+    left: &mut Patience,
+) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         /// The same steps, eight values at once instead of four.
         #[target_feature(enable = "avx2")]
-        fn eight(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>], left: &mut Patience) {
+        fn eight(
+            ops: &[Op],
+            code: &Code,
+            r: &mut [Column],
+            textures: &[Option<Bound>],
+            left: &mut Patience,
+        ) {
             steps(ops, code, r, textures, left);
         }
         // SAFETY: only for processors that have been asked.
@@ -103,7 +115,13 @@ pub fn run(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>]
 }
 
 #[inline(always)]
-fn steps(ops: &[Op], code: &Code, r: &mut [Column], textures: &[Option<Bound>], left: &mut Patience) {
+fn steps(
+    ops: &[Op],
+    code: &Code,
+    r: &mut [Column],
+    textures: &[Option<Bound>],
+    left: &mut Patience,
+) {
     let (mut at, mut rounds) = (0, 0);
     while let Some(&o) = ops.get(at) {
         at += 1;

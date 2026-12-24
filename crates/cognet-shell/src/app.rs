@@ -2,6 +2,7 @@
 //! windowing library so it can be driven headlessly in tests.
 
 mod background;
+mod extensions;
 mod family;
 mod forms;
 mod frames;
@@ -71,6 +72,8 @@ pub enum Button {
     NewTab,
     /// The main menu.
     Menu,
+    /// Of an extension, counted from the right.
+    Extension(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,6 +326,7 @@ struct TabState {
     status_message: Option<String>,
     pending_fragment: Option<String>,
     script: Option<cognet_script::PageScript>,
+    worlds: Vec<extensions::World>,
     script_jobs: Vec<ScriptJob>,
     script_fetches: Vec<ScriptFetchJob>,
     /// Those that are waiting or under way, and what stops them.
@@ -376,6 +380,7 @@ impl TabState {
             page_selection: None,
             page_caret: None,
             script: None,
+            worlds: Vec::new(),
             script_jobs: Vec::new(),
             script_fetches: Vec::new(),
             script_running: Vec::new(),
@@ -431,7 +436,18 @@ pub struct BrowserApp {
     /// The page while it is lent to scripts, and what these did with it when
     /// they were another page's.
     bench: Option<scripting::Bench>,
-    late: Vec<cognet_script::Outcome>,
+    late: Vec<(u64, cognet_script::Outcome)>,
+    /// Scripts of extensions beside the page's, and which of them are in
+    /// front, where otherwise the page's own are. See [`extensions`].
+    worlds: Vec<extensions::World>,
+    front: Option<usize>,
+    lent_env: Option<cognet_script::Env>,
+    /// The extension whose button was pressed, and how large what it shows
+    /// is.
+    popup_of: Option<String>,
+    popup_size: Option<((u64, u64), (f32, f32))>,
+    extensions_seen: u64,
+    pictures: std::cell::RefCell<HashMap<String, Option<Rc<cognet_engine::image::RgbaImage>>>>,
     within: Option<frames::Within>,
     frames_placed: Option<PlaceKey>,
     /// Which of them has the keyboard, is under the mouse, and holds it.
@@ -712,6 +728,7 @@ impl BrowserApp {
         let zoom = settings.zoom as f32 / 100.0;
         let mut app = BrowserApp::bare(fetcher, javascript, zoom, window);
         app.no_js_forced = no_js_forced;
+        crate::extensions::Manager::attach(&app.fetcher, &app.mail);
         app
     }
 
@@ -721,6 +738,13 @@ impl BrowserApp {
             family: Default::default(),
             bench: None,
             late: Vec::new(),
+            worlds: Vec::new(),
+            front: None,
+            lent_env: None,
+            popup_of: None,
+            popup_size: None,
+            extensions_seen: 0,
+            pictures: Default::default(),
             frames: Vec::new(),
             within: None,
             frames_placed: None,
@@ -938,11 +962,17 @@ impl BrowserApp {
             Button::Inspect => Rect::new(self.width - 134.0, 8.0, 86.0, 32.0),
             Button::Bookmark => Rect::new(self.width - 174.0, 8.0, 32.0, 32.0),
             Button::NewTab => Rect::new(self.width - 210.0, 8.0, 32.0, 32.0),
+            Button::Extension(i) => {
+                let all = self.extension_buttons();
+                all.get(i as usize).map_or(Rect::default(), |b| b.1)
+            }
         }
     }
 
     fn address_rect(&self) -> Rect {
-        Rect::new(122.0, 8.0, (self.width - 122.0 - 218.0).max(80.0), 32.0)
+        let more = 36.0 * self.extension_buttons().len() as f32;
+        let w = self.width - 122.0 - 218.0 - more;
+        Rect::new(122.0, 8.0, w.max(80.0), 32.0)
     }
 
     // ---------------------------------------------------------------- rendering
@@ -1133,7 +1163,10 @@ impl BrowserApp {
             None => page.url.clone(),
         };
         if cognet_browser::net::check_reach(&page.url, &url).is_err()
-            || !matches!(url.scheme(), "http" | "https" | "cognet" | "file")
+            || !matches!(
+                url.scheme(),
+                "http" | "https" | "cognet" | cognet_browser::extensions::SCHEME | "file"
+            )
         {
             self.status_message = Some(format!(
                 "Blocked: the page tried to open a \"{}:\" address",
@@ -1499,6 +1532,8 @@ impl BrowserApp {
         self.frame_focus = None;
         self.frame_press = None;
         self.script = None;
+        self.worlds.clear();
+        self.front = None;
         self.refresh = None;
         self.script_jobs.clear();
         self.drop_script_fetches();
@@ -1688,6 +1723,8 @@ impl BrowserApp {
 
     /// Move the active tab's state out of the app's fields.
     fn stash(&mut self) -> TabState {
+        self.own_scripts();
+        self.close_popup();
         TabState {
             tab_id: self.tab_id,
             window: self.window.clone(),
@@ -1723,6 +1760,7 @@ impl BrowserApp {
             status_message: self.status_message.take(),
             pending_fragment: self.pending_fragment.take(),
             script: self.script.take(),
+            worlds: std::mem::take(&mut self.worlds),
             script_jobs: std::mem::take(&mut self.script_jobs),
             script_fetches: std::mem::take(&mut self.script_fetches),
             script_running: std::mem::take(&mut self.script_running),
@@ -1777,6 +1815,8 @@ impl BrowserApp {
         self.status_message = t.status_message;
         self.pending_fragment = t.pending_fragment;
         self.script = t.script;
+        self.worlds = t.worlds;
+        self.front = None;
         self.script_jobs = t.script_jobs;
         self.script_fetches = t.script_fetches;
         self.script_running = t.script_running;
@@ -2174,6 +2214,11 @@ impl BrowserApp {
         ]
         .into_iter()
         .find(|&b| rect_contains(self.button_rect(b), p))
+        .or_else(|| {
+            let all = self.extension_buttons();
+            let i = all.iter().position(|b| rect_contains(b.1, p));
+            i.map(|i| Button::Extension(i as u8))
+        })
     }
 
     fn button_enabled(&self, b: Button) -> bool {
@@ -2183,7 +2228,7 @@ impl BrowserApp {
                 self.nav.history.can_go_forward() || self.frame_to_go(false).is_some()
             }
             Button::Reload => self.page.is_some() || self.loading.is_some(),
-            Button::Inspect | Button::NewTab | Button::Menu => true,
+            Button::Inspect | Button::NewTab | Button::Menu | Button::Extension(_) => true,
             Button::Bookmark => self.page.as_ref().is_some_and(bookmarkable),
         }
     }
@@ -2222,6 +2267,7 @@ impl BrowserApp {
             Button::Bookmark => self.toggle_bookmark(),
             Button::NewTab => self.open_new_tab(),
             Button::Menu => self.toggle_main_menu(),
+            Button::Extension(i) => self.press_extension(i as usize),
         }
     }
 
@@ -2448,6 +2494,12 @@ impl BrowserApp {
         self.pressed_button = None;
         if self.menu_press(x, y) || self.suggestions_press(x, y) {
             return;
+        }
+        // Anywhere else closes what an extension shows; its own button does
+        // that by itself.
+        let own = matches!(self.button_at((x, y)), Some(Button::Extension(_)));
+        if !own && self.popup_rect().is_some_and(|r| !r.contains(x, y)) {
+            self.close_popup();
         }
         self.suggestions = None;
         // The list over the page may cover the toolbar.
@@ -2971,6 +3023,9 @@ impl BrowserApp {
         if self.suggestions_key(&key) {
             return;
         }
+        if key == Key::Escape && self.popup_of.is_some() {
+            return self.close_popup();
+        }
         let editing = self.focused_field();
         self.touched_at = Some(Instant::now());
         let in_frame = self.frame_focus.filter(|_| editing.is_none());
@@ -3423,6 +3478,9 @@ impl BrowserApp {
         if let Some(h) = &self.hover_link {
             return h.clone();
         }
+        if let Some(Button::Extension(i)) = self.hover_button {
+            return self.extension_title(i as usize).unwrap_or_default();
+        }
         if let Some(d) = downloads.last() {
             let more = match downloads.len() {
                 1 => String::new(),
@@ -3482,6 +3540,7 @@ impl BrowserApp {
             self.draw_panel(canvas);
         }
         self.draw_status(canvas);
+        self.draw_popup(canvas);
         self.draw_preedit(canvas);
         self.draw_suggestions(canvas);
         self.draw_menu(canvas);
@@ -3825,6 +3884,8 @@ impl BrowserApp {
                 bar,
             );
         }
+
+        self.draw_extension_buttons(canvas, bar);
 
         // Address bar.
         let ar = self.address_rect();

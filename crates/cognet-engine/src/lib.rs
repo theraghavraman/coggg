@@ -78,6 +78,14 @@ pub struct StyledDocument {
     canvas_fonts: Mutex<Vec<(String, u16, bool)>>,
 }
 
+/// Sheets that aren't the page's belong to no element: to numbers beyond all
+/// of these.
+const ADDED: usize = usize::MAX / 2;
+
+fn added_owner(number: u64) -> NodeId {
+    NodeId(ADDED + 1 + (number as usize) % (ADDED - 1))
+}
+
 /// Which `@media` blocks apply, and the window's size if any value depends
 /// on it: styles are the same as long as this is.
 type Signature = (Vec<bool>, Option<(u32, u32)>);
@@ -327,6 +335,16 @@ impl StyledDocument {
     /// `<style>` does. A new `<link>` counts once its file has arrived
     /// ([`StyledDocument::take_new_links`]).
     fn update_sheets(&mut self) {
+        let added = |s: &css::Stylesheet| s.owner.is_some_and(|o| o.0 > ADDED);
+        let (more, own) = std::mem::take(&mut self.sheets)
+            .into_iter()
+            .partition(added);
+        self.sheets = own;
+        self.update_own_sheets();
+        self.sheets.extend::<Vec<_>>(more);
+    }
+
+    fn update_own_sheets(&mut self) {
         if self.sheets.iter().any(|s| s.owner.is_none()) {
             return;
         }
@@ -416,6 +434,21 @@ impl StyledDocument {
             list.retain(|s| s.owner != Some(node));
         }
         self.set_aside.push(sheet);
+    }
+
+    /// A style sheet that isn't the page's, by a number of its own. Takes
+    /// effect with the next restyle.
+    pub fn add_sheet(&mut self, number: u64, mut sheet: css::Stylesheet) {
+        self.remove_sheet(number);
+        sheet.owner = Some(added_owner(number));
+        self.sheets.push(sheet);
+        self.note_features();
+    }
+
+    pub fn remove_sheet(&mut self, number: u64) {
+        let owner = Some(added_owner(number));
+        self.sheets.retain(|s| s.owner != owner);
+        self.note_features();
     }
 
     /// Whether the `<link>` element's style sheet is loaded.

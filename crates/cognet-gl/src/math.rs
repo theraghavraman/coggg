@@ -12,7 +12,7 @@ fn flip(v: f32, on: bool) -> f32 {
 /// Sine of `x` minus `turns` half circles.
 #[inline(always)]
 fn sine(x: f32, turns: f32) -> f32 {
-    let r = x - turns * 3.140_625 - turns * 9.676_535_9e-4;
+    let r = x - turns * 3.140_625 - turns * 9.676_536e-4;
     let r2 = r * r;
     let p = 2.606_161_5e-6;
     let p = p * r2 - 1.980_948_2e-4;
@@ -70,7 +70,7 @@ pub fn cos(x: f32) -> f32 {
     // Half a turn further than the closest quarter.
     let q = nearest(x * (1.0 / PI) - 0.5);
     let half = q + 0.5;
-    let r = x - half * 3.140_625 - half * 9.676_535_9e-4;
+    let r = x - half * 3.140_625 - half * 9.676_536e-4;
     let r2 = r * r;
     let p = 2.606_161_5e-6;
     let p = p * r2 - 1.980_948_2e-4;
@@ -92,7 +92,7 @@ pub fn exp2(x: f32) -> f32 {
     let p = p * r + 9.618_437e-3;
     let p = p * r + 5.550_332_5e-2;
     let p = p * r + 0.240_226_5;
-    let p = p * r + 0.693_147_2;
+    let p = p * r + std::f32::consts::LN_2;
     let p = p * r + 1.0;
     // In two steps, for very small and very large ones.
     let half = floor(i * 0.5);

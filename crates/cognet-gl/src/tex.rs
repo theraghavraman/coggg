@@ -23,6 +23,9 @@ impl Texels {
             Texels::Depth(v) => v.len(),
         }
     }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     pub fn like(&self, n: usize) -> Texels {
         match self {
             Texels::Byte(_) => Texels::Byte(vec![[0; 4]; n]),
@@ -357,7 +360,13 @@ type Wholes = [i32; N];
 
 /// Two neighbours along one direction, and how far it is to the second.
 #[inline(always)]
-fn along(p: &Floats, (size, wide): (&Floats, &Wholes), off: i32, how: Wrap, smooth: bool) -> ([Wholes; 2], Floats) {
+fn along(
+    p: &Floats,
+    (size, wide): (&Floats, &Wholes),
+    off: i32,
+    how: Wrap,
+    smooth: bool,
+) -> ([Wholes; 2], Floats) {
     use crate::math::{floor, whole};
     let (mut a, mut b, mut t) = ([0; N], [0; N], [0.0; N]);
     let half = if smooth { 0.5 } else { 0.0 };

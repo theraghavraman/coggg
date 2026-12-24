@@ -88,7 +88,10 @@ fn what_is_drawn_in_3d_is_shown() {
     assert_eq!(p.pixel(20.0, 60.0), [0, 255, 0]);
     p.eval("c.width = 200");
     assert_eq!(p.pixel(20.0, 60.0), [255, 255, 255]);
-    assert_eq!(p.eval("[gl.drawingBufferWidth, gl.drawingBufferHeight].join()"), "200,80");
+    assert_eq!(
+        p.eval("[gl.drawingBufferWidth, gl.drawingBufferHeight].join()"),
+        "200,80"
+    );
 }
 
 #[test]
@@ -108,10 +111,19 @@ fn other_canvases_and_pictures_take_it_and_are_taken() {
         &[],
     );
     assert_eq!(p.eval("Array.from(one).join()"), "0,128,0,128");
-    assert_eq!(p.eval("Array.from(all).join()"), "255,0,0,255,0,0,0,0,0,0,0,0,0,0,0,0");
-    assert_eq!(p.eval("Array.from(g.getImageData(3, 3, 1, 1).data).join()"), "127,255,127,255");
+    assert_eq!(
+        p.eval("Array.from(all).join()"),
+        "255,0,0,255,0,0,0,0,0,0,0,0,0,0,0,0"
+    );
+    assert_eq!(
+        p.eval("Array.from(g.getImageData(3, 3, 1, 1).data).join()"),
+        "127,255,127,255"
+    );
     assert_eq!(p.pixel(10.0, 50.0), [127, 255, 127]);
-    assert_eq!(p.eval("gl.getError() + ' ' + (c.toDataURL().length > 90)"), "0 true");
+    assert_eq!(
+        p.eval("gl.getError() + ' ' + (c.toDataURL().length > 90)"),
+        "0 true"
+    );
 }
 
 #[test]
@@ -127,7 +139,12 @@ fn a_script_learns_about_its_programs() {
     assert_eq!(p.eval("gl.getShaderParameter(bad, gl.COMPILE_STATUS) + ' ' + /nothing/.test(gl.getShaderInfoLog(bad))"), "false true");
     assert_eq!(p.eval("const u = gl.getActiveUniform(gl.p, 0); [u.name, u.size, u.type === gl.FLOAT_VEC4, gl.getAttribLocation(gl.p, 'a')].join()"), "u,1,true,0");
     assert_eq!(p.eval("c.getContext('2d') + ' ' + (c.getContext('webgl2') === gl) + ' ' + (gl instanceof WebGL2RenderingContext)"), "null true true");
-    assert_eq!(p.eval("gl.enable(12345); gl.getError() === gl.INVALID_ENUM && gl.getError() === gl.NO_ERROR"), "true");
+    assert_eq!(
+        p.eval(
+            "gl.enable(12345); gl.getError() === gl.INVALID_ENUM && gl.getError() === gl.NO_ERROR"
+        ),
+        "true"
+    );
 }
 
 #[test]

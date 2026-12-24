@@ -21,7 +21,10 @@
 
 use crate::clients::{Said, Wanted};
 use crate::cookies::same_site;
+use crate::extensions::rules::{change, Question, Verdict};
+use crate::extensions::SCHEME;
 use crate::net::{Fetcher, NavError, USER_AGENT};
+use crate::place::Place;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use url::Url;
@@ -342,6 +345,15 @@ impl Fetcher {
         by.answer(wanted, on) == Said::Something
     }
 
+    fn judged_call(&self, page: &Url, url: &Url, method: &str) -> Verdict {
+        self.extensions().judge(&Question {
+            url,
+            kind: "xmlhttprequest",
+            method,
+            by: Some(page),
+        })
+    }
+
     /// Send the request and read the head of the reply.
     fn script_open(
         &self,
@@ -360,9 +372,17 @@ impl Fetcher {
             return Err(format!("Cognet doesn't send {method} requests"));
         }
         // The bundled demo can read its own files.
-        if url.scheme() == "data" || (url.scheme() == "cognet" && page.scheme() == "cognet") {
+        if url.scheme() == "data"
+            || (url.scheme() == "cognet" && page.scheme() == "cognet")
+            || url.scheme() == SCHEME
+        {
+            let opts = crate::FetchOptions {
+                first_party: Some(page.clone()),
+                destination: "fetch",
+                ..Default::default()
+            };
             let f = self
-                .fetch_bytes(&url, MAX_SCRIPT_RESPONSE_BYTES)
+                .fetch_bytes_with(&url, MAX_SCRIPT_RESPONSE_BYTES, &opts)
                 .map_err(|e| e.to_string())?;
             let head = ScriptResponse {
                 status: 200,
@@ -385,12 +405,18 @@ impl Fetcher {
                 "Blocked: an https page can't request an http address (mixed content)".into(),
             );
         }
-        if is_private_host(&url) && !is_private_host(page) {
+        if is_private_host(&url) && !is_private_host(page) && page.scheme() != SCHEME {
             return Err(
                 "Blocked: a page on the internet can't reach addresses on your own network".into(),
             );
         }
-        let same_origin = url.origin() == page.origin();
+        // Extensions reach the sites they were given as if these were theirs.
+        let extension = (page.scheme() == SCHEME)
+            .then(|| self.extensions().get(page.host_str()?))
+            .flatten();
+        let ours =
+            |u: &Url| u.site() == page.site() || extension.as_ref().is_some_and(|e| e.may_use(u));
+        let same_origin = ours(&url);
         let (no_cors, own_only) = match req.how.mode.as_str() {
             "no-cors" | "navigate" => (true, false),
             m => (false, m == "same-origin"),
@@ -418,7 +444,7 @@ impl Fetcher {
             .collect();
         let needs_preflight = !no_cors
             && (!matches!(method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty());
-        let page_origin = page.origin().ascii_serialization();
+        let page_origin = page.site_text();
         if !same_origin && needs_preflight {
             preflight(
                 &url,
@@ -428,12 +454,41 @@ impl Fetcher {
                 req.include_credentials,
             )?;
         }
-        let page_private = is_private_host(page);
+        let page_private = is_private_host(page) || page.scheme() == SCHEME;
         let mut current = url.clone();
         let mut method = method;
         let mut body = req.body.clone();
         let mut hops = 0;
+        let mut verdict;
         let resp = loop {
+            verdict = self.judged_call(page, &current, &method);
+            if verdict.block {
+                return Err("Blocked by an extension".into());
+            }
+            if let Some(to) = verdict.go.take() {
+                hops += 1;
+                if hops > 10 {
+                    return Err("Too many redirects".into());
+                }
+                if to.scheme() == SCHEME {
+                    let f = self.extensions().file(&to, None);
+                    let (kind, body) = f.ok_or("The extension has no such file")?;
+                    let head = ScriptResponse {
+                        status: 200,
+                        status_text: "OK".into(),
+                        url: to.to_string(),
+                        content_type: kind.into(),
+                        kind: "basic".into(),
+                        redirected: true,
+                        ..Default::default()
+                    };
+                    return Ok((head, Box::new(std::io::Cursor::new(body))));
+                }
+                current = to;
+                continue;
+            }
+            let mut headers = sent_headers.clone();
+            change(&mut headers, &verdict.headers[0]);
             let agent = ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(std::time::Duration::from_secs(10))
@@ -443,13 +498,15 @@ impl Fetcher {
                 .try_proxy_from_env(!is_private_host(&current))
                 .build();
             let mut r = agent.request(&method, current.as_str());
-            for (k, v) in &sent_headers {
+            for (k, v) in &headers {
                 r = r.set(k, v);
             }
-            let to_own_origin = current.origin() == page.origin();
+            let to_own_origin = ours(&current);
+            let extension = page.scheme() == SCHEME;
             let send_cookies = req.how.credentials != "omit"
                 && self.cookies_with(&current)
-                && (to_own_origin || (req.include_credentials && same_site(page, &current)));
+                && (to_own_origin && (!extension || req.include_credentials)
+                    || (req.include_credentials && same_site(page, &current)));
             if !to_own_origin || !matches!(method.as_str(), "GET" | "HEAD") {
                 r = r.set("Origin", &page_origin);
             }
@@ -507,7 +564,7 @@ impl Fetcher {
                     if !matches!(next.scheme(), "http" | "https") {
                         return Err("Blocked: a redirect to a non-web address".into());
                     }
-                    if own_only && next.origin() != page.origin() {
+                    if own_only && !ours(&next) {
                         return Err("Blocked: a redirect to another site".into());
                     }
                     // Each hop is checked: no redirect into your own network.
@@ -520,8 +577,8 @@ impl Fetcher {
                     {
                         return Err("Blocked: a redirect from https to http".into());
                     }
-                    if next.origin() != current.origin() {
-                        if needs_preflight && next.origin() != page.origin() {
+                    if next.site() != current.site() {
+                        if needs_preflight && !ours(&next) {
                             return Err(
                                 "Blocked: this request can't be redirected to another site".into(),
                             );
@@ -542,7 +599,7 @@ impl Fetcher {
         let final_url = current;
         let status = resp.status();
         let status_text = resp.status_text().to_string();
-        let same_origin = final_url.origin() == page.origin();
+        let same_origin = ours(&final_url);
         let opaque = no_cors && !same_origin;
         if !same_origin && !opaque {
             let allow = resp
@@ -586,6 +643,8 @@ impl Fetcher {
             .filter(|n| n.as_str() != "set-cookie")
             .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
             .collect();
+        let mut headers = headers;
+        change(&mut headers, &verdict.headers[1]);
         let kind = match (opaque, same_origin) {
             (true, _) => "opaque",
             (_, true) => "basic",

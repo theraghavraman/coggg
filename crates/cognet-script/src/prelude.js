@@ -12,7 +12,7 @@
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx", "worlds"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -20,10 +20,16 @@
   const { then } = Promise.prototype, { apply } = Reflect;
   const settled = Object.defineProperty(Promise.resolve(), "constructor", { value: undefined });
   const microtask = (f) => { apply(then, settled, [() => { try { f(); } catch (e) { reportError(e); } }]); };
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb", "windows", "service", "webgl"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL, __c_extension: makeExtension } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb", "windows", "service", "webgl", "extension"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null;
+  // Extensions have scripts beside those of the page, in worlds of their own:
+  // the tree is the same, but not the objects for it. `crossing`: there are
+  // such worlds; `apart`: this is one. What happens here is told to the
+  // others, and the other way round.
+  let crossing = false, apart = false, turn = 0;
+  const fresh = () => { const t = nat.worlds("turn"); if (t !== turn) { turn = t; version++; } };
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
     const f = nat[k];
     nat[k] = (a, b, c) => { version++; if (onChange) onChange(); if ((k === "setAttr" && /^on/i.test(b)) || (/HTML/.test(k) && /\son\w+\s*=/i.test(k === "setInnerHTML" ? b : c))) unread = true; return f(a, b, c); };
@@ -192,11 +198,12 @@
   const live = (target, items, put) => {
     let seen = -1;
     const now = () => {
+      if (crossing) fresh();
       if (seen === version) return;
-      const fresh = items();
+      const found = items();
       seen = version;
-      for (let i = 0; i < fresh.length; i++) target[i] = fresh[i];
-      target.length = fresh.length;
+      for (let i = 0; i < found.length; i++) target[i] = found[i];
+      target.length = found.length;
     };
     return new Proxy(target, {
       get(t, p) {
@@ -253,7 +260,9 @@
   // Kinds of events that something in the page waits for. Those written in
   // the page as attributes are looked for when first asked.
   const interest = new Set();
-  const wait = (type) => { interest.add(type); if (type === "storage") soon(hearStorage); };
+  // Those that scripts in other worlds wait for, and those of these.
+  const foreign = new Set(), own = new Set();
+  const wait = (type) => { interest.add(type); own.add(type); if (crossing) nat.worlds("interest", type); if (type === "storage") soon(hearStorage); };
   let unread = true;
   // Listeners of nodes are kept by number, those of other objects by object.
   const keyOf = (t) => {
@@ -347,7 +356,7 @@
 
   const inlineHandlers = new Map(); // "id:code" -> function
   function inlineHandler(node, type) {
-    if (!(node instanceof Element)) return null;
+    if (apart || !(node instanceof Element)) return null;
     const code = nat.getAttr(node[ID], "on" + type);
     if (code === null) return null;
     const k = node[ID] + ":" + code;
@@ -403,7 +412,55 @@
   function dispatchEvent(target, ev) {
     const outer = told;
     told = ev;
-    try { return send(target, ev); } finally { told = outer; }
+    try {
+      if (!crossing) return send(target, ev);
+      if (apart) { send(target, ev); if (abroad(target, ev) & 1) ev.preventDefault(); return !ev.defaultPrevented; }
+      const r = abroad(target, ev);
+      if (r & 1) ev.preventDefault();
+      if (r & 2) { ev.target = target; ev._stop = ev._stopNow = true; return !ev.defaultPrevented; }
+      return send(target, ev);
+    } finally { told = outer; }
+  }
+  // ----------------------------------------------------------------- worlds
+  const CLASSES = { Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, MessageEvent, SubmitEvent, HashChangeEvent, PopStateEvent };
+  const kindOf = new Map(Object.entries(CLASSES).map(([k, C]) => [C.prototype, k]));
+  const PLAIN = ["detail", "clientX", "clientY", "button", "buttons", "shiftKey", "ctrlKey", "altKey", "metaKey", "movementX", "movementY", "key", "code", "repeat", "keyCode", "charCode", "which", "location", "isComposing", "inputType", "pointerId", "pointerType", "isPrimary", "pressure", "deltaX", "deltaY", "deltaMode", "origin", "oldURL", "newURL"];
+  // Tell the other worlds of an event: 1 if one of them prevented what
+  // follows from it, 2 if nobody else is to hear of it.
+  function abroad(target, ev) {
+    if (!foreign.has(ev.type)) return 0;
+    const at = target === G ? -1 : target instanceof Node ? target[ID] : undefined;
+    if (at === undefined) return 0;
+    let kind = "Event";
+    for (let p = Object.getPrototypeOf(ev); p; p = Object.getPrototypeOf(p)) { const k = kindOf.get(p); if (k) { kind = k; break; } }
+    const l = [at, kind, ev.type, (ev.bubbles ? 1 : 0) | (ev.cancelable ? 2 : 0) | (ev.composed ? 4 : 0) | (ev.isTrusted ? 8 : 0) | (ev.defaultPrevented ? 16 : 0) | (ev.source === G ? 32 : 0)];
+    for (const k of PLAIN) { const v = ev[k]; if (v !== undefined && v !== null && typeof v !== "object" && typeof v !== "function") l.push(k, v); }
+    if (ev.relatedTarget instanceof Node) l.push("relatedTarget", ev.relatedTarget[ID]);
+    const more = kind === "CustomEvent" ? "detail" : kind === "MessageEvent" || kind === "InputEvent" ? "data" : kind === "PopStateEvent" ? "state" : "";
+    if (more && ev[more] !== null && ev[more] !== undefined && (more !== "detail" || typeof ev.detail === "object")) try { l.push("", more, ...crew.pack(ev[more])); } catch (e) {}
+    const r = nat.worlds("event", ...l);
+    version++;
+    return r;
+  }
+  function heard(at, kind, type, bits, ...rest) {
+    version++;
+    const target = at < 0 ? G : wrap(at);
+    if (!target) return 0;
+    if (bits & 8) { if (type === "focus") focused = target; else if (type === "blur" && focused === target) focused = null; }
+    if (!own.has(type)) return 0;
+    const init = { bubbles: !!(bits & 1), cancelable: !!(bits & 2), composed: !!(bits & 4) };
+    for (let i = 0; i + 1 < rest.length; i += 2) {
+      if (rest[i] === "") { try { init[rest[i + 1]] = crew.unpack(rest[i + 2], rest.slice(i + 3), []); } catch (e) {} break; }
+      init[rest[i]] = rest[i] === "relatedTarget" ? wrap(rest[i + 1]) : rest[i + 1];
+    }
+    if (bits & 32) init.source = G;
+    const ev = new (type === "wheel" ? more.api.WheelEvent : CLASSES[kind] || Event)(type, init);
+    ev.isTrusted = !!(bits & 8);
+    if (bits & 16) ev.defaultPrevented = true;
+    const outer = told;
+    told = ev;
+    try { send(target, ev); } finally { told = outer; }
+    return (ev.defaultPrevented ? 1 : 0) | (ev._early ? 2 : 0);
   }
   function send(target, ev, given) {
     ev.target = target;
@@ -416,6 +473,8 @@
     if (!given && target !== G && !(target instanceof Node)) path.length = 1;
     ev._path = path;
     for (let i = path.length - 1; i > 0 && !ev._stop; i--) { ev.eventPhase = 1; invoke(path[i], ev, true); }
+    // Before it came to where it goes.
+    if (ev._stop) ev._early = true;
     if (!ev._stop) { ev.eventPhase = 2; invoke(path[0], ev, null); }
     if (ev.bubbles) for (let i = 1; i < path.length && !ev._stop; i++) { ev.eventPhase = 3; invoke(path[i], ev, false); }
     ev.eventPhase = 0;
@@ -1694,14 +1753,25 @@
   // Changes to the tree, for those who watch it. All go through the natives.
   const watchers = new Set();
   let flushing = false;
+  // In another world somebody watches, too; and what these are to be told.
+  let foreignWatch = false, outbox = [];
+  const seen = () => watchers.size || foreignWatch;
   const tell = (id, record) => {
+    if (foreignWatch) {
+      outbox.push([id, record.type, record.attributeName ?? null, record.oldValue ?? null, record.added || [], record.removed || [], record.before ?? -1, record.after ?? -1]);
+      if (outbox.length === 1) microtask(() => { const l = outbox; outbox = []; nat.worlds("mutated", JSON.stringify(l)); });
+    }
+    witness(id, record);
+  };
+  const witness = (id, { added = [], removed = [], before = -1, after = -1, ...record }) => {
+    if (!watchers.size) return;
     const path = [];
     for (let i = id; i >= 0; i = nat.parent(i)) path.push(i);
     for (const w of watchers) for (const [t, o] of w._targets) {
       const at = path.indexOf(t);
       if (at < 0 || (at > 0 && !o.subtree) || !o[record.type]) continue;
       if (record.type === "attributes" && o.attributeFilter && !o.attributeFilter.includes(record.attributeName)) continue;
-      w._records.push({ addedNodes: list([]), removedNodes: list([]), previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, target: wrap(id), ...record, oldValue: o[record.type === "attributes" ? "attributeOldValue" : "characterDataOldValue"] ? record.oldValue : null });
+      w._records.push({ addedNodes: list(added), removedNodes: list(removed), previousSibling: before < 0 ? null : wrap(before), nextSibling: after < 0 ? null : wrap(after), attributeName: null, attributeNamespace: null, target: wrap(id), ...record, oldValue: o[record.type === "attributes" ? "attributeOldValue" : "characterDataOldValue"] ? record.oldValue : null });
       if (!flushing) { flushing = true; microtask(flush); }
       break;
     }
@@ -1713,42 +1783,42 @@
   const watch = () => {
     const raw = { ...nat };
     nat.setAttr = (id, n, v) => {
-      if (!watchers.size) return raw.setAttr(id, n, v);
+      if (!seen()) return raw.setAttr(id, n, v);
       const oldValue = raw.getAttr(id, n);
       raw.setAttr(id, n, v);
       tell(id, { type: "attributes", attributeName: String(n).toLowerCase(), oldValue });
     };
     nat.removeAttr = (id, n) => {
-      const oldValue = watchers.size ? raw.getAttr(id, n) : null;
+      const oldValue = seen() ? raw.getAttr(id, n) : null;
       raw.removeAttr(id, n);
       if (oldValue !== null) tell(id, { type: "attributes", attributeName: String(n).toLowerCase(), oldValue });
     };
     nat.insert = (p, c, r) => {
-      if (!watchers.size) return raw.insert(p, c, r);
+      if (!seen()) return raw.insert(p, c, r);
       const was = raw.parent(c);
-      if (was >= 0) tell(was, { type: "childList", removedNodes: list([c]) });
+      if (was >= 0) tell(was, { type: "childList", removed: [c] });
       raw.insert(p, c, r);
       const kids = raw.children(p), i = kids.indexOf(c);
-      tell(p, { type: "childList", addedNodes: list([c]), previousSibling: wrap(kids[i - 1]), nextSibling: wrap(kids[i + 1]) });
+      tell(p, { type: "childList", added: [c], before: kids[i - 1], after: kids[i + 1] });
     };
     nat.detach = (c) => {
-      const was = watchers.size ? raw.parent(c) : -1;
+      const was = seen() ? raw.parent(c) : -1;
       raw.detach(c);
-      if (was >= 0) tell(was, { type: "childList", removedNodes: list([c]) });
+      if (was >= 0) tell(was, { type: "childList", removed: [c] });
     };
     for (const k of ["setInnerHTML", "setText"]) nat[k] = (id, v, w) => {
-      if (!watchers.size) return raw[k](id, v, w);
+      if (!seen()) return raw[k](id, v, w);
       if (raw.nodeType(id) !== 1) { const oldValue = raw.text(id); raw[k](id, v, w); return tell(id, { type: "characterData", oldValue }); }
       const old = raw.children(id);
       raw[k](id, v, w);
       const now = raw.children(id);
-      if (old.length || now.length) tell(id, { type: "childList", removedNodes: list(old), addedNodes: list(now) });
+      if (old.length || now.length) tell(id, { type: "childList", removed: [...old], added: [...now] });
     };
     nat.insertHTML = (id, w, h) => {
       const p = w === 0 || w === 3 ? raw.parent(id) : id;
-      const old = watchers.size && p >= 0 ? raw.children(p) : null;
+      const old = seen() && p >= 0 ? raw.children(p) : null;
       raw.insertHTML(id, w, h);
-      if (old) tell(p, { type: "childList", addedNodes: list(raw.children(p).filter((c) => !old.includes(c))) });
+      if (old) tell(p, { type: "childList", added: raw.children(p).filter((c) => !old.includes(c)) });
     };
   };
   let watching = false;
@@ -1761,6 +1831,7 @@
       if (!o.childList && !o.attributes && !o.characterData) throw new TypeError("Nothing to observe");
       if (!watching) { watching = true; watch(); }
       this._targets.set(idOf(n), o);
+      if (crossing && !watchers.size) nat.worlds("watch");
       watchers.add(this);
     }
     disconnect() { watchers.delete(this); this._targets.clear(); this._records = []; }
@@ -2491,15 +2562,50 @@
     startScripts(w.nodes, w.ran);
   });
   hidden("__cognet_wrap", wrap);
+  // Scripts of an extension came to the page: `now` is what they are here,
+  // `kinds` what others wait for.
+  hidden("__cognet_crossing", (now, watched) => {
+    crossing = true;
+    if (now) { apart = true; unread = false; }
+    if (watched) nat.worlds("watching");
+    for (const t of own) nat.worlds("interest", t);
+    if (watchers.size) nat.worlds("watch");
+  });
+  const extension = makeExtension(nat, { background, addTimer, out, reportError });
+  hidden("__cognet_extension", (info) => extension.begin(JSON.parse(info)));
+  let injected = "";
+  hidden("__cognet_inject", (code) => {
+    injected = "";
+    const said = (v) => { try { injected = JSON.stringify(v) ?? ""; } catch (e) { injected = ""; } };
+    const failed = (e) => { injected = "!" + (e && e.message !== undefined ? e.message : String(e)); };
+    try {
+      const r = (0, eval)(code);
+      if (r !== null && typeof r === "object" && typeof r.then === "function") r.then(said, failed); else said(r);
+    } catch (e) { failed(e); reportError(e); }
+  });
+  hidden("__cognet_injected", () => injected);
+  hidden("__cognet_cross", (what, ...a) => {
+    if (what === "event") return heard(...a);
+    if (what === "interest") { foreign.add(a[0]); interest.add(a[0]); }
+    else if (what === "state") document.readyState = a[0];
+    else if (what === "watch") { foreignWatch = true; if (!watching) { watching = true; watch(); } }
+    else if (what === "mutated") {
+      version++;
+      for (const [id, type, attributeName, oldValue, added, removed, before, after] of JSON.parse(a[0])) witness(id, { type, attributeName, oldValue, added, removed, before, after });
+    }
+    return 0;
+  });
   // The page was shown before it had any scripts.
   hidden("__cognet_already", () => { document.readyState = "complete"; });
   telling("__cognet_ready", () => {
     document.readyState = "interactive";
+    if (crossing) nat.worlds("state", "interactive");
     dispatchEvent(document, new Event("readystatechange"));
     dispatchEvent(document, new Event("DOMContentLoaded", { bubbles: true }));
   });
   telling("__cognet_loaded", () => {
     document.readyState = "complete";
+    if (crossing) nat.worlds("state", "complete");
     dispatchEvent(document, new Event("readystatechange"));
     dispatchEvent(G, new Event("load"));
     dispatchEvent(G, new Event("pageshow"));
@@ -2561,7 +2667,7 @@
   });
   // Whether anything waits for one of these.
   hidden("__cognet_wants", (types) => {
-    if (unread) { unread = false; for (const n of nat.handlers()) interest.add(n.slice(2)); }
+    if (unread && !apart) { unread = false; for (const n of nat.handlers()) { interest.add(n.slice(2)); own.add(n.slice(2)); } }
     return types.split(" ").some((t) => interest.has(t));
   });
   telling("__cognet_opened", (l) => { version++; dom.tell(l); });
@@ -2617,7 +2723,7 @@
   Object.defineProperty(G, Symbol.toStringTag, { value: "Window", configurable: true });
   // `scroll` and `resize` on the window (`scroll` comes up from the document).
   const windowTargets = (type) => type === "scroll" ? [document, G] : [G];
-  hidden("__cognet_windowListens", (type) => more.listens(type) || windowTargets(type).some((t) => {
+  hidden("__cognet_windowListens", (type) => foreign.has(type) || more.listens(type) || windowTargets(type).some((t) => {
     const entry = listeners.get(keyOf(t));
     return !!(entry && entry[type] && entry[type].length) || typeof t["on" + type] === "function";
   }));
@@ -2632,7 +2738,7 @@
     dispatchEvent(windowTargets(type)[0], new Event(type, { bubbles: type === "scroll" }));
   });
   hidden("__cognet_listens", (id, type) => {
-    if (nat.getAttr(id, "on" + type) !== null) return true;
+    if (foreign.has(type) || nat.getAttr(id, "on" + type) !== null) return true;
     const el = wrap(id), entry = listeners.get(keyOf(el));
     return !!(entry && entry[type] && entry[type].length) || typeof el["on" + type] === "function";
   });

@@ -7,6 +7,7 @@ use super::*;
 use crate::mail::{office, Seat};
 use cognet_browser::framed::Framed;
 use cognet_browser::net::check_reach;
+use cognet_browser::Place;
 use cognet_browser::{charset, page_within};
 
 /// Most frames a page has, and how deep they go.
@@ -16,6 +17,9 @@ const DEEPEST: usize = 8;
 const BY_HAND: Duration = Duration::from_secs(5);
 /// A frame that may wait is loaded once it is this near.
 const NEAR: f32 = 1200.0;
+
+/// The place of an extension's page over the others, which no element has.
+pub(crate) const POPUP: NodeId = NodeId(usize::MAX);
 
 /// A frame in a page.
 pub(crate) struct Frame {
@@ -141,6 +145,16 @@ pub(crate) enum Whose {
 }
 
 impl Whose {
+    /// Whether it is for scripts of an extension among these.
+    fn is_beside(self, worlds: &[super::extensions::World]) -> bool {
+        let Whose::Scripts(n) = self else {
+            return false;
+        };
+        let own =
+            |c: &super::background::Hold| c.as_ref().is_some_and(|c| c.borrow().home.page == n);
+        worlds.iter().any(|w| own(&w.crew))
+    }
+
     fn fits(self, page: u64, loading: Option<&Loading>, crew: &super::background::Hold) -> bool {
         match self {
             Whose::Page(g) => page == g,
@@ -316,7 +330,7 @@ impl BrowserApp {
     }
 
     pub(crate) fn has(&self, w: Whose) -> bool {
-        w.fits(self.page_generation, self.loading.as_ref(), &self.crew)
+        w.fits(self.page_generation, self.loading.as_ref(), &self.crew) || w.is_beside(&self.worlds)
     }
 
     /// Run `f` for the page that `w` is about, when it is in a frame or in a
@@ -335,6 +349,7 @@ impl BrowserApp {
         }
         let tab = self.tab_where(|t| {
             w.fits(t.page_generation, t.loading.as_ref(), &t.crew)
+                || w.is_beside(&t.worlds)
                 || frame_with(&t.frames, w).is_some()
         });
         let Some(i) = tab else { return false };
@@ -394,7 +409,9 @@ impl BrowserApp {
 
     /// Whether the page's own `load` has to wait for a frame.
     pub(crate) fn frames_pending(&self) -> bool {
-        self.frames.iter().any(|f| !f.told && !f.waits)
+        let own = |f: &&Frame| f.node != POPUP;
+        let mut own = self.frames.iter().filter(own);
+        own.any(|f| !f.told && !f.waits)
     }
 
     /// The page in a frame has loaded, with all it needs at first.
@@ -560,11 +577,11 @@ impl BrowserApp {
             return;
         }
         let by_hand = self.by_hand();
-        let own = self.page.as_ref().map(|p| p.url.origin());
+        let own = self.page.as_ref().map(|p| p.url.site());
         if let Some(w) = self.within.as_mut() {
             // The page around decides about its own frames; a page of
             // another site can't be sent away, unless the user did it.
-            let top = w.framed.around.last().map(|u| u.origin());
+            let top = w.framed.around.last().map(|u| u.site());
             let may = (w.may.top && (by_hand || own == top)) || (w.may.top_by_hand && by_hand);
             if may {
                 w.up.push(Up::Go(g));
@@ -603,10 +620,12 @@ impl BrowserApp {
     /// the page it asks for.
     pub(crate) fn sync_frames(&mut self) {
         let Some(page) = &self.page else {
+            self.popup_of = None;
             return self.frames.clear();
         };
         let doc = &page.styled.doc;
-        if !doc.framed && self.frames.is_empty() {
+        let popup = self.popup_of.is_some() as usize;
+        if !doc.framed && self.frames.len() == popup {
             return;
         }
         let mut nodes = doc.find_all("iframe");
@@ -617,6 +636,8 @@ impl BrowserApp {
         }
         let asked: Vec<Asked> = nodes.iter().map(|n| Asked::of(doc, *n)).collect();
         let Some(maker) = self.maker() else { return };
+        let over = self.frames.iter().position(|f| f.node == POPUP);
+        let over = over.map(|i| self.frames.remove(i));
         let before: Vec<NodeId> = self.frames.iter().map(|f| f.node).collect();
         self.frames.retain(|f| nodes.contains(&f.node));
         for (node, asked) in nodes.iter().zip(asked) {
@@ -651,6 +672,7 @@ impl BrowserApp {
         self.frames.sort_by_key(place);
         let order: Vec<u64> = self.frames.iter().map(|f| f.app.window.0).collect();
         office().order_frames(&order);
+        self.frames.extend(over);
         if before != nodes {
             self.frames_placed = None;
         }
@@ -694,7 +716,10 @@ impl BrowserApp {
             let same = w.around.iter().filter(|a| bare(a) == bare(&url));
             same.count() > 1
         });
-        let known = matches!(url.scheme(), "http" | "https" | "data" | "file" | "cognet");
+        let known = matches!(
+            url.scheme(),
+            "http" | "https" | "data" | "file" | "cognet" | cognet_browser::extensions::SCHEME
+        );
         if again || !known || check_reach(&owner, &url).is_err() {
             return f.app.show_nothing(owner, base);
         }
@@ -744,6 +769,7 @@ impl BrowserApp {
 
     /// Tell the frames where they are now.
     pub(crate) fn place_frames(&mut self) {
+        self.place_popup();
         if self.frames.is_empty() || self.rendering().is_none() {
             return;
         }
@@ -777,7 +803,8 @@ impl BrowserApp {
         }
         let (width, height) = (self.width, self.height);
         let mut near = Vec::new();
-        for (i, f) in self.frames.iter_mut().enumerate() {
+        let own = |f: &(usize, &mut Frame)| f.1.node != POPUP;
+        for (i, f) in self.frames.iter_mut().enumerate().filter(own) {
             let at = places.iter().find(|p| p.0 == f.node);
             let (place, seen) = at.map_or((Rect::default(), Rect::default()), |p| (p.1, p.2));
             let app = &mut *f.app;
@@ -805,6 +832,65 @@ impl BrowserApp {
             self.aim_frame(i);
         }
         self.tell_frames();
+    }
+
+    /// The page of an extension's button is over the others.
+    pub(crate) fn add_popup(&mut self, url: Url) -> bool {
+        if self.page.is_none() {
+            return false;
+        }
+        let Some(maker) = self.maker() else {
+            return false;
+        };
+        let asked = Asked {
+            src: url.to_string(),
+            bars: true,
+            ..Default::default()
+        };
+        let Some(mut f) = maker.frame(POPUP, asked) else {
+            return false;
+        };
+        // Nothing around it, and all it may.
+        let framed = Arc::new(Framed {
+            around: Vec::new(),
+            scripts: true,
+            alone: false,
+        });
+        f.app.fetcher = self.fetcher.framed(None);
+        f.app.javascript = self.javascript;
+        f.app.zoom = 1.0;
+        if let Some(w) = f.app.within.as_mut() {
+            w.framed = framed;
+            w.may = ALL;
+        }
+        f.told = true;
+        f.app.request_with(NavRequest::Go(url), None, None);
+        self.frames.push(f);
+        self.frames_placed = None;
+        true
+    }
+
+    fn place_popup(&mut self) {
+        let Some(place) = self.popup_place() else {
+            return;
+        };
+        let (width, height, scale) = (self.width, self.height, self.scale);
+        let Some(f) = self.frames.iter_mut().find(|f| f.node == POPUP) else {
+            return;
+        };
+        (f.app.width, f.app.height, f.app.scale) = (width, height, scale);
+        if let Some(w) = f.app.within.as_mut() {
+            if (w.place.width, w.place.height) != (place.width, place.height) {
+                w.bar = false;
+            }
+            (w.place, w.seen) = (place, place);
+        }
+    }
+
+    pub(crate) fn popup_rect(&self) -> Option<Rect> {
+        let f = self.frames.iter().find(|f| f.node == POPUP)?;
+        let r = f.app.within.as_ref()?.place;
+        (r.width > 0.0 && r.height > 0.0).then_some(r)
     }
 
     /// Show a scroll bar in a frame that needs one. True if it has one now
@@ -844,6 +930,9 @@ impl BrowserApp {
 
     /// The frame at a point of the window.
     pub(crate) fn frame_at(&mut self, p: (f32, f32)) -> Option<NodeId> {
+        if self.popup_rect().is_some_and(|r| r.contains(p.0, p.1)) {
+            return Some(POPUP);
+        }
         if self.frames.is_empty() || self.inspect || !self.page_rect().contains(p.0, p.1) {
             return None;
         }

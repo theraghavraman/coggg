@@ -3,6 +3,7 @@
 //! page run, the others are lent to them when they ask: see
 //! [`cognet_script::Near`].
 
+use super::extensions::Sibling;
 use super::frames::{Frame, Maker};
 use super::*;
 use cognet_engine::Document;
@@ -77,6 +78,8 @@ struct Around {
     maker: Maker,
     key: String,
     agent: Rc<Agent>,
+    /// The other scripts of the same page.
+    siblings: Rc<RefCell<Vec<Sibling>>>,
 }
 
 impl Around {
@@ -93,6 +96,36 @@ impl Around {
                 return Some(f(&mut app));
             }
             if let Some(app) = app_among(&mut app.frames, window) {
+                return Some(f(app));
+            }
+        }
+        None
+    }
+}
+
+impl Around {
+    /// The same for the app in whose page the scripts of an extension are.
+    fn with_world<R>(&self, n: u64, f: impl FnOnce(&mut BrowserApp) -> R) -> Option<R> {
+        fn find(frames: &mut [Frame], n: u64) -> Option<&mut BrowserApp> {
+            frames.iter_mut().find_map(|f| {
+                if f.app.worlds.iter().any(|w| w.number == n) {
+                    return Some(&mut *f.app);
+                }
+                find(&mut f.app.frames, n)
+            })
+        }
+        if let Some(app) = find(&mut self.frames.try_borrow_mut().ok()?, n) {
+            return Some(f(app));
+        }
+        let parked = self.family.parked.borrow().clone();
+        for p in parked.iter().rev() {
+            let Ok(mut app) = p.try_borrow_mut() else {
+                continue;
+            };
+            if app.worlds.iter().any(|w| w.number == n) {
+                return Some(f(&mut app));
+            }
+            if let Some(app) = find(&mut app.frames, n) {
                 return Some(f(app));
             }
         }
@@ -127,13 +160,42 @@ impl Near for Around {
     }
 
     fn lend(&self, window: u64) -> Option<Lent> {
+        if let Some(s) = self
+            .siblings
+            .borrow_mut()
+            .iter_mut()
+            .find(|s| s.number == window)
+        {
+            return Some(Lent {
+                script: s.script.take()?,
+                doc: Document::new(),
+                env: s.env.clone(),
+            });
+        }
+        if cognet_script::is_world(window) {
+            return self.with_world(window, |a| a.lend_world(window)).flatten();
+        }
         self.app(window, |a| a.lend()).flatten()
     }
 
     fn give_back(&self, window: u64, lent: Lent, out: Outcome) {
+        if let Some(s) = self
+            .siblings
+            .borrow_mut()
+            .iter_mut()
+            .find(|s| s.number == window)
+        {
+            s.script = Some(lent.script);
+            s.out.push(out);
+            return;
+        }
+        if cognet_script::is_world(window) {
+            self.with_world(window, |a| a.take_world_back(window, lent, out));
+            return;
+        }
         self.app(window, |a| {
             a.take_back(lent);
-            a.late.push(out);
+            a.late.push((window, out));
         });
     }
 }
@@ -168,7 +230,7 @@ impl BrowserApp {
             return false;
         };
         let own = self.fetcher.site_key(&url);
-        if own.as_deref() != Some(key) || !self.javascript {
+        if key.is_empty() || own.as_deref() != Some(key) || !self.javascript {
             return false;
         }
         if let Some(s) = &self.script {
@@ -227,8 +289,8 @@ impl BrowserApp {
     /// Apply what scripts of other pages did with this one, and with those
     /// in its frames.
     pub(crate) fn settle(&mut self) {
-        for o in std::mem::take(&mut self.late) {
-            self.apply_script_outcome(o);
+        for (n, o) in std::mem::take(&mut self.late) {
+            self.as_script(n, |app| app.apply_script_outcome(o));
         }
         while let Some(f) = self.frames.iter().find(|f| f.app.has_late()) {
             let node = f.node;
@@ -247,8 +309,14 @@ impl BrowserApp {
         maker: Maker,
         frames: &Rc<RefCell<Vec<Frame>>>,
         agent: Rc<Agent>,
+        siblings: &Rc<RefCell<Vec<Sibling>>>,
     ) -> Option<NearBy> {
-        let key = self.fetcher.site_key(&maker.owner)?;
+        // A page without a site has nobody near but its extensions.
+        let key = self.fetcher.site_key(&maker.owner);
+        if key.is_none() && siblings.borrow().is_empty() {
+            return None;
+        }
+        let key = key.unwrap_or_default();
         Some(NearBy(Rc::new(Around {
             family: self.family.clone(),
             window: self.window.0,
@@ -256,6 +324,7 @@ impl BrowserApp {
             maker,
             key,
             agent,
+            siblings: siblings.clone(),
         })))
     }
 }

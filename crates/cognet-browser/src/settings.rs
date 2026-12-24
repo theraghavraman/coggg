@@ -329,7 +329,15 @@ fn looks_like_address(s: &str) -> bool {
         rest.starts_with("//")
             || matches!(
                 scheme.to_ascii_lowercase().as_str(),
-                "about" | "javascript" | "mailto" | "data" | "tel" | "blob" | "file" | "cognet"
+                "about"
+                    | "javascript"
+                    | "mailto"
+                    | "data"
+                    | "tel"
+                    | "blob"
+                    | "file"
+                    | "cognet"
+                    | crate::extensions::SCHEME
             ) && !rest.starts_with(char::is_whitespace)
     });
     if has_scheme {

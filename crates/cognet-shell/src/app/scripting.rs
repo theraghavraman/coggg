@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::mail::office;
+use cognet_browser::extensions::When;
 use cognet_browser::scriptnet::{ScriptPart, ScriptResponse};
+use cognet_browser::Place;
 use cognet_engine::dom::Document;
 use cognet_engine::image::ImageStatus;
 use cognet_script::{
@@ -31,6 +33,14 @@ pub enum ScriptJobKind {
     Module,
 }
 
+/// How far a page comes, in the words of extensions.
+const STAGES: [&str; 4] = [
+    "onBeforeNavigate",
+    "onCommitted",
+    "onDOMContentLoaded",
+    "onCompleted",
+];
+
 fn stop_all(running: &mut Vec<(u64, Arc<AtomicBool>)>) {
     for (_, stop) in running.drain(..) {
         stop.store(true, Ordering::Relaxed);
@@ -48,6 +58,8 @@ pub struct ScriptFetchJob {
     pub page_url: Url,
     pub request: cognet_browser::scriptnet::ScriptRequest,
     pub behalf: Behalf,
+    /// Whose it is: the page's, or an extension's beside it.
+    pub(crate) scripts: u64,
     /// Set when the page no longer wants the answer.
     pub stop: Arc<AtomicBool>,
 }
@@ -64,6 +76,8 @@ pub struct ScriptJob {
     /// The page's encoding, for a script that doesn't name its own.
     pub encoding: Option<&'static cognet_browser::charset::Encoding>,
     pub behalf: Behalf,
+    /// Whose module it is: the page's, or an extension's beside it.
+    pub(crate) scripts: u64,
 }
 
 /// The address a page goes by.
@@ -88,7 +102,7 @@ impl cognet_script::Looks for PageLooks {
         let e = bench.0.images.get(node)?;
         // Another site's pictures may be shown, but not read.
         let own = e.url.as_deref().and_then(|u| Url::parse(u).ok());
-        let clean = own.is_some_and(|u| u.scheme() == "data" || u.origin() == self.url.origin());
+        let clean = own.is_some_and(|u| u.scheme() == "data" || u.site() == self.url.site());
         Some((e.status.clone(), clean))
     }
 
@@ -202,8 +216,10 @@ impl BrowserApp {
         let mut lent = self.lend()?;
         let frames = Rc::new(RefCell::new(std::mem::take(&mut self.frames)));
         let mut env = std::mem::take(&mut lent.env);
-        env.near = self.around(maker, &frames, lent.script.agent().clone());
+        let siblings = Rc::new(RefCell::new(self.siblings(&env)));
+        env.near = self.around(maker, &frames, lent.script.agent().clone(), &siblings);
         let r = f(&mut lent.script, &mut lent.doc, env);
+        self.siblings_back(std::mem::take(&mut *siblings.borrow_mut()));
         self.frames = std::mem::take(&mut *frames.borrow_mut());
         self.take_back(lent);
         self.settle();
@@ -247,6 +263,7 @@ impl BrowserApp {
         })));
         let script = self.script.take()?;
         self.bench = Some(bench);
+        self.lent_env = (!self.worlds.is_empty()).then(|| env.clone());
         Some(Lent { script, doc, env })
     }
 
@@ -254,6 +271,7 @@ impl BrowserApp {
         let Lent { script, doc, env } = lent;
         // The scripts' side of it is gone with this.
         drop(env);
+        self.lent_env = None;
         self.script = Some(script);
         let bench = self.bench.take().and_then(Rc::into_inner);
         let Some((mut page, last)) = bench.map(RefCell::into_inner) else {
@@ -268,6 +286,8 @@ impl BrowserApp {
     /// and `load`.
     pub(crate) fn start_page_scripts(&mut self) {
         self.script = None;
+        self.worlds.clear();
+        self.front = None;
         self.script_navigations = 0;
         self.told_images.clear();
         self.images_news = false;
@@ -289,9 +309,21 @@ impl BrowserApp {
             }
             _ => false,
         });
-        if page.scripts.is_empty() && page.modules.is_empty() && !has_inline_handlers {
+        let quiet = page.scripts.is_empty() && page.modules.is_empty() && !has_inline_handlers;
+        let contents = self.contents();
+        self.add_styles(&contents);
+        if !contents.is_empty() {
+            // They may ask about the tab at once.
+            self.sync_extensions();
+        }
+        let scripts = contents.iter().any(|c| !c.1.js.is_empty());
+        if quiet && !scripts {
+            self.tell_navigation(&STAGES);
             return;
         }
+        let Some(page) = self.page.as_ref() else {
+            return;
+        };
         let sources: Vec<ScriptSource> = page
             .scripts
             .iter()
@@ -319,16 +351,28 @@ impl BrowserApp {
         let url = page.url.clone();
         let pictures = page.images.pending() > 0;
         let mut ps = self.new_script(&url);
-        ps.hold_load(pictures || self.frames_pending());
+        ps.hold_load(pictures || scripts || self.frames_pending());
         self.new_crew(url);
         self.script = Some(ps);
+        self.begin_extension_page();
+        self.tell_navigation(&STAGES[..2]);
+        self.run_contents(&contents, When::Start);
         let out = self.with_scripts(|ps, doc, env| ps.run_page(doc, env, &sources, &modules));
         let Some(mut out) = out else { return };
         // A page that goes elsewhere while it loads was only on the way.
         if let Some((_, replace)) = &mut out.navigate {
             *replace = true;
         }
+        let serial = self.page_serial;
         self.apply_script_outcome(out);
+        self.run_contents(&contents, When::End);
+        self.run_contents(&contents, When::Idle);
+        if serial != self.page_serial {
+            return;
+        }
+        // It is loaded only once these have run.
+        self.images_news |= scripts;
+        self.tell_navigation(&STAGES[2..]);
         // The page's own `<link>` elements: their files are here already.
         let Some(page) = self.page.as_ref() else {
             return;
@@ -481,21 +525,24 @@ impl BrowserApp {
         if std::mem::take(&mut self.images_news) {
             self.tell_images();
         }
-        let due = match self.script.as_mut().and_then(|s| s.next_timer()) {
-            Some(t) => t <= self.script_now_ms(),
-            None => false,
-        };
-        if !due {
-            return;
-        }
-        if let Some(out) = self.with_scripts(|ps, doc, env| ps.run_timers(doc, env)) {
-            self.apply_script_outcome(out);
+        for n in self.all_scripts() {
+            self.as_script(n, |app| {
+                let next = app.script.as_mut().and_then(|s| s.next_timer());
+                if next.is_none_or(|t| t > app.script_now_ms()) {
+                    return;
+                }
+                if let Some(out) = app.with_scripts(|ps, doc, env| ps.run_timers(doc, env)) {
+                    app.apply_script_outcome(out);
+                }
+            });
         }
     }
 
     /// Whether the page's scripts have more to do at once, not at a time.
     pub fn scripts_busy(&mut self) -> bool {
-        self.script.as_mut().is_some_and(|s| s.busy())
+        let worlds = self.worlds.iter_mut().map(|w| &mut w.script);
+        let mut all = worlds.chain([&mut self.script]);
+        all.any(|s| s.as_mut().is_some_and(|s| s.busy()))
             || self.frames.iter_mut().any(|f| f.app.scripts_busy())
     }
 
@@ -510,7 +557,9 @@ impl BrowserApp {
     /// When the page's next timer is due.
     pub fn next_script_timer_in(&mut self) -> Option<Duration> {
         let now = self.script_now_ms();
-        let timer = self.script.as_mut().and_then(|s| s.next_timer());
+        let worlds = self.worlds.iter_mut().map(|w| &mut w.script);
+        let all = worlds.chain([&mut self.script]).flatten();
+        let timer = all.filter_map(|s| s.next_timer()).min_by(f64::total_cmp);
         let timer = timer.map(|t| Duration::from_millis((t - now).max(0.0) as u64));
         // The page may also be about to go elsewhere by itself.
         let refresh = self.refresh_in().filter(|_| self.loading.is_none());
@@ -536,6 +585,10 @@ impl BrowserApp {
             self.elsewhere(Whose::Page(job.generation), |app| {
                 app.finish_script(job, file)
             });
+            return;
+        }
+        if job.scripts != self.window.0 && self.front.is_none() {
+            self.as_script(job.scripts, |app| app.finish_script(job, file));
             return;
         }
         if self.script.is_none() {
@@ -673,6 +726,10 @@ impl BrowserApp {
             });
             return;
         }
+        if job.scripts != self.window.0 && self.front.is_none() {
+            self.as_script(job.scripts, |app| app.script_fetch_parts(job, parts));
+            return;
+        }
         if self.script.is_none() || self.page.is_none() || job.stop.load(Ordering::Relaxed) {
             return;
         }
@@ -808,6 +865,7 @@ impl BrowserApp {
 
     pub(crate) fn apply_script_outcome(&mut self, out: Outcome) {
         let stopped = self.script.as_ref().is_some_and(|s| s.stopped());
+        let whose = self.in_front();
         let behalf = self.behalf();
         let Some(page) = self.page.as_mut() else {
             return;
@@ -869,8 +927,7 @@ impl BrowserApp {
         for m in &out.moves {
             let Ok(u) = Url::parse(&m.url) else { continue };
             // Never another site's address, whatever the page says.
-            if u.origin() != page_url.origin()
-                || (u.scheme() == "file" && u.path() != page_url.path())
+            if u.site() != page_url.site() || (u.scheme() == "file" && u.path() != page_url.path())
             {
                 continue;
             }
@@ -900,7 +957,8 @@ impl BrowserApp {
             self.status_message = Some(format!("The page says: {m}"));
         }
         for id in &out.aborted {
-            self.script_fetches.retain(|f| f.id != *id);
+            self.script_fetches
+                .retain(|f| f.id != *id || f.scripts != whose);
             if let Some(i) = self.script_running.iter().position(|(n, _)| n == id) {
                 self.script_running
                     .remove(i)
@@ -918,6 +976,7 @@ impl BrowserApp {
                 page_url: page_url.clone(),
                 request: crate::crew::request_of(f.clone()),
                 behalf: behalf.clone(),
+                scripts: whose,
             });
         }
         if stopped {
@@ -942,8 +1001,10 @@ impl BrowserApp {
                 // Data in the address itself reaches nowhere.
                 let here = u.scheme() == "data" && kind == K::Sheet;
                 if here
-                    || matches!(u.scheme(), "http" | "https" | "cognet" | "file")
-                        && cognet_browser::net::check_reach(&page_url, &u).is_ok()
+                    || matches!(
+                        u.scheme(),
+                        "http" | "https" | "cognet" | cognet_browser::extensions::SCHEME | "file"
+                    ) && cognet_browser::net::check_reach(&page_url, &u).is_ok()
                 {
                     self.script_jobs.push(ScriptJob {
                         node,
@@ -953,6 +1014,12 @@ impl BrowserApp {
                         page_url: page_url.clone(),
                         encoding,
                         behalf: behalf.clone(),
+                        // Whatever is put into the page is the page's.
+                        scripts: if kind == K::Module {
+                            whose
+                        } else {
+                            self.window.0
+                        },
                     });
                 }
             }
@@ -994,7 +1061,12 @@ impl BrowserApp {
                         u.scheme()
                     ))
                 }
-                Ok(u) if matches!(u.scheme(), "http" | "https" | "cognet" | "file") => {
+                Ok(u)
+                    if matches!(
+                        u.scheme(),
+                        "http" | "https" | "cognet" | cognet_browser::extensions::SCHEME | "file"
+                    ) =>
+                {
                     self.moved_by_page(if replace {
                         NavRequest::Replace(u)
                     } else {
@@ -1024,7 +1096,15 @@ impl BrowserApp {
                     u => Url::parse(u),
                 };
                 let Ok(url) = url else { return };
-                let known = matches!(url.scheme(), "http" | "https" | "cognet" | "file" | "about");
+                let known = matches!(
+                    url.scheme(),
+                    "http"
+                        | "https"
+                        | "cognet"
+                        | cognet_browser::extensions::SCHEME
+                        | "file"
+                        | "about"
+                );
                 if !known || cognet_browser::net::check_reach(&from, &url).is_err() {
                     self.status_message = Some(format!("Blocked: the page tried to open {url}"));
                     return;
@@ -1069,7 +1149,7 @@ impl BrowserApp {
 
     /// The origin that a page at `url` counts as here.
     fn origin_of(&self, url: &Url) -> String {
-        self.fetcher.asking(url).origin().ascii_serialization()
+        self.fetcher.asking(url).site_text()
     }
 
     /// `element.click()` / `form.submit()` from script: the default action.

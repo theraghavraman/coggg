@@ -77,7 +77,11 @@ impl Gl {
     fn cover(&mut self, z: f32, color: [f32; 4]) {
         let p = self.program(PLAIN);
         let corner = |x, y| [x, y, z, 1.0];
-        self.give(p, "a", &[corner(-1.0, -1.0), corner(3.0, -1.0), corner(-1.0, 3.0)]);
+        self.give(
+            p,
+            "a",
+            &[corner(-1.0, -1.0), corner(3.0, -1.0), corner(-1.0, 3.0)],
+        );
         self.give(p, "c", &[color; 3]);
         self.go("drawArrays", &[TRIANGLES, 0.0, 3.0, 1.0]);
     }
@@ -99,7 +103,12 @@ fn two_triangles_with_a_common_side_meet_without_gap_or_overlap() {
     let p = g.program(PLAIN);
     // A square cut from corner to corner, turned a little, added up.
     let turn = |x: f32, y: f32| [x * 0.7 - y * 0.23, x * 0.23 + y * 0.7, 0.0, 1.0];
-    let s = [turn(-1.0, -1.0), turn(1.0, -1.0), turn(1.0, 1.0), turn(-1.0, 1.0)];
+    let s = [
+        turn(-1.0, -1.0),
+        turn(1.0, -1.0),
+        turn(1.0, 1.0),
+        turn(-1.0, 1.0),
+    ];
     g.give(p, "a", &[s[0], s[1], s[2], s[0], s[2], s[3]]);
     g.give(p, "c", &[[0.4; 4]; 6]);
     g.go("enable", &[BLEND, 1.0]);
@@ -158,7 +167,14 @@ fn values_go_evenly_in_space_and_not_on_the_screen() {
     g.give(
         p,
         "a",
-        &[[-l, -l, 0.0, l], [r, -r, 0.0, r], [-l, l, 0.0, l], [-l, l, 0.0, l], [r, -r, 0.0, r], [r, r, 0.0, r]],
+        &[
+            [-l, -l, 0.0, l],
+            [r, -r, 0.0, r],
+            [-l, l, 0.0, l],
+            [-l, l, 0.0, l],
+            [r, -r, 0.0, r],
+            [r, r, 0.0, r],
+        ],
     );
     let (a, b) = ([0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
     g.give(p, "c", &[a, b, a, a, b, b]);
@@ -175,7 +191,11 @@ fn points_are_squares() {
     g.give(p, "a", &[[0.0, 0.0, 0.0, 1.0]]);
     g.give(p, "c", &[RED]);
     g.go("drawArrays", &[POINTS, 0.0, 1.0, 1.0]);
-    let row = |g: &mut Gl, y| (0..16).filter(|x| g.pixel(*x, y)[0] == 255).collect::<Vec<_>>();
+    let row = |g: &mut Gl, y| {
+        (0..16)
+            .filter(|x| g.pixel(*x, y)[0] == 255)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(row(&mut g, 7), [6, 7, 8, 9]);
     assert_eq!(row(&mut g, 5), []);
 }
@@ -190,7 +210,15 @@ fn edges_are_smooth_when_asked_for() {
         },
     );
     let p = g.program(PLAIN);
-    g.give(p, "a", &[[-1.0, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], [-1.0, 1.0, 0.0, 1.0]]);
+    g.give(
+        p,
+        "a",
+        &[
+            [-1.0, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ],
+    );
     g.give(p, "c", &[[1.0; 4]; 3]);
     g.go("drawArrays", &[TRIANGLES, 0.0, 3.0, 1.0]);
     let shown = g.0.show();
@@ -211,8 +239,14 @@ fn a_texture_is_drawn_to_and_then_from() {
     }
     let f = g.go("createFramebuffer", &[]);
     g.go("bindFramebuffer", &[FRAMEBUFFER, f]);
-    g.go("attach", &[FRAMEBUFFER, 0x8ce0 as f64, TEXTURE as f64, t, 0.0, 0.0]);
-    assert_eq!(g.go("checkFramebufferStatus", &[FRAMEBUFFER]), 0x8cd5 as f64);
+    g.go(
+        "attach",
+        &[FRAMEBUFFER, 0x8ce0 as f64, TEXTURE as f64, t, 0.0, 0.0],
+    );
+    assert_eq!(
+        g.go("checkFramebufferStatus", &[FRAMEBUFFER]),
+        0x8cd5 as f64
+    );
     g.go("viewport", &[0.0, 0.0, 2.0, 4.0]);
     g.cover(0.0, GREEN);
     g.go("bindFramebuffer", &[FRAMEBUFFER, 0.0]);
@@ -221,7 +255,15 @@ fn a_texture_is_drawn_to_and_then_from() {
         "attribute vec4 a;varying vec2 v;void main(){v=a.xy*0.5+0.5;gl_Position=a;}",
         "precision mediump float;varying vec2 v;uniform sampler2D s;void main(){gl_FragColor=vec4(texture2D(s,v).rgb,1.0);}",
     ]);
-    g.give(p, "a", &[[-1.0, -1.0, 0.0, 1.0], [3.0, -1.0, 0.0, 1.0], [-1.0, 3.0, 0.0, 1.0]]);
+    g.give(
+        p,
+        "a",
+        &[
+            [-1.0, -1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ],
+    );
     g.go("drawArrays", &[TRIANGLES, 0.0, 3.0, 1.0]);
     assert_eq!(g.pixel(1, 6), [0, 255, 0, 255]);
     assert_eq!(g.pixel(6, 6), [0, 0, 0, 255]);
@@ -233,14 +275,32 @@ fn smaller_sizes_of_a_texture_are_means() {
     let t = g.go("createTexture", &[]);
     g.go("bindTexture", &[TEXTURE as f64, t]);
     // Black and white columns.
-    let data: Vec<u8> = (0..64 * 64).flat_map(|i| [if i % 2 == 0 { 0 } else { 255 }; 4]).collect();
-    g.0.tex_image(TEXTURE, 0, 0x1908, [64, 64, 1], (0x1908, 0x1401), Some(&data), None);
+    let data: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| [if i % 2 == 0 { 0 } else { 255 }; 4])
+        .collect();
+    g.0.tex_image(
+        TEXTURE,
+        0,
+        0x1908,
+        [64, 64, 1],
+        (0x1908, 0x1401),
+        Some(&data),
+        None,
+    );
     g.go("generateMipmap", &[TEXTURE as f64]);
     let p = g.program([
         "attribute vec4 a;varying vec2 v;void main(){v=a.xy*0.5+0.5;gl_Position=a;}",
         "precision mediump float;varying vec2 v;uniform sampler2D s;void main(){gl_FragColor=texture2D(s,v);}",
     ]);
-    g.give(p, "a", &[[-1.0, -1.0, 0.0, 1.0], [3.0, -1.0, 0.0, 1.0], [-1.0, 3.0, 0.0, 1.0]]);
+    g.give(
+        p,
+        "a",
+        &[
+            [-1.0, -1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ],
+    );
     g.go("drawArrays", &[TRIANGLES, 0.0, 3.0, 1.0]);
     for x in 0..4 {
         let v = g.pixel(x, 1)[0];
@@ -263,10 +323,22 @@ fn nonsense_is_an_error_and_no_more() {
     g.go("drawArrays", &[TRIANGLES, 2e9, 2e9, 1.0]);
     assert_eq!(g.0.take_error(), 0x502);
     // Numbers of every kind for every call.
-    let odd = [0.0, 1.0, -1.0, 3.0, 1e9, -1e9, 4294967295.0, 36160.0, 3553.0, 34962.0];
+    let odd = [
+        0.0,
+        1.0,
+        -1.0,
+        3.0,
+        1e9,
+        -1e9,
+        4294967295.0,
+        36160.0,
+        3553.0,
+        34962.0,
+    ];
     for (i, (name, f)) in CALLS.iter().enumerate() {
         for k in 0..60 {
-            let a: [f64; 10] = std::array::from_fn(|j| odd[(i * 7 + k * (j + 3) + j * j) % odd.len()]);
+            let a: [f64; 10] =
+                std::array::from_fn(|j| odd[(i * 7 + k * (j + 3) + j * j) % odd.len()]);
             f(&mut g.0, &a);
             let _ = (name, g.0.take_error());
         }
@@ -281,7 +353,15 @@ fn a_shader_that_never_ends_does() {
         "attribute vec4 a;void main(){gl_Position=a;}",
         "precision highp float;void main(){float x=gl_FragCoord.x;while(x>0.0){x=x*2.0+1.0;if(x>1e30)x=1.0;}gl_FragColor=vec4(x);}",
     ]);
-    g.give(p, "a", &[[-1.0, -1.0, 0.0, 1.0], [3.0, -1.0, 0.0, 1.0], [-1.0, 3.0, 0.0, 1.0]]);
+    g.give(
+        p,
+        "a",
+        &[
+            [-1.0, -1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ],
+    );
     g.go("drawArrays", &[TRIANGLES, 0.0, 3.0, 1.0]);
     assert_eq!(g.0.take_error(), 0);
 }

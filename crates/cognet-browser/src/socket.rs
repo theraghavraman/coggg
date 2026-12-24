@@ -7,6 +7,7 @@
 
 use crate::cookies::same_site;
 use crate::net::{Fetcher, USER_AGENT};
+use crate::place::Place;
 use crate::scriptnet::is_private_host;
 use ring::rand::SecureRandom;
 use std::io::{Read, Write};
@@ -213,7 +214,7 @@ fn random<const N: usize>() -> [u8; N] {
     out
 }
 
-fn base64(b: &[u8]) -> String {
+pub fn base64(b: &[u8]) -> String {
     const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for c in b.chunks(3) {
@@ -397,7 +398,7 @@ impl Fetcher {
             "GET {path} HTTP/1.1\r\nHost: {named}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nOrigin: {}\r\n\
              User-Agent: {USER_AGENT}\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n",
-            page.origin().ascii_serialization()
+            page.site_text()
         );
         if !call.protocols.is_empty() {
             let list = call.protocols.join(", ");

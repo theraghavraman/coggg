@@ -5,6 +5,7 @@
 
 use crate::cookies::{same_site, site_of};
 use crate::net::Fetcher;
+use crate::place::Place;
 use std::sync::Arc;
 use url::Url;
 
@@ -106,7 +107,7 @@ impl FrameRules {
         match wishes.as_slice() {
             [] => true,
             [one] if one == "deny" => false,
-            [one] if one == "sameorigin" => around.iter().all(|a| a.origin() == url.origin()),
+            [one] if one == "sameorigin" => around.iter().all(|a| a.site() == url.site()),
             // Two different wishes, one of them to refuse: refused.
             many if many.len() > 1 => !many
                 .iter()
@@ -124,7 +125,7 @@ fn source_fits(source: &str, a: &Url, own: &Url) -> bool {
     match lower.as_str() {
         "'none'" => return false,
         "'self'" => {
-            return a.origin() == own.origin()
+            return a.site() == own.site()
                 || (own.scheme() == "http"
                     && a.scheme() == "https"
                     && a.host_str() == own.host_str())
@@ -188,11 +189,11 @@ impl Fetcher {
     /// What a page's own data is kept under: its site; inside pages of
     /// others, for these alone. Nothing if it has no site.
     pub fn site_key(&self, url: &Url) -> Option<String> {
-        let origin = url.origin();
+        let origin = url.site();
         let own = match url.scheme() {
             // Every file is a site of its own.
             "file" => format!("file:{}", url.path()),
-            _ if origin.is_tuple() => origin.ascii_serialization(),
+            _ if origin.is_tuple() => url.site_text(),
             _ => return None,
         };
         match &self.framed {

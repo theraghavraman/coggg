@@ -30,6 +30,8 @@ pub enum Command {
     Inspect,
     InspectNode(NodeId),
     RestoreSession,
+    /// An item of an extension: whose it is, and what it is told, as JSON.
+    Extension(String, String),
     Quit,
 }
 
@@ -267,6 +269,7 @@ impl BrowserApp {
                 true,
                 Command::Open("cognet://settings"),
             ),
+            item("Extensions", "", true, Command::Open("cognet://extensions")),
             item(
                 "Keyboard shortcuts",
                 "",
@@ -392,6 +395,11 @@ impl BrowserApp {
             items.push(item("Select all", &key("A"), true, Command::Edit("a")));
             items.push(line());
         }
+        let more = self.extension_menu(node);
+        if !more.is_empty() {
+            items.extend(more);
+            items.push(line());
+        }
         if let Some(n) = node {
             items.push(item("Inspect element", "", true, Command::InspectNode(n)));
         }
@@ -433,6 +441,7 @@ impl BrowserApp {
                     self.close_tab(0);
                 }
             }
+            Command::Extension(id, info) => self.extension_item(&id, &info),
             Command::Back => self.press(Button::Back),
             Command::Forward => self.press(Button::Forward),
             Command::Reload => self.press(Button::Reload),

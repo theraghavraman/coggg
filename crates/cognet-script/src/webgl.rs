@@ -223,7 +223,13 @@ fn other(vm: &mut Vm, a: Args) -> Res<Value> {
                 let place = match u.block {
                     Some((b, at, step, lines, rows)) => {
                         let step = if count == 1.0 { 0 } else { step };
-                        [b as f64, at as f64, step as f64, lines as f64, rows as u32 as f64]
+                        [
+                            b as f64,
+                            at as f64,
+                            step as f64,
+                            lines as f64,
+                            rows as u32 as f64,
+                        ]
                     }
                     None => [-1.0, -1.0, -1.0, -1.0, 0.0],
                 };
@@ -255,7 +261,10 @@ fn other(vm: &mut Vm, a: Args) -> Res<Value> {
         }
         "getUniform" => {
             let all = host(vm, |h| Ok(h.store.gl(id)?.uniform(n(0), v[1] as i32)))?;
-            Ok(array(vm, all.into_iter().map(|v| Value::from(v as f64)).collect()))
+            Ok(array(
+                vm,
+                all.into_iter().map(|v| Value::from(v as f64)).collect(),
+            ))
         }
         "bufferData" => {
             let data = bytes(vm, 2);
@@ -282,7 +291,15 @@ fn other(vm: &mut Vm, a: Args) -> Res<Value> {
             };
             done(vm, &mut |c| {
                 let shape = (n(6), n(7));
-                c.tex_image(n(0), v[1] as usize, n(2), size(3), shape, data.as_deref(), None)
+                c.tex_image(
+                    n(0),
+                    v[1] as usize,
+                    n(2),
+                    size(3),
+                    shape,
+                    data.as_deref(),
+                    None,
+                )
             })
         }
         "texPart" | "texPartBuffer" => {
@@ -309,7 +326,15 @@ fn other(vm: &mut Vm, a: Args) -> Res<Value> {
                     (0x1907, 0x1406 | 0x140b | 0x8d61) => 0x8815,
                     (i, _) => i,
                 };
-                c.tex_image(n(0), v[1] as usize, inner, sized, RGBA, Some(&data), Some(rows))
+                c.tex_image(
+                    n(0),
+                    v[1] as usize,
+                    inner,
+                    sized,
+                    RGBA,
+                    Some(&data),
+                    Some(rows),
+                )
             })
         }
         "texPartSource" => {
@@ -334,7 +359,9 @@ fn other(vm: &mut Vm, a: Args) -> Res<Value> {
         }
         "readToBuffer" => {
             let at = [0, 1, 2, 3].map(|i| v[i] as i32);
-            done(vm, &mut |c| c.read_to_buffer(at, (n(4), n(5)), v[6] as usize))
+            done(vm, &mut |c| {
+                c.read_to_buffer(at, (n(4), n(5)), v[6] as usize)
+            })
         }
         _ => Ok(Value::Undefined),
     }

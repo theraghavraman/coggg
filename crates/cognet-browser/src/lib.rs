@@ -7,6 +7,9 @@
 //! synchronously for tests and headless use.
 
 pub mod bundled;
+pub mod extensions;
+pub mod place;
+pub use place::Place;
 pub mod cache;
 pub mod caches;
 pub mod charset;
@@ -489,10 +492,12 @@ impl Page {
         let u = charset::join(&base, href.trim(), self.encoding)
             .map_err(|e| format!("Invalid link \"{href}\": {e}"))?;
         match u.scheme() {
-            "http" | "https" | "file" | "cognet" => match net::check_reach(&self.url, &u) {
-                Ok(()) => Ok(u),
-                Err(e) => Err(e.to_string()),
-            },
+            "http" | "https" | "file" | "cognet" | extensions::SCHEME => {
+                match net::check_reach(&self.url, &u) {
+                    Ok(()) => Ok(u),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             "javascript" => Err("Cognet doesn't open \"javascript:\" links".into()),
             s => Err(format!("Links with the \"{s}:\" scheme are not supported")),
         }
@@ -570,7 +575,7 @@ fn page_from_text(
     let t = std::time::Instant::now();
     let scripting = match fetcher {
         Some(f) => f.scripts_enabled(),
-        None => url.scheme() == "cognet",
+        None => matches!(url.scheme(), "cognet" | extensions::SCHEME),
     };
     let doc = if scripting {
         html::parse_scripted(html_text)

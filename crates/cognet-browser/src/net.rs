@@ -10,7 +10,10 @@ use crate::charset;
 use crate::clients::{Client, Guide, Wanted};
 use crate::cookies::{same_site, CookieJar, SentBy};
 use crate::databases::Databases;
+use crate::extensions::rules::{Header, Question, Verdict};
+use crate::extensions::{Extensions, SCHEME};
 use crate::framed::{FrameRules, Framed};
+use crate::place::Place;
 use crate::profile::{self, ProfileData};
 use crate::scriptnet::How;
 use crate::settings::Settings;
@@ -139,6 +142,9 @@ pub fn check_reach(from: &Url, to: &Url) -> Result<(), NavError> {
     let ok = match (from.scheme(), to.scheme()) {
         ("cognet", _) => true,
         ("file", "cognet") => false,
+        // What an extension lets pages have is up to it.
+        (_, SCHEME) => true,
+        (SCHEME, "file" | "cognet") => false,
         ("file", _) => true,
         (_, "file" | "cognet") => false,
         _ => true,
@@ -183,7 +189,7 @@ pub fn parse_address(input: &str) -> Result<Url, NavError> {
     }
     if let Ok(u) = Url::parse(s) {
         match u.scheme() {
-            "http" | "https" | "file" | "cognet" => return Ok(u),
+            "http" | "https" | "file" | "cognet" | SCHEME => return Ok(u),
             other
                 if s.contains("://")
                     || matches!(
@@ -305,6 +311,7 @@ pub struct NetState {
     storage: Mutex<SiteStorage>,
     databases: Databases,
     caches: Caches,
+    extensions: Extensions,
     guide: OnceLock<Arc<dyn Guide>>,
     /// Whether page scripts run, so loading a page fetches them (2.0.1:
     /// with scripts off they aren't downloaded at all).
@@ -364,6 +371,7 @@ impl Fetcher {
             storage: Default::default(),
             databases: Default::default(),
             caches: Default::default(),
+            extensions: Default::default(),
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
@@ -391,6 +399,7 @@ impl Fetcher {
             storage: Mutex::new(SiteStorage::in_dir(dir.join("storage"))),
             databases: Databases::new(Some(dir.join("databases"))),
             caches: Caches::new(Some(dir.join("replies"))),
+            extensions: Extensions::open(Some(dir.join("extensions"))),
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
@@ -595,6 +604,11 @@ impl Fetcher {
         &self.state.caches
     }
 
+    /// The extensions there are, on or off.
+    pub fn extensions(&self) -> &Extensions {
+        &self.state.extensions
+    }
+
     /// Forget history, cookies and the cache (bookmarks are kept).
     pub fn clear_browsing_data(&self) {
         self.profile().clear_history();
@@ -758,11 +772,46 @@ impl Fetcher {
                 }
                 crate::downloads::list_page_html(&self.downloads(), &self.active_downloads())
             }
+            "extensions" => {
+                let all = self.extensions();
+                let named = |id: &str| {
+                    let e = all.list().into_iter().find(|e| e.id == id);
+                    e.map_or(String::new(), |e| e.name.clone())
+                };
+                let note = if let Some(p) = value("path") {
+                    Some(all.add(p).map(|e| format!("Added {}.", e.name)))
+                } else if let Some(id) = value("remove") {
+                    let name = named(id);
+                    all.remove(id);
+                    Some(Ok(format!("Removed {name}.")))
+                } else if let Some(id) = value("on") {
+                    all.switch(id, true);
+                    None
+                } else if let Some(id) = value("off") {
+                    all.switch(id, false);
+                    None
+                } else if let Some(id) = value("reload") {
+                    Some(all.reload(id).map(|_| format!("Read {} again.", named(id))))
+                } else {
+                    if let Some((id, what)) = value("allow").and_then(|v| v.split_once(' ')) {
+                        if let Some(e) = all.list().iter().find(|e| e.id == id) {
+                            e.allow(what, true);
+                        }
+                    }
+                    None
+                };
+                crate::extensions::list_html(all, note)
+            }
             "help" => crate::settings::help_html(),
             "licenses" => crate::settings::licenses_html(),
             _ => return None,
         };
         Some(Step::ok("text/html", html.as_bytes()))
+    }
+
+    /// Write down the cookies, which somebody changed.
+    pub fn keep_cookies(&self) {
+        self.save_cookies();
     }
 
     pub(crate) fn save_cookies(&self) {
@@ -887,7 +936,7 @@ impl Fetcher {
         let mut origin = opts
             .initiator
             .as_ref()
-            .map_or_else(|| "null".into(), |p| p.origin().ascii_serialization());
+            .map_or_else(|| "null".into(), |p| p.site_text());
         loop {
             if let Some(page) = &opts.first_party {
                 current = check_subresource(page, current)?;
@@ -913,6 +962,22 @@ impl Fetcher {
             } else {
                 opts
             };
+            // Extensions may keep a request from being sent, or send it
+            // somewhere else.
+            let verdict = self.judged(&current, opts, redirects.len());
+            if verdict.block {
+                return Err(NavError::Blocked(
+                    "An extension keeps this from being loaded.".into(),
+                ));
+            }
+            if let Some(to) = verdict.go.clone() {
+                if redirects.len() >= MAX_REDIRECTS {
+                    return Err(NavError::TooManyRedirects);
+                }
+                redirects.push(current);
+                current = to;
+                continue;
+            }
             let answered = self.by_service_worker(&current, limit, accept, opts, redirects.len());
             let step = match answered {
                 Some(s) => s,
@@ -942,10 +1007,13 @@ impl Fetcher {
                             }
                         }
                     },
+                    SCHEME => self.extension_file(&current, opts, redirects.last()),
                     "file" => fetch_file(&current, limit),
                     "data" => fetch_data(&current, limit),
                     "about" if current.path() == "blank" => Ok(Step::ok("text/html", b"")),
-                    "http" | "https" => self.fetch_http(&current, limit, accept, opts, &origin),
+                    "http" | "https" => {
+                        self.fetch_http(&current, limit, accept, opts, &origin, &verdict)
+                    }
                     s => Err(NavError::UnsupportedScheme(s.to_string())),
                 },
             }?;
@@ -969,9 +1037,7 @@ impl Fetcher {
                             next.scheme()
                         )));
                     }
-                    if next.origin() != current.origin()
-                        && current.origin().ascii_serialization() != origin
-                    {
+                    if next.site() != current.site() && current.site_text() != origin {
                         origin = "null".into();
                     }
                     redirects.push(current);
@@ -1007,6 +1073,45 @@ impl Fetcher {
                     })
                 }
             }
+        }
+    }
+
+    /// What extensions think of a request.
+    fn judged(&self, url: &Url, opts: &FetchOptions, hops: usize) -> Verdict {
+        if hops > 0 && opts.first_party.is_none() && url.scheme() == SCHEME {
+            return Verdict::default();
+        }
+        let kind = match opts.destination {
+            "document" => "main_frame",
+            "iframe" => "sub_frame",
+            "style" => "stylesheet",
+            "script" | "image" | "font" => opts.destination,
+            _ => "other",
+        };
+        let by = opts.first_party.as_ref().or(opts.initiator.as_ref());
+        self.extensions().judge(&Question {
+            url,
+            kind,
+            method: if opts.post.is_some() { "POST" } else { "GET" },
+            by: by.or(self.client.as_ref().map(|c| &c.url)),
+        })
+    }
+
+    /// A file of an extension. `from` is what led here, if anything did.
+    fn extension_file(
+        &self,
+        url: &Url,
+        opts: &FetchOptions,
+        from: Option<&Url>,
+    ) -> Result<Step, NavError> {
+        let by = opts.first_party.as_ref().or(opts.initiator.as_ref());
+        // Where a rule of the extension itself leads is up to the extension.
+        let by = by.filter(|_| from.is_none());
+        match self.extensions().file(url, by) {
+            Some((kind, b)) => Ok(Step::ok(kind, &b)),
+            None => Err(NavError::Blocked(
+                "There is no such file, or its extension doesn't give it to pages.".into(),
+            )),
         }
     }
 
@@ -1090,6 +1195,7 @@ impl Fetcher {
         accept: &str,
         opts: &FetchOptions,
         origin: &str,
+        verdict: &Verdict,
     ) -> Result<Step, NavError> {
         let now = profile::now();
         // Cache: a fresh entry needs no network; a stale one with a
@@ -1155,6 +1261,15 @@ impl Fetcher {
                 req = req.set("If-Modified-Since", lm);
             }
         }
+        for (name, how) in &verdict.headers[0] {
+            // What the connection itself needs is not theirs to change.
+            if !matches!(&**name, "host" | "content-length" | "connection") {
+                req = match how {
+                    Header::Set(v) | Header::Append(v) => req.set(name, v),
+                    Header::Remove => req.set(name, ""),
+                };
+            }
+        }
         let sent = match &opts.post {
             Some(p) => req.send_bytes(&p.body),
             None => req.call(),
@@ -1205,10 +1320,14 @@ impl Fetcher {
             .header("content-type")
             .unwrap_or("text/html")
             .to_ascii_lowercase();
-        let frame_rules = FrameRules::from_headers(
-            resp.all("x-frame-options"),
-            resp.all("content-security-policy"),
-        );
+        let gone = |n: &str| {
+            let of = |h: &&(String, Header)| h.0 == n;
+            let how = verdict.headers[1].iter().find(of);
+            how.is_some_and(|h| h.1 == Header::Remove)
+        };
+        let some = |n: &str| if gone(n) { Vec::new() } else { resp.all(n) };
+        let frame_rules =
+            FrameRules::from_headers(some("x-frame-options"), some("content-security-policy"));
         // A page load that isn't something Cognet shows (or that the server
         // marks as an attachment) is streamed to the downloads folder.
         let disposition = resp.header("content-disposition").map(str::to_string);
@@ -1510,7 +1629,7 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
     let val = |c: u8| -> Option<u32> {
         Some(match c {
             b'A'..=b'Z' => (c - b'A') as u32,

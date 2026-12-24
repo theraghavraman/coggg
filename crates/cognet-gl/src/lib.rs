@@ -6,6 +6,11 @@
 //! There is no unsafe code here, but for one call that depends on what the
 //! processor can do, and nothing but Rust's own library.
 
+// Numbers that are none become 0 with `max` and `min`, not with `clamp`; and
+// lists that go together are walked by number.
+#![allow(clippy::manual_clamp, clippy::needless_range_loop)]
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
 mod build;
 pub mod context;
 pub mod exec;

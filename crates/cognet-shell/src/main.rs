@@ -741,6 +741,7 @@ impl Shell {
     }
 
     fn after_input(&mut self) {
+        self.app.sync_extensions();
         self.pump();
         while let Some(c) = self.app.take_host_command() {
             self.host_command(c);

@@ -7,6 +7,7 @@ pub mod app;
 pub mod canvas;
 pub mod clipboard;
 pub mod crew;
+pub mod extensions;
 pub mod mail;
 pub mod panel;
 pub mod service;
@@ -55,6 +56,7 @@ pub mod headless {
         let mut rounds = 0;
         let mut steps = 0;
         let begun = Instant::now();
+        app.sync_extensions();
         while steps < MAX_STEPS {
             steps += 1;
             if let Some(job) = app.take_fetch_job() {

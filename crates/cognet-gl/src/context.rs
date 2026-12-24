@@ -1361,7 +1361,8 @@ impl Context {
             let one = |p: &[u8]| p.iter().rev().fold(0u32, |a, b| a << 8 | *b as u32);
             let cut = cut(size);
             let all = d.chunks_exact(size).map(one);
-            all.map(|i| if Some(i) == cut { u32::MAX } else { i }).collect()
+            all.map(|i| if Some(i) == cut { u32::MAX } else { i })
+                .collect()
         };
         if let Some((d, size)) = data.filter(|_| newer && apart) {
             if d.chunks_exact(size).any(|c| c.iter().all(|b| *b == 255)) {
@@ -1705,7 +1706,8 @@ impl Context {
                         scope.spawn(move || {
                             let mut out = Vec::with_capacity(part.len() * stride);
                             let (mut r, mut left) = (p.ready[0].clone(), *left);
-                            part.chunks(N).for_each(|c| one(c, &mut out, &mut r, &mut left));
+                            part.chunks(N)
+                                .for_each(|c| one(c, &mut out, &mut r, &mut left));
                             out
                         })
                     })
@@ -2201,12 +2203,14 @@ pub const CALLS: &[(&str, Call)] = &[
     ("activeTexture", |c, n| { let u = n[0] as usize; if (0x84c0..0x84c0 + UNITS).contains(&u) { c.unit = u - 0x84c0 } else { c.fail(INVALID_ENUM) } 0.0 }),
     ("attachShader", |c, n| { let v = c.shaders.get(&(n[1] as u32)).map(|s| s.vertex); if let (Some(p), Some(v)) = (c.programs.get_mut(&(n[0] as u32)), v) { p.shaders[!v as usize] = n[1] as u32 } else { c.fail(INVALID_VALUE) } 0.0 }),
     ("detachShader", |c, n| { if let Some(p) = c.programs.get_mut(&(n[0] as u32)) { p.shaders.iter_mut().filter(|s| **s == n[1] as u32).for_each(|s| *s = 0) } 0.0 }),
-    ("bindBuffer", |c, n| { let (t, b) = (n[0] as u32, n[1] as u32); if b != 0 && !c.buffers.contains_key(&b) { c.fail(INVALID_OPERATION); return 0.0; } if t == 0x8893 { if let Some(a) = c.arrays.get_mut(&c.array) { a.elements = b } } else { c.bound.insert(t, b); } 0.0 }),
+    ("bindBuffer", |c, n| { let (t, b) = (n[0] as u32, n[1] as u32); if b != 0 && !c.buffers.contains_key(&b) { c.fail(INVALID_OPERATION); return 0.0; }
+        if t == 0x8893 { if let Some(a) = c.arrays.get_mut(&c.array) { a.elements = b } } else { c.bound.insert(t, b); } 0.0 }),
     ("bindBufferRange", |c, n| { let (t, i, b) = (n[0] as u32, n[1] as usize, n[2] as u32); c.bound.insert(t, b); if t == 0x8a11 { if let Some(r) = c.ranges.get_mut(i) { *r = (b, n[3] as usize, n[4] as usize) } else { c.fail(INVALID_VALUE) } } 0.0 }),
     ("copyBufferSubData", |c, n| { let d = c.read_buffer(n[0] as u32, n[2] as usize, n[4] as usize); c.buffer_part(n[1] as u32, n[3] as usize, &d); 0.0 }),
     ("bindTexture", |c, n| { let Some((d, _)) = target_of(n[0] as u32) else { c.fail(INVALID_ENUM); return 0.0 }; let id = n[1] as u32; if id != 0 { let t = c.textures.entry(id).or_insert_with(|| Texture::new(d)); if t.dim != d { if t.levels.is_empty() { *t = Texture::new(d) } else { c.fail(INVALID_OPERATION); return 0.0 } } } let u = c.unit; c.units[u][d as usize] = id; 0.0 }),
     ("bindSampler", |c, n| { if let Some(u) = c.unit_samplers.get_mut(n[0] as usize) { *u = n[1] as u32 } else { c.fail(INVALID_VALUE) } 0.0 }),
-    ("bindFramebuffer", |c, n| { let (t, f) = (n[0] as u32, n[1] as u32); if t != 0x8ca8 { c.draw_frame = f } if t != 0x8ca9 { c.read_frame = f } 0.0 }),
+    ("bindFramebuffer", |c, n| { let (t, f) = (n[0] as u32, n[1] as u32); if t != 0x8ca8 { c.draw_frame = f; }
+        if t != 0x8ca9 { c.read_frame = f } 0.0 }),
     ("bindRenderbuffer", |c, n| { c.render = n[1] as u32; 0.0 }),
     ("bindVertexArray", |c, n| { c.array = n[0] as u32; 0.0 }),
     ("createBuffer", |c, _| { let i = c.id(); c.buffers.insert(i, Buffer::default()); i as f64 }),
@@ -2220,9 +2224,12 @@ pub const CALLS: &[(&str, Call)] = &[
     ("deleteBuffer", |c, n| { let i = n[0] as u32; if let Some(b) = c.buffers.remove(&i) { c.bytes = c.bytes.saturating_sub(b.data.len()) } c.bound.values_mut().filter(|b| **b == i).for_each(|b| *b = 0); 0.0 }),
     ("deleteTexture", |c, n| { let i = n[0] as u32; if let Some(t) = c.textures.remove(&i) { let n: usize = t.levels.iter().flatten().flatten().map(|l| l.texels.len() * 4).sum(); c.bytes = c.bytes.saturating_sub(n) } c.units.iter_mut().flatten().filter(|t| **t == i).for_each(|t| *t = 0); 0.0 }),
     ("deleteSampler", |c, n| { let i = n[0] as u32; c.samplers.remove(&i); c.unit_samplers.iter_mut().filter(|t| **t == i).for_each(|t| *t = 0); 0.0 }),
-    ("deleteFramebuffer", |c, n| { let i = n[0] as u32; c.frames.remove(&i); if c.draw_frame == i { c.draw_frame = 0 } if c.read_frame == i { c.read_frame = 0 } 0.0 }),
-    ("deleteRenderbuffer", |c, n| { let i = n[0] as u32; if let Some(r) = c.renders.remove(&i) { c.bytes = c.bytes.saturating_sub(r.level.texels.len() * 4) } if c.render == i { c.render = 0 } 0.0 }),
-    ("deleteVertexArray", |c, n| { let i = n[0] as u32; if i != 0 { c.arrays.remove(&i); } if c.array == i { c.array = 0 } 0.0 }),
+    ("deleteFramebuffer", |c, n| { let i = n[0] as u32; c.frames.remove(&i); if c.draw_frame == i { c.draw_frame = 0; }
+        if c.read_frame == i { c.read_frame = 0 } 0.0 }),
+    ("deleteRenderbuffer", |c, n| { let i = n[0] as u32; if let Some(r) = c.renders.remove(&i) { c.bytes = c.bytes.saturating_sub(r.level.texels.len() * 4) }
+        if c.render == i { c.render = 0 } 0.0 }),
+    ("deleteVertexArray", |c, n| { let i = n[0] as u32; if i != 0 { c.arrays.remove(&i); }
+        if c.array == i { c.array = 0 } 0.0 }),
     ("deleteProgram", |c, n| { let i = n[0] as u32; if c.program != i { c.programs.remove(&i); } 0.0 }),
     ("deleteShader", |_, _| 0.0),
     ("useProgram", |c, n| { let i = n[0] as u32; if i != 0 && c.linked(i).is_none() { c.fail(INVALID_OPERATION) } else { c.program = i } 0.0 }),
@@ -2239,7 +2246,9 @@ pub const CALLS: &[(&str, Call)] = &[
     ("uniform2i", |c, n| { c.set_uniform(n[0] as i32, 2, true, None, &[1, 2].map(|i| n[i] as i64 as u32)); 0.0 }),
     ("uniform3i", |c, n| { c.set_uniform(n[0] as i32, 3, true, None, &[1, 2, 3].map(|i| n[i] as i64 as u32)); 0.0 }),
     ("uniform4i", |c, n| { c.set_uniform(n[0] as i32, 4, true, None, &[1, 2, 3, 4].map(|i| n[i] as i64 as u32)); 0.0 }),
-    ("vertexAttribPointer", |c, n| { let b = c.bound.get(&0x8892).copied().unwrap_or(0); if n[5] < 0.0 || !(1.0..=4.0).contains(&n[1]) || n[4] < 0.0 || n[4] > 255.0 { c.fail(INVALID_VALUE); return 0.0 } if b == 0 && n[5] != 0.0 { c.fail(INVALID_OPERATION); return 0.0 } if let Some(p) = c.arrays.get_mut(&c.array).and_then(|a| a.pointers.get_mut(n[0] as usize)) { *p = Pointer { buffer: b, size: n[1] as u32, ty: n[2] as u32, normal: n[3] != 0.0, stride: n[4] as u32, from: n[5] as usize, whole: n[6] != 0.0, ..*p } } else { c.fail(INVALID_VALUE) } 0.0 }),
+    ("vertexAttribPointer", |c, n| { let b = c.bound.get(&0x8892).copied().unwrap_or(0); if n[5] < 0.0 || !(1.0..=4.0).contains(&n[1]) || n[4] < 0.0 || n[4] > 255.0 { c.fail(INVALID_VALUE); return 0.0; }
+        if b == 0 && n[5] != 0.0 { c.fail(INVALID_OPERATION); return 0.0; }
+        if let Some(p) = c.arrays.get_mut(&c.array).and_then(|a| a.pointers.get_mut(n[0] as usize)) { *p = Pointer { buffer: b, size: n[1] as u32, ty: n[2] as u32, normal: n[3] != 0.0, stride: n[4] as u32, from: n[5] as usize, whole: n[6] != 0.0, ..*p } } else { c.fail(INVALID_VALUE) } 0.0 }),
     ("enableVertexAttribArray", |c, n| { if let Some(p) = c.arrays.get_mut(&c.array).and_then(|a| a.pointers.get_mut(n[0] as usize)) { p.on = n[1] != 0.0 } else { c.fail(INVALID_VALUE) } 0.0 }),
     ("vertexAttribDivisor", |c, n| { if let Some(p) = c.arrays.get_mut(&c.array).and_then(|a| a.pointers.get_mut(n[0] as usize)) { p.divisor = n[1] as u32 } else { c.fail(INVALID_VALUE) } 0.0 }),
     ("vertexAttrib4f", |c, n| { if let Some(p) = c.constants.get_mut(n[0] as usize) { *p = [1, 2, 3, 4].map(|i| if n[5] != 0.0 { n[i] as i64 as u32 } else { (n[i] as f32).to_bits() }) } else { c.fail(INVALID_VALUE) } 0.0 }),

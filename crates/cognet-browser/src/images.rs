@@ -131,7 +131,7 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
             base.join(bg.url.trim())
                 .map_err(|e| format!("\"{}\" is not a valid URL ({e})", bg.url))
                 .and_then(|u| match u.scheme() {
-                    "http" | "https" | "file" | "cognet" => Ok(u),
+                    "http" | "https" | "file" | "cognet" | crate::extensions::SCHEME => Ok(u),
                     s => Err(format!("images from \"{s}:\" addresses are not supported")),
                 })
         };
@@ -174,7 +174,7 @@ pub fn resolve_src(page: &Page, src: &str) -> Result<Url, String> {
         .join(src.trim())
         .map_err(|e| format!("the src \"{src}\" is not a valid URL ({e})"))?;
     match url.scheme() {
-        "http" | "https" | "file" | "cognet" => Ok(url),
+        "http" | "https" | "file" | "cognet" | crate::extensions::SCHEME => Ok(url),
         s => Err(format!("images from \"{s}:\" addresses are not supported")),
     }
 }

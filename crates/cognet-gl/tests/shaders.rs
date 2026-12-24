@@ -202,7 +202,7 @@ fn the_newer_language() {
         precision highp float; flat in int x; out vec4 o;
         void main() { mat3 m = mat3(2, 0, 1, 0, 3, 0, 1, 0, float(x) + 1.0); mat3 i = inverse(m) * m; vec2 f; vec2 g = modf(vec2(float(x) * 0.25, -1.5), f);
           o = vec4(i[0][0] + i[1][1] + i[2][2] + i[2][0], determinant(m), g.x + f.y, floatBitsToInt(1.0) == 0x3f800000); }", |x| {
-        [if x == 0.0 { 3.0 } else { 3.0 }, 2.0 * 3.0 * (x + 1.0) - 3.0, (x * 0.25).fract() - 1.0, 1.0]
+        [3.0, 2.0 * 3.0 * (x + 1.0) - 3.0, (x * 0.25).fract() - 1.0, 1.0]
     });
     let t = "#version 300 es\nprecision highp float; out vec4 o; layout(std140) uniform A { float a; vec3 b; mat3 c; float d[2]; } inst; uniform B { vec2 e; vec2 f; }; void main() { o = vec4(inst.b, f.y); }";
     let code = compile(t, Stage::Fragment).unwrap();

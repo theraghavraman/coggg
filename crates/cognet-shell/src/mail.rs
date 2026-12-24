@@ -27,6 +27,8 @@ pub enum What {
     Fetch(ScriptPart),
     /// Something was drawn on a canvas that the page lent out.
     Painted,
+    /// For the window: an extension wants something.
+    Wish(Box<crate::extensions::Wish>),
 }
 
 impl Letter {
@@ -105,6 +107,13 @@ impl Mailbox {
         // Not between somebody's look and their going to sleep.
         let _look = self.lock();
         self.came.notify_all();
+    }
+
+    /// Have the window look around and draw again.
+    pub fn nudge_window(&self) {
+        if let Some(f) = self.wake.get() {
+            f();
+        }
     }
 
     /// Something is at work until the answer is dropped.

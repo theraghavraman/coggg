@@ -205,7 +205,7 @@ pub fn triangles(
         return work();
     }
     std::thread::scope(|scope| {
-        let all: Vec<_> = (1..threads).map(|_| scope.spawn(&work)).collect();
+        let all: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
         let mut drawn = work();
         for t in all {
             drawn |= t.join().unwrap_or(false);
@@ -697,7 +697,13 @@ impl Work<'_> {
         if let Some(c) = code.front {
             self.r[c as usize] = each(&|t, _, _| if t.front { !0 } else { 0 });
         }
-        run(&code.ops, code, &mut self.r, self.job.textures, &mut self.left);
+        run(
+            &code.ops,
+            code,
+            &mut self.r,
+            self.job.textures,
+            &mut self.left,
+        );
         self.write(&quads, strip);
         self.quads = quads;
         self.quads.clear();

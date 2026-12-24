@@ -2,6 +2,7 @@
 //! other threads and channels to the rest of their site. A page has a crew,
 //! and so has each worker.
 
+use crate::extensions::Side;
 use crate::mail::{office, Address, Letter, Mailbox, What};
 use crate::service::{Services, Version, IDLE};
 use cognet_browser::caches::{headers_from, Entry, Loosely, SiteCaches};
@@ -10,6 +11,7 @@ use cognet_browser::databases::{Site, Tell, Word};
 use cognet_browser::scriptnet::{How, ScriptPart, ScriptRequest};
 use cognet_browser::socket::{SocketCall, SocketOrder, SocketPart};
 use cognet_browser::Fetcher;
+use cognet_browser::Place;
 use cognet_engine::image::{ImageStatus, RgbaImage};
 use cognet_engine::{FontSet, FontSpec, NodeId};
 use cognet_script::{
@@ -85,11 +87,16 @@ pub struct Crew {
     version: Option<Arc<Version>>,
     /// Service workers may have something to say to the page.
     serves: bool,
+    /// Set for scripts of an extension.
+    pub side: Option<Arc<Side>>,
 }
 
 impl Drop for Crew {
     fn drop(&mut self) {
-        if self.known || self.window != 0 {
+        if let Some(s) = &self.side {
+            s.all.moved_out(&self.home);
+        }
+        if self.known || self.window != 0 && self.side.is_none() {
             office().forget(&self.home);
         }
         if let Some(s) = &self.services {
@@ -137,7 +144,7 @@ impl Crew {
     pub fn new(home: Address, fetcher: Fetcher, page: Url, window: u64) -> Crew {
         let page = fetcher.asking(&page);
         if window != 0 {
-            let origin = page.origin().ascii_serialization();
+            let origin = page.site_text();
             office().move_in(window, &home, &origin);
         }
         let services = Services::of(&fetcher);
@@ -149,6 +156,7 @@ impl Crew {
             caches: None,
             version: None,
             serves: false,
+            side: None,
             window,
             home,
             fetcher,
@@ -158,6 +166,14 @@ impl Crew {
             known: false,
             databases: None,
         }
+    }
+
+    /// The same for the scripts of an extension beside the page in a
+    /// window, which isn't theirs.
+    pub fn beside(home: Address, fetcher: Fetcher, page: Url, window: u64) -> Crew {
+        let mut crew = Crew::new(home, fetcher, page, 0);
+        crew.window = window;
+        crew
     }
 
     /// Whether anything runs, or may still say something.
@@ -235,6 +251,14 @@ impl Crew {
         let mut a = a;
         if let Some(v) = &self.version {
             a = v.heard(a)?;
+        }
+        if let Some(what) = a.kind.strip_prefix("ext-") {
+            // Only from scripts of an extension.
+            if let Some(s) = self.side.clone() {
+                let what = what.to_string();
+                s.all.heard(&s, &self.home, &what, a);
+            }
+            return None;
         }
         if let Some(what) = a.kind.strip_prefix("service-") {
             let what = what.to_string();
@@ -648,12 +672,21 @@ pub enum Role {
     Shared,
     /// The site's requests.
     Service(Arc<Version>),
+    /// An extension.
+    Extension(Arc<Side>),
 }
 
 impl Role {
     fn service(&self) -> Option<&Arc<Version>> {
         match self {
             Role::Service(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn side(&self) -> Option<&Arc<Side>> {
+        match self {
+            Role::Extension(s) => Some(s),
             _ => None,
         }
     }
@@ -694,12 +727,17 @@ impl Plan {
             let page = plan.page.clone();
             let to = maker.clone();
             let version = plan.role.service().cloned();
+            let side = plan.role.side().cloned();
             let own = mail.clone();
             let r = cognet_browser::crash::guard("running a worker", Some(&page), || {
                 Worker::run(plan, maker, id, mail, cancel, work);
             });
-            if let (Err(c), Some(to)) = (r, to) {
-                to.tell(id, "failed", vec![c.detail.into()]);
+            let why = r.err().map(|c| c.detail);
+            if let (Some(w), Some(to)) = (&why, to) {
+                to.tell(id, "failed", vec![w.clone().into()]);
+            }
+            if let Some(s) = side {
+                s.all.ended(&s.ext, why);
             }
             if let Some(v) = version {
                 v.ended(&own);
@@ -779,6 +817,9 @@ impl Worker {
         let service = role.service().cloned();
         let fail = |why: String| {
             let why = format!("the worker {} could not begin: {why}", short(&url));
+            if let Some(s) = role.side() {
+                s.all.said(&s.ext, &why);
+            }
             if let Some(m) = &maker {
                 m.tell(id, "failed", vec![why.into()]);
             }
@@ -796,11 +837,7 @@ impl Worker {
             Err(e) => return fail(e),
         };
         let here = if own {
-            format!(
-                "blob:{}/{:012x}",
-                page.origin().ascii_serialization(),
-                cognet_script::unique()
-            )
+            format!("blob:{}/{:012x}", page.site_text(), cognet_script::unique())
         } else {
             at.to_string()
         };
@@ -808,7 +845,7 @@ impl Worker {
         // To service workers it is somebody of its own, whose requests they
         // see; one made by the page itself is whose the page is.
         let fetcher = match (&role, own, fetcher.client()) {
-            (Role::Service(_), ..) => fetcher,
+            (Role::Service(_) | Role::Extension(_), ..) => fetcher,
             (_, true, Some(c)) => {
                 let new = fetcher.new_client(new_id(), &c.url, kind_of(&role));
                 if let Some(n) = &new {
@@ -822,6 +859,7 @@ impl Worker {
         let home = Address { mail, page: 0 };
         let mut crew = Crew::new(home.clone(), fetcher.clone(), site, 0);
         crew.version = service.clone();
+        crew.side = role.side().cloned();
         let crew = Rc::new(RefCell::new(crew));
         let (hands, up) = (crew.clone(), maker.clone());
         let ask = move |a: Ask| {
@@ -842,7 +880,7 @@ impl Worker {
         let keeper = crew.clone();
         let db = move |kind: &str, values| keeper.borrow_mut().database(kind, values);
         let env = Env {
-            origin: page.origin().ascii_serialization(),
+            origin: page.site_text(),
             ask: Some(Now(Rc::new(ask))),
             db: Some(Db(Rc::new(db))),
             url: here.clone(),
@@ -875,6 +913,11 @@ impl Worker {
         let kind = kind_of(&role);
         let out = w.script.become_worker(w.env.clone(), kind, &name, cancel);
         w.apply(out);
+        if let Some(s) = role.side() {
+            let env = w.now();
+            let out = w.script.extension(&mut w.doc, env, &s.all.info(s));
+            w.apply(out);
+        }
         let env = w.now();
         let out = if module {
             let modules = PageModules {
@@ -950,6 +993,15 @@ impl Worker {
                     }
                     left = left.min(IDLE);
                 }
+                if let Role::Extension(s) = &self.role {
+                    if quiet.elapsed() >= IDLE && self.fetches.is_empty() {
+                        if s.all.may_end(&s.ext) {
+                            return;
+                        }
+                        quiet = Instant::now();
+                    }
+                    left = left.min(IDLE);
+                }
                 self.home.mail.wait(left);
             }
         }
@@ -975,6 +1027,7 @@ impl Worker {
                 let part = [part_of(part)];
                 self.script.fetch_parts(&mut self.doc, env, l.id, &part)
             }
+            What::Wish(_) => return,
             What::Painted => {
                 if let Some(m) = &self.maker {
                     m.send(self.id, What::Painted);
@@ -993,6 +1046,8 @@ impl Worker {
             } else if let Role::Service(v) = &self.role {
                 let all = self.crew.borrow().services.clone();
                 all.into_iter().for_each(|s| s.said(v, kind, line.clone()));
+            } else if let Role::Extension(s) = &self.role {
+                s.all.said(&s.ext, &line);
             }
         }
         if let Some(m) = self.maker.as_ref().filter(|_| out.painted) {
@@ -1089,7 +1144,7 @@ fn short(url: &str) -> String {
 /// A worker's own script: from the page's site, or made by the page.
 fn read(fetcher: &Fetcher, page: &Url, url: &str) -> Result<(Url, String), String> {
     let (at, text) = read_any(fetcher, page, url)?;
-    if at.scheme() != "data" && at.origin() != page.origin() && at.scheme() != "file" {
+    if at.scheme() != "data" && at.site() != page.site() && at.scheme() != "file" {
         return Err("it belongs to another site".into());
     }
     Ok((at, text))
@@ -1099,7 +1154,7 @@ fn kind_of(r: &Role) -> &'static str {
     match r {
         Role::Own => "worker",
         Role::Shared => "sharedworker",
-        Role::Service(_) => "service",
+        Role::Service(_) | Role::Extension(_) => "service",
     }
 }
 
@@ -1128,7 +1183,10 @@ fn read_for(
 /// A script or module a worker asks for.
 fn read_any(fetcher: &Fetcher, page: &Url, url: &str) -> Result<(Url, String), String> {
     let u = Url::parse(url).map_err(|e| e.to_string())?;
-    if !matches!(u.scheme(), "http" | "https" | "data" | "file" | "cognet") {
+    if !matches!(
+        u.scheme(),
+        "http" | "https" | "data" | "file" | "cognet" | cognet_browser::extensions::SCHEME
+    ) {
         return Err(format!("\"{}:\" addresses have no scripts", u.scheme()));
     }
     let opts = cognet_browser::FetchOptions {

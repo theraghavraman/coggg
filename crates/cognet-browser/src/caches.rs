@@ -417,12 +417,7 @@ impl SiteCaches {
         }
     }
 
-    pub fn delete(
-        &self,
-        cache: u64,
-        request: Asked,
-        how: Loosely,
-    ) -> bool {
+    pub fn delete(&self, cache: u64, request: Asked, how: Loosely) -> bool {
         let mut i = self.open();
         if i.find(cache).is_none() {
             return false;

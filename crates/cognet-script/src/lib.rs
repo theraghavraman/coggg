@@ -29,6 +29,7 @@ mod keys;
 mod modules;
 mod rendered;
 mod webgl;
+mod worlds;
 
 use cognet_engine::css::selector::{parse_selector_list, Selector};
 use cognet_engine::css::supports_condition;
@@ -49,14 +50,16 @@ use std::time::{Duration, Instant};
 
 pub use agent::{Agent, Lent, Near, NearBy};
 pub use canvas::Looks;
+pub use cognet_canvas::png;
 pub use cognet_js::vm::Vm;
 pub use geometry::{Geometry, Measure};
+pub use worlds::is_world;
 
 /// The JavaScript side of the web API.
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 11] = [
+const PARTS: [&str; 12] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
@@ -68,6 +71,7 @@ const PARTS: [&str; 11] = [
     include_str!("windows.js"),
     include_str!("service.js"),
     include_str!("webgl.js"),
+    include_str!("extension.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -543,6 +547,11 @@ impl EventInit {
 struct Host {
     /// Whose page this is, when it is borrowed: see [`agent`].
     owner: Option<Box<PageScript>>,
+    /// The window the page is in; whether the page is here now, not with
+    /// another of its worlds, and whether it was lent here.
+    page: u64,
+    here: bool,
+    owns: bool,
     doc: Document,
     env: Env,
     /// When this turn of the page's scripts began, at `env.now_ms`.
@@ -1060,7 +1069,11 @@ fn register_natives(vm: &mut Vm) {
         let Some((before, text)) = next else {
             return Ok(Value::Null);
         };
-        let r = vm.run_script(&text, "");
+        // Those that extensions put into the page are the page's.
+        let r = match worlds::main_realm(vm) {
+            Some(realm) => vm.in_realm(realm, |vm| vm.run_script(&text, "")),
+            None => vm.run_script(&text, ""),
+        };
         host(vm, |h| {
             h.current = before;
             Ok(())
@@ -1733,6 +1746,7 @@ fn register_natives(vm: &mut Vm) {
     bytes::install(vm);
     canvas::install(vm);
     webgl::install(vm);
+    worlds::install(vm);
     keys::install(vm);
     native!(vm, "__c_out", 3, |vm, a| {
         // Requests from the page to the shell.
@@ -2012,6 +2026,7 @@ impl PageScript {
         vm.limits.wasm = WASM_TIME;
         vm.limits.memory = Some((allocated, allocated() + SCRIPT_MEMORY));
         let host = self.at_work(std::mem::take(doc), env);
+        agent.turn.set(agent.turn.get() + 1);
         agent::begin(Some(&agent), self.realm, host);
         let first = !std::mem::replace(&mut self.begun, true);
         let (value, mut errors) = vm.in_realm(self.realm, |vm| {
@@ -2053,6 +2068,9 @@ impl PageScript {
         let (new_rules, stale) = (env.new_rules, env.restyle_due);
         Host {
             owner: None,
+            page: self.agent.page_of(self.realm),
+            here: true,
+            owns: true,
             doc,
             env,
             begun: Instant::now(),

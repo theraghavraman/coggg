@@ -94,6 +94,11 @@ fn signing(name: &str) -> Option<ring::hmac::Algorithm> {
 
 /// What scripts see of an address: its href and then each part.
 fn parts_of(vm: &mut Vm, u: &Url) -> Value {
+    // Extensions are sites as well.
+    let site = match u.host_str() {
+        Some(h) if u.scheme() == "chrome-extension" => format!("chrome-extension://{h}"),
+        _ => quirks::origin(u),
+    };
     let parts = [
         quirks::href(u),
         quirks::protocol(u),
@@ -105,7 +110,7 @@ fn parts_of(vm: &mut Vm, u: &Url) -> Value {
         quirks::pathname(u),
         quirks::search(u),
         quirks::hash(u),
-        &quirks::origin(u),
+        &site,
     ];
     let parts = parts.map(s).to_vec();
     Value::Obj(vm.new_array(parts))

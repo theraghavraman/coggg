@@ -36,7 +36,10 @@ impl Page {
                     None => Some(self.base_url()),
                 };
                 let url = base.and_then(|b| b.join(&w.src).ok()).filter(|u| {
-                    matches!(u.scheme(), "http" | "https" | "file" | "cognet" | "data")
+                    matches!(
+                        u.scheme(),
+                        "http" | "https" | "file" | "cognet" | "data" | crate::extensions::SCHEME
+                    )
                 });
                 match url {
                     Some(url) => out.push(FontRequest { wanted: w, url }),

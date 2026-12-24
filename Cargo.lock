@@ -283,7 +283,9 @@ name = "cognet-browser"
 version = "3.2.0"
 dependencies = [
  "cognet-engine",
+ "cognet-js",
  "encoding_rs",
+ "flate2",
  "gif",
  "image-webp",
  "jiff",
