@@ -7,6 +7,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-coggg-js = { path = "../coggg-js" }
+coggg-js = { workspace = true }
 fontdue = "0.9"
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }

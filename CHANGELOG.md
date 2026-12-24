@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The JavaScript engine is no longer copied into this repository. It comes
+  from [its own](https://github.com/theraghavraman/coggg-js), at a fixed
+  version, 0.3.2: the same code as in 3.4.0.
+
 ## 3.4.0
 
 Each site in a process of its own, in a sandbox, and a new name.

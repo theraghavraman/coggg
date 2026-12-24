@@ -10,7 +10,7 @@ rust-version.workspace = true
 coggg-canvas = { path = "../coggg-canvas" }
 coggg-engine = { path = "../coggg-engine" }
 coggg-gl = { path = "../coggg-gl" }
-coggg-js = { path = "../coggg-js" }
+coggg-js = { workspace = true }
 encoding_rs = "0.8"
 ring = "0.17"
 stacker = "0.1"
