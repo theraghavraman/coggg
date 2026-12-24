@@ -29,6 +29,15 @@ fn serve(f: impl Fn(&str) -> String + Send + Sync + 'static) -> (u16, Arc<Mutex<
                 head.push(b[0]);
             }
             let head = String::from_utf8_lossy(&head).into_owned();
+            // What is sent along is read too: macOS gives the sender an error
+            // when the other side hangs up in the middle of it.
+            let length = head
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, n)| n.trim().parse().ok())
+                .unwrap_or(0);
+            let _ = s.read_exact(&mut vec![0; length]);
             let reply = f(&head);
             log.lock().unwrap().push(head);
             let _ = s.write_all(reply.as_bytes());
