@@ -28,6 +28,7 @@ mod geometry;
 mod keys;
 mod modules;
 mod rendered;
+mod webgl;
 
 use cognet_engine::css::selector::{parse_selector_list, Selector};
 use cognet_engine::css::supports_condition;
@@ -55,7 +56,7 @@ pub use geometry::{Geometry, Measure};
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 10] = [
+const PARTS: [&str; 11] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
@@ -66,6 +67,7 @@ const PARTS: [&str; 10] = [
     include_str!("idb.js"),
     include_str!("windows.js"),
     include_str!("service.js"),
+    include_str!("webgl.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -1730,6 +1732,7 @@ fn register_natives(vm: &mut Vm) {
     });
     bytes::install(vm);
     canvas::install(vm);
+    webgl::install(vm);
     keys::install(vm);
     native!(vm, "__c_out", 3, |vm, a| {
         // Requests from the page to the shell.
@@ -2078,6 +2081,7 @@ impl PageScript {
     ) -> (Document, Outcome) {
         let mut doc = std::mem::take(&mut host.doc);
         self.store = std::mem::take(&mut host.store);
+        host.out.painted |= self.store.show_all();
         if host.out.mutated && doc.limit_depth(MAX_SCRIPT_TREE_DEPTH) {
             errors.push(
                 "The page built elements nested too deeply; the innermost are not shown".into(),

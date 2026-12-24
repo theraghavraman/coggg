@@ -34,13 +34,15 @@ pub(crate) enum Item {
 /// All the things a page's scripts hold.
 #[derive(Default)]
 pub(crate) struct Store {
-    items: HashMap<u32, Item>,
+    pub(crate) items: HashMap<u32, Item>,
     last: u32,
     /// Pixels in use.
     pixels: u64,
     letters: Option<Letters>,
     /// `<img>` pictures as canvases want them, used lately.
     ready: Vec<(Arc<RgbaImage>, Rc<Picture>)>,
+    /// The 3D contexts of canvases, by the canvases' numbers.
+    pub(crate) gl: HashMap<u32, Box<cognet_gl::Context>>,
 }
 
 impl Store {
@@ -66,6 +68,7 @@ impl Store {
     }
 
     fn free(&mut self, id: u32) {
+        self.gl.remove(&id);
         let pixels = |w: u32, h: u32| w as u64 * h as u64;
         let n = match self.items.remove(&id) {
             Some(Item::Canvas(c)) => pixels(c.size().0, c.size().1),
@@ -200,7 +203,7 @@ fn drawn(h: &mut Host) {
 
 /// A picture a script draws or makes something of: its kind (0 an element,
 /// 1 a canvas, 2 a picture) and its number. `None` while there is none.
-fn source(h: &mut Host, kind: f64, id: f64) -> Does<Option<(Rc<Picture>, bool, f64)>> {
+pub(crate) fn source(h: &mut Host, kind: f64, id: f64) -> Does<Option<(Rc<Picture>, bool, f64)>> {
     if kind == 0.0 {
         let node = NodeId(id.max(0.0) as usize);
         let looks = h.env.looks.clone();
@@ -212,6 +215,7 @@ fn source(h: &mut Host, kind: f64, id: f64) -> Does<Option<(Rc<Picture>, bool, f
             _ => None,
         });
     }
+    h.store.show(id as u32);
     Ok(match h.store.items.get(&(id as u32)) {
         Some(Item::Canvas(c)) => Some((Rc::new(c.picture()), c.clean, 1.0)),
         Some(Item::Picture(p, clean)) => Some((p.clone(), *clean, 1.0)),
@@ -359,10 +363,10 @@ fn draw(vm: &mut Vm, a: Args) -> Res<Value> {
                 store.pixels = store.pixels.saturating_sub(ow as u64 * oh as u64);
                 let fits = store.room(w, h).is_ok();
                 let c = store.canvas(id)?;
-                if fits {
-                    c.reset(w, h);
-                } else {
-                    c.reset(0, 0);
+                let (w, h) = if fits { (w, h) } else { (0, 0) };
+                c.reset(w, h);
+                if let Some(gl) = store.gl.get_mut(&(id as u32)) {
+                    gl.resize(w, h);
                 }
                 shows = true;
             }
@@ -732,6 +736,7 @@ fn ink(vm: &mut Vm, a: Args) -> Res<Value> {
         }
         "png" => {
             let data = host(vm, |h| {
+                h.store.show(id as u32);
                 let c = h.store.canvas(id)?;
                 let (w, hh) = c.size();
                 let read = |c: &Canvas| cognet_canvas::png(w, hh, &c.read(0, 0, w, hh));

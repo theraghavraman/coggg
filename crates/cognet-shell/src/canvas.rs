@@ -951,7 +951,8 @@ impl Canvas {
                 }
                 if q[3] == 255 {
                     *d = q;
-                } else if q[3] != 0 {
+                } else if q != [0; 4] {
+                    // Drawn in 3D, a colour can be brighter than it is opaque.
                     let rest = 255 - q[3] as u32;
                     for k in 0..3 {
                         d[k] = (q[k] as u32 + (d[k] as u32 * rest + 127) / 255).min(255) as u8;

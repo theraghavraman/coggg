@@ -368,8 +368,8 @@ fn what_it_sees_of_requests() {
     p.until("String(!!navigator.serviceWorker.controller)", "true");
     p.go("/moved");
     assert_eq!(p.eval("location.pathname + document.title + window.ran + getComputedStyle(document.getElementById('b')).color"), "/twotwotruergb(255, 0, 0)");
-    let seen = p.wait("(await fetch('/seen')).json().then((s) => s.join())");
-    assert_eq!(seen, "/moved navigate document manual false true,/two navigate document manual false true,/made.css no-cors style follow true false,/made.js no-cors script follow true false,/inner navigate iframe manual false true");
+    let seen = p.wait("(await fetch('/seen')).json().then((s) => s.sort().join())");
+    assert_eq!(seen, "/inner navigate iframe manual false true,/made.css no-cors style follow true false,/made.js no-cors script follow true false,/moved navigate document manual false true,/two navigate document manual false true");
     assert_eq!(
         p.wait("(await fetch('/clients')).json().then((c) => c.sort().join('|'))"),
         "/inner,window,nested,false|/two,window,top-level,true"

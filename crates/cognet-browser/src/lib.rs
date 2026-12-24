@@ -176,8 +176,8 @@ pub struct PageScriptSource {
 }
 
 /// Most scripts, and most script text, Cognet loads for one page.
-pub const MAX_PAGE_SCRIPTS: usize = 64;
-pub const MAX_PAGE_SCRIPT_BYTES: usize = 12 * 1024 * 1024;
+pub const MAX_PAGE_SCRIPTS: usize = 256;
+pub const MAX_PAGE_SCRIPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Classic scripts only: no modules, JSON or templates.
 pub fn runnable_script_type(t: Option<&str>) -> bool {

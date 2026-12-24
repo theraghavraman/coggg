@@ -282,7 +282,7 @@ globalThis.__c_workers = function (nat, page) {
       "Event EventTarget CustomEvent MessageEvent ErrorEvent CloseEvent PromiseRejectionEvent StorageEvent MessageChannel MessagePort BroadcastChannel Worker setTimeout setInterval clearTimeout clearInterval queueMicrotask structuredClone atob btoa reportError isSecureContext origin crossOriginIsolated " +
       "DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMPointReadOnly DOMRect DOMRectReadOnly DOMQuad DOMStringList ImageData ImageBitmap ImageBitmapRenderingContext OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics createImageBitmap " +
       "Crypto CryptoKey SubtleCrypto Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver scheduler Scheduler TaskController TaskSignal Intl WebAssembly " +
-      "IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRequest IDBTransaction IDBVersionChangeEvent Cache CacheStorage " + (shared || service ? "" : "requestAnimationFrame cancelAnimationFrame")).split(" "));
+      "IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRequest IDBTransaction IDBVersionChangeEvent Cache CacheStorage WebGLContextEvent " + page.webgl().names.join(" ") + " " + (shared || service ? "" : "requestAnimationFrame cancelAnimationFrame")).split(" "));
     const { addEventListener, removeEventListener, dispatchEvent: tell } = G;
     const mine = page.usual;
     for (const k of Object.getOwnPropertyNames(G)) if (!keep.has(k) && !mine.has(k) && !k.startsWith("__cognet_")) delete G[k];

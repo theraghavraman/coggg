@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cognet-js", "crates/cognet-engine", "crates/cognet-canvas", "crates/cognet-browser", "crates/cognet-script", "crates/cognet-shell"]
+members = ["crates/cognet-js", "crates/cognet-engine", "crates/cognet-canvas", "crates/cognet-gl", "crates/cognet-browser", "crates/cognet-script", "crates/cognet-shell"]
 
 [workspace.package]
 version = "3.2.0"

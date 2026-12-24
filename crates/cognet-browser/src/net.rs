@@ -35,7 +35,7 @@ pub const SESSION_FILE: &str = "session.txt";
 pub const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SHEET_BYTES: u64 = 2 * 1024 * 1024;
 /// Largest script Cognet loads (2.0).
-pub const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_SCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 /// Longest `data:` URL accepted (as text).
 pub const MAX_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
 /// How long Cognet waits to open a connection (2.0.1).

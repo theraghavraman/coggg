@@ -12,7 +12,7 @@
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -20,8 +20,8 @@
   const { then } = Promise.prototype, { apply } = Reflect;
   const settled = Object.defineProperty(Promise.resolve(), "constructor", { value: undefined });
   const microtask = (f) => { apply(then, settled, [() => { try { f(); } catch (e) { reportError(e); } }]); };
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb", "windows", "service"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb", "windows", "service", "webgl"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null;
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
@@ -2070,7 +2070,7 @@
   let uncaught = null;
   const crew = makeWorkers(nat, { ID, EventTarget, Event, MessageEvent, ErrorEvent, DOMException, Blob, File, bytesOf: net.bytesOf, handlersOf: net.handlersOf, dispatchEvent, addTimer, background, begin, resolve, out, reportError, copyOf: (v, o) => copyOf(v, o),
     art: () => art, isOfPage: (v) => v instanceof Node || v instanceof EventTarget || v instanceof Event, usual,
-    handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); }, onError: (f) => { uncaught = f; }, service: () => service,
+    handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); }, onError: (f) => { uncaught = f; }, service: () => service, webgl: () => webgl,
     listens: (type) => { const entry = listeners.get(keyOf(G)); return !!(entry && entry[type] && entry[type].length) || typeof G["on" + type] === "function"; } });
   const { MessagePort } = crew;
   const windows = makeWindows(nat, { ID, MessageEvent, DOMException, dispatchEvent, background, resolve, pack: crew.pack, unpack: crew.unpack, copyOf: (v, o) => copyOf(v, o), MessagePort, addTimer, IFrame: plainClasses.HTMLIFrameElement, goTo: (url, replace) => { if (replace) location.replace(url); else location.assign(url); }, out });
@@ -2158,7 +2158,15 @@
     dispatchEvent, addTimer, reflect, more, out, scrollX: () => 0,
     classes: { ...plainClasses, HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLAnchorElement, HTMLImageElement, HTMLScriptElement } });
   const art = makeCanvas(nat, { ID, HTMLCanvasElement, HTMLImageElement, DOMException, DOMMatrix: dom.api.DOMMatrix, ImageData: more.api.ImageData, Blob, bytesOf: net.bytesOf, EventTarget, addTimer,
-    rightToLeft: (el) => nat.computed(el[ID], "direction") === "rtl" });
+    rightToLeft: (el) => nat.computed(el[ID], "direction") === "rtl", moreContexts: (...a) => webgl.context(...a) });
+  const webgl = makeWebGL(nat, { ID, Event, DOMException, dispatchEvent, later: (f) => addTimer(f, 0, [], false),
+    // Something with pixels for a texture.
+    isPicture(o) {
+      let p, done = () => {};
+      if (o instanceof more.api.ImageData) { const b = art.ofData(o); o = b; done = () => b.close(); }
+      try { p = art.pictureOf(o); } catch (e) { if (e instanceof TypeError) return null; throw e; }
+      return p ? { width: p[2], height: p[3], source: [p[0], p[1]], done } : { wait: true };
+    } });
   const idb = makeIdb(nat, { EventTarget, Event, DOMException, dispatchEvent, handlersOf: net.handlersOf, background, begin, pack: crew.pack, unpack: crew.unpack, addTimer, reportError, Blob, soon, after,
     settle: () => nat.drain(), watchErrors: (f, run) => { const outer = eavesdrop; eavesdrop = f; try { run(); } finally { eavesdrop = outer; } }, dispatchAlong: (path, ev) => { const outer = direct; ev.isTrusted = true; direct = true; try { send(path[0], ev, path); } finally { direct = outer; } } });
 
@@ -2435,6 +2443,7 @@
   for (const [k, v] of Object.entries(api)) {
     Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: false });
   }
+  webgl.define(G);
   G.clientInformation = G.navigator; G.webkitURL = URL; G.webkitRequestAnimationFrame = G.requestAnimationFrame; G.webkitCancelAnimationFrame = G.cancelAnimationFrame;
   G.Option.prototype = HTMLOptionElement.prototype; G.Image.prototype = HTMLImageElement.prototype; G.Audio.prototype = plainClasses.HTMLAudioElement.prototype;
   // The kinds of the objects there is one of.

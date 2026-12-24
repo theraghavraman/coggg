@@ -318,6 +318,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cognet-gl"
+version = "3.2.0"
+
+[[package]]
 name = "cognet-js"
 version = "0.3.0"
 
@@ -328,6 +332,7 @@ dependencies = [
  "chrono",
  "cognet-canvas",
  "cognet-engine",
+ "cognet-gl",
  "cognet-js",
  "encoding_rs",
  "ring",
