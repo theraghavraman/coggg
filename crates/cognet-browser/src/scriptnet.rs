@@ -288,6 +288,7 @@ impl Fetcher {
         let url = page
             .join(req.url.trim())
             .map_err(|_| format!("Invalid URL \"{}\"", req.url))?;
+        let page = &self.asking(page);
         let method = req.method.trim().to_ascii_uppercase();
         if !matches!(
             method.as_str(),
@@ -370,8 +371,8 @@ impl Fetcher {
                 r = r.set(k, v);
             }
             let to_own_origin = current.origin() == page.origin();
-            let send_cookies =
-                to_own_origin || (req.include_credentials && same_site(page, &current));
+            let send_cookies = self.cookies_with(&current)
+                && (to_own_origin || (req.include_credentials && same_site(page, &current)));
             if !to_own_origin || !matches!(method.as_str(), "GET" | "HEAD") {
                 r = r.set("Origin", &page_origin);
             }

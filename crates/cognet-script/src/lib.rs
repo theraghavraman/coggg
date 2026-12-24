@@ -52,7 +52,7 @@ pub use geometry::{Geometry, Measure};
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 8] = [
+const PARTS: [&str; 9] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
@@ -61,6 +61,7 @@ const PARTS: [&str; 8] = [
     include_str!("canvas.js"),
     include_str!("workers.js"),
     include_str!("idb.js"),
+    include_str!("windows.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -179,6 +180,11 @@ pub struct PageModules {
 /// What the page sees of the world while a script runs.
 #[derive(Clone, Debug, Default)]
 pub struct Env {
+    /// The origin the page counts as; its address may be another's
+    /// (`about:srcdoc`).
+    pub origin: String,
+    /// The user has just done something here, so the page may open a tab.
+    pub by_hand: bool,
     pub url: String,
     /// What addresses are counted from, if not `url`.
     pub base: Option<String>,
@@ -1163,6 +1169,7 @@ fn register_natives(vm: &mut Vm) {
             // by as much.
             let first = h.doc.nodes.len();
             let up = |n: NodeId| NodeId(n.0 + first);
+            h.doc.framed |= doc.framed;
             for mut n in doc.nodes {
                 n.parent = n.parent.map(up);
                 n.children.iter_mut().for_each(|c| *c = up(*c));
@@ -1460,6 +1467,9 @@ fn register_natives(vm: &mut Vm) {
         host(vm, |h| {
             Ok(match key.as_str() {
                 "url" => s(&h.env.url),
+                "origin" => s(&h.env.origin),
+                "byHand" => Value::from(h.env.by_hand),
+                "framed" => Value::from(h.doc.framed),
                 "base" => h.env.base.as_deref().map_or(Value::Null, s),
                 "script" => Value::from(h.current.map_or(-1.0, |n| n.0 as f64)),
                 "width" => Value::from(h.env.viewport.0 as f64),

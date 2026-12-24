@@ -113,6 +113,8 @@ pub struct Document {
     pub indeterminate: std::collections::HashSet<NodeId>,
     /// What scripts draw in each `<canvas>`.
     pub canvases: std::collections::HashMap<NodeId, crate::image::Live>,
+    /// Whether there ever was an `<iframe>`.
+    pub framed: bool,
     /// `<img>` elements outside the page whose picture a script asked for.
     pub loose_images: Vec<NodeId>,
 }
@@ -146,6 +148,7 @@ impl Document {
             first_values: Default::default(),
             indeterminate: Default::default(),
             canvases: Default::default(),
+            framed: false,
             loose_images: Vec::new(),
             scroll: Default::default(),
             scripting: false,
@@ -208,6 +211,7 @@ impl Document {
     }
 
     pub fn create(&mut self, data: NodeData) -> NodeId {
+        self.framed |= matches!(&data, NodeData::Element(e) if e.tag == "iframe");
         self.nodes.push(Node {
             parent: None,
             children: Vec::new(),
@@ -422,6 +426,14 @@ impl Document {
         self.descendants(self.root())
             .into_iter()
             .find(|&n| self.element(n).and_then(|e| e.id()) == Some(id))
+    }
+
+    /// Where links and forms open that don't say it themselves
+    /// (`<base target>`).
+    pub fn base_target(&self) -> Option<String> {
+        let all = self.find_all("base").into_iter();
+        let mut targets = all.filter_map(|b| self.element(b)?.attr("target"));
+        targets.next().map(str::to_string)
     }
 
     pub fn document_element(&self) -> Option<NodeId> {

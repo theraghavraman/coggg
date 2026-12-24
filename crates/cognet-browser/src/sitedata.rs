@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use url::Url;
 
 /// One site's names and values.
 pub type StorageArea = Arc<Mutex<BTreeMap<String, String>>>;
@@ -63,16 +62,6 @@ fn write(path: &Path, area: &StorageArea) -> std::io::Result<()> {
     std::fs::rename(beside, path)
 }
 
-fn site_of(url: &Url) -> Option<String> {
-    let origin = url.origin();
-    match url.scheme() {
-        // Every file is a site of its own.
-        "file" => Some(format!("file:{}", url.path())),
-        _ if origin.is_tuple() => Some(origin.ascii_serialization()),
-        _ => None,
-    }
-}
-
 impl SiteStorage {
     /// Kept in a folder.
     pub fn in_dir(dir: PathBuf) -> SiteStorage {
@@ -87,12 +76,11 @@ impl SiteStorage {
         Some(self.dir.as_ref()?.join(name))
     }
 
-    /// The page at `url` changed its `localStorage`. True if somebody has to
-    /// see to it that [`SiteStorage::save`] is called soon.
-    pub fn note_change(&mut self, url: &Url) -> bool {
+    /// A page of the site changed its `localStorage`. True if somebody has
+    /// to see to it that [`SiteStorage::save`] is called soon.
+    pub fn note_change(&mut self, site: String) -> bool {
         let first = self.changed.is_empty();
-        let site = site_of(url).filter(|_| self.dir.is_some());
-        site.is_some_and(|s| self.changed.insert(s)) && first
+        self.dir.is_some() && self.changed.insert(site) && first
     }
 
     /// Write what has changed.
@@ -105,9 +93,10 @@ impl SiteStorage {
         }
     }
 
-    /// The `localStorage` and `sessionStorage` of a page in tab `tab`.
-    pub fn of(&mut self, url: &Url, tab: u64) -> [StorageArea; 2] {
-        let Some(site) = site_of(url) else {
+    /// The `localStorage` and `sessionStorage` of a page of `site` (see
+    /// [`crate::Fetcher::site_key`]) in tab `tab`.
+    pub fn of(&mut self, site: Option<String>, tab: u64) -> [StorageArea; 2] {
+        let Some(site) = site else {
             return Default::default();
         };
         let session = format!("{tab} {site}");
@@ -166,12 +155,13 @@ mod tests {
     #[test]
     fn sites_and_tabs_are_apart() {
         let mut s = SiteStorage::default();
-        let url = |u: &str| Url::parse(u).unwrap();
-        let [local, session] = s.of(&url("https://a.example/x?y"), 1);
+        let f = crate::Fetcher::new();
+        let url = |u: &str| f.site_key(&url::Url::parse(u).unwrap());
+        let [local, session] = s.of(url("https://a.example/x?y"), 1);
         put(&local, "k", "1");
         put(&session, "k", "2");
         // Another page of the site, in another tab.
-        let [l2, s2] = s.of(&url("https://a.example/other"), 2);
+        let [l2, s2] = s.of(url("https://a.example/other"), 2);
         assert_eq!(get(&l2, "k").as_deref(), Some("1"));
         assert_eq!(get(&s2, "k"), None);
         // Other sites, another port, another scheme.
@@ -180,44 +170,44 @@ mod tests {
             "https://a.example:444/",
             "http://a.example/",
         ] {
-            assert_eq!(get(&s.of(&url(other), 1)[0], "k"), None, "{other}");
+            assert_eq!(get(&s.of(url(other), 1)[0], "k"), None, "{other}");
         }
         // Files don't share, and addresses without a site keep nothing.
-        put(&s.of(&url("file:///one.html"), 1)[0], "k", "f");
-        assert_eq!(get(&s.of(&url("file:///two.html"), 1)[0], "k"), None);
+        put(&s.of(url("file:///one.html"), 1)[0], "k", "f");
+        assert_eq!(get(&s.of(url("file:///two.html"), 1)[0], "k"), None);
         assert_eq!(
-            get(&s.of(&url("file:///one.html"), 1)[0], "k").as_deref(),
+            get(&s.of(url("file:///one.html"), 1)[0], "k").as_deref(),
             Some("f")
         );
-        put(&s.of(&url("data:text/html,x"), 1)[0], "k", "d");
-        assert_eq!(get(&s.of(&url("data:text/html,x"), 1)[0], "k"), None);
+        put(&s.of(url("data:text/html,x"), 1)[0], "k", "d");
+        assert_eq!(get(&s.of(url("data:text/html,x"), 1)[0], "k"), None);
         // Clearing reaches the pages still open.
         s.clear();
         assert_eq!(get(&local, "k"), None);
-        assert_eq!(get(&s.of(&url("https://a.example/"), 1)[0], "k"), None);
+        assert_eq!(get(&s.of(url("https://a.example/"), 1)[0], "k"), None);
     }
 
     #[test]
     fn it_is_there_the_next_time() {
         let dir = std::env::temp_dir().join(format!("cognet-kept-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let url = Url::parse("https://a.example/x").unwrap();
+        let url = "https://a.example".to_string();
         let mut s = SiteStorage::in_dir(dir.clone());
-        let [local, session] = s.of(&url, 1);
+        let [local, session] = s.of(Some(url.clone()), 1);
         put(&local, "k", "wört\n");
         put(&local, "", "");
         put(&session, "k", "tab");
-        assert!(s.note_change(&url));
-        assert!(!s.note_change(&url), "one is enough");
+        assert!(s.note_change(url.clone()));
+        assert!(!s.note_change(url.clone()), "one is enough");
         s.save();
         let mut s = SiteStorage::in_dir(dir.clone());
-        let [local, session] = s.of(&url, 1);
+        let [local, session] = s.of(Some(url.clone()), 1);
         assert_eq!(get(&local, "k").as_deref(), Some("wört\n"));
         assert_eq!(get(&local, "").as_deref(), Some(""));
         assert_eq!(get(&session, "k"), None);
         s.clear();
         assert!(!dir.exists());
-        assert_eq!(get(&SiteStorage::in_dir(dir).of(&url, 1)[0], "k"), None);
+        assert_eq!(get(&SiteStorage::in_dir(dir).of(Some(url), 1)[0], "k"), None);
     }
 
     #[test]
@@ -225,15 +215,15 @@ mod tests {
         let mut s = SiteStorage::default();
         let big = "x".repeat(MAX_TOTAL / 3);
         for i in 0..6 {
-            let u = Url::parse(&format!("https://s{i}.example/")).unwrap();
-            put(&s.of(&u, 1)[0], "k", &big);
+            let site = Some(format!("https://s{i}.example"));
+            put(&s.of(site, 1)[0], "k", &big);
         }
-        let first = Url::parse("https://s0.example/").unwrap();
-        let last = Url::parse("https://s5.example/").unwrap();
+        let first = Some("https://s0.example".to_string());
+        let last = Some("https://s5.example".to_string());
         assert_eq!(
-            get(&s.of(&last, 1)[0], "k").map(|v| v.len()),
+            get(&s.of(last, 1)[0], "k").map(|v| v.len()),
             Some(big.len())
         );
-        assert_eq!(get(&s.of(&first, 1)[0], "k"), None);
+        assert_eq!(get(&s.of(first, 1)[0], "k"), None);
     }
 }

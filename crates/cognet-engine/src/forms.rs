@@ -437,7 +437,7 @@ pub struct Submission {
     /// `accept-charset` as written.
     pub accept_charset: String,
     /// `target=_blank`: open in a new tab.
-    pub new_tab: bool,
+    pub target: String,
 }
 
 /// Build the submission for `form`, sent by `submitter` (a submit button,
@@ -464,8 +464,7 @@ pub fn submission(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Su
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| e == "multipart/form-data" || e == "text/plain")
         .unwrap_or_else(|| "application/x-www-form-urlencoded".into());
-    let new_tab =
-        attr("target", "formtarget").is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
+    let target = attr("target", "formtarget").or_else(|| doc.base_target());
     let data = form_entries(doc, form, submitter);
     Submission {
         method,
@@ -477,7 +476,7 @@ pub fn submission(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Su
             .and_then(|e| e.attr("accept-charset"))
             .unwrap_or_default()
             .to_string(),
-        new_tab,
+        target: target.unwrap_or_default(),
     }
 }
 

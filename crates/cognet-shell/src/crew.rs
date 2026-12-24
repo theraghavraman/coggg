@@ -54,6 +54,8 @@ pub struct Crew {
     fetcher: Fetcher,
     /// The page all of it is for.
     page: Url,
+    /// Its window, or 0 for a worker.
+    window: u64,
     beside: HashMap<u64, Beside>,
     /// Workers it shares with other pages.
     shared: Vec<Arc<WorkerHold>>,
@@ -65,7 +67,7 @@ pub struct Crew {
 
 impl Drop for Crew {
     fn drop(&mut self) {
-        if self.known {
+        if self.known || self.window != 0 {
             office().forget(&self.home);
         }
         if let Some((site, mine)) = self.databases.take() {
@@ -102,9 +104,19 @@ fn number(a: &Ask, i: usize) -> u64 {
     a.values.get(i).map_or(0, |v| v.number() as u64)
 }
 
+fn or_list(n: Option<u64>) -> Vec<Datum> {
+    n.map(|n| Datum::Number(n as f64)).into_iter().collect()
+}
+
 impl Crew {
-    pub fn new(home: Address, fetcher: Fetcher, page: Url) -> Crew {
+    pub fn new(home: Address, fetcher: Fetcher, page: Url, window: u64) -> Crew {
+        let page = fetcher.asking(&page);
+        if window != 0 {
+            let origin = page.origin().ascii_serialization();
+            office().move_in(window, &home, &origin);
+        }
         Crew {
+            window,
             home,
             fetcher,
             page,
@@ -129,15 +141,13 @@ impl Crew {
 
     /// Something of the site's databases.
     pub fn database(&mut self, kind: &str, values: Vec<Datum>) -> Answer {
+        if let Some(what) = kind.strip_prefix("window-") {
+            return Ok(self.about_windows(what, &values));
+        }
         if self.databases.is_none() {
-            let site = match self.page.scheme() {
-                // Every file is a site of its own.
-                "file" => format!("file:{}", self.page.path()),
-                _ if self.page.origin().is_tuple() => self.page.origin().ascii_serialization(),
-                _ => {
-                    let why = "pages without a site have no databases";
-                    return Err(("SecurityError".into(), why.into()));
-                }
+            let Some(site) = self.fetcher.site_key(&self.page) else {
+                let why = "pages without a site have no databases";
+                return Err(("SecurityError".into(), why.into()));
             };
             let home = self.home.clone();
             let tell: Tell = Arc::new(move |id, kind, words: Vec<Word>| {
@@ -234,6 +244,10 @@ impl Crew {
                     office().broadcast(&home, &self.site(), text(&a, 0), a.id, &rest);
                 }
                 "channel-close" => office().leave(&home, a.id),
+                "window-post" => {
+                    let rest = a.values.split_off(1.min(a.values.len()));
+                    office().say(a.id, text(&a, 0), self.window, rest);
+                }
                 _ => return Some(a),
             }
         }
@@ -244,12 +258,59 @@ impl Crew {
     /// private windows only those of the same window, which are the only
     /// ones in this program.
     fn site(&self) -> String {
-        let o = self.page.origin();
-        if o.is_tuple() {
-            o.ascii_serialization()
-        } else {
-            // Files are each on their own.
-            self.page.to_string()
+        let own = || format!("alone {}", self.home.page);
+        self.fetcher.site_key(&self.page).unwrap_or_else(own)
+    }
+
+    /// What scripts ask about windows. A window is `[number, closed, name,
+    /// parent, opener, origin]`.
+    fn about_windows(&self, what: &str, values: &[Datum]) -> Vec<Datum> {
+        let mut office = office();
+        let own = self.window;
+        let n = values.first().map_or(0, |v| v.number() as u64);
+        let or_none = |n: Option<u64>| n.map_or(Datum::None, |n| Datum::Number(n as f64));
+        match what {
+            "own" => {
+                let w = office.window(own);
+                let (parent, opener) = w.map_or((None, None), |w| (w.parent, w.opener));
+                let opener = opener.filter(|o| office.window(*o).is_some());
+                let top = Some(office.top(own));
+                [Some(own), parent, top, opener].map(or_none).to_vec()
+            }
+            // The one that the element `n` is.
+            "of" => vec![or_none(Some(office.frame(own, n as usize)))],
+            "look" => match office.window(n) {
+                Some(w) => vec![
+                    w.name.as_str().into(),
+                    or_none(w.parent),
+                    or_none(w.opener),
+                    w.origin.as_str().into(),
+                    Datum::Number(w.node as f64),
+                ],
+                None => Vec::new(),
+            },
+            "frames" => {
+                let numbers = office.frames(n).map(|w| or_none(Some(w.number)));
+                numbers.collect()
+            }
+            "called" => {
+                let name = values.get(1).map_or("", |v| v.text());
+                let one = office.frames(n).find(|w| w.name == name && !name.is_empty());
+                one.map(|w| or_none(Some(w.number))).into_iter().collect()
+            }
+            "name" => {
+                if let Some(w) = office.window_mut(own) {
+                    w.name = values.first().map_or("", |v| v.text()).into();
+                }
+                Vec::new()
+            }
+            // A tab to be, by its number.
+            "new" => vec![or_none(Some(office.new_window(None, 0, Some(own))))],
+            "find" => {
+                let name = values.first().map_or("", |v| v.text());
+                or_list(office.named(own, name))
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -494,7 +555,7 @@ impl Worker {
         let site = if own { page.clone() } else { at.clone() };
         let loads = (fetcher.clone(), page.clone());
         let home = Address { mail, page: 0 };
-        let crew = Crew::new(home.clone(), fetcher.clone(), site);
+        let crew = Crew::new(home.clone(), fetcher.clone(), site, 0);
         let crew = Rc::new(RefCell::new(crew));
         let (hands, up) = (crew.clone(), maker.clone());
         let ask = move |a: Ask| {
@@ -513,6 +574,7 @@ impl Worker {
         let keeper = crew.clone();
         let db = move |kind: &str, values| keeper.borrow_mut().database(kind, values);
         let env = Env {
+            origin: page.origin().ascii_serialization(),
             ask: Some(Now(Rc::new(ask))),
             db: Some(Db(Rc::new(db))),
             url: here.clone(),

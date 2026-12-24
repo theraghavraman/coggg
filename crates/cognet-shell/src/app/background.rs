@@ -6,6 +6,8 @@ use crate::mail::{Address, Letter, Mailbox, What};
 use cognet_script::{Db, Now};
 use std::cell::RefCell;
 
+pub(crate) type Hold = Option<Rc<RefCell<Crew>>>;
+
 impl BrowserApp {
     /// Where threads leave word for the pages; the window gives it a way to
     /// wake it up.
@@ -16,6 +18,7 @@ impl BrowserApp {
     /// Whether anything runs beside the page shown.
     pub fn has_beside(&self) -> bool {
         self.crew.as_ref().is_some_and(|c| !c.borrow().is_idle())
+            || self.frames.iter().any(|f| f.app.has_beside())
     }
 
     /// Nothing runs beside the page any more; what it begins from now on is
@@ -25,7 +28,7 @@ impl BrowserApp {
             mail: self.mail.clone(),
             page: cognet_script::unique(),
         };
-        let crew = Crew::new(home, self.fetcher.clone(), url);
+        let crew = Crew::new(home, self.fetcher.clone(), url, self.window.0);
         self.crew = Some(Rc::new(RefCell::new(crew)));
     }
 
@@ -44,14 +47,12 @@ impl BrowserApp {
 
     /// Tell the pages what was left for them.
     pub fn read_mail(&mut self) {
-        let is = |c: &Option<Rc<RefCell<Crew>>>, l: &Letter| {
-            c.as_ref().is_some_and(|c| c.borrow().home.page == l.page)
-        };
         for l in self.mail.take() {
-            if is(&self.crew, &l) {
+            let whose = Whose::Scripts(l.page);
+            if self.has(whose) {
                 self.hand_over(l);
-            } else if let Some(i) = self.tab_where(|t| is(&t.crew, &l)) {
-                self.with_tab(i, |app| app.hand_over(l));
+            } else {
+                self.elsewhere(whose, |app| app.hand_over(l));
             }
         }
     }

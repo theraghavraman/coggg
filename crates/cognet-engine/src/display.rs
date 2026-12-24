@@ -31,6 +31,11 @@ pub enum Paint {
         rect: Rect,
         image: Arc<RgbaImage>,
     },
+    /// The place of an `<iframe>`'s page, which whoever draws the list
+    /// draws there.
+    Frame {
+        rect: Rect,
+    },
     /// A filled rectangle with rounded corners (`border-radius`); radii are
     /// top-left, top-right, bottom-right, bottom-left.
     RoundedRect {
@@ -125,7 +130,7 @@ impl DisplayItem {
             Paint::Rect { rect, .. }
             | Paint::RoundedRect { rect, .. }
             | Paint::RoundedBorder { rect, .. } => *rect,
-            Paint::Image { rect, .. } => *rect,
+            Paint::Image { rect, .. } | Paint::Frame { rect } => *rect,
             Paint::Gradient { rect, .. } => *rect,
             Paint::Shadow {
                 rect,
@@ -201,6 +206,9 @@ pub struct DisplayList {
     /// Canvas background (from the root element, or body if the root has
     /// none).
     pub canvas: Color,
+    /// Whether the page itself says what it is. A page in a frame that
+    /// doesn't lets the one around it through.
+    pub painted: bool,
     pub width: f32,
     pub height: f32,
 }
@@ -222,6 +230,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         (_, Some(b)) if !b.is_transparent() => (b, body),
         _ => (Color::WHITE, None),
     };
+    let painted = skip_bg.is_some();
     let mut items = Vec::new();
     let mut fixed = Vec::new();
     if let Some(root) = &layout.root {
@@ -247,6 +256,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         items,
         fixed,
         canvas,
+        painted,
         width: layout.viewport_width,
         height: layout.height,
     }
@@ -460,6 +470,14 @@ fn paint_image(
         return;
     }
     if content.width <= 0.0 || content.height <= 0.0 {
+        return;
+    }
+    if info.frame {
+        out.push(DisplayItem {
+            node: Some(node),
+            paint: Paint::Frame { rect: content },
+            clip,
+        });
         return;
     }
     if let Some(img) = &info.pixels {
@@ -1094,9 +1112,11 @@ fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec
         f
     };
     items.retain(|it| {
-        it.node
-            .and_then(|n| styles.get(n))
-            .is_none_or(|st| !st.invisible)
+        let hidden = it.node.and_then(|n| styles.get(n));
+        // A page in the page is there or not, nothing between.
+        let faded = matches!(it.paint, Paint::Frame { .. });
+        hidden.is_none_or(|st| !st.invisible)
+            && !(faded && it.node.is_some_and(|n| opacity(n) < 0.02))
     });
     for it in items.iter_mut() {
         let Some(n) = it.node else { continue };
@@ -1118,6 +1138,7 @@ fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec
                     scale_alpha(c, f);
                 }
             }
+            Paint::Frame { .. } => {}
             Paint::Image { image, .. } => {
                 let mut img = (**image).clone();
                 for px in img.pixels.as_chunks_mut::<4>().0 {

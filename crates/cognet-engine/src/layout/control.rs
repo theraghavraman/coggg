@@ -341,6 +341,7 @@ pub(crate) fn size_control(
         steps,
         fallback_text: None,
         pixels: None,
+        frame: false,
         control: Some(Box::new(paint)),
     }
 }

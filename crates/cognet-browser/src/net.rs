@@ -7,6 +7,7 @@ use crate::bundled;
 use crate::cache::{self, CachedResponse, HttpCache};
 use crate::charset;
 use crate::databases::Databases;
+use crate::framed::{FrameRules, Framed};
 use crate::cookies::{same_site, CookieJar, SentBy};
 use crate::profile::{self, ProfileData};
 use crate::settings::Settings;
@@ -225,6 +226,8 @@ pub struct Fetched {
     /// Set when the response was saved to the downloads folder instead of
     /// being read (`body` is then empty).
     pub download: Option<crate::downloads::DownloadInfo>,
+    /// Who may show it in a frame.
+    pub frame_rules: FrameRules,
 }
 
 /// A response body as raw bytes (images).
@@ -238,6 +241,8 @@ pub struct FetchedBytes {
     pub bytes: Vec<u8>,
     /// Set when the response was saved to the downloads folder.
     pub download: Option<crate::downloads::DownloadInfo>,
+    /// Who may show it in a frame.
+    pub frame_rules: FrameRules,
 }
 
 /// How one request should treat cookies and the cache.
@@ -258,6 +263,13 @@ pub struct FetchOptions {
     pub reload: bool,
     /// Send a POST with this body instead of a GET (a form submission).
     pub post: Option<PostData>,
+    /// For [`crate::load_page_for`]: the page is in a frame.
+    pub framed: Option<Arc<Framed>>,
+    /// Its text is here already (`srcdoc`); the address is that of the page
+    /// that wrote it.
+    pub text: Option<Arc<str>>,
+    /// What its links go by then.
+    pub base: Option<Url>,
 }
 
 /// The body of a POST request.
@@ -300,6 +312,8 @@ pub struct Fetcher {
     /// How long a connection may stay silent ([`IDLE_TIMEOUT`] unless
     /// changed with [`Fetcher::with_idle_timeout`]).
     idle: Duration,
+    /// Set for the pages in frames; see [`crate::framed`].
+    pub(crate) framed: Option<Arc<Framed>>,
 }
 
 impl Default for Fetcher {
@@ -372,6 +386,7 @@ impl Fetcher {
             direct: build(false),
             state,
             idle,
+            framed: None,
         }
     }
 
@@ -390,9 +405,9 @@ impl Fetcher {
     }
 
     pub fn scripts_enabled(&self) -> bool {
-        self.state
-            .scripts
-            .load(std::sync::atomic::Ordering::Relaxed)
+        let on = &self.state.scripts;
+        on.load(std::sync::atomic::Ordering::Relaxed)
+            && self.framed.as_ref().is_none_or(|f| f.scripts)
     }
 
     /// History and bookmarks.
@@ -459,12 +474,18 @@ impl Fetcher {
 
     /// `document.cookie` for a page (no `HttpOnly` cookies).
     pub fn script_cookies(&self, url: &Url) -> String {
+        if !self.cookies_with(url) {
+            return String::new();
+        }
         self.cookies().script_view(url, profile::now())
     }
 
     /// A page script set `document.cookie`. Scripts can't create `HttpOnly`
     /// cookies; everything else follows the same rules as `Set-Cookie`.
     pub fn set_script_cookie(&self, url: &Url, value: &str) {
+        if !self.cookies_with(url) {
+            return;
+        }
         let stored = self
             .cookies()
             .store_from_script(url, value, profile::now())
@@ -507,7 +528,8 @@ impl Fetcher {
     /// The page at `url` changed its `localStorage`: it is written a moment
     /// later, with all that changes until then.
     pub fn storage_changed(&self, url: &Url) {
-        if self.storage().note_change(url) {
+        let site = self.site_key(url);
+        if site.is_some_and(|s| self.storage().note_change(s)) {
             let me = self.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(400));
@@ -733,6 +755,7 @@ impl Fetcher {
             body,
             encoding,
             download: f.download,
+            frame_rules: f.frame_rules,
         })
     }
 
@@ -849,6 +872,7 @@ impl Fetcher {
                 },
                 "file" => fetch_file(&current, limit),
                 "data" => fetch_data(&current, limit),
+                "about" if current.path() == "blank" => Ok(Step::ok("text/html", b"")),
                 "http" | "https" => self.fetch_http(&current, limit, accept, opts, &origin),
                 s => Err(NavError::UnsupportedScheme(s.to_string())),
             }?;
@@ -884,6 +908,7 @@ impl Fetcher {
                     status,
                     content_type,
                     body,
+                    frame_rules,
                 } => {
                     return Ok(FetchedBytes {
                         requested,
@@ -893,6 +918,7 @@ impl Fetcher {
                         content_type,
                         bytes: body,
                         download: None,
+                        frame_rules,
                     })
                 }
                 Step::Downloaded(d) => {
@@ -904,6 +930,7 @@ impl Fetcher {
                         content_type: d.content_type.clone(),
                         bytes: Vec::new(),
                         download: Some(d),
+                        frame_rules: Default::default(),
                     })
                 }
             }
@@ -939,7 +966,8 @@ impl Fetcher {
         let cookies_allowed = opts
             .first_party
             .as_ref()
-            .is_none_or(|fp| same_site(fp, url));
+            .is_none_or(|fp| same_site(fp, url))
+            && self.cookies_with(url);
         let sent_by = match &opts.initiator {
             Some(page) if !same_site(page, url) => {
                 if opts.post.is_some() {
@@ -1031,6 +1059,8 @@ impl Fetcher {
             .header("content-type")
             .unwrap_or("text/html")
             .to_ascii_lowercase();
+        let frame_rules =
+            FrameRules::from_headers(resp.all("x-frame-options"), resp.all("content-security-policy"));
         // A page load that isn't something Cognet shows (or that the server
         // marks as an attachment) is streamed to the downloads folder.
         let disposition = resp.header("content-disposition").map(str::to_string);
@@ -1113,6 +1143,7 @@ impl Fetcher {
                 fresh_until: now + p.fresh_secs,
                 etag: p.etag,
                 last_modified: p.last_modified,
+                frame_rules: frame_rules.clone(),
             }),
             None => {
                 if cached.is_some() {
@@ -1124,6 +1155,7 @@ impl Fetcher {
             status,
             content_type,
             body: bytes,
+            frame_rules,
         })
     }
 }
@@ -1137,6 +1169,7 @@ fn cached_step(c: &CachedResponse, limit: u64, state: &NetState) -> Result<Step,
         status: c.status,
         content_type: c.content_type.clone(),
         body: c.body.clone(),
+        frame_rules: c.frame_rules.clone(),
     })
 }
 
@@ -1149,6 +1182,7 @@ pub(crate) enum Step {
         status: u16,
         content_type: String,
         body: Vec<u8>,
+        frame_rules: FrameRules,
     },
 }
 
@@ -1158,6 +1192,7 @@ impl Step {
             status: 200,
             content_type: content_type.to_string(),
             body: body.to_vec(),
+            frame_rules: Default::default(),
         }
     }
 }
@@ -1304,6 +1339,7 @@ fn fetch_data(url: &Url, limit: u64) -> Result<Step, NavError> {
         status: 200,
         content_type,
         body,
+        frame_rules: Default::default(),
     })
 }
 

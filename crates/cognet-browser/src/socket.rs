@@ -401,7 +401,7 @@ impl Fetcher {
             ask += &format!("Sec-WebSocket-Protocol: {list}\r\n");
         }
         let now = crate::profile::now();
-        if same_site(page, &web) {
+        if same_site(page, &web) && self.cookies_with(&web) {
             if let Some(c) = self.cookies().header_for(&web, now) {
                 ask += &format!("Cookie: {c}\r\n");
             }
@@ -425,7 +425,7 @@ impl Fetcher {
         if header("sec-websocket-extensions").is_some_and(|v| !v.is_empty()) {
             return Err("the server chose an extension nobody offered".into());
         }
-        if same_site(page, &web) {
+        if same_site(page, &web) && self.cookies_with(&web) {
             let set: Vec<&str> = headers
                 .iter()
                 .filter(|h| h.0 == "set-cookie")

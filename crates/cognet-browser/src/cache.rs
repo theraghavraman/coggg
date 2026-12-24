@@ -33,6 +33,8 @@ pub struct CachedResponse {
     pub fresh_until: u64,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Who may show it in a frame.
+    pub frame_rules: crate::framed::FrameRules,
 }
 
 impl CachedResponse {
@@ -332,6 +334,9 @@ fn encode_entry(e: &CachedResponse) -> Vec<u8> {
     if let Some(t) = &e.last_modified {
         head.push_str(&format!("last-modified: {}\n", clean(t)));
     }
+    if !e.frame_rules.is_empty() {
+        head.push_str(&format!("frames: {}\n", clean(&e.frame_rules.to_line())));
+    }
     head.push('\n');
     let mut out = head.into_bytes();
     out.extend_from_slice(&e.body);
@@ -354,6 +359,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedResponse> {
         fresh_until: 0,
         etag: None,
         last_modified: None,
+        frame_rules: Default::default(),
     };
     for l in lines {
         let (k, v) = l.split_once(": ")?;
@@ -364,6 +370,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedResponse> {
             "stored" => e.stored = v.parse().ok()?,
             "fresh-until" => e.fresh_until = v.parse().ok()?,
             "etag" => e.etag = Some(v.to_string()),
+            "frames" => e.frame_rules = crate::framed::FrameRules::from_line(v),
             "last-modified" => e.last_modified = Some(v.to_string()),
             _ => {}
         }
@@ -426,6 +433,7 @@ mod tests {
             fresh_until: 65,
             etag: Some("\"x\"".into()),
             last_modified: None,
+            frame_rules: crate::framed::FrameRules::from_line("deny | 'self'"),
         };
         {
             let mut c = HttpCache::with_dir(&dir);

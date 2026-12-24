@@ -14,6 +14,7 @@ pub mod crash;
 pub mod databases;
 pub mod downloads;
 pub mod fonts;
+pub mod framed;
 pub mod images;
 mod inline_svg;
 pub mod net;
@@ -41,6 +42,11 @@ pub struct Page {
     pub restyle_due: Option<bool>,
     /// Final URL (after redirects). For an error page, the URL that failed.
     pub url: Url,
+    /// What it goes by when that isn't its own address: `about:srcdoc` and
+    /// `about:blank` in a frame, which belong to the page around them.
+    pub alias: Option<&'static str>,
+    /// What its relative links go by then, unless it has a `<base>`.
+    pub base: Option<Url>,
     pub requested: Url,
     pub redirects: Vec<Url>,
     pub status: Option<u16>,
@@ -472,12 +478,12 @@ impl Page {
         let doc = &self.styled.doc;
         if let Some(base) = doc.find_first("base") {
             if let Some(href) = doc.element(base).and_then(|e| e.attr("href")) {
-                if let Ok(u) = self.url.join(href.trim()) {
+                if let Ok(u) = self.base.as_ref().unwrap_or(&self.url).join(href.trim()) {
                     return u;
                 }
             }
         }
-        self.url.clone()
+        self.base.as_ref().unwrap_or(&self.url).clone()
     }
 
     /// Resolve an `href` against the base URL.
@@ -541,11 +547,18 @@ pub fn page_from_html_with(
     fetcher: Option<&Fetcher>,
     reload: bool,
 ) -> Page {
-    page_from_text(url, html_text, charset::UTF_8, fetcher, reload)
+    page_from_text(url, None, html_text, charset::UTF_8, fetcher, reload)
+}
+
+/// A page that another one, at `url`, wrote for one of its frames.
+pub fn page_within(url: &Url, base: &Url, html_text: &str, fetcher: &Fetcher) -> Page {
+    let base = Some(base.clone());
+    page_from_text(url, base, html_text, charset::UTF_8, Some(fetcher), false)
 }
 
 fn page_from_text(
     url: &Url,
+    base: Option<Url>,
     html_text: &str,
     encoding: &'static charset::Encoding,
     fetcher: Option<&Fetcher>,
@@ -565,6 +578,8 @@ fn page_from_text(
     let mut base_page = Page {
         restyle_due: None,
         url: url.clone(),
+        alias: None,
+        base,
         requested: url.clone(),
         redirects: Vec::new(),
         status: None,
@@ -896,6 +911,13 @@ pub fn load_page_for(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Page 
 
 fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Page {
     let started = std::time::Instant::now();
+    let fetcher = &fetcher.framed(opts.framed.clone());
+    if let Some(text) = &opts.text {
+        let base = opts.base.as_ref().unwrap_or(url);
+        let mut page = page_within(url, base, text, fetcher);
+        page.alias = Some("about:srcdoc");
+        return page;
+    }
     let fetched = match fetcher.fetch_with(url, opts) {
         Ok(f) => f,
         Err(e) => {
@@ -905,6 +927,13 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
         }
     };
     let document_time = started.elapsed();
+    if let Some(f) = &opts.framed {
+        if !fetched.frame_rules.allow(&fetched.final_url, &f.around) {
+            let host = fetched.final_url.host_str().unwrap_or("This site");
+            let why = format!("{host} doesn't let other sites show this page inside theirs.");
+            return error_page(&fetched.final_url, &NavError::Blocked(why));
+        }
+    }
     if let Some(d) = fetched.download {
         let mut p = page_from_html(&fetched.final_url, &downloads::finished_page_html(&d), None);
         p.requested = fetched.requested;
@@ -960,6 +989,7 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
     }
     let mut page = page_from_text(
         &fetched.final_url,
+        None,
         &html_text,
         fetched.encoding,
         Some(fetcher),

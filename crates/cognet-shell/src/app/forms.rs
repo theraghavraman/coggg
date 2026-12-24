@@ -5,6 +5,7 @@
 //! `cognet_engine::forms`), then the page is laid out again, so what is
 //! drawn always comes from the engine.
 
+use crate::clipboard::Clipboard;
 use super::{edit_field, BrowserApp, Edit, Key, Mods};
 use crate::canvas::{rgb, rgba, Canvas};
 use crate::textfield::TextField;
@@ -764,7 +765,7 @@ impl BrowserApp {
         };
         let (node, kind) = (f.node, f.kind);
         if kind.is_text_entry() {
-            let clip = &mut *self.clipboard;
+            let clip = &mut self.clipboard;
             let f = self.control_focus.as_mut().unwrap();
             if kind == ControlType::TextArea {
                 let paste =
@@ -960,6 +961,10 @@ impl BrowserApp {
     }
 
     fn send_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        if self.within.as_ref().is_some_and(|w| !w.may.forms) {
+            self.status_message = Some("The frame isn't allowed to send forms".into());
+            return;
+        }
         let Some(page) = &self.page else { return };
         let doc = &page.styled.doc;
         let sub = forms::submission(doc, form, submitter);
@@ -994,20 +999,11 @@ impl BrowserApp {
             Method::Get => {
                 let query = cognet_browser::submit::query(&sub, encoding);
                 url.set_query(Some(&query).filter(|q| !q.is_empty()).map(String::as_str));
-                if sub.new_tab {
-                    self.open_in_background(url);
-                } else {
-                    self.navigate_from_page(url, None);
-                }
+                self.go(url, None, &sub.target);
             }
             Method::Post => {
                 let post = cognet_browser::submit::body(&sub, encoding);
-                if sub.new_tab {
-                    let from = self.initiator();
-                    self.open_behind(url, Some(post), from);
-                } else {
-                    self.navigate_from_page(url, Some(post));
-                }
+                self.go(url, Some(post), &sub.target);
             }
         }
     }

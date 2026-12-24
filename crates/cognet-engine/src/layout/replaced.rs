@@ -39,6 +39,8 @@ pub struct ImageLayoutInfo {
     pub fallback_text: Option<String>,
     /// Decoded pixels for painting.
     pub pixels: Option<Arc<RgbaImage>>,
+    /// An `<iframe>`: a page of its own is shown there.
+    pub frame: bool,
     /// For a form control: what to draw in it.
     pub control: Option<Box<super::ControlPaint>>,
 }
@@ -105,11 +107,7 @@ fn shows_itself(ctx: &Ctx, node: NodeId) -> Option<Shown> {
             Some((status, true, None, Some(size), pixels))
         }
         Some("iframe") => {
-            let status = match live {
-                Some(_) => "shows a page of its own",
-                None => "empty",
-            };
-            Some((status.into(), true, None, None, pixels))
+            Some(("shows a page of its own".into(), true, None, None, None))
         }
         _ => None,
     }
@@ -526,6 +524,7 @@ pub(crate) fn size_image(
         steps,
         fallback_text,
         pixels,
+        frame,
         control: None,
     }
 }

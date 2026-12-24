@@ -210,7 +210,7 @@ globalThis.__c_workers = function (nat, page) {
       this.#id = begin("channel", (kind, text, ...parts) => {
         if (!this.#open) return;
         let ev;
-        try { ev = new MessageEvent("message", { data: unpack(text, parts), origin: G.location.origin }); } catch (e) { ev = new MessageEvent("messageerror"); }
+        try { ev = new MessageEvent("message", { data: unpack(text, parts), origin: G.origin }); } catch (e) { ev = new MessageEvent("messageerror"); }
         dispatchEvent(this, ev);
       }, this.#name);
     }
@@ -244,7 +244,7 @@ globalThis.__c_workers = function (nat, page) {
     if (type !== "classic" && type !== "module") throw new TypeError(`"${type}" is no kind of worker`);
     let u;
     try { u = new URL(address); } catch (e) { throw new DOMException(`"${url}" is not a valid address`, "SyntaxError"); }
-    if (!/^(data|blob):$/.test(u.protocol) && (u.origin !== G.location.origin || u.protocol === "file:")) if (u.protocol !== "file:" || G.location.protocol !== "file:") throw new DOMException(`The worker at ${address} belongs to another site`, "SecurityError");
+    if (!/^(data|blob):$/.test(u.protocol) && (u.origin !== G.origin || u.protocol === "file:")) if (u.protocol !== "file:" || G.location.protocol !== "file:") throw new DOMException(`The worker at ${address} belongs to another site`, "SecurityError");
     return [address, type, o && o.name !== undefined ? String(o.name) : ""];
   };
   const sent = (o) => (Array.isArray(o) ? o : (o && o.transfer) || []);

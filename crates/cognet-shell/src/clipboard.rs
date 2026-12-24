@@ -4,6 +4,9 @@
 //! system clipboard ([`SystemClipboard`], opened on first use); tests and
 //! headless runs use [`MemoryClipboard`].
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 pub trait Clipboard {
     /// Text on the clipboard, if any.
     fn get_text(&mut self) -> Option<String>;
@@ -24,6 +27,31 @@ impl Clipboard for MemoryClipboard {
     fn set_text(&mut self, text: &str) -> bool {
         self.text = Some(text.to_string());
         true
+    }
+}
+
+/// One clipboard for the page and the pages in its frames.
+#[derive(Clone)]
+pub struct SharedClipboard(pub Rc<RefCell<Box<dyn Clipboard>>>);
+
+impl Default for SharedClipboard {
+    fn default() -> Self {
+        SharedClipboard::new(Box::new(MemoryClipboard::default()))
+    }
+}
+
+impl SharedClipboard {
+    pub fn new(c: Box<dyn Clipboard>) -> SharedClipboard {
+        SharedClipboard(Rc::new(RefCell::new(c)))
+    }
+}
+
+impl Clipboard for SharedClipboard {
+    fn get_text(&mut self) -> Option<String> {
+        self.0.borrow_mut().get_text()
+    }
+    fn set_text(&mut self, text: &str) -> bool {
+        self.0.borrow_mut().set_text(text)
     }
 }
 

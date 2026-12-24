@@ -60,6 +60,7 @@ pub mod headless {
                 continue;
             }
             if let Some(job) = app.take_script_fetch() {
+                let fetcher = fetcher.framed(job.framed.clone());
                 let reply = fetcher.script_request(&job.page_url, &job.request);
                 app.finish_script_fetch(&job, reply);
                 continue;
@@ -98,7 +99,8 @@ pub mod headless {
                 continue;
             }
             if let Some(batch) = app.take_image_batch() {
-                let mut loader = ImageLoader::new(fetcher.clone(), ImageLimits::default())
+                let own = fetcher.framed(batch.framed.clone());
+                let mut loader = ImageLoader::new(own, ImageLimits::default())
                     .for_page(&batch.page_url, batch.reload);
                 let urls: Vec<_> = batch.jobs.into_iter().map(|j| j.url).collect();
                 loader.load_all(&urls, &|| true, &mut |url, status| {

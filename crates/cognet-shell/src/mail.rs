@@ -138,11 +138,29 @@ impl Address {
     }
 }
 
-/// Ports that scripts of different threads hold, and the channels of sites.
+/// Ports that scripts of different threads hold, the channels of sites, and
+/// the windows there are: tabs, and the frames in their pages.
 #[derive(Default)]
 pub struct Office {
     ports: Vec<Port>,
     channels: Vec<Channel>,
+    windows: Vec<Window>,
+}
+
+/// A place for pages: a tab or a frame. It has its number for as long as it
+/// is there, whatever page it shows.
+#[derive(Clone)]
+pub struct Window {
+    pub number: u64,
+    /// The window it is a frame of, and the element there.
+    pub parent: Option<u64>,
+    pub node: usize,
+    pub name: String,
+    /// The one whose script opened this tab.
+    pub opener: Option<u64>,
+    /// The scripts of the page in it, and that page's origin.
+    home: Option<Address>,
+    pub origin: String,
 }
 
 struct Port {
@@ -166,6 +184,7 @@ pub fn office() -> MutexGuard<'static, Office> {
     static ONE: Mutex<Office> = Mutex::new(Office {
         ports: Vec::new(),
         channels: Vec::new(),
+        windows: Vec::new(),
     });
     ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -253,6 +272,96 @@ impl Office {
         self.channels.retain(|c| c.id != id || !c.home.is(home));
     }
 
+    pub fn new_window(&mut self, parent: Option<u64>, node: usize, opener: Option<u64>) -> u64 {
+        let number = cognet_script::unique();
+        self.windows.push(Window {
+            number,
+            parent,
+            node,
+            name: String::new(),
+            opener,
+            home: None,
+            origin: "null".into(),
+        });
+        number
+    }
+
+    pub fn window(&self, number: u64) -> Option<&Window> {
+        self.windows.iter().find(|w| w.number == number)
+    }
+
+    pub fn window_mut(&mut self, number: u64) -> Option<&mut Window> {
+        self.windows.iter_mut().find(|w| w.number == number)
+    }
+
+    /// The window of the frame that is the element `node` of the page in
+    /// `parent`; a script can ask for it before the page has come to it.
+    pub fn frame(&mut self, parent: u64, node: usize) -> u64 {
+        let is = |w: &&Window| w.parent == Some(parent) && w.node == node;
+        match self.windows.iter().find(is) {
+            Some(w) => w.number,
+            None => self.new_window(Some(parent), node, None),
+        }
+    }
+
+    /// The frames of the page in `parent`, in their order.
+    pub fn frames(&self, parent: u64) -> impl Iterator<Item = &Window> {
+        let of = move |w: &&Window| w.parent == Some(parent);
+        self.windows.iter().filter(of)
+    }
+
+    /// The frames are in this order in the page.
+    pub fn order_frames(&mut self, order: &[u64]) {
+        let place = |w: &Window| order.iter().position(|n| *n == w.number).unwrap_or(usize::MAX);
+        self.windows.sort_by_key(place);
+    }
+
+    /// The window all the windows around are in: the tab.
+    pub fn top(&self, number: u64) -> u64 {
+        let mut n = number;
+        while let Some(p) = self.window(n).and_then(|w| w.parent) {
+            n = p;
+        }
+        n
+    }
+
+    /// The window a page in `from` means by `name`: one in the same tab, or
+    /// else any other that a script opened.
+    pub fn named(&self, from: u64, name: &str) -> Option<u64> {
+        let tab = self.top(from);
+        let all = || self.windows.iter().filter(|w| w.name == name);
+        let near = all().find(|w| self.top(w.number) == tab);
+        near.or(all().find(|w| w.opener.is_some())).map(|w| w.number)
+    }
+
+    /// Another page is in the window.
+    pub fn move_in(&mut self, number: u64, home: &Address, origin: &str) {
+        if let Some(w) = self.window_mut(number) {
+            w.home = Some(home.clone());
+            w.origin = origin.into();
+        }
+    }
+
+    pub fn close_window(&mut self, number: u64) {
+        self.windows.retain(|w| w.number != number);
+    }
+
+    /// Word from the page in one window for the page in another, if that is
+    /// of the origin it is meant for (`*` for any).
+    pub fn say(&self, to: u64, meant: &str, from: u64, values: Vec<Datum>) {
+        let origin = self.window(from).map_or("null", |w| w.origin.as_str());
+        let Some(w) = self.window(to) else { return };
+        let meant = if meant == "/" { origin } else { meant };
+        if meant != "*" && (meant != w.origin || meant == "null") {
+            return;
+        }
+        if let Some(home) = &w.home {
+            let mut all = vec![origin.into(), Datum::Number(from as f64)];
+            all.extend(values);
+            home.tell(0, "message", all);
+        }
+    }
+
     /// Whether anything of others can still reach `home`.
     pub fn knows(&self, home: &Address) -> bool {
         self.channels.iter().any(|c| c.home.is(home))
@@ -264,8 +373,26 @@ impl Office {
 
     /// `home` is gone, with all it held.
     pub fn forget(&mut self, home: &Address) {
+        for w in &mut self.windows {
+            w.home.take_if(|h| h.is(home));
+        }
         self.channels.retain(|c| !c.home.is(home));
         self.ports
             .retain(|p| !p.home.as_ref().is_some_and(|h| h.is(home)));
+    }
+}
+
+/// Holds a window's number; when the last one is gone, so is the window.
+pub struct Seat(pub u64);
+
+impl Seat {
+    pub fn new(parent: Option<u64>, node: usize, opener: Option<u64>) -> Seat {
+        Seat(office().new_window(parent, node, opener))
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        office().close_window(self.0);
     }
 }

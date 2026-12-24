@@ -20,8 +20,8 @@
   const { then } = Promise.prototype, { apply } = Reflect;
   const settled = Object.defineProperty(Promise.resolve(), "constructor", { value: undefined });
   const microtask = (f) => { apply(then, settled, [() => { try { f(); } catch (e) { reportError(e); } }]); };
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb", "windows"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null;
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
@@ -1248,7 +1248,6 @@
   move(["disabled"], [HTMLInputElement, HTMLOptionElement, P.HTMLOptGroupElement, P.HTMLFieldSetElement, P.HTMLLinkElement]);
   Object.defineProperty(P.HTMLStyleElement.prototype, "disabled", { get() { return nat.sheetOff(this[ID]); }, set(v) { if (this.isConnected) nat.sheetOff(this[ID], !!v); }, configurable: true });
   Object.assign(plainClasses, { HTMLMediaElement, HTMLUnknownElement });
-  Object.defineProperties(plainClasses.HTMLIFrameElement.prototype, { contentWindow: { get() { return null; } }, contentDocument: { get() { return null; } } });
   Object.defineProperty(plainClasses.HTMLSlotElement.prototype, "assignedNodes", { value() { return []; } });
   Object.defineProperty(plainClasses.HTMLSlotElement.prototype, "assignedElements", { value() { return []; } });
   for (const C of [plainClasses.HTMLStyleElement, plainClasses.HTMLLinkElement]) Object.defineProperty(C.prototype, "sheet", { get() { return sheetOf(this); }, configurable: true });
@@ -1792,7 +1791,7 @@
   const remember = (kind, s, u) => {
     const text = JSON.stringify(s === undefined ? null : s);
     const url = u !== undefined && u !== null ? resolve(u) : nat.env("url");
-    if (new URL(url).origin !== location.origin) throw new DOMException("The address is of another site", "SecurityError");
+    if (new URL(url).origin !== location.origin && url !== nat.env("url")) throw new DOMException("The address is of another site", "SecurityError");
     out(kind, url + "\n" + (text === undefined ? "null" : text));
     state = s === undefined ? null : copyOf(s);
   };
@@ -1988,6 +1987,7 @@
     art: () => art, isOfPage: (v) => v instanceof Node || v instanceof EventTarget || v instanceof Event, usual,
     handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); }, onError: (f) => { uncaught = f; } });
   const { MessagePort } = crew;
+  const windows = makeWindows(nat, { ID, MessageEvent, DOMException, dispatchEvent, background, resolve, pack: crew.pack, unpack: crew.unpack, copyOf: (v, o) => copyOf(v, o), MessagePort, addTimer, IFrame: plainClasses.HTMLIFrameElement, goTo: (url, replace) => { if (replace) location.replace(url); else location.assign(url); }, out });
   // Other pages of the site hear when `localStorage` changes.
   const STORED = "\0storage";
   let hears = 0;
@@ -2277,7 +2277,7 @@
 
   const noPlugins = Object.assign(new HTMLCollection(), { refresh() {} });
   const api = {
-    window: G, self: G, globalThis: G, top: G, parent: G, frames: G, opener: null, closed: false,
+    window: G, self: G, globalThis: G,
     document, location, history, navigator: {
       userAgent: "Mozilla/5.0 (compatible; Cognet/2.0)", appName: "Netscape", appVersion: "5.0", vendor: "",
       platform: "", language: "en", languages: ["en"], onLine: true, cookieEnabled: true, hardwareConcurrency: 4,
@@ -2310,11 +2310,11 @@
     cancelIdleCallback: clearTimer,
     queueMicrotask: (f) => { if (typeof f !== "function") throw new TypeError("queueMicrotask needs a function"); microtask(f); },
     console, alert: (m) => out("alert", m === undefined ? "" : String(m)), confirm: () => false, prompt: () => null,
-    status: "", length: 0, frameElement: null, crossOriginIsolated: false, originAgentCluster: false, external: { AddSearchProvider() {}, IsSearchProviderInstalled() {} },
+    status: "", crossOriginIsolated: false, originAgentCluster: false, external: { AddSearchProvider() {}, IsSearchProviderInstalled() {} },
     ...Object.fromEntries(["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"].map((k) => [k, { visible: true }])),
     moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {}, find: () => false, captureEvents() {}, releaseEvents() {},
-    print() {}, open: () => null, close() {}, stop() {}, focus() {}, blur() {},
-    postMessage: (data) => { addTimer(() => dispatchEvent(G, new MessageEvent("message", { data: copyOf(data), origin: location.origin, source: G })), 0, [], false); },
+    print() {}, stop() {},
+    ...windows.api,
     ...crew.api, CryptoKey, PerformanceEntry,
     getComputedStyle,
     matchMedia, getSelection: () => dom.selection,
@@ -2339,10 +2339,9 @@
   for (const k of ["scrollX", "pageXOffset"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
   Object.defineProperty(G, "devicePixelRatio", { get: () => nat.env("ratio"), configurable: true });
   Object.defineProperty(G, "isSecureContext", { get: () => /^https:|^cognet:/.test(nat.env("url")), configurable: true });
-  Object.defineProperty(G, "origin", { get: () => location.origin, configurable: true });
+  Object.defineProperty(G, "origin", { get: () => nat.env("origin") || location.origin, configurable: true });
   Object.defineProperty(G, "event", { get: () => told, set(v) { Object.defineProperty(G, "event", { value: v, writable: true, configurable: true }); }, configurable: true });
   for (const k of ["screenX", "screenY", "screenLeft", "screenTop"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
-  Object.defineProperty(G, "name", { value: "", writable: true, configurable: true });
   for (const [k, v] of Object.entries(api)) {
     Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: false });
   }
@@ -2366,9 +2365,11 @@
   // An element with an id is reachable by that name: `<p id=total>` as
   // `total`, unless a script or the browser uses the name.
   Object.setPrototypeOf(G, new Proxy(Object.getPrototypeOf(G), {
-    has(t, k) { return Reflect.has(t, k) || (typeof k === "string" && !k.startsWith("__") && nat.byId(k) >= 0); },
+    has(t, k) { return Reflect.has(t, k) || (typeof k === "string" && !k.startsWith("__") && (nat.byId(k) >= 0 || windows.inside(k) !== undefined)); },
     get(t, k, r) {
       if (Reflect.has(t, k) || typeof k !== "string" || k.startsWith("__")) return Reflect.get(t, k, r);
+      const f = windows.inside(k);
+      if (f !== undefined) return f;
       const id = nat.byId(k);
       return id >= 0 ? wrap(id) : undefined;
     },
@@ -2443,7 +2444,7 @@
     const was = under;
     if (now !== was) {
       under = now;
-      const ups = (el) => { const l = []; for (let e = el; e instanceof Element; e = e.parentElement) l.push(e); return l; };
+      const ups = (el) => { const l = []; for (let e = el; e instanceof Element; e = e.parentElement) l.push(e); if (el) l.push(document); return l; };
       const [left, come] = [ups(was), ups(now)];
       if (was) {
         both(was, "out", { relatedTarget: now });
