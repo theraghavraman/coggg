@@ -1,6 +1,0 @@
-type Id = string | number; interface Named { readonly name: string; nick?: string } enum Level { Low = 1, High, Top = High * 2 } const enum Flag { A = 'a' } namespace Shapes { export interface Box { w: number } export const area = (b: Box): number => b.w ** 2; }
-abstract class Animal<T extends Named = Named> implements Named { private static made = 0; declare extra: string; constructor(public readonly name: string, protected age?: number) { Animal.made++; } abstract sound(): string; get info(): string { return `${this.name}:${this.age ?? '?'}:${Animal.made}`; } }
-class Dog extends Animal { override sound() { return 'woof' as const; } }
-function pick<T, K extends keyof T>(o: T, ...ks: K[]): Pick<T, K> { return Object.fromEntries(ks.map((k) => [k, o[k]])) as Pick<T, K>; } function over(x: string): string; function over(x: number): number; function over(x: any) { return x; }
-const d = new Dog('Rex', 3), x: Id = <number>5, f = async <T,>(v: T): Promise<T> => v, isDog = (a: unknown): a is Dog => a instanceof Dog; let u!: string; label: for (const k of ['a'] satisfies string[]) { u = k!; continue label; }
-console.log(d.info, d.sound(), Level.Top, Level[2], Flag.A, Shapes.area({ w: 3 }), JSON.stringify(pick({ a: 1, b: 2 }, 'a')), over(x), isDog(d), u, await f<string>('typed'), (d as any).extra, x < 6, [1, 2].map<number>((n) => n + 1).join());

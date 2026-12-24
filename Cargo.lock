@@ -325,7 +325,8 @@ version = "3.4.0"
 
 [[package]]
 name = "coggg-js"
-version = "0.3.1"
+version = "0.3.2"
+source = "git+https://github.com/theraghavraman/coggg-js?tag=v0.3.2#46414aab292a77c1d8e735076f658e5f6673673f"
 
 [[package]]
 name = "coggg-script"

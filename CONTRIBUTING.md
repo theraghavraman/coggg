@@ -12,13 +12,23 @@ CSS or HTML feature behind it and fix that, with a small page in the tests.
 | --- | --- |
 | `crates/coggg-engine` | HTML, CSS, layout, the display list, hit testing, the inspector's explanations |
 | `crates/coggg-browser` | Network, cookies, cache, images, downloads, settings, CoGgg's own pages |
-| `crates/coggg-js` | The JavaScript engine: language, library, WebAssembly, TypeScript; see its README and DESIGN. It is also a project of its own: copy it over whole after changing it there |
 | `crates/coggg-canvas` | What scripts draw on: shapes, pictures and letters on a `<canvas>` |
 | `crates/coggg-gl` | WebGL: the compiler for shaders, and the rasterizer |
 | `crates/coggg-script` | What pages' scripts see: the DOM, events, `fetch` and the rest, on that engine |
 | `crates/coggg-shell` | The window, menus, tabs, the inspector panel and the command line |
 | `demo/` | The built-in tour, `coggg://demo/…` |
 | `packaging/`, `scripts/` | Installers and release tools |
+
+The JavaScript engine (language, library, WebAssembly, TypeScript) is in
+[a repository of its own](https://github.com/theraghavraman/coggg-js). To try
+a change to it here, build with your copy:
+
+```sh
+cargo build --config 'patch."https://github.com/theraghavraman/coggg-js".coggg-js.path="../coggg-js"'
+```
+
+When it has a new version, change the tag in `Cargo.toml` and run
+`cargo update -p coggg-js`.
 
 ## Before you open a pull request
 

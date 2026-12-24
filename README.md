@@ -8,7 +8,7 @@ how the box got its size.
 CoGgg has its own rendering engine, CoGgg Engine, and its own JavaScript
 engine, CoGgg JS, both written from scratch in Rust. (Until 3.3 the browser
 was called Cognet.) It doesn't use Chromium, WebKit or Gecko, nor V8.
-[The JavaScript engine](crates/coggg-js/README.md) also runs WebAssembly and
+[The JavaScript engine](https://github.com/theraghavraman/coggg-js) also runs WebAssembly and
 TypeScript, and works without the browser.
 
 ![CoGgg explaining how an element was laid out](docs/images/inspect.png)

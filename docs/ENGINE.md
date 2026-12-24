@@ -251,9 +251,10 @@ start page as "Images (v0.3)").
   and don't go into frames.
 
 **New in 3.0: a JavaScript engine of its own.**
-- **The language** is run by `crates/coggg-js`; its README says what it passes
-  and how fast it is, its DESIGN how it works. Differences to other browsers:
-  no `Temporal`, `Intl` only for American English.
+- **The language** is run by [CoGgg JS](https://github.com/theraghavraman/coggg-js),
+  which has a repository of its own; its README says what it passes and how
+  fast it is, its DESIGN how it works. Differences to other browsers: no
+  `Temporal`, `Intl` only for American English.
 - **Machine code** (3.1) for functions that run often; `--no-jit` turns it off.
   WebAssembly and regular expressions are interpreted.
 - **WebAssembly** with everything in version 3.0 of its standard, and
@@ -776,7 +777,6 @@ work everywhere); "Option" means Option on macOS and Ctrl elsewhere.
 ```
 crates/
   coggg-engine/   rendering engine, no window or network code, runs headless
-  coggg-js/       JavaScript engine: no page, no network, no dependencies
   coggg-canvas/   2D drawing for scripts
   coggg-gl/       WebGL: shaders and triangles, on the processor
   coggg-script/   the page as scripts see it, on that engine
@@ -785,6 +785,10 @@ crates/
 demo/            the bundled demo pages (compiled into the binary)
 assets/fonts/    DejaVu Sans, Sans Bold and Sans Mono (license included)
 ```
+
+The JavaScript engine, `coggg-js`, is in
+[a repository of its own](https://github.com/theraghavraman/coggg-js): no page,
+no network, no dependencies. `Cargo.toml` says which version is used.
 
 The engine's pipeline keeps each stage in its own module with its own output
 type, and every stage keys its output by the same `NodeId`:

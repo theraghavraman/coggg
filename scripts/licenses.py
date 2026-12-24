@@ -111,7 +111,8 @@ def main():
     fonts = ROOT / "assets/fonts"
     for title, name in [("Liberation fonts", "LIBERATION-LICENSE.txt"), ("DejaVu Sans", "DEJAVU-LICENSE.txt")]:
         parts.append(f"{line}\n{title}\n{line}\n\n{(fonts / name).read_text('utf-8').strip()}\n")
-    unicode = (ROOT / "crates/coggg-js/LICENSE-UNICODE").read_text("utf-8").strip()
+    engine = next(p for p in meta["packages"] if p["name"] == "coggg-js")
+    unicode = (pathlib.Path(engine["manifest_path"]).parent / "LICENSE-UNICODE").read_text("utf-8").strip()
     parts.append(f"{line}\nUnicode data in the JavaScript engine\n{line}\n\n{unicode}\n")
     new = "\n".join(parts)
     if "--check" in sys.argv:
