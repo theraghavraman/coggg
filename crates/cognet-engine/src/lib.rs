@@ -15,6 +15,7 @@
 //! decisions the engine made for it. The engine has no windowing or network
 //! code and runs headless.
 
+mod borders;
 pub mod css;
 pub mod display;
 pub mod dom;

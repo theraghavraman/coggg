@@ -4,11 +4,12 @@
 //! element it paints for, so the inspector can say which commands an element
 //! produced. The shell rasterizes this list; it never looks at the DOM.
 
+use crate::borders::{self, Borders};
 use crate::css::values::Color;
 use crate::dom::{Document, NodeId};
 use crate::image::RgbaImage;
 use crate::layout::{ImageLayoutInfo, Layer, LayoutBox, LayoutTree, Rect};
-use crate::style::{BgPos, BgRepeat, BgSize, ComputedStyle, ObjectFit, Styles};
+use crate::style::{BgPos, BorderStyle, BgRepeat, BgSize, ComputedStyle, ObjectFit, Styles};
 use crate::text::FontSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -222,14 +223,17 @@ impl DisplayList {
 pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) -> DisplayList {
     let html = doc.document_element();
     let body = doc.body();
-    let html_bg = html.and_then(|h| styles.get(h)).map(|s| s.background_color);
-    let body_bg = body.and_then(|b| styles.get(b)).map(|s| s.background_color);
-    // Background propagation to the canvas.
-    let (canvas, skip_bg) = match (html_bg, body_bg) {
-        (Some(h), _) if !h.is_transparent() => (h, html),
-        (_, Some(b)) if !b.is_transparent() => (b, body),
-        _ => (Color::WHITE, None),
+    // The background of the root element, or of the body if that has none,
+    // is the whole page's.
+    let has = |n: &NodeId| {
+        styles.get(*n).is_some_and(|s| {
+            let picture = layout.backgrounds.contains_key(n) || s.background_gradient.is_some();
+            (picture || !s.background_color.is_transparent()) && s.background_mask().is_none()
+        })
     };
+    let skip_bg = html.filter(has).or(body.filter(has));
+    let color = skip_bg.and_then(|n| styles.get(n)).map(|s| s.background_color);
+    let canvas = color.filter(|c| !c.is_transparent()).unwrap_or(Color::WHITE);
     let painted = skip_bg.is_some();
     let mut items = Vec::new();
     let mut fixed = Vec::new();
@@ -245,6 +249,9 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             doc,
             window: Rect::new(0.0, 0.0, layout.viewport_width, layout.viewport_height),
         };
+        if let Some(n) = skip_bg {
+            p.paint_canvas(n, root, layout, &mut items);
+        }
         p.paint_stack(root, None, &mut items);
         let mut layers = p.fixed.into_inner();
         layers.sort_by_key(|(z, _)| *z);
@@ -259,113 +266,6 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         painted,
         width: layout.viewport_width,
         height: layout.height,
-    }
-}
-
-/// The part of a border that belongs to one side (top, right, bottom, left):
-/// where two sides meet, the corner is split along the diagonal, which is
-/// what makes a box without a size and with one coloured side a triangle.
-/// `reach` extends the part inwards, up to where its two diagonals meet, for
-/// a rounded border to be cut with.
-fn side_shape(bb: Rect, widths: [f32; 4], side: usize, reach: bool) -> Vec<(f32, f32)> {
-    // Seen from the side: its width, the widths of the sides at its start
-    // and end, its length and the room behind it.
-    let [t, r, b, l] = widths;
-    let (w, start, end, length, room) = match side {
-        0 => (t, l, r, bb.width, bb.height),
-        1 => (r, t, b, bb.height, bb.width),
-        2 => (b, l, r, bb.width, bb.height),
-        _ => (l, t, b, bb.height, bb.width),
-    };
-    let mut depth = w;
-    if reach {
-        depth = room;
-        if start + end > 0.0 {
-            depth = depth.min(length * w / (start + end));
-        }
-    }
-    let (s, e) = (start / w * depth, end / w * depth);
-    let points = [(0.0, 0.0), (length, 0.0), (length - e, depth), (s, depth)];
-    points
-        .into_iter()
-        .map(|(along, inwards)| match side {
-            0 => (bb.x + along, bb.y + inwards),
-            1 => (bb.right() - inwards, bb.y + along),
-            2 => (bb.x + along, bb.bottom() - inwards),
-            _ => (bb.x + inwards, bb.y + along),
-        })
-        .collect()
-}
-
-/// Paint the borders of a box; widths and colours are top, right, bottom,
-/// left.
-fn paint_borders(
-    node: NodeId,
-    bb: Rect,
-    radii: [f32; 4],
-    widths: [f32; 4],
-    colors: [Color; 4],
-    clip: Option<Rect>,
-    out: &mut Vec<DisplayItem>,
-) {
-    let mut push = |paint| {
-        out.push(DisplayItem {
-            node: Some(node),
-            paint,
-            clip,
-        })
-    };
-    let there: Vec<usize> = (0..4).filter(|&i| widths[i] > 0.0).collect();
-    let Some(&first) = there.first() else { return };
-    let one_color = there.iter().all(|&i| colors[i] == colors[first]);
-    if one_color && colors[first].is_transparent() {
-        return;
-    }
-    let rounded = radii.iter().any(|r| *r > 0.0);
-    if rounded {
-        for &i in if one_color { &there[..1] } else { &there[..] } {
-            if colors[i].is_transparent() {
-                continue;
-            }
-            push(Paint::RoundedBorder {
-                rect: bb,
-                radii,
-                widths,
-                color: colors[i],
-                part: if one_color {
-                    Vec::new()
-                } else {
-                    side_shape(bb, widths, i, true)
-                },
-            });
-        }
-        return;
-    }
-    let [t, r, b, l] = widths;
-    for i in there {
-        let color = colors[i];
-        if color.is_transparent() {
-            continue;
-        }
-        // One colour: the top and bottom take the corners.
-        let between = (bb.height - t - b).max(0.0);
-        let rect = match i {
-            0 => Rect::new(bb.x, bb.y, bb.width, t),
-            1 => Rect::new(bb.right() - r, bb.y + t, r, between),
-            2 => Rect::new(bb.x, bb.bottom() - b, bb.width, b),
-            _ => Rect::new(bb.x, bb.y + t, l, between),
-        };
-        let alone = widths[(i + 1) % 4] == 0.0 && widths[(i + 3) % 4] == 0.0;
-        if one_color || alone {
-            if rect.width > 0.0 && rect.height > 0.0 {
-                push(Paint::Rect { rect, color });
-            }
-        } else {
-            push(Paint::Polygon {
-                points: side_shape(bb, widths, i, false),
-                color,
-            });
-        }
     }
 }
 
@@ -404,15 +304,13 @@ fn paint_inline_box(
             clip,
         });
     }
-    paint_borders(
-        node,
-        bb,
+    let borders = Borders {
         radii,
-        st.used_border(),
-        st.border_color,
-        clip,
-        out,
-    );
+        widths: st.used_border(),
+        colors: st.border_color,
+        styles: st.border_style,
+    };
+    borders::paint(node, bb, &borders, clip, out);
 }
 
 /// `object-fit` and `object-position`: where the whole picture goes, and
@@ -541,6 +439,46 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    /// The picture or gradient of `node` behind the whole page. It is laid
+    /// out for the root element and repeated from there.
+    fn paint_canvas(
+        &self,
+        node: NodeId,
+        root: &LayoutBox,
+        layout: &LayoutTree,
+        out: &mut Vec<DisplayItem>,
+    ) {
+        let Some(st) = self.styles.get(node) else {
+            return;
+        };
+        let all = Rect::new(
+            0.0,
+            0.0,
+            layout.viewport_width,
+            layout.height.max(layout.viewport_height),
+        );
+        let area = root.dims.padding_box();
+        if let Some(g) = &st.background_gradient {
+            let (w, h) = (area.width.max(1.0), area.height.max(1.0));
+            let mut y = area.y - ((area.y - all.y) / h).ceil().max(0.0) * h;
+            let mut count = 0;
+            while y < all.bottom() && count < 200 {
+                let tile = Rect::new(area.x, y, w, h);
+                out.push(gradient_item(node, g, tile, [0.0; 4], None));
+                y += h;
+                count += 1;
+            }
+        }
+        if let Some(img) = self.backgrounds.get(&node) {
+            let how = (
+                st.background_size,
+                st.background_position,
+                st.background_repeat,
+            );
+            paint_background_image(node, how, (area, all), img, None, out);
+        }
+    }
+
     /// What lies behind an open dialog or popover, over the whole window.
     fn backdrop(&self, node: NodeId, out: &mut Vec<DisplayItem>) {
         let own = self.doc.node(node).children.iter();
@@ -779,11 +717,13 @@ impl Painter<'_> {
             });
         }
         if let Some(g) = &st.background_gradient {
-            if !masked && (Some(node) != self.skip_bg || st.background_color.is_transparent()) {
+            if !masked && Some(node) != self.skip_bg {
                 out.push(gradient_item(node, g, bb, radii, clip));
             }
         }
-        if let Some(img) = self.backgrounds.get(&node) {
+        let own = Some(node) != self.skip_bg;
+        if let Some(img) = self.backgrounds.get(&node).filter(|_| own) {
+            let b = (b.dims.padding_box(), b.dims.border_box());
             if !masked {
                 let how = (
                     st.background_size,
@@ -823,15 +763,17 @@ impl Painter<'_> {
             });
         }
         let bw = b.dims.border;
-        paint_borders(
-            node,
-            bb,
+        let borders = Borders {
             radii,
-            [bw.top, bw.right, bw.bottom, bw.left],
-            b.border_colors.unwrap_or(st.border_color),
-            clip,
-            out,
-        );
+            widths: [bw.top, bw.right, bw.bottom, bw.left],
+            colors: b.border_colors.unwrap_or(st.border_color),
+            // Of borders that cells share, only the colours are known here.
+            styles: match b.border_colors {
+                Some(_) => [BorderStyle::Solid; 4],
+                None => st.border_style,
+            },
+        };
+        borders::paint(node, bb, &borders, clip, out);
     }
 
     fn paint_lines(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
@@ -944,13 +886,11 @@ const MAX_TILES: usize = 4000;
 fn paint_background_image(
     node: NodeId,
     (size, position, repeat): (BgSize, (BgPos, BgPos), BgRepeat),
-    b: &LayoutBox,
+    (area, paint_area): (Rect, Rect),
     img: &Arc<RgbaImage>,
     clip: Option<Rect>,
     out: &mut Vec<DisplayItem>,
 ) {
-    let area = b.dims.padding_box();
-    let paint_area = b.dims.border_box();
     if img.width == 0 || img.height == 0 || area.width <= 0.0 || area.height <= 0.0 {
         return;
     }

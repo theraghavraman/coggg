@@ -413,7 +413,9 @@ fn style_rank(s: BorderStyle) -> u8 {
         BorderStyle::Solid => 6,
         BorderStyle::Dashed => 5,
         BorderStyle::Dotted => 4,
-        BorderStyle::Other => 3,
+        BorderStyle::Ridge => 3,
+        BorderStyle::Outset => 2,
+        BorderStyle::Groove => 1,
         _ => 0,
     }
 }

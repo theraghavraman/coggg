@@ -1547,6 +1547,11 @@
       nat.insertHTML(at[ID], 3, written.text);
       written.nodes = [];
       for (let n = at.nextSibling; n && n !== end; n = n.nextSibling) written.nodes.push(n);
+      if (at.parentNode === this.head && b) {
+        // The first thing that is not for the head begins the body.
+        const i = written.nodes.findIndex((n) => n.nodeType === 1 ? !/^(base|link|meta|title|noscript|style|script|template)$/.test(n.localName) : n.nodeType === 3 && /\S/.test(n.data));
+        if (i >= 0) b.prepend(...written.nodes.slice(i));
+      }
       const whole = (written.text.match(/<\/script\s*>/gi) || []).length;
       if (whole > written.ran) { const from = written.ran; written.ran = whole; startScripts(written.nodes, from, whole); }
     }

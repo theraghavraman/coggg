@@ -25,7 +25,7 @@ param, area, map, source, track, audio, video, object, embed {
   display: none;
 }
 
-iframe { border: 2px inset; }
+iframe { border: 2px inset #eee; }
 
 /* The hidden attribute (HTML standard, 15.3.1). Pages can still override
    it with their own display value, as in other browsers. */

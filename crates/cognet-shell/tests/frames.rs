@@ -530,3 +530,21 @@ fn many_frames_come_and_go() {
     }
     assert_eq!(p.eval("kept.length + ' ' + new (kept[0])().constructor.name + document.querySelectorAll('iframe').length"), "6 Object0");
 }
+
+#[test]
+fn what_the_head_writes_goes_into_the_body() {
+    let mut p = open(&[
+        ("/", "<head><script>document.write('<meta name=a><p id=x>text</p>', '<b>more</b>')</script><title>t</title></head><p id=y>own</p>"),
+    ]);
+    assert_eq!(p.eval("[x.parentNode, y.parentNode, document.querySelector('meta').parentNode].map((e) => e.localName) + document.body.textContent"), "body,body,headtextmoreown");
+}
+
+#[test]
+fn a_gradient_of_the_body_is_the_whole_pages() {
+    let mut p = open(&[
+        ("/", "<!DOCTYPE html><style>body{margin:20px;background:linear-gradient(90deg,#f00 50%,#00f 50%)}</style><p style='margin:0;height:30px'></p>"),
+    ]);
+    assert_eq!(p.pixel(5, 5), 0xff0000);
+    assert_eq!(p.pixel(5, 400), 0xff0000);
+    assert_eq!(p.pixel(580, 400), 0x0000ff);
+}

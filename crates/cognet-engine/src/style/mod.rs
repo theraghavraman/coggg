@@ -737,7 +737,10 @@ pub enum BorderStyle {
     Dashed,
     Dotted,
     Double,
-    Other,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
 }
 
 impl BorderStyle {
@@ -1976,6 +1979,20 @@ impl Cascade {
         }
         // Border widths with no visible style compute to 0.
         for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+            // Carved and raised borders are grey unless they say otherwise.
+            use BorderStyle::{Groove, Inset, Outset, Ridge};
+            if matches!(cs.border_style[i], Groove | Inset | Outset | Ridge) {
+                let color = [
+                    Property::BorderTopColor,
+                    Property::BorderRightColor,
+                    Property::BorderBottomColor,
+                    Property::BorderLeftColor,
+                ][i];
+                let source = sources.iter().find(|(p, _)| *p == color);
+                if matches!(source, None | Some((_, Source::Initial))) {
+                    cs.border_color[i] = Color::rgb(0xee, 0xee, 0xee);
+                }
+            }
             if !cs.border_style[i].is_visible() {
                 let wprop = [
                     Property::BorderTopWidth,
@@ -3157,7 +3174,11 @@ fn apply_value(
                 "dashed" => BorderStyle::Dashed,
                 "dotted" => BorderStyle::Dotted,
                 "double" => BorderStyle::Double,
-                _ => BorderStyle::Other,
+                "groove" => BorderStyle::Groove,
+                "ridge" => BorderStyle::Ridge,
+                "inset" => BorderStyle::Inset,
+                "outset" => BorderStyle::Outset,
+                _ => BorderStyle::Solid,
             };
         }
         BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => {
