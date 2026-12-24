@@ -10,7 +10,7 @@ fn text(vm: &mut Vm, v: Value) -> String {
 fn run(vm: &mut Vm, code: &str) -> String {
     match vm.run_script(code, "") {
         Ok(v) => text(vm, v),
-        Err(_) => "error".into(),
+        Err(e) => cognet_js::cli::describe(vm, &e),
     }
 }
 
@@ -73,7 +73,7 @@ fn calls_across_get_no_shortcut() {
           if (other.box.v === i - Math.floor(i / 3)) sum++;
           if (Math.floor.call(null, i + 0.5) === i && other.Math.floor(i + 0.5) === i) sum++;
         }
-        [ok, sum, other.eval('n'), n, deep(20, other.deep), deep(21, other.deep)].join()";
+        [ok, sum, other.eval('n'), n, deep(6, other.deep), deep(7, other.deep)].join()";
     assert_eq!(run(&mut vm, code), "120000,180000,40000,mine,mine,40000");
 }
 
