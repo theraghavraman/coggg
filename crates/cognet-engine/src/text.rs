@@ -353,15 +353,45 @@ fn coverage_of(face: &ttf_parser::Face) -> Vec<(u32, u32)> {
     ranges
 }
 
+/// Where a room's fonts come from (3.4): it may not read the computer's
+/// files itself, so the window lists and reads them.
+pub trait FontSource: Send + Sync {
+    fn list(&self) -> Vec<PathBuf>;
+    fn read(&self, path: &Path) -> Option<Vec<u8>>;
+}
+
+static FONT_SOURCE: std::sync::OnceLock<Box<dyn FontSource>> = std::sync::OnceLock::new();
+
+/// Read font files through `source` from now on, in this process.
+pub fn set_font_source(source: Box<dyn FontSource>) {
+    let _ = FONT_SOURCE.set(source);
+}
+
+/// The computer's font files that Cognet may use.
+pub fn system_font_files() -> Vec<PathBuf> {
+    if let Some(s) = FONT_SOURCE.get() {
+        return s.list();
+    }
+    let mut files = Vec::new();
+    if std::env::var_os("COGNET_NO_SYSTEM_FONTS").is_none() {
+        for d in font_dirs() {
+            list_fonts(&d, 0, &mut files);
+        }
+    }
+    files
+}
+
+fn read_font_file(path: &Path) -> Option<Vec<u8>> {
+    match FONT_SOURCE.get() {
+        Some(s) => s.read(path),
+        None => std::fs::read(path).ok(),
+    }
+}
+
 impl Fallback {
     fn candidates(&mut self) -> &[PathBuf] {
         if self.candidates.is_none() {
-            let mut files = Vec::new();
-            if std::env::var_os("COGNET_NO_SYSTEM_FONTS").is_none() {
-                for d in font_dirs() {
-                    list_fonts(&d, 0, &mut files);
-                }
-            }
+            let mut files = system_font_files();
             files.retain(|p| {
                 let n = p.to_string_lossy().to_ascii_lowercase();
                 // Colour emoji fonts are bitmaps, which can't be drawn here.
@@ -380,7 +410,7 @@ impl Fallback {
             return Some(id);
         }
         let entry = &self.index[i];
-        let bytes = std::fs::read(&entry.path).ok()?;
+        let bytes = read_font_file(&entry.path)?;
         let settings = fontdue::FontSettings {
             collection_index: entry.collection_index,
             ..Default::default()
@@ -414,7 +444,7 @@ impl Fallback {
                 cands[probed].clone()
             };
             self.probed += 1;
-            let Ok(data) = std::fs::read(&path) else {
+            let Some(data) = read_font_file(&path) else {
                 continue;
             };
             let n = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
@@ -577,7 +607,7 @@ impl FontSet {
         };
         let (path, index) = (k.path.clone(), k.collection_index);
         let file = fb.files.entry(path.clone()).or_insert_with(|| {
-            let bytes = std::fs::read(&path).unwrap_or_default();
+            let bytes = read_font_file(&path).unwrap_or_default();
             Rc::new(bytes)
         });
         ttf_parser::Face::parse(file, index)

@@ -10,6 +10,7 @@ pub mod crew;
 pub mod extensions;
 pub mod mail;
 pub mod panel;
+pub mod room;
 pub mod service;
 pub mod textfield;
 

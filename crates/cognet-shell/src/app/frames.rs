@@ -568,6 +568,9 @@ impl BrowserApp {
             }
             return;
         }
+        if self.room_open_tab(&o.url, !o.front, o.from.clone()) {
+            return;
+        }
         let at = self.active + 1;
         let window = o.window.map_or_else(|| Seat::new(None, 0, None), Seat);
         let tab = TabState::fresh(self.default_zoom(), window);

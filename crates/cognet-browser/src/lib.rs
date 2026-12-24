@@ -6,6 +6,7 @@
 //! The desktop shell drives exactly these types; [`Tab`] wraps them
 //! synchronously for tests and headless use.
 
+pub mod broker;
 pub mod bundled;
 pub mod extensions;
 pub mod place;
@@ -31,6 +32,7 @@ pub mod socket;
 pub mod submit;
 mod svg_text;
 pub mod updates;
+pub mod wire;
 
 use cognet_engine::css::Stylesheet;
 use cognet_engine::style::{sheet_sources, style_element_sheet, SheetSource};
@@ -1184,6 +1186,36 @@ impl History {
             self.entries[self.index] = url;
         }
     }
+    /// What a room (3.4) has of a tab's history, its entries from
+    /// `start` on: with one entry, only the entry at `start` changes (the
+    /// tab may have more after it, in other rooms); with more, the room's
+    /// list replaces everything from `start`.
+    pub fn adopt(&mut self, start: usize, room: &[Url], index: usize) {
+        if room.is_empty() {
+            return;
+        }
+        let start = start.min(self.entries.len());
+        if room.len() == 1 && start < self.entries.len() {
+            self.entries[start] = room[0].clone();
+        } else {
+            self.entries.truncate(start);
+            self.marks.truncate(start);
+            for u in room {
+                self.pages += 1;
+                self.entries.push(u.clone());
+                self.marks.push((self.pages, None));
+            }
+        }
+        self.index = (start + index).min(self.entries.len() - 1);
+    }
+
+    /// Point at entry `i` (back or forward to another room's page).
+    pub fn go_to(&mut self, i: usize) {
+        if i < self.entries.len() {
+            self.index = i;
+        }
+    }
+
     /// Another page in place of the one shown.
     pub fn replace_page(&mut self, url: Url) {
         self.replace_current(url);

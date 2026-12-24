@@ -332,6 +332,15 @@ impl Fetcher {
         orders: Receiver<SocketOrder>,
         on: &(dyn Fn(SocketPart) + Sync),
     ) {
+        if let Some(broker) = self.link() {
+            let ask = crate::broker::Ask::Socket {
+                page: page.clone(),
+                url: call.url.clone(),
+                protocols: call.protocols.clone(),
+                framed: self.frame().as_deref().map(Into::into),
+            };
+            return broker.socket(ask, orders, &|a| on(a.socket_part()));
+        }
         let (link, protocol, rest) = match self.socket_open(page, call) {
             Ok(v) => v,
             Err(why) => return on(broken(why)),

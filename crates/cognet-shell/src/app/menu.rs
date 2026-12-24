@@ -34,6 +34,8 @@ pub enum Command {
     Extension(String, String),
     /// To what an extension asks.
     Answer(bool),
+    /// An entry of a room's menu: the room, the menu, the entry.
+    Room(u64, u64, u32),
     Quit,
 }
 
@@ -147,6 +149,9 @@ impl BrowserApp {
     /// Show a menu near `at`, moved to stay inside the window. `right`
     /// lines its right edge up with `at` (the toolbar's menu).
     fn show_menu(&mut self, items: Vec<MenuItem>, at: (f32, f32), right: bool) {
+        if self.room_menu(&items, at) {
+            return;
+        }
         self.suggestions = None;
         self.dropdown = None;
         let mut w: f32 = 180.0;
@@ -191,6 +196,11 @@ impl BrowserApp {
         items.push(item("Don't allow", "Esc", true, Command::Answer(false)));
         let r = self.button_rect(Button::Inspect);
         self.show_menu(items, (r.x - 40.0, r.bottom() + 4.0), true);
+    }
+
+    /// A room's menu, drawn by the window.
+    pub(crate) fn show_room_menu(&mut self, items: Vec<MenuItem>, at: (f32, f32)) {
+        self.show_menu(items, at, false);
     }
 
     pub fn close_menu(&mut self) {
@@ -320,6 +330,9 @@ impl BrowserApp {
         self.mouse = (x, y);
         self.menu = None;
         self.page_press = None;
+        if self.tab_hit((x, y)).is_none() && self.remote_mouse(crate::room::mouse::RIGHT, x, y) {
+            return;
+        }
         if let Some(TabHit::Tab(i) | TabHit::Close(i)) = self.tab_hit((x, y)) {
             let items = vec![
                 item("New tab", &key("T"), true, Command::NewTab),
@@ -452,6 +465,11 @@ impl BrowserApp {
     /// Do what a menu entry says.
     pub fn run_command(&mut self, c: Command) {
         match c {
+            Command::Room(room, menu, item) => {
+                if let Some(rooms) = &self.rooms {
+                    rooms.send(room, &crate::room::ToRoom::Picked { menu, item });
+                }
+            }
             Command::NewTab => self.open_new_tab(),
             Command::NewPrivateWindow => {
                 self.host_commands.push(HostCommand::NewPrivateWindow);

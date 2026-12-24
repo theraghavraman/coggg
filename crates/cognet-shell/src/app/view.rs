@@ -36,6 +36,15 @@ impl BrowserApp {
         if (z - self.zoom).abs() < 0.001 {
             return;
         }
+        if self.remote.is_some() {
+            self.zoom = z;
+            self.remote_command(
+                crate::room::command::ZOOM,
+                &percent.clamp(25, 500).to_string(),
+            );
+            self.status_message = Some(format!("Zoom {}%", self.zoom_percent()));
+            return;
+        }
         let before = self.content_height().max(1.0);
         let place = self.scroll_y / before;
         self.zoom = z;
@@ -132,12 +141,14 @@ impl BrowserApp {
                     .as_ref()
                     .map(|l| l.url.clone())
                     .or_else(|| self.page.as_ref().map(|p| p.url.clone()))
+                    .or_else(|| self.remote.as_ref().and_then(|r| r.url.clone()))
             } else {
                 self.tabs[i].as_ref().and_then(|t| {
                     t.loading
                         .as_ref()
                         .map(|l| l.url.clone())
                         .or_else(|| t.page.as_ref().map(|p| p.url.clone()))
+                        .or_else(|| t.remote.as_ref().and_then(|r| r.url.clone()))
                 })
             };
             let Some(url) = url.filter(|u| u.host_str() != Some("error")) else {
@@ -250,6 +261,10 @@ impl BrowserApp {
     /// into whatever has the keyboard.
     pub fn text_input(&mut self, text: &str) {
         self.preedit = None;
+        if self.remote.is_some() && self.focused_field() != Some(Field::Address) {
+            self.room_send_commit(text);
+            return;
+        }
         if self.focused_field().is_some() || self.control_has_text_focus() {
             self.key(Key::Char(text.to_string()), Mods::default());
         }
@@ -257,6 +272,10 @@ impl BrowserApp {
 
     /// Text an input method is still composing.
     pub fn set_preedit(&mut self, text: Option<String>) {
+        if self.remote.is_some() && self.focused_field() != Some(Field::Address) {
+            self.room_send_preedit(text);
+            return;
+        }
         self.preedit = text.filter(|t| !t.is_empty());
     }
 

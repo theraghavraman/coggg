@@ -190,6 +190,10 @@ fn fatal(message: &str) {
 }
 
 fn main() {
+    // A room for the pages of one site (3.4): see `cognet_shell::room`.
+    if std::env::args().nth(1).as_deref() == Some("--room") {
+        std::process::exit(cognet_shell::room::child::run());
+    }
     #[cfg(windows)]
     attach_parent_console();
     if let Err(e) = run() {

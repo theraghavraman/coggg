@@ -9,6 +9,8 @@ mod forms;
 mod frames;
 pub mod menu;
 pub mod omnibox;
+mod remote;
+pub mod room_mode;
 mod scripting;
 mod view;
 pub use scripting::{ScriptFetchJob, ScriptFile, ScriptJob, ScriptJobKind};
@@ -350,6 +352,7 @@ struct TabState {
     script_focus: Option<NodeId>,
     dropdown: Option<forms::Dropdown>,
     zoom: f32,
+    remote: Option<crate::room::host::Remote>,
 }
 
 impl TabState {
@@ -400,6 +403,7 @@ impl TabState {
             dropdown: None,
             status_message: None,
             pending_fragment: None,
+            remote: None,
         }
     }
 }
@@ -600,6 +604,14 @@ pub struct BrowserApp {
     last_session: Vec<(Url, bool)>,
     private: bool,
     no_js_forced: bool,
+    /// Set in a room's process (3.4): see [`room_mode`].
+    room: Option<Box<room_mode::RoomMode>>,
+    /// Set in the window when pages run in rooms: see [`crate::room::host`].
+    pub rooms: Option<std::rc::Rc<crate::room::host::Rooms>>,
+    /// The active tab's page when it is in a room.
+    remote: Option<crate::room::host::Remote>,
+    /// What the last script run in a room's page came to (tests).
+    pub last_eval: Option<String>,
 }
 
 impl Default for BrowserApp {
@@ -859,6 +871,10 @@ impl BrowserApp {
             last_session: Vec::new(),
             private: false,
             no_js_forced: false,
+            room: None,
+            rooms: None,
+            remote: None,
+            last_eval: None,
         }
     }
 
@@ -904,6 +920,9 @@ impl BrowserApp {
 
     /// Height of the toolbar plus the tab strip (shown with 2+ tabs).
     pub fn chrome_height(&self) -> f32 {
+        if self.room.is_some() {
+            return 0.0;
+        }
         if self.tabs.len() > 1 {
             TOOLBAR_H + TABSTRIP_H
         } else {
@@ -1110,7 +1129,14 @@ impl BrowserApp {
     /// Start a navigation; `post` sends a form's body as a POST and
     /// `initiator` is the page that asked, if one did.
     fn request_with(&mut self, req: NavRequest, post: Option<PostData>, initiator: Option<Url>) {
-        let Some(url) = self.nav.target(&req) else {
+        let target = self.nav.target(&req);
+        if self.room_navigation(&req, target.as_ref(), &post, &initiator) {
+            return;
+        }
+        if self.remote_navigation(&req, target.as_ref(), &post, &initiator) {
+            return;
+        }
+        let Some(url) = target else {
             return;
         };
         self.remember_scroll();
@@ -1715,6 +1741,22 @@ impl BrowserApp {
 
     /// Title and loading state of tab `i`, for the tab strip.
     pub fn tab_info(&self, i: usize) -> (String, bool) {
+        let remote = if i == self.active {
+            self.remote.as_ref()
+        } else {
+            self.tabs
+                .get(i)
+                .and_then(|t| t.as_ref())
+                .and_then(|t| t.remote.as_ref())
+        };
+        if let Some(r) = remote {
+            let title = match (&r.url, r.title.trim()) {
+                (_, t) if !t.is_empty() => t.to_string(),
+                (Some(u), _) => u.to_string(),
+                (None, _) => "Loading…".into(),
+            };
+            return (title, r.loading);
+        }
         let (page, loading) = if i == self.active {
             (self.page.as_ref(), self.loading.is_some())
         } else {
@@ -1797,12 +1839,14 @@ impl BrowserApp {
             script_focus: self.script_focus.take(),
             dropdown: self.dropdown.take(),
             zoom: self.zoom,
+            remote: self.remote.take(),
         }
     }
 
     /// Make `t` the state shown in the app's fields.
     fn unstash(&mut self, t: TabState) {
         self.tab_id = t.tab_id;
+        self.remote = t.remote;
         self.window = t.window;
         self.family = t.family;
         self.frames = t.frames;
@@ -1905,6 +1949,10 @@ impl BrowserApp {
                 self.address.set_text(&u);
             }
         }
+        if let Some(u) = self.remote.as_ref().and_then(|r| r.url.clone()) {
+            self.address.set_text(u.as_str());
+        }
+        self.remote_shown();
         self.relayout_panel();
         self.clamp_scroll();
     }
@@ -1921,6 +1969,9 @@ impl BrowserApp {
 
     /// Open a tab next to the active one and show it, loading `url`.
     pub fn open_tab(&mut self, url: Url) {
+        if self.room_open_tab(&url, false, None) {
+            return;
+        }
         self.remember_scroll();
         let current = self.stash();
         self.tabs[self.active] = Some(current);
@@ -1946,6 +1997,9 @@ impl BrowserApp {
     /// Open one of Cognet's own pages (history, bookmarks) in a new tab,
     /// or reload it if the active tab already shows it.
     pub fn open_internal(&mut self, address: &str) {
+        if self.room_open_internal(address) {
+            return;
+        }
         let Ok(url) = Url::parse(address) else { return };
         if self.page.as_ref().is_some_and(|p| p.url == url) {
             return self.request(NavRequest::Reload);
@@ -1988,10 +2042,33 @@ impl BrowserApp {
                 .and_then(|t| t.page.as_ref())
                 .map(|p| p.url.clone())
         };
+        let url = url.or_else(|| {
+            let r = if i == self.active {
+                self.remote.as_ref()
+            } else {
+                self.tabs[i].as_ref().and_then(|t| t.remote.as_ref())
+            };
+            r.and_then(|r| r.url.clone())
+        });
         if let Some(u) = url {
             self.closed_tabs.push(u);
             if self.closed_tabs.len() > MAX_CLOSED_TABS {
                 self.closed_tabs.remove(0);
+            }
+        }
+        // Its room lets it go.
+        if let Some(rooms) = self.rooms.clone() {
+            let (id, r) = if i == self.active {
+                (self.tab_id, self.remote.take())
+            } else {
+                let t = self.tabs[i].as_mut();
+                (
+                    t.as_ref().map_or(0, |t| t.tab_id),
+                    t.and_then(|t| t.remote.take()),
+                )
+            };
+            if let Some(r) = r {
+                rooms.remove_tab(r.room, id);
             }
         }
         if i == self.active {
@@ -2007,6 +2084,10 @@ impl BrowserApp {
                     self.address.set_text(&u);
                 }
             }
+            if let Some(u) = self.remote.as_ref().and_then(|r| r.url.clone()) {
+                self.address.set_text(u.as_str());
+            }
+            self.remote_shown();
             self.relayout_panel();
         } else {
             self.tabs.remove(i);
@@ -2040,6 +2121,9 @@ impl BrowserApp {
             Some(TabHit::Tab(i)) | Some(TabHit::Close(i)) => return self.close_tab(i),
             Some(TabHit::NewTab) => return self.open_new_tab(),
             None => {}
+        }
+        if self.remote_mouse(crate::room::mouse::MIDDLE, x, y) {
+            return;
         }
         if self.inspect {
             return;
@@ -2248,9 +2332,17 @@ impl BrowserApp {
             Button::Forward => {
                 self.nav.history.can_go_forward() || self.frame_to_go(false).is_some()
             }
-            Button::Reload => self.page.is_some() || self.loading.is_some(),
+            Button::Reload => {
+                self.page.is_some() || self.loading.is_some() || self.remote.is_some()
+            }
             Button::Inspect | Button::NewTab | Button::Menu | Button::Extension(_) => true,
-            Button::Bookmark => self.page.as_ref().is_some_and(bookmarkable),
+            Button::Bookmark => {
+                self.page.as_ref().is_some_and(bookmarkable)
+                    || self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.url.is_some() && !r.error)
+            }
         }
     }
 
@@ -2273,6 +2365,12 @@ impl BrowserApp {
                 } else {
                     NavRequest::Forward
                 })
+            }
+            Button::Reload if self.remote.as_ref().is_some_and(|r| r.loading) => {
+                self.remote_command(crate::room::command::STOP, "");
+            }
+            Button::Inspect if self.remote.is_some() => {
+                self.remote_command(crate::room::command::INSPECT, "");
             }
             Button::Reload => {
                 if self.loading.is_some() {
@@ -2306,6 +2404,13 @@ impl BrowserApp {
         if self.suggestions.is_some() && self.drag.is_none() && self.suggestions_hover(x, y) {
             self.hover_link = None;
             self.hover_button = None;
+            return;
+        }
+        let over_popup = self.popup_rect().is_some_and(|r| r.contains(x, y));
+        if !over_popup && self.drag.is_none() && self.remote_mouse(crate::room::mouse::MOVE, x, y) {
+            self.hover_link = None;
+            self.hover_button = None;
+            self.hover_tab = None;
             return;
         }
         if self.dropdown.is_some() {
@@ -2523,6 +2628,11 @@ impl BrowserApp {
             self.close_popup();
         }
         if self.side_press(x, y) {
+            return;
+        }
+        let over_popup = self.popup_rect().is_some_and(|r| r.contains(x, y));
+        if !over_popup && self.remote_mouse(crate::room::mouse::DOWN, x, y) {
+            self.suggestions = None;
             return;
         }
         self.suggestions = None;
@@ -2745,6 +2855,10 @@ impl BrowserApp {
     /// Release the mouse button: ends a text-selection drag, or completes a
     /// click, which follows a link if the press started on one.
     pub fn mouse_up(&mut self) {
+        let (x, y) = self.mouse;
+        if self.remote_mouse(crate::room::mouse::UP, x, y) {
+            return;
+        }
         self.drag = None;
         self.scroll_grab = None;
         self.buttons = 0;
@@ -2909,6 +3023,13 @@ impl BrowserApp {
 
     pub fn wheel(&mut self, dy: f32) {
         self.menu = None;
+        if self.primary_held && self.remote.is_some() {
+            self.zoom_step(if dy < 0.0 { 1 } else { -1 });
+            return;
+        }
+        if self.remote_wheel(dy) {
+            return;
+        }
         self.wheel_page(dy);
     }
 
@@ -3144,6 +3265,9 @@ impl BrowserApp {
             }
             _ => {}
         }
+        if self.remote_key(&key, mods, false) {
+            return;
+        }
         match in_frame {
             Some(n) => drop(self.with_frame(n, |app| app.key(key, mods))),
             None => self.page_key(key, mods, editing),
@@ -3204,6 +3328,9 @@ impl BrowserApp {
 
     /// A key was let go. Only for hosts that set [`BrowserApp::keys_released`].
     pub fn key_up(&mut self, key: Key, mods: Mods) {
+        if self.remote_key(&key, mods, true) {
+            return;
+        }
         if let Some(n) = self.frame_focus.filter(|_| self.focused_field().is_none()) {
             let place = self.key_place.clone();
             self.with_frame(n, |app| {
@@ -3321,6 +3448,9 @@ impl BrowserApp {
     /// Open the find bar (Cmd+F / Ctrl+F), or focus it and select its text
     /// if it is already open.
     pub fn open_find(&mut self) {
+        if self.remote_command(crate::room::command::FIND, "") {
+            return;
+        }
         self.blur_address();
         self.blur_control();
         let serial = self.page_serial;
@@ -3379,6 +3509,14 @@ impl BrowserApp {
     /// Move to the next (or previous) match, wrapping around, and scroll it
     /// into view.
     pub fn find_step(&mut self, forward: bool) {
+        let what = if forward {
+            crate::room::command::FIND_NEXT
+        } else {
+            crate::room::command::FIND_PREV
+        };
+        if self.remote_command(what, "") {
+            return;
+        }
         self.rendering();
         let Some(bar) = self.find.as_mut() else {
             return;
@@ -3481,6 +3619,9 @@ impl BrowserApp {
 
     /// The address of the page shown in the active tab.
     pub fn current_url(&self) -> Option<Url> {
+        if let Some(r) = &self.remote {
+            return r.url.clone();
+        }
         self.page.as_ref().map(|p| p.url.clone())
     }
 
@@ -3489,6 +3630,18 @@ impl BrowserApp {
     }
 
     pub fn window_title(&self) -> String {
+        if let Some(r) = &self.remote {
+            let t = if r.title.is_empty() {
+                r.url.as_ref().map(|u| u.to_string()).unwrap_or_default()
+            } else {
+                r.title.clone()
+            };
+            return if self.private {
+                format!("{t} - Cognet (private)")
+            } else {
+                format!("{t} - Cognet")
+            };
+        }
         match &self.page {
             Some(p) if self.private => format!("{} - Cognet (private)", p.title),
             Some(p) => format!("{} - Cognet", p.title),
@@ -3557,17 +3710,33 @@ impl BrowserApp {
         let scale = canvas.scale;
         self.scale = scale;
         canvas.scale = scale * self.zoom;
-        self.draw_page(canvas);
-        canvas.scale = scale;
-        self.draw_scroll_bar(canvas);
-        self.draw_find_bar(canvas);
+        if self.remote.is_some() {
+            canvas.scale = scale;
+            self.draw_remote(canvas);
+        } else {
+            self.draw_page(canvas);
+            canvas.scale = scale;
+            self.draw_scroll_bar(canvas);
+            self.draw_find_bar(canvas);
+        }
+        if self.room.is_some() {
+            // The window draws the rest.
+            if self.inspect {
+                self.draw_panel(canvas);
+            }
+            self.draw_status(canvas);
+            self.draw_preedit(canvas);
+            return;
+        }
         self.draw_toolbar(canvas);
         self.draw_tab_strip(canvas);
-        if self.inspect {
+        if self.inspect && self.remote.is_none() {
             self.draw_panel(canvas);
         }
         self.draw_side(canvas);
-        self.draw_status(canvas);
+        if self.remote.is_none() {
+            self.draw_status(canvas);
+        }
         self.draw_popup(canvas);
         self.draw_preedit(canvas);
         self.draw_suggestions(canvas);

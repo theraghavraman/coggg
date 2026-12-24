@@ -274,6 +274,24 @@ impl Fetcher {
         if self.by_service_worker_stream(page, req, on) {
             return;
         }
+        if let Some(link) = self.link() {
+            let framed = self.frame().as_deref().map(Into::into);
+            let ask = crate::broker::Ask::ScriptFetch {
+                page: page.clone(),
+                request: req.into(),
+                framed,
+            };
+            let mut ended = false;
+            link.stream(ask, &mut |a| {
+                let part = a.script_part();
+                ended = matches!(part, ScriptPart::End | ScriptPart::Failed(_));
+                on(part) && !ended
+            });
+            if !ended {
+                // The window went away in the middle.
+            }
+            return;
+        }
         let (head, mut body) = match self.script_open(page, req) {
             Ok(v) => v,
             Err(e) => {

@@ -1,0 +1,405 @@
+//! Separate processes for pages (3.4).
+//!
+//! The window runs `cognet --room` once for each site whose pages are open
+//! and talks to it over the room's standard input and output. The room runs
+//! the pages: their scripts, layout and drawing, and draws everything below
+//! the toolbar. It sends back only the strips of its picture that changed.
+//! It can't reach the network, the profile, the fonts or the clipboard: it
+//! asks the window ([`cognet_browser::broker`]), which checks that each
+//! request belongs to the room's site.
+//!
+//! * [`host`] is the window's side: starting rooms, sending them input,
+//!   answering what they ask, and noticing when one ends.
+//! * [`child`] is the room's side: `cognet --room`.
+
+pub mod child;
+pub mod host;
+pub mod sandbox;
+
+use crate::app::{Key, Mods};
+use cognet_browser::broker::{Answer, Ask};
+use cognet_browser::socket::SocketOrder;
+use cognet_browser::wire::{Bytes, Reader, Wire, WireError, WireResult, Writer};
+use cognet_browser::wire_enum;
+use url::Url;
+
+/// How a page is to be loaded in a room's tab.
+pub mod load {
+    /// A new entry in the tab's history.
+    pub const GO: u8 = 0;
+    /// In place of the page shown.
+    pub const REPLACE: u8 = 1;
+    /// Back or forward to an entry of another room: the window's history
+    /// already points at it.
+    pub const HISTORY: u8 = 2;
+    pub const RELOAD: u8 = 3;
+}
+
+/// What the window tells a room.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToRoom {
+    /// The first message: the room's site, and how it should behave.
+    Hello {
+        site: String,
+        width: f32,
+        height: f32,
+        scale: f32,
+        javascript: bool,
+        zoom: f32,
+        /// Start the sandbox (off for tests that need to look inside).
+        sandbox: bool,
+    },
+    /// Load a page in tab `tab`, opening the tab in the room first if it
+    /// isn't there.
+    Load {
+        tab: u64,
+        url: Url,
+        kind: u8,
+        post: Option<(String, Bytes)>,
+        initiator: Option<Url>,
+    },
+    /// Draw tab `tab` from now on.
+    Show {
+        tab: u64,
+    },
+    Close {
+        tab: u64,
+    },
+    Size {
+        width: f32,
+        height: f32,
+        scale: f32,
+    },
+    /// The mouse, in the room's own coordinates. `what`: see [`mouse`].
+    Mouse {
+        what: u8,
+        x: f32,
+        y: f32,
+        mods: WireMods,
+    },
+    Wheel {
+        dy: f32,
+    },
+    Key {
+        key: WireKey,
+        mods: WireMods,
+        place: String,
+        held: bool,
+        up: bool,
+    },
+    /// Text an input method composes, and text it is done with.
+    Preedit {
+        text: Option<String>,
+    },
+    Commit {
+        text: String,
+    },
+    /// A command from the toolbar, a menu or a shortcut: see [`command`].
+    Command {
+        what: u8,
+        arg: String,
+    },
+    /// The entry of a menu the room asked the window to show.
+    Picked {
+        menu: u64,
+        item: u32,
+    },
+    /// The window has the keyboard, or lost it.
+    Focus {
+        on: bool,
+    },
+    /// Answers to what the room asked; `last` for the last of a stream.
+    Answer {
+        id: u64,
+        answer: Answer,
+    },
+    /// Draw everything again (after the window lost its copy).
+    Redraw {},
+    Bye {},
+    /// The window's tab `tab` shows the room's tab `room_tab` (one a page
+    /// of the room opened).
+    Adopt {
+        tab: u64,
+        room_tab: u64,
+    },
+}
+
+wire_enum!(ToRoom {
+    Hello { site, width, height, scale, javascript, zoom, sandbox },
+    Load { tab, url, kind, post, initiator },
+    Show { tab },
+    Close { tab },
+    Size { width, height, scale },
+    Mouse { what, x, y, mods },
+    Wheel { dy },
+    Key { key, mods, place, held, up },
+    Preedit { text },
+    Commit { text },
+    Command { what, arg },
+    Picked { menu, item },
+    Focus { on },
+    Answer { id, answer },
+    Redraw {},
+    Bye {},
+    Adopt { tab, room_tab },
+});
+
+/// Kinds of [`ToRoom::Mouse`].
+pub mod mouse {
+    pub const MOVE: u8 = 0;
+    pub const DOWN: u8 = 1;
+    pub const UP: u8 = 2;
+    pub const MIDDLE: u8 = 3;
+    pub const RIGHT: u8 = 4;
+    pub const LEAVE: u8 = 5;
+}
+
+/// Kinds of [`ToRoom::Command`].
+pub mod command {
+    pub const BACK: u8 = 0;
+    pub const FORWARD: u8 = 1;
+    pub const RELOAD: u8 = 2;
+    pub const STOP: u8 = 3;
+    pub const FIND: u8 = 4;
+    pub const FIND_NEXT: u8 = 5;
+    pub const FIND_PREV: u8 = 6;
+    pub const ZOOM: u8 = 7;
+    pub const INSPECT: u8 = 8;
+    pub const SELECT_ALL: u8 = 9;
+    pub const COPY: u8 = 10;
+    pub const CUT: u8 = 11;
+    pub const PASTE: u8 = 12;
+    pub const SCRIPTS: u8 = 13;
+    /// Run JavaScript in the page and say what came of it (tests).
+    pub const EVAL: u8 = 14;
+    /// Crash on purpose (tests).
+    pub const CRASH: u8 = 15;
+}
+
+/// What a room tells the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FromRoom {
+    Ready {
+        pid: u32,
+        sandbox: String,
+    },
+    /// Parts of the picture of tab `tab`, in screen pixels: each strip is
+    /// its first row, its number of rows and their pixels (RGBA, a whole
+    /// row each).
+    Strips {
+        tab: u64,
+        width: u32,
+        height: u32,
+        strips: Vec<(u32, u32, Bytes)>,
+    },
+    /// What the toolbar and the tab strip show of tab `tab`, and its
+    /// history in the room.
+    State {
+        tab: u64,
+        url: Option<Url>,
+        title: String,
+        loading: bool,
+        entries: Vec<Url>,
+        index: u32,
+        cursor: u8,
+        error: bool,
+    },
+    /// The tab has to go to a page of another site (or one of the window's
+    /// own pages): the window moves it.
+    Navigate {
+        tab: u64,
+        url: Url,
+        replace: bool,
+        post: Option<(String, Bytes)>,
+        initiator: Option<Url>,
+    },
+    /// Back or forward past what the room has.
+    HistoryStep {
+        tab: u64,
+        step: i32,
+    },
+    /// A link or script opens a new tab.
+    OpenTab {
+        tab: u64,
+        url: Url,
+        background: bool,
+        initiator: Option<Url>,
+    },
+    /// Show a menu (a right click) at a point of the room; the window
+    /// answers with [`ToRoom::Picked`].
+    Menu {
+        menu: u64,
+        x: f32,
+        y: f32,
+        items: Vec<(String, String, bool)>,
+        link: Option<Url>,
+        selection: String,
+    },
+    /// Something for the window to do: see [`order`].
+    Order {
+        what: u8,
+        arg: String,
+    },
+    Ask {
+        id: u64,
+        ask: Ask,
+    },
+    /// What a page's connection sends.
+    SocketOrder {
+        id: u64,
+        order: SocketOrder,
+    },
+    /// The answer to an `EVAL` command.
+    Evaluated {
+        tab: u64,
+        value: String,
+    },
+}
+
+wire_enum!(FromRoom {
+    Ready { pid, sandbox },
+    Strips { tab, width, height, strips },
+    State { tab, url, title, loading, entries, index, cursor, error },
+    Navigate { tab, url, replace, post, initiator },
+    HistoryStep { tab, step },
+    OpenTab { tab, url, background, initiator },
+    Menu { menu, x, y, items, link, selection },
+    Order { what, arg },
+    Ask { id, ask },
+    SocketOrder { id, order },
+    Evaluated { tab, value },
+});
+
+/// Kinds of [`FromRoom::Order`].
+pub mod order {
+    /// Open one of Cognet's own pages in a new tab.
+    pub const OPEN_INTERNAL: u8 = 0;
+    pub const STATUS: u8 = 1;
+    pub const FULLSCREEN: u8 = 2;
+    /// A message from a page to a page of another site (see `postMessage`).
+    pub const POST: u8 = 3;
+    /// The room no longer wants the answers to the question numbered `arg`.
+    pub const CANCEL: u8 = 4;
+}
+
+/// [`Mods`] as they travel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WireMods(pub u8);
+impl Wire for WireMods {
+    fn put(&self, w: &mut Writer) {
+        self.0.put(w)
+    }
+    fn get(r: &mut Reader) -> WireResult<Self> {
+        Ok(WireMods(r.get()?))
+    }
+}
+
+impl From<Mods> for WireMods {
+    fn from(m: Mods) -> Self {
+        WireMods(m.ctrl as u8 | (m.alt as u8) << 1 | (m.shift as u8) << 2 | (m.meta as u8) << 3)
+    }
+}
+
+impl From<WireMods> for Mods {
+    fn from(m: WireMods) -> Self {
+        Mods {
+            ctrl: m.0 & 1 != 0,
+            alt: m.0 & 2 != 0,
+            shift: m.0 & 4 != 0,
+            meta: m.0 & 8 != 0,
+        }
+    }
+}
+
+/// [`Key`] as it travels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireKey(pub Key);
+
+const KEYS: &[Key] = &[
+    Key::Enter,
+    Key::Escape,
+    Key::Backspace,
+    Key::Delete,
+    Key::Left,
+    Key::Right,
+    Key::Up,
+    Key::Down,
+    Key::Home,
+    Key::End,
+    Key::PageUp,
+    Key::PageDown,
+    Key::Space,
+    Key::F5,
+    Key::F11,
+    Key::F12,
+    Key::Tab,
+    Key::Other,
+];
+
+impl Wire for WireKey {
+    fn put(&self, w: &mut Writer) {
+        match &self.0 {
+            Key::Char(c) => {
+                w.put(&0u8).put(c);
+            }
+            k => {
+                let i = KEYS.iter().position(|x| x == k).unwrap_or(KEYS.len() - 1);
+                w.put(&(i as u8 + 1));
+            }
+        }
+    }
+    fn get(r: &mut Reader) -> WireResult<Self> {
+        match r.get::<u8>()? {
+            0 => Ok(WireKey(Key::Char(r.get()?))),
+            i => KEYS
+                .get(i as usize - 1)
+                .cloned()
+                .map(WireKey)
+                .ok_or_else(|| WireError("key".into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cognet_browser::wire::{from_bytes, to_bytes};
+
+    #[test]
+    fn messages_travel() {
+        let m = ToRoom::Key {
+            key: WireKey(Key::Char("é".into())),
+            mods: Mods {
+                shift: true,
+                meta: true,
+                ..Mods::default()
+            }
+            .into(),
+            place: "KeyE".into(),
+            held: false,
+            up: false,
+        };
+        assert_eq!(from_bytes::<ToRoom>(&to_bytes(&m)).unwrap(), m);
+        let m = ToRoom::Key {
+            key: WireKey(Key::Tab),
+            mods: WireMods(0),
+            place: String::new(),
+            held: true,
+            up: true,
+        };
+        assert_eq!(from_bytes::<ToRoom>(&to_bytes(&m)).unwrap(), m);
+        let m = FromRoom::Strips {
+            tab: 3,
+            width: 2,
+            height: 1,
+            strips: vec![(0, 1, Bytes(vec![1; 8]))],
+        };
+        assert_eq!(from_bytes::<FromRoom>(&to_bytes(&m)).unwrap(), m);
+        let back: Mods = WireMods::from(Mods {
+            alt: true,
+            ..Mods::default()
+        })
+        .into();
+        assert!(back.alt && !back.ctrl);
+    }
+}

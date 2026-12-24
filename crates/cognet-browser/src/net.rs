@@ -3,6 +3,7 @@
 //! and the bundled `cognet://demo/` pages. Redirects are followed here, one hop
 //! at a time, so the final URL is always known.
 
+use crate::broker::{Ask, Broker, HopResult, Opts};
 use crate::bundled;
 use crate::cache::{self, CachedResponse, HttpCache};
 use crate::caches::Caches;
@@ -73,6 +74,9 @@ pub enum NavError {
     /// Refused to protect the user (see [`check_request`]).
     Blocked(String),
     Other(String),
+    /// In a room (3.4): a page's load led to another site, whose room has
+    /// to load it.
+    OtherSite(String),
 }
 
 impl NavError {
@@ -94,6 +98,7 @@ impl NavError {
             NavError::EngineCrash(_) => "Cognet stopped this page",
             NavError::Blocked(_) => "Cognet blocked this for your safety",
             NavError::Other(_) => "The page could not be loaded",
+            NavError::OtherSite(_) => "The page is on another site",
         }
     }
 }
@@ -128,6 +133,7 @@ impl fmt::Display for NavError {
             NavError::EngineCrash(d) => write!(f, "{d}"),
             NavError::Blocked(d) => write!(f, "{d}"),
             NavError::Other(d) => write!(f, "{d}"),
+            NavError::OtherSite(d) => write!(f, "It continues at {d}."),
         }
     }
 }
@@ -316,6 +322,18 @@ pub struct NetState {
     /// Whether page scripts run, so loading a page fetches them (2.0.1:
     /// with scripts off they aren't downloaded at all).
     scripts: std::sync::atomic::AtomicBool,
+    /// In a room (3.4): who the network, cookies and site data are asked
+    /// of instead.
+    link: OnceLock<Linked>,
+}
+
+/// A [`Broker`] in a [`NetState`].
+pub(crate) struct Linked(pub Arc<dyn Broker>);
+
+impl fmt::Debug for Linked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Linked")
+    }
 }
 
 /// Network access. Cheap to clone; safe to use from a background thread.
@@ -374,6 +392,7 @@ impl Fetcher {
             extensions: Default::default(),
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
+            link: OnceLock::new(),
         })
     }
 
@@ -402,6 +421,7 @@ impl Fetcher {
             extensions: Extensions::open(Some(dir.join("extensions"))),
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
+            link: OnceLock::new(),
         })
     }
 
@@ -428,6 +448,20 @@ impl Fetcher {
             framed: None,
             client: None,
         }
+    }
+
+    /// A fetcher for a room (3.4): cookies, the cache, site data and the
+    /// network are the window's, asked for through `link`. Nothing is kept
+    /// on disk.
+    pub fn for_room(link: Arc<dyn Broker>) -> Fetcher {
+        let f = Fetcher::new();
+        let _ = f.state.link.set(Linked(link));
+        f
+    }
+
+    /// The window that answers for this fetcher, in a room.
+    pub fn link(&self) -> Option<&Arc<dyn Broker>> {
+        self.state.link.get().map(|l| &l.0)
     }
 
     pub(crate) fn guide_cell(&self) -> &OnceLock<Arc<dyn Guide>> {
@@ -530,6 +564,16 @@ impl Fetcher {
 
     /// `document.cookie` for a page (no `HttpOnly` cookies).
     pub fn script_cookies(&self, url: &Url) -> String {
+        if let Some(link) = self.link() {
+            let framed = self.framed.as_deref().map(Into::into);
+            return match link.ask(Ask::Cookies {
+                url: url.clone(),
+                framed,
+            }) {
+                crate::broker::Answer::Text { text } => text,
+                _ => String::new(),
+            };
+        }
         if !self.cookies_with(url) {
             return String::new();
         }
@@ -539,6 +583,15 @@ impl Fetcher {
     /// A page script set `document.cookie`. Scripts can't create `HttpOnly`
     /// cookies; everything else follows the same rules as `Set-Cookie`.
     pub fn set_script_cookie(&self, url: &Url, value: &str) {
+        if let Some(link) = self.link() {
+            let framed = self.framed.as_deref().map(Into::into);
+            link.ask(Ask::SetCookie {
+                url: url.clone(),
+                value: value.to_string(),
+                framed,
+            });
+            return;
+        }
         if !self.cookies_with(url) {
             return;
         }
@@ -579,6 +632,54 @@ impl Fetcher {
     /// What sites keep with `localStorage` and `sessionStorage`.
     pub fn storage(&self) -> MutexGuard<'_, SiteStorage> {
         self.state.storage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The `localStorage` and `sessionStorage` of a page whose
+    /// [`Fetcher::site_key`] is `key`, in tab `tab`. In a room (3.4) they
+    /// start as the window has them.
+    pub fn storage_of(&self, key: Option<String>, tab: u64) -> [crate::sitedata::StorageArea; 2] {
+        let (Some(link), Some(k)) = (self.link(), key.as_ref()) else {
+            return self.storage().of(key, tab);
+        };
+        let known = self.storage().holds(k, tab);
+        let areas = self.storage().of(key.clone(), tab);
+        if !known {
+            if let crate::broker::Answer::Pairs { local, session } = link.ask(Ask::Storage {
+                key: k.clone(),
+                tab,
+            }) {
+                let fill = |a: &crate::sitedata::StorageArea, all: Vec<(String, String)>| {
+                    let mut a = a.lock().unwrap_or_else(|e| e.into_inner());
+                    a.extend(all);
+                };
+                fill(&areas[0], local);
+                fill(&areas[1], session);
+            }
+        }
+        areas
+    }
+
+    /// A page in tab `tab` changed its storage. In a room the window gets
+    /// what it holds now.
+    pub fn storage_changed_in(&self, url: &Url, tab: u64) {
+        let Some(link) = self.link() else {
+            return self.storage_changed(url);
+        };
+        let Some(key) = self.site_key(url) else {
+            return;
+        };
+        let areas = self.storage().of(Some(key.clone()), tab);
+        for (i, area) in areas.iter().enumerate() {
+            let all: Vec<(String, String)> = {
+                let a = area.lock().unwrap_or_else(|e| e.into_inner());
+                a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
+            link.ask(Ask::StoragePut {
+                key: key.clone(),
+                tab: (i == 1).then_some(tab),
+                all,
+            });
+        }
     }
 
     /// The page at `url` changed its `localStorage`: it is written a moment
@@ -962,61 +1063,27 @@ impl Fetcher {
             } else {
                 opts
             };
-            // Extensions may keep a request from being sent, or send it
-            // somewhere else.
-            let verdict = self.judged(&current, opts, redirects.len());
-            if verdict.block {
-                return Err(NavError::Blocked(
-                    "An extension keeps this from being loaded.".into(),
-                ));
-            }
-            if let Some(to) = verdict.go.clone() {
-                if redirects.len() >= MAX_REDIRECTS {
-                    return Err(NavError::TooManyRedirects);
-                }
-                redirects.push(current);
-                current = to;
-                continue;
-            }
-            let answered = self.by_service_worker(&current, limit, accept, opts, redirects.len());
-            let step = match answered {
-                Some(s) => s,
-                None => match current.scheme() {
-                    "cognet" => match current.host_str() {
-                        Some("update") => {
-                            // Checks only when asked (`?check=1`), never by itself.
-                            let asked =
-                                current.query_pairs().any(|(k, v)| k == "check" && v == "1");
-                            let result = if asked {
-                                match Url::parse(&crate::updates::api_url()) {
-                                    Ok(api) => crate::updates::check(self.agent_for(&api)),
-                                    Err(_) => crate::updates::Check::Failed(
-                                        "The update address is not valid.".into(),
-                                    ),
-                                }
-                            } else {
-                                crate::updates::Check::NotChecked
-                            };
-                            let html = crate::updates::page_html(&result);
-                            Ok(Step::ok("text/html", html.as_bytes()))
-                        }
-                        host => {
-                            match host.and_then(|h| self.own_page(h, &current, post.as_ref())) {
-                                Some(step) => Ok(step),
-                                None => bundled::get(&current, post.as_ref()),
-                            }
-                        }
-                    },
-                    SCHEME => self.extension_file(&current, opts, redirects.last()),
-                    "file" => fetch_file(&current, limit),
-                    "data" => fetch_data(&current, limit),
-                    "about" if current.path() == "blank" => Ok(Step::ok("text/html", b"")),
-                    "http" | "https" => {
-                        self.fetch_http(&current, limit, accept, opts, &origin, &verdict)
+            let hop = self.one_hop(
+                &current,
+                limit,
+                accept,
+                opts,
+                &origin,
+                redirects.len(),
+                redirects.last(),
+            )?;
+            let step = match hop {
+                HopResult::Step(s) => s,
+                // An extension sends the request somewhere else.
+                HopResult::Go(to) => {
+                    if redirects.len() >= MAX_REDIRECTS {
+                        return Err(NavError::TooManyRedirects);
                     }
-                    s => Err(NavError::UnsupportedScheme(s.to_string())),
-                },
-            }?;
+                    redirects.push(current);
+                    current = to;
+                    continue;
+                }
+            };
             match step {
                 Step::Redirect(location, status) => {
                     if !matches!(status, 307 | 308) {
@@ -1036,6 +1103,17 @@ impl Fetcher {
                             "The server tried to redirect to a \"{}:\" address.",
                             next.scheme()
                         )));
+                    }
+                    // A room loads only its own site's pages: the window
+                    // moves the tab to the next site's room.
+                    let top = opts.first_party.is_none()
+                        && opts.framed.is_none()
+                        && opts.destination == "document";
+                    if self.link().is_some()
+                        && top
+                        && crate::broker::room_site(&next) != crate::broker::room_site(url)
+                    {
+                        return Err(NavError::OtherSite(next.to_string()));
                     }
                     if next.site() != current.site() && current.site_text() != origin {
                         origin = "null".into();
@@ -1074,6 +1152,92 @@ impl Fetcher {
                 }
             }
         }
+    }
+
+    /// One request without following redirects: what extensions say, the
+    /// site's service worker, then the network, the cache or a file. In a
+    /// room (3.4) the window does all but the service worker.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn one_hop(
+        &self,
+        current: &Url,
+        limit: u64,
+        accept: &str,
+        opts: &FetchOptions,
+        origin: &str,
+        hops: usize,
+        from: Option<&Url>,
+    ) -> Result<HopResult, NavError> {
+        let post = opts.post.as_ref();
+        if let Some(link) = self.link() {
+            if let Some(s) = self.by_service_worker(current, limit, accept, opts, hops) {
+                return s.map(HopResult::Step);
+            }
+            return match current.scheme() {
+                "http" | "https" | "file" | SCHEME => link
+                    .ask(Ask::Hop {
+                        url: current.clone(),
+                        limit,
+                        accept: accept.to_string(),
+                        opts: Opts::of(opts),
+                        origin: origin.to_string(),
+                        hops: hops as u32,
+                        from: from.cloned(),
+                    })
+                    .into_step(),
+                "data" => fetch_data(current, limit).map(HopResult::Step),
+                "about" if current.path() == "blank" => {
+                    Ok(HopResult::Step(Step::ok("text/html", b"")))
+                }
+                s => Err(NavError::UnsupportedScheme(s.to_string())),
+            };
+        }
+        // Extensions may keep a request from being sent, or send it
+        // somewhere else.
+        let verdict = self.judged(current, opts, hops);
+        if verdict.block {
+            return Err(NavError::Blocked(
+                "An extension keeps this from being loaded.".into(),
+            ));
+        }
+        if let Some(to) = verdict.go.clone() {
+            return Ok(HopResult::Go(to));
+        }
+        let answered = self.by_service_worker(current, limit, accept, opts, hops);
+        let step = match answered {
+            Some(s) => s,
+            None => match current.scheme() {
+                "cognet" => match current.host_str() {
+                    Some("update") => {
+                        // Checks only when asked (`?check=1`), never by itself.
+                        let asked = current.query_pairs().any(|(k, v)| k == "check" && v == "1");
+                        let result = if asked {
+                            match Url::parse(&crate::updates::api_url()) {
+                                Ok(api) => crate::updates::check(self.agent_for(&api)),
+                                Err(_) => crate::updates::Check::Failed(
+                                    "The update address is not valid.".into(),
+                                ),
+                            }
+                        } else {
+                            crate::updates::Check::NotChecked
+                        };
+                        let html = crate::updates::page_html(&result);
+                        Ok(Step::ok("text/html", html.as_bytes()))
+                    }
+                    host => match host.and_then(|h| self.own_page(h, current, post)) {
+                        Some(step) => Ok(step),
+                        None => bundled::get(current, post),
+                    },
+                },
+                SCHEME => self.extension_file(current, opts, from),
+                "file" => fetch_file(current, limit),
+                "data" => fetch_data(current, limit),
+                "about" if current.path() == "blank" => Ok(Step::ok("text/html", b"")),
+                "http" | "https" => self.fetch_http(current, limit, accept, opts, origin, &verdict),
+                s => Err(NavError::UnsupportedScheme(s.to_string())),
+            },
+        }?;
+        Ok(HopResult::Step(step))
     }
 
     /// What extensions think of a request.

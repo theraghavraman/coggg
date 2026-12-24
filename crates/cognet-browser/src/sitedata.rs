@@ -93,6 +93,12 @@ impl SiteStorage {
         }
     }
 
+    /// Whether the areas of `site` in tab `tab` are here already.
+    pub fn holds(&self, site: &str, tab: u64) -> bool {
+        let session = format!("{tab} {site}");
+        self.areas.iter().any(|a| a.0 == site) && self.areas.iter().any(|a| a.0 == session)
+    }
+
     /// The `localStorage` and `sessionStorage` of a page of `site` (see
     /// [`crate::Fetcher::site_key`]) in tab `tab`.
     pub fn of(&mut self, site: Option<String>, tab: u64) -> [StorageArea; 2] {
