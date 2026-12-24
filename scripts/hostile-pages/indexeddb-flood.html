@@ -1,0 +1,1 @@
+<!DOCTYPE html><title>indexeddb-flood</title><script>const r = indexedDB.open('x'); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => { const s = r.result.transaction('s', 'readwrite').objectStore('s'); for (let i = 0; i < 200000; i++) s.put('x'.repeat(1000), i) }</script>

@@ -631,3 +631,51 @@ fn drawing_speed() {
         assert!(pictures > 5.0, "{name}: {pictures} pictures a second");
     }
 }
+
+/// Pages that try to hang, crash or exhaust the browser, each in a room:
+/// the window must go on answering. Slow, so only on request:
+/// `cargo test --release -p cognet-shell --test rooms hostile -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn hostile_pages_leave_the_window_free() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/hostile-pages");
+    let mut pages: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "html"))
+        .collect();
+    pages.sort();
+    let (mut app, f) = window();
+    let mut canvas = cognet_shell::canvas::Canvas::new(900, 600, 1.0);
+    let mut worst_of_all = Duration::ZERO;
+    for page in &pages {
+        app.open_tab(Url::from_file_path(page).unwrap());
+        let tab = app.tab_count() - 1;
+        let start = Instant::now();
+        let mut worst = Duration::ZERO;
+        while start.elapsed() < Duration::from_secs(4) {
+            let t = Instant::now();
+            app.room_news();
+            headless::settle(&mut app, &f);
+            app.draw(&mut canvas);
+            worst = worst.max(t.elapsed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shown = app.remote_page().map(|p| p.1).unwrap_or_default();
+        eprintln!(
+            "{:<28} longest wait of the window {:>4} ms; page: {}",
+            page.file_stem().unwrap().to_string_lossy(),
+            worst.as_millis(),
+            shown.chars().take(60).collect::<String>()
+        );
+        worst_of_all = worst_of_all.max(worst);
+        app.close_tab(tab);
+    }
+    eprintln!("{} pages; the window waited at most {} ms", pages.len(), worst_of_all.as_millis());
+    // The window still shows a page of its own at once, and a room's.
+    let (port, _) = serve(|_| html("<title>Fine</title>fine"));
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("Fine")));
+    assert!(worst_of_all < Duration::from_millis(500), "{worst_of_all:?}");
+}

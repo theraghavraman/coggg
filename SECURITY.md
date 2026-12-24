@@ -30,8 +30,33 @@ Only the newest release gets fixes.
 - On an `https` page, everything is loaded over `https`. A site whose
   certificate can't be verified is not opened, and there is no button to go on
   anyway.
+- **Each site in a process of its own** (since 3.4). The pages of one site
+  (`example.com` and its subdomains) run in a process of their own, a room,
+  which runs their scripts and draws them. A room has no network, cookies,
+  cache, stored site data, fonts or clipboard of its own: it asks the window,
+  and the window refuses anything that belongs to another site. Links,
+  redirects and forms to another site move the tab to that site's room.
+  Pages on this computer share one room; a `data:` page gets one to itself.
+  Cognet's own pages and extensions' pages stay in the window.
+- **Each room in a sandbox** (since 3.4), set up before the room reads any
+  page:
+  - Linux: no new privileges, Landlock (no file may be opened, no connection
+    made) and a seccomp list of the 46 system calls a room needs; any other
+    call fails.
+  - macOS: `sandbox_init` with a profile that denies files, the network and
+    other programs.
+  - Windows: low integrity, a job object that lets the room start no other
+    program, and mitigation policies (no win32k calls, no code from the
+    network, no extension points, strict handles).
+
+  Each room checks its own walls when it starts, by trying to open a file,
+  list a folder, write a file, connect and start a program. `cognet://processes`
+  shows every room with what is in place; a part the system doesn't offer
+  (an older Linux without Landlock, for example) is named there, and the room
+  runs without it.
 - A page's scripts are stopped when they take too long, use too much memory or
-  nest too deeply. A crash while drawing a page stops that page only.
+  nest too deeply. A crash while drawing a page stops that page only; a crash
+  of a room's process stops only the pages of that room.
 - An extension's scripts can use what its manifest says and the user has
   allowed, and nothing else. They see a page but not the page's own objects,
   and the page doesn't see theirs; web pages can't use what extensions can.
@@ -42,10 +67,19 @@ Only the newest release gets fixes.
 
 Know these before you rely on it:
 
-- **No sandbox around the program and no separate processes.** All tabs, and all
-  frames in them, share one process with your user account's rights. The engine is memory-safe Rust apart from small
-  parts of its dependencies, the allocator and the compiler to machine code,
-  but the big browsers have a second wall and Cognet doesn't.
+- **Frames of another site stay in the page's room.** Chrome puts each such
+  frame in its site's process; Cognet keeps it in the process of the page
+  around it, so a room can hold another site's frame. Its cookies and data
+  stay apart as before, but a room that a bug took over could read that
+  frame's page.
+- **The window itself has no sandbox.** It holds the profile and talks to the
+  network for the rooms, so a bug in the window, in how it checks the rooms'
+  requests or in an extension's background script runs with your user
+  account's rights. Cognet's own pages and extensions' pages run there.
+- `--one-process` (or `COGNET_ONE_PROCESS=1`) runs every page in the window
+  again, without rooms or a sandbox; `--no-sandbox` keeps the rooms but leaves
+  out their sandbox. The headless tools (`--screenshot` and the like) always
+  run in one process.
 - **Machine code** (since 3.1). In every browser the compiler for scripts is
   where most dangerous mistakes were found, because Rust can't check what it
   writes. Cognet's is tested with the official suite and with random programs,

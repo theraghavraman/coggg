@@ -1,5 +1,38 @@
 # Changelog
 
+## 3.4.0
+
+Each site in a process of its own, in a sandbox.
+
+- **Separate processes.** The pages of each site run in a process of their
+  own, a room, which runs their scripts and draws everything below the
+  toolbar. The window draws the toolbar, the tabs, the address bar, menus and
+  extensions' pages, and sends a room only the parts of the picture that
+  changed. A link, redirect or form to another site moves the tab to that
+  site's room, and Back and Forward go across rooms. When a room crashes,
+  only its own pages are lost; the others go on. `cognet://processes` lists
+  the rooms.
+- **A room asks the window for everything outside it**: the network,
+  cookies, the cache, what sites keep (storage, IndexedDB, the Cache
+  interface, service workers), fonts and the clipboard. The window checks
+  every request and refuses anything that belongs to another site.
+- **A sandbox around each room**: on Linux no new privileges, Landlock and a
+  seccomp list of 46 system calls; on macOS `sandbox_init`; on Windows low
+  integrity, a job object and mitigation policies. Each room tests its walls
+  when it starts and says what is in place.
+- Pages of different sites that open each other (`window.open`) send each
+  other messages across rooms (`postMessage`, `opener`, `event.source`).
+- Extensions work beside pages in rooms: their scripts and styles for pages,
+  messages to and from their background scripts, `executeScript`,
+  `insertCSS`, scripts they register while running, blocking rules and their
+  entries in the right-click menu.
+- `--one-process` runs every page in the window as before (the headless tools
+  always do); `--no-sandbox` leaves out the sandbox.
+- New scripts check pages that try to hang or exhaust the browser
+  (`scripts/check-hostile.py`, with 55 such pages), to-do apps
+  (`scripts/check-apps.py`) and sample extensions
+  (`scripts/check-sample-extensions.py`).
+
 ## 3.3.0
 
 Extensions made for Chrome, 3D graphics, and apps that work offline.

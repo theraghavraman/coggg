@@ -1,0 +1,1 @@
+<!DOCTYPE html><title>mutation-loop</title><div id=d></div><script>new MutationObserver(() => d.appendChild(document.createElement('i'))).observe(d, { childList: true }); d.appendChild(document.createElement('i'))</script>

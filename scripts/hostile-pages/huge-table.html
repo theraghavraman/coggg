@@ -1,0 +1,1 @@
+<!DOCTYPE html><title>huge-table</title><table id=t><tr></tr></table><script>t.rows[0].innerHTML = '<td>cell</td>'.repeat(200); for (let i = 0; i < 5000; i++) t.appendChild(t.rows[0].cloneNode(true))</script>

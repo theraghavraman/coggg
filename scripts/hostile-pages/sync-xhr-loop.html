@@ -1,0 +1,1 @@
+<!DOCTYPE html><title>sync-xhr-loop</title><script>for (let i = 0; i < 100000; i++) { const x = new XMLHttpRequest(); x.open('GET', location.href, false); try { x.send() } catch (e) {} }</script>
