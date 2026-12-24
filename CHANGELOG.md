@@ -11,7 +11,7 @@ Extensions made for Chrome, 3D graphics, and apps that work offline.
   in the menu of a right click, keyboard shortcuts, a word in the address bar,
   and rules that block and change requests. uBlock Origin Lite works, with its
   settings and its tool for removing parts of a page; of the 103 sample
-  extensions that Google publishes, 9 in 10 start without an error. The page says what each one may do,
+  extensions that Google publishes, 89 start without an error. The page says what each one may do,
   and one that asks for more has to be allowed it first.
 - **3D graphics (WebGL 1 and 2)**, by a compiler for shaders and a rasterizer
   written for Cognet. The processor draws, on all of its cores, not the
