@@ -28,6 +28,7 @@ pub mod profile;
 pub mod scriptnet;
 pub mod settings;
 pub mod sitedata;
+pub mod sitefiles;
 pub mod socket;
 pub mod submit;
 mod svg_text;

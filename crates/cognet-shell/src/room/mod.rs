@@ -48,6 +48,9 @@ pub enum ToRoom {
         zoom: f32,
         /// Start the sandbox (off for tests that need to look inside).
         sandbox: bool,
+        /// The window keeps what sites keep on disk (not in a private
+        /// window).
+        keeps: bool,
     },
     /// Load a page in tab `tab`, opening the tab in the room first if it
     /// isn't there.
@@ -125,7 +128,7 @@ pub enum ToRoom {
 }
 
 wire_enum!(ToRoom {
-    Hello { site, width, height, scale, javascript, zoom, sandbox },
+    Hello { site, width, height, scale, javascript, zoom, sandbox, keeps },
     Load { tab, url, kind, post, initiator },
     Show { tab },
     Close { tab },

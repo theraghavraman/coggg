@@ -325,6 +325,8 @@ pub struct NetState {
     /// In a room (3.4): who the network, cookies and site data are asked
     /// of instead.
     link: OnceLock<Linked>,
+    /// In a room: its site, and whether the window keeps things on disk.
+    room: OnceLock<(String, bool)>,
 }
 
 /// A [`Broker`] in a [`NetState`].
@@ -393,6 +395,7 @@ impl Fetcher {
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
             link: OnceLock::new(),
+            room: OnceLock::new(),
         })
     }
 
@@ -422,6 +425,7 @@ impl Fetcher {
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
             link: OnceLock::new(),
+            room: OnceLock::new(),
         })
     }
 
@@ -453,10 +457,59 @@ impl Fetcher {
     /// A fetcher for a room (3.4): cookies, the cache, site data and the
     /// network are the window's, asked for through `link`. Nothing is kept
     /// on disk.
-    pub fn for_room(link: Arc<dyn Broker>) -> Fetcher {
-        let f = Fetcher::new();
+    pub fn for_room(link: Arc<dyn Broker>, site: &str, keeps: bool) -> Fetcher {
+        let files = |store: &'static str| -> Option<crate::databases::FilesOf> {
+            let link = link.clone();
+            let f: crate::databases::FilesOf = Arc::new(move |key: &str| {
+                Arc::new(crate::broker::RoomFiles {
+                    link: link.clone(),
+                    store,
+                    key: key.to_string(),
+                }) as Arc<dyn crate::sitefiles::SiteFiles>
+            });
+            keeps.then_some(f)
+        };
+        let f = Fetcher::with_state(NetState {
+            cookies: Mutex::new(CookieJar::new()),
+            cache: Mutex::new(HttpCache::memory()),
+            profile: Mutex::new(ProfileData::ephemeral()),
+            cookie_file: None,
+            profile_dir: None,
+            download_dir: Mutex::new(None),
+            downloads: Mutex::new(Vec::new()),
+            active: Mutex::new(Vec::new()),
+            settings: Mutex::new(Settings::default()),
+            storage: Default::default(),
+            databases: Databases::with_files(files("databases")),
+            caches: Caches::with_files(files("replies")),
+            extensions: Default::default(),
+            guide: OnceLock::new(),
+            scripts: std::sync::atomic::AtomicBool::new(true),
+            link: OnceLock::new(),
+            room: OnceLock::new(),
+        });
         let _ = f.state.link.set(Linked(link));
+        let _ = f.state.room.set((site.to_string(), keeps));
         f
+    }
+
+    /// In a room: what the room's site keeps with the window, in `store`
+    /// (`None` if nothing is kept on disk).
+    pub fn room_files(&self, store: &'static str) -> Option<Arc<dyn crate::sitefiles::SiteFiles>> {
+        let (site, keeps) = self.state.room.get()?;
+        if !keeps {
+            return None;
+        }
+        Some(Arc::new(crate::broker::RoomFiles {
+            link: self.link()?.clone(),
+            store,
+            key: site.clone(),
+        }))
+    }
+
+    /// In a room, the site it is for.
+    pub fn room_site(&self) -> Option<&str> {
+        self.state.room.get().map(|r| r.0.as_str())
     }
 
     /// The window that answers for this fetcher, in a room.

@@ -11,7 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
+use crate::sitefiles::{Folder, SiteFiles};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Most one site keeps, and most databases it has.
@@ -187,14 +188,19 @@ struct Inside {
 
 /// The databases of one site.
 pub struct Site {
-    dir: Option<PathBuf>,
+    files: Option<Arc<dyn SiteFiles>>,
     inside: Mutex<Inside>,
 }
+
+/// Where a site's files are made: a folder for each site, or (in a room) the
+/// window's.
+pub type FilesOf = Arc<dyn Fn(&str) -> Arc<dyn SiteFiles> + Send + Sync>;
 
 /// Those of all sites, for one profile.
 #[derive(Default)]
 pub struct Databases {
     dir: Option<PathBuf>,
+    files: Option<FilesOf>,
     sites: Mutex<HashMap<String, Arc<Site>>>,
 }
 
@@ -220,8 +226,24 @@ impl std::fmt::Debug for Databases {
 impl Databases {
     /// With a folder they last; without one they go with the program.
     pub fn new(dir: Option<PathBuf>) -> Databases {
+        let files = dir.clone().map(|d| {
+            let f: FilesOf = Arc::new(move |site: &str| {
+                Arc::new(Folder(d.join(file_name(site)))) as Arc<dyn SiteFiles>
+            });
+            f
+        });
         Databases {
             dir,
+            files,
+            sites: Default::default(),
+        }
+    }
+
+    /// Kept where `files` says (3.4: a room's are the window's).
+    pub fn with_files(files: Option<FilesOf>) -> Databases {
+        Databases {
+            dir: None,
+            files,
             sites: Default::default(),
         }
     }
@@ -231,7 +253,7 @@ impl Databases {
         all.entry(site.to_string())
             .or_insert_with(|| {
                 Arc::new(Site {
-                    dir: self.dir.as_ref().map(|d| d.join(file_name(site))),
+                    files: self.files.as_ref().map(|f| f(site)),
                     inside: Default::default(),
                 })
             })
@@ -406,8 +428,7 @@ fn framed(piece: &[u8]) -> Vec<u8> {
 }
 
 /// Read a database, as far as its file is whole; and how far that was.
-fn read(path: &Path) -> Option<(String, Data, usize)> {
-    let bytes = std::fs::read(path).ok()?;
+fn read(bytes: &[u8]) -> Option<(String, Data, usize)> {
     let mut rest = bytes.strip_prefix(MAGIC)?;
     let (mut data, mut name) = (Data::default(), String::new());
     let mut good = MAGIC.len();
@@ -425,16 +446,12 @@ fn read(path: &Path) -> Option<(String, Data, usize)> {
     (good > MAGIC.len()).then_some((name, data, good))
 }
 
-/// Write it anew, beside the old file first; and how large it is then.
-fn write(path: &Path, name: &str, data: &Data) -> std::io::Result<usize> {
+/// Write it anew, whole or not at all; and how large it is then.
+fn write(files: &dyn SiteFiles, file: &str, name: &str, data: &Data) -> std::io::Result<usize> {
     const PIECE: usize = 1 << 20;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let beside = path.with_extension("new");
     let mut size = MAGIC.len();
+    let mut f = Vec::new();
     {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&beside)?);
         f.write_all(MAGIC)?;
         let mut piece = Vec::new();
         piece.push(b'V');
@@ -467,10 +484,8 @@ fn write(path: &Path, name: &str, data: &Data) -> std::io::Result<usize> {
             }
         }
         flush(&mut piece, 0)?;
-        f.flush()?;
-        f.get_ref().sync_data()?;
     }
-    std::fs::rename(&beside, path)?;
+    files.replace(file, &f)?;
     Ok(size)
 }
 
@@ -669,24 +684,26 @@ impl Data {
 // -------------------------------------------------- connections and versions
 
 impl Site {
-    fn file(&self, name: &str) -> Option<PathBuf> {
-        let dir = self.dir.as_ref()?;
-        Some(dir.join(format!("{}.db", file_name(name))))
+    fn file(&self, name: &str) -> Option<String> {
+        self.files.as_ref()?;
+        Some(format!("{}.db", file_name(name)))
     }
 
     fn look(&self) -> MutexGuard<'_, Inside> {
         let mut i = guard(&self.inside);
         if !std::mem::replace(&mut i.loaded, true) {
-            let files = self.dir.as_ref().and_then(|d| std::fs::read_dir(d).ok());
-            for f in files.into_iter().flatten().flatten() {
-                let path = f.path();
-                if path.extension().is_none_or(|e| e != "db") {
+            let list = self.files.as_ref().map(|f| f.list()).unwrap_or_default();
+            for (file, on_disk) in list {
+                if !file.ends_with(".db") {
                     continue;
                 }
-                let Some((name, data, size)) = read(&path) else {
+                let Some(bytes) = self.files.as_ref().and_then(|f| f.read(&file)) else {
                     continue;
                 };
-                let on_disk = f.metadata().map_or(0, |m| m.len() as usize);
+                let Some((name, data, size)) = read(&bytes) else {
+                    continue;
+                };
+                let on_disk = on_disk as usize;
                 i.used += data.size();
                 let db = Database {
                     data,
@@ -791,8 +808,8 @@ impl Site {
                 i.used = i.used.saturating_sub(db.data.size());
                 db.data = Data::default();
                 db.exists = false;
-                if let Some(f) = self.file(name) {
-                    let _ = std::fs::remove_file(f);
+                if let (Some(f), Some(files)) = (self.file(name), &self.files) {
+                    files.remove(&f);
                 }
                 (r.tell)(r.id, "deleted", vec![Word::Number(old)]);
                 continue;
@@ -958,8 +975,8 @@ impl Site {
         let t = db.transactions.remove(at);
         let mut why = None;
         if commit {
-            if let Some(path) = self.file(name) {
-                why = store(db, &path, name, &t).err();
+            if let (Some(file), Some(files)) = (self.file(name), &self.files) {
+                why = store(db, &**files, &file, name, &t).err();
             }
         }
         if t.mode == Mode::Upgrade {
@@ -1452,12 +1469,18 @@ fn change(
 }
 
 /// Write down what a transaction did.
-fn store(db: &mut Database, path: &Path, name: &str, t: &Transaction) -> std::io::Result<()> {
+fn store(
+    db: &mut Database,
+    files: &dyn SiteFiles,
+    file: &str,
+    name: &str,
+    t: &Transaction,
+) -> std::io::Result<()> {
     let anew = t.mode == Mode::Upgrade
         || db.written + t.done.len() > (db.fresh * 3).max(4 << 20)
         || t.done.len() > u32::MAX as usize / 2;
     if anew {
-        db.fresh = write(path, name, &db.data)?;
+        db.fresh = write(files, file, name, &db.data)?;
         db.written = db.fresh;
         return Ok(());
     }
@@ -1465,12 +1488,7 @@ fn store(db: &mut Database, path: &Path, name: &str, t: &Transaction) -> std::io
         return Ok(());
     }
     let piece = framed(&t.done);
-    let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
-    if let Err(e) = f.write_all(&piece) {
-        // Half a piece would hide all that follows it.
-        let _ = f.set_len(db.written as u64);
-        return Err(e);
-    }
+    files.append_at(file, db.written as u64, &piece)?;
     db.written += piece.len();
     Ok(())
 }
@@ -1623,7 +1641,7 @@ mod tests {
             let only_a = [t("s"), t("a"), t("a"), Word::Flag(false), Word::Flag(false)];
             s.run(11, "delete", &only_a).unwrap();
             s.finish(11, true);
-            s.file("d").unwrap()
+            dir.join(file_name("https://a.example")).join(s.file("d").unwrap())
         };
         let whole = std::fs::read(&file).unwrap();
         // Once whole, once with its last piece cut off.
@@ -1645,7 +1663,7 @@ mod tests {
             put(&s, 24, "z", "last", &[]).unwrap();
             s.finish(24, true);
             assert_eq!(
-                read(&file).unwrap().1.stores["s"].records.len(),
+                read(&std::fs::read(&file).unwrap()).unwrap().1.stores["s"].records.len(),
                 2 + (cut > 0) as usize
             );
         }

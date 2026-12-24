@@ -7,6 +7,8 @@
 
 use crate::databases::file_name;
 use std::collections::HashMap;
+use crate::databases::FilesOf;
+use crate::sitefiles::{Folder, SiteFiles};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -68,15 +70,22 @@ pub struct Loosely {
 /// The caches of one site.
 #[derive(Debug)]
 pub struct SiteCaches {
-    dir: Option<PathBuf>,
+    files: Option<Arc<dyn SiteFiles>>,
     inside: Mutex<Inside>,
 }
 
 /// Those of all sites, for one profile.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Caches {
     dir: Option<PathBuf>,
+    files: Option<FilesOf>,
     sites: Mutex<HashMap<String, Arc<SiteCaches>>>,
+}
+
+impl std::fmt::Debug for Caches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Caches")
+    }
 }
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -85,8 +94,24 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Caches {
     pub fn new(dir: Option<PathBuf>) -> Caches {
+        let files = dir.clone().map(|d| {
+            let f: FilesOf = Arc::new(move |site: &str| {
+                Arc::new(Folder(d.join(file_name(site)))) as Arc<dyn SiteFiles>
+            });
+            f
+        });
         Caches {
             dir,
+            files,
+            sites: Default::default(),
+        }
+    }
+
+    /// Kept where `files` says (3.4: a room's are the window's).
+    pub fn with_files(files: Option<FilesOf>) -> Caches {
+        Caches {
+            dir: None,
+            files,
             sites: Default::default(),
         }
     }
@@ -95,7 +120,7 @@ impl Caches {
         let mut all = guard(&self.sites);
         let new = || {
             Arc::new(SiteCaches {
-                dir: self.dir.as_ref().map(|d| d.join(file_name(site))),
+                files: self.files.as_ref().map(|f| f(site)),
                 inside: Default::default(),
             })
         };
@@ -261,9 +286,10 @@ impl SiteCaches {
         if !i.loaded {
             i.loaded = true;
             let text = self
-                .dir
+                .files
                 .as_ref()
-                .and_then(|d| std::fs::read_to_string(d.join("list")).ok());
+                .and_then(|f| f.read("list"))
+                .and_then(|b| String::from_utf8(b).ok());
             if let Some(t) = text {
                 if i.read(&t).is_none() {
                     *i = Inside {
@@ -277,19 +303,14 @@ impl SiteCaches {
     }
 
     fn save(&self, i: &Inside) {
-        if let Some(d) = &self.dir {
-            let _ = std::fs::create_dir_all(d);
-            crate::profile::write_private(&d.join("list"), &i.written());
+        if let Some(f) = &self.files {
+            let _ = f.replace("list", i.written().as_bytes());
         }
     }
 
-    fn body_file(&self, body: u64) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(body.to_string()))
-    }
-
     fn drop_body(&self, k: &Kept) {
-        if let Some(f) = self.body_file(k.body) {
-            let _ = std::fs::remove_file(f);
+        if let Some(f) = &self.files {
+            f.remove(&k.body.to_string());
         }
     }
 
@@ -349,12 +370,10 @@ impl SiteCaches {
         };
         let size = bytes.len();
         let mut here = None;
-        match self.body_file(body) {
+        match &self.files {
             Some(f) => {
-                if let Some(d) = f.parent() {
-                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(&f, &bytes).map_err(|e| e.to_string())?;
+                f.replace(&body.to_string(), &bytes)
+                    .map_err(|e| e.to_string())?;
                 if size <= KEEP {
                     here = Some(bytes.into());
                 }
@@ -413,7 +432,7 @@ impl SiteCaches {
             .find(|k| k.body == body)?;
         match &k.here {
             Some(b) => Some(b.to_vec()),
-            None => std::fs::read(self.body_file(body)?).ok(),
+            None => self.files.as_ref()?.read(&body.to_string()),
         }
     }
 

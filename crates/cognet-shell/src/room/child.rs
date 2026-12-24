@@ -264,7 +264,7 @@ pub fn run() -> i32 {
             .expect("thread");
     }
     // The first message says what the room is for.
-    let (site, size, javascript, sandbox) = loop {
+    let (site, size, javascript, sandbox, keeps) = loop {
         match rx.recv() {
             Ok(Event::Msg(ToRoom::Hello {
                 site,
@@ -274,13 +274,14 @@ pub fn run() -> i32 {
                 javascript,
                 zoom: _,
                 sandbox,
-            })) => break (site, (width, height, scale), javascript, sandbox),
+                keeps,
+            })) => break (site, (width, height, scale), javascript, sandbox, keeps),
             Ok(Event::Gone) | Err(_) => return 0,
             Ok(_) => continue,
         }
     };
     cognet_engine::text::set_font_source(Box::new(Fonts(link.clone(), Mutex::new(None))));
-    let fetcher = Fetcher::for_room(link.clone());
+    let fetcher = Fetcher::for_room(link.clone(), &site, keeps);
     // The sandbox goes up once the process has all it needs to start.
     let walls = if sandbox {
         super::sandbox::enter()

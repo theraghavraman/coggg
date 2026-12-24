@@ -6,6 +6,7 @@
 
 use crate::crew::{Plan, Role, WorkerHold};
 use crate::mail::{Address, Letter, Mailbox, Work};
+use cognet_browser::sitefiles::{Folder, SiteFiles};
 use cognet_browser::caches::{escape, headers_from, unescape};
 use cognet_browser::clients::{Behalf, Client, Controller, Guide, Said, Wanted};
 use cognet_browser::framed::Framed;
@@ -15,7 +16,6 @@ use cognet_browser::Fetcher;
 use cognet_script::{unique, Ask, Datum};
 use std::any::Any;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -133,7 +133,9 @@ struct Inside {
 pub struct Services {
     me: Weak<Services>,
     seed: Seed,
-    dir: Option<PathBuf>,
+    /// Where registrations are kept: the profile's folder, or (in a room)
+    /// the window's folder for the room's site.
+    files: Option<Arc<dyn SiteFiles>>,
     inside: Mutex<Inside>,
 }
 
@@ -673,11 +675,16 @@ impl Services {
         if fetcher.guide().is_some() {
             return;
         }
-        let dir = fetcher.profile_dir().map(|d| d.join("services"));
+        let files: Option<Arc<dyn SiteFiles>> = match fetcher.link() {
+            Some(_) => fetcher.room_files("services"),
+            None => fetcher
+                .profile_dir()
+                .map(|d| Arc::new(Folder(d.join("services"))) as Arc<dyn SiteFiles>),
+        };
         fetcher.set_guide(Arc::new_cyclic(|me| Services {
             me: me.clone(),
             seed: fetcher.seed(),
-            dir,
+            files,
             inside: Default::default(),
         }));
     }
@@ -690,9 +697,10 @@ impl Services {
         let mut i = guard(&self.inside);
         if !i.loaded {
             i.loaded = true;
-            let files = self.dir.as_ref().and_then(|d| std::fs::read_dir(d).ok());
-            for f in files.into_iter().flatten().flatten() {
-                let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+            let names = self.files.as_ref().map(|f| f.list()).unwrap_or_default();
+            for (name, _) in names {
+                let bytes = self.files.as_ref().and_then(|f| f.read(&name));
+                let text = bytes.and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
                 if let Some(r) = self.read(&text) {
                     i.all.push(r);
                 }
@@ -701,11 +709,11 @@ impl Services {
         i
     }
 
-    fn file(&self, r: &Registration) -> Option<PathBuf> {
+    fn file(&self, r: &Registration) -> Option<String> {
         // Those in frames of other sites go with the program.
-        let d = self.dir.as_ref().filter(|_| r.framed.is_none())?;
+        self.files.as_ref().filter(|_| r.framed.is_none())?;
         let name = [r.key.as_str(), r.scope.as_str()].join("\n");
-        Some(d.join(cognet_browser::databases::file_name(&name)))
+        Some(cognet_browser::databases::file_name(&name))
     }
 
     fn save(&self, r: &Registration) {
@@ -726,10 +734,9 @@ impl Services {
                 }
             }
         }
-        if let Some(d) = file.parent() {
-            cognet_browser::profile::create_private_dir(d);
+        if let Some(files) = &self.files {
+            let _ = files.replace(&file, out.as_bytes());
         }
-        cognet_browser::profile::write_private(&file, &out);
     }
 
     fn read(&self, text: &str) -> Option<Arc<Registration>> {
@@ -1039,8 +1046,8 @@ impl Services {
             let active = if used { None } else { now.active.take() };
             [now.installing.take(), now.waiting.take(), active]
         };
-        if let Some(f) = file {
-            let _ = std::fs::remove_file(f);
+        if let (Some(f), Some(files)) = (file, &self.files) {
+            files.remove(&f);
         }
         for v in all.into_iter().flatten() {
             v.become_(State::Redundant);
@@ -1159,8 +1166,8 @@ impl Guide for Services {
             let versions = [now.installing, now.waiting, now.active];
             versions.into_iter().flatten().for_each(|v| v.stop());
         }
-        if let Some(d) = &self.dir {
-            let _ = std::fs::remove_dir_all(d);
+        if let Some(f) = &self.files {
+            f.remove_all();
         }
     }
 

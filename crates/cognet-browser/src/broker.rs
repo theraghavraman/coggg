@@ -116,6 +116,26 @@ pub enum Ask {
     SetClipboardText {
         text: String,
     },
+    /// A file of what a site keeps (see [`crate::sitefiles`]): `op` is
+    /// one of [`file_op`].
+    Files {
+        store: String,
+        key: String,
+        op: u8,
+        name: String,
+        at: u64,
+        bytes: Bytes,
+    },
+}
+
+/// Kinds of [`Ask::Files`].
+pub mod file_op {
+    pub const LIST: u8 = 0;
+    pub const READ: u8 = 1;
+    pub const REPLACE: u8 = 2;
+    pub const APPEND_AT: u8 = 3;
+    pub const REMOVE: u8 = 4;
+    pub const REMOVE_ALL: u8 = 5;
 }
 
 wire_enum!(Ask {
@@ -130,6 +150,7 @@ wire_enum!(Ask {
     FontFile { path },
     ClipboardText {},
     SetClipboardText { text },
+    Files { store, key, op, name, at, bytes },
 });
 
 /// An answer from the window.
@@ -174,6 +195,9 @@ pub enum Answer {
     File {
         bytes: Bytes,
     },
+    Listing {
+        files: Vec<(String, u64)>,
+    },
     /// Parts of a reply to a script.
     Head {
         response: WireResponse,
@@ -217,6 +241,7 @@ wire_enum!(Answer {
     Texts { texts },
     Pairs { local, session },
     File { bytes },
+    Listing { files },
     Head { response },
     Body { bytes },
     Open { protocol },
@@ -882,6 +907,56 @@ impl Desk<'_> {
                 (self.clipboard)(Some(text));
                 out(Answer::Ok {});
             }
+            Ask::Files {
+                store,
+                key,
+                op,
+                name,
+                at,
+                bytes,
+            } => {
+                out(self.files(&store, &key, op, &name, at, &bytes.0));
+            }
+        }
+    }
+
+    /// A file of what the room's site keeps.
+    fn files(&self, store: &str, key: &str, op: u8, name: &str, at: u64, bytes: &[u8]) -> Answer {
+        use crate::sitefiles::{name_ok, Folder, SiteFiles, STORES};
+        let own = key == self.site || key_belongs(self.site, key);
+        if !STORES.contains(&store) || !own {
+            return refused("another site's files");
+        }
+        if op != file_op::LIST && op != file_op::REMOVE_ALL && !name_ok(name) {
+            return refused("not a name a site's file may have");
+        }
+        let Some(dir) = self.fetcher.profile_dir() else {
+            return refused("nothing is kept on disk");
+        };
+        let f = Folder(dir.join(store).join(crate::databases::file_name(key)));
+        let done = |r: std::io::Result<()>| match r {
+            Ok(()) => Answer::Ok {},
+            Err(e) => Answer::Text {
+                text: e.to_string(),
+            },
+        };
+        match op {
+            file_op::LIST => Answer::Listing { files: f.list() },
+            file_op::READ => match f.read(name) {
+                Some(b) => Answer::File { bytes: Bytes(b) },
+                None => refused("no such file"),
+            },
+            file_op::REPLACE => done(f.replace(name, bytes)),
+            file_op::APPEND_AT => done(f.append_at(name, at, bytes)),
+            file_op::REMOVE => {
+                f.remove(name);
+                Answer::Ok {}
+            }
+            file_op::REMOVE_ALL => {
+                f.remove_all();
+                Answer::Ok {}
+            }
+            _ => refused("no such thing to do"),
         }
     }
 
@@ -1040,5 +1115,181 @@ mod tests {
         let e = NavError::Http(404);
         let w: WireNavError = (&e).into();
         assert_eq!(NavError::from(w), e);
+    }
+
+    /// What a room may ask for, whatever it claims: a room for one site
+    /// gets nothing of another's (3.4).
+    #[test]
+    fn a_room_gets_nothing_of_other_sites() {
+        let dir = std::env::temp_dir().join(format!("cognet-desk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = Fetcher::with_profile(&dir);
+        let now = crate::profile::now();
+        for (site, cookie) in [("https://bank.example/", "money=1"), ("https://a.example/", "mine=1")] {
+            f.cookies()
+                .store_from_script(&u(site), cookie, now)
+                .unwrap();
+        }
+        f.storage().of(Some("https://bank.example".into()), 1)[0]
+            .lock()
+            .unwrap()
+            .insert("k".into(), "secret".into());
+        let fonts = || vec!["/fonts/a.ttf".to_string()];
+        let desk = Desk {
+            fetcher: &f,
+            site: "https://a.example",
+            fonts: &fonts,
+            may_paste: false,
+            clipboard: &|_| Some("clip".into()),
+        };
+        let ask = |a: Ask| {
+            let mut got = Vec::new();
+            desk.serve(a, &mut |x| {
+                got.push(x);
+                true
+            });
+            got.pop().unwrap()
+        };
+        let no = |a: &Answer| matches!(a, Answer::Refused { .. });
+        // Its own cookies, and not the bank's.
+        assert_eq!(
+            ask(Ask::Cookies {
+                url: u("https://a.example/x"),
+                framed: None
+            }),
+            Answer::Text {
+                text: "mine=1".into()
+            }
+        );
+        assert!(no(&ask(Ask::Cookies {
+            url: u("https://bank.example/"),
+            framed: None
+        })));
+        assert!(no(&ask(Ask::SetCookie {
+            url: u("https://bank.example/"),
+            value: "money=0".into(),
+            framed: None
+        })));
+        // Pretending to be a frame on its own page doesn't open the bank's
+        // jar either: that is kept apart.
+        let framed = Some(WireFramed {
+            around: vec![u("https://a.example/")],
+            scripts: true,
+            alone: false,
+        });
+        assert_eq!(
+            ask(Ask::Cookies {
+                url: u("https://bank.example/"),
+                framed,
+            }),
+            Answer::Text { text: "".into() }
+        );
+        // Storage, files of a site, fonts, the clipboard.
+        assert!(no(&ask(Ask::Storage {
+            key: "https://bank.example".into(),
+            tab: 1
+        })));
+        for (store, key, name) in [
+            ("databases", "https://bank.example", "x.db"),
+            ("databases", "https://a.example", "../../cookies.txt"),
+            ("profile", "https://a.example", "x"),
+        ] {
+            assert!(
+                no(&ask(Ask::Files {
+                    store: store.into(),
+                    key: key.into(),
+                    op: file_op::READ,
+                    name: name.into(),
+                    at: 0,
+                    bytes: Bytes::default(),
+                })),
+                "{store} {key} {name}"
+            );
+        }
+        assert!(no(&ask(Ask::FontFile {
+            path: "/etc/passwd".into()
+        })));
+        assert!(no(&ask(Ask::ClipboardText {})));
+        // Pages and files: not another site's page, not a file, not
+        // Cognet's own pages, and not for another site's page.
+        let hop = |url: &str, first_party: Option<&str>, destination: &str| Ask::Hop {
+            url: u(url),
+            limit: 1000,
+            accept: "*/*".into(),
+            opts: Opts {
+                first_party: first_party.map(u),
+                destination: destination.into(),
+                ..Default::default()
+            },
+            origin: "null".into(),
+            hops: 0,
+            from: None,
+        };
+        for a in [
+            hop("https://bank.example/", None, "document"),
+            hop("file:///etc/passwd", None, "document"),
+            hop("file:///etc/passwd", Some("https://a.example/"), "image"),
+            hop("cognet://settings/", None, "document"),
+            hop("https://bank.example/x.png", Some("https://bank.example/"), "image"),
+        ] {
+            assert!(no(&ask(a.clone())), "{a:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A site's folder of a store, kept by the window for a room.
+pub struct RoomFiles {
+    pub link: Arc<dyn Broker>,
+    pub store: &'static str,
+    pub key: String,
+}
+
+impl RoomFiles {
+    fn ask(&self, op: u8, name: &str, at: u64, bytes: &[u8]) -> Answer {
+        self.link.ask(Ask::Files {
+            store: self.store.into(),
+            key: self.key.clone(),
+            op,
+            name: name.into(),
+            at,
+            bytes: Bytes(bytes.to_vec()),
+        })
+    }
+    fn done(a: Answer) -> std::io::Result<()> {
+        match a {
+            Answer::Ok {} => Ok(()),
+            Answer::Text { text } | Answer::Refused { why: text } => {
+                Err(std::io::Error::other(text))
+            }
+            _ => Err(std::io::Error::other("no answer")),
+        }
+    }
+}
+
+impl crate::sitefiles::SiteFiles for RoomFiles {
+    fn list(&self) -> Vec<(String, u64)> {
+        match self.ask(file_op::LIST, "", 0, &[]) {
+            Answer::Listing { files } => files,
+            _ => Vec::new(),
+        }
+    }
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        match self.ask(file_op::READ, name, 0, &[]) {
+            Answer::File { bytes } => Some(bytes.0),
+            _ => None,
+        }
+    }
+    fn replace(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        Self::done(self.ask(file_op::REPLACE, name, 0, bytes))
+    }
+    fn append_at(&self, name: &str, at: u64, bytes: &[u8]) -> std::io::Result<()> {
+        Self::done(self.ask(file_op::APPEND_AT, name, at, bytes))
+    }
+    fn remove(&self, name: &str) {
+        self.ask(file_op::REMOVE, name, 0, &[]);
+    }
+    fn remove_all(&self) {
+        self.ask(file_op::REMOVE_ALL, "", 0, &[]);
     }
 }

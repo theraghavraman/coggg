@@ -2571,6 +2571,15 @@ impl BrowserApp {
     }
 
     pub fn cursor(&self) -> CursorKind {
+        if let Some(r) = &self.remote {
+            if self.menu.is_none() && self.over_room(self.mouse.0, self.mouse.1) {
+                return match r.cursor {
+                    1 => CursorKind::Pointer,
+                    2 => CursorKind::Text,
+                    _ => CursorKind::Default,
+                };
+            }
+        }
         let over_find_field =
             self.find.is_some() && rect_contains(self.find_bar_parts().0, self.mouse);
         let over_find_button = self.find.is_some() && {

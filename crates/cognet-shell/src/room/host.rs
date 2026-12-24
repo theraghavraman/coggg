@@ -209,6 +209,7 @@ impl Rooms {
             javascript: self.javascript.get(),
             zoom,
             sandbox: self.sandbox,
+            keeps: self.fetcher.profile_dir().is_some(),
         });
         self.inner.borrow_mut().rooms.insert(id, room);
         let reader = Reader {

@@ -217,6 +217,8 @@ fn run() -> Result<(), String> {
     let mut no_js = std::env::var_os("COGNET_NO_JS").is_some();
     let mut timing = false;
     let mut extensions: Vec<String> = Vec::new();
+    let mut one_process = std::env::var_os("COGNET_ONE_PROCESS").is_some();
+    let mut no_sandbox = std::env::var_os("COGNET_NO_SANDBOX").is_some();
     let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -245,6 +247,8 @@ fn run() -> Result<(), String> {
                     .map_err(|_| "--extension-button wants a number, from 0")?,
             )),
             "--no-js" => no_js = true,
+            "--one-process" => one_process = true,
+            "--no-sandbox" => no_sandbox = true,
             // Before any page is loaded, so before any engine looks.
             "--no-jit" => std::env::set_var("COGNET_JS_NO_JIT", "1"),
             "--timing" => timing = true,
@@ -532,6 +536,22 @@ fn run() -> Result<(), String> {
         app.force_no_javascript();
     }
     app.set_private(private);
+    // Pages run in rooms of their own, one process per site (3.4).
+    if !one_process {
+        let proxy = Mutex::new(event_loop.create_proxy());
+        let wake = move || {
+            let p = proxy.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = p.send_event(UserEvent::Rooms);
+        };
+        let mut rooms = cognet_shell::room::host::Rooms::new(
+            cognet_shell::room::host::Rooms::default_exe(),
+            fetcher.clone(),
+            Arc::new(wake),
+        );
+        rooms.sandbox = !no_sandbox;
+        rooms.javascript.set(!no_js && fetcher.settings().javascript);
+        app.rooms = Some(Rc::new(rooms));
+    }
     // The window uses the system clipboard, opened on the first Copy, Cut
     // or Paste.
     app.set_clipboard(Box::new(SystemClipboard::default()));
@@ -646,6 +666,8 @@ enum UserEvent {
     Image(u64, Url, cognet_engine::image::ImageStatus),
     /// Something that runs beside a page has left word for it.
     Mail,
+    /// A room has news (3.4).
+    Rooms,
     Font(
         Box<cognet_shell::app::FontJob>,
         Result<Arc<cognet_engine::webfont::FontData>, String>,
@@ -973,6 +995,9 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(r) = &self.app.rooms {
+            r.end_all();
+        }
         let session = self.app.session_text();
         self.fetcher.save_session(&session);
         self.fetcher.storage().save();
@@ -1036,6 +1061,11 @@ impl Shell {
             UserEvent::Mail => {
                 self.app.read_mail();
                 self.after_input();
+            }
+            UserEvent::Rooms => {
+                if self.app.room_news() {
+                    self.after_input();
+                }
             }
             UserEvent::Image(generation, url, status) => {
                 self.app.finish_image(generation, &url, status);
