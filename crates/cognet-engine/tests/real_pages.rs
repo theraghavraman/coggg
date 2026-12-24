@@ -223,7 +223,7 @@ fn image_items(r: &Rendering, n: NodeId) -> Vec<(Rect, Arc<RgbaImage>, Option<Re
         .iter()
         .filter(|i| i.node == Some(n))
         .filter_map(|i| match &i.paint {
-            Paint::Image { rect, image } => Some((*rect, image.clone(), i.clip)),
+            Paint::Image { rect, image } => Some((*rect, image.clone(), i.clip.map(|c| c.rect))),
             _ => None,
         })
         .collect()

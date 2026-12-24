@@ -3528,6 +3528,8 @@ impl BrowserApp {
         // Fixed boxes (2.0) are painted last and don't scroll.
         let fixed_visible = Rect::new(0.0, 0.0, pr.width, pr.height);
         let page_oy = oy;
+        // Boxes with round corners that are being drawn into.
+        let mut open: Vec<((u32, bool), crate::canvas::Corners)> = Vec::new();
         for (item, is_fixed) in dl
             .items
             .iter()
@@ -3551,6 +3553,17 @@ impl BrowserApp {
                 }
                 None => pr,
             };
+            let rounds = dl.rounds_of(item.clip);
+            let same = rounds.iter().zip(&open);
+            let same = same.take_while(|(r, o)| o.0 == (**r, is_fixed)).count();
+            while open.len() > same {
+                open.pop().into_iter().for_each(|o| canvas.round_off(o.1));
+            }
+            for n in &rounds[same..] {
+                let r = &dl.rounds[*n as usize - 1];
+                let at = Rect::new(r.rect.x + ox, r.rect.y + oy, r.rect.width, r.rect.height);
+                open.push(((*n, is_fixed), canvas.corners(at, r.radii)));
+            }
             match &item.paint {
                 Paint::Rect { rect, color } => {
                     canvas.fill_rect(
@@ -3690,6 +3703,10 @@ impl BrowserApp {
                     }
                 }
             }
+        }
+
+        while let Some(o) = open.pop() {
+            canvas.round_off(o.1);
         }
 
         let pr = window;

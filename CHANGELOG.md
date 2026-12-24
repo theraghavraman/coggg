@@ -25,6 +25,8 @@ data and hold other pages.
   other browsers (`mousemove`, `pointerdown`, `wheel`, `keydown` …), and
   controls answer the click, not the press.
 - `document.open`, `document.write` and `document.close` write a page anew.
+- **Round corners** cut off what is inside: round pictures, canvases and frames,
+  and boxes with `overflow: hidden`.
 - **Borders** can be dashed, dotted, double, carved (`groove`, `inset`) and
   raised (`ridge`, `outset`). A page's background covers the whole window.
 - **Pages begin sooner.** What every page's scripts need first takes 6

@@ -688,3 +688,28 @@ fn a_gradient_of_the_body_is_the_whole_pages() {
     assert_eq!(p.pixel(5, 400), 0xff0000);
     assert_eq!(p.pixel(580, 400), 0x0000ff);
 }
+
+#[test]
+fn round_corners_keep_what_is_inside() {
+    let mut p = open(&[
+        ("/", "<!DOCTYPE html><style>body{margin:0;background:#fff} .r{position:absolute;top:10px;border-radius:30px;overflow:hidden;width:100px;height:100px}</style>\
+            <div class=r style='left:10px;background:#ccc'><div style='height:100px;background:#00f'></div></div>\
+            <iframe class=r style='left:120px;border:0' srcdoc='<body style=\"background:#080\">'></iframe>\
+            <div class=r style='left:230px;border:10px solid #f00;border-radius:30px;width:80px;height:80px'><div class=r style='top:0;left:0;border-radius:0;background:#ff0'></div></div>\
+            <canvas id=c class=r width=100 height=100 style='left:340px'></canvas>\
+            <script>const g=document.getElementById('c').getContext('2d');g.fillStyle='#f0f';g.fillRect(0,0,100,100)</script>"),
+    ]);
+    for (left, color) in [(10, 0x0000ff), (120, 0x008800), (340, 0xff00ff)] {
+        for (x, y) in [(1, 1), (98, 1), (1, 98), (98, 98)] {
+            assert_eq!(p.pixel(left + x, 10 + y), 0xffffff, "{left} {x} {y}");
+        }
+        for (x, y) in [(50, 0), (0, 50), (99, 50), (50, 99), (12, 12), (87, 87)] {
+            assert_eq!(p.pixel(left + x, 10 + y), color, "{left} {x} {y}");
+        }
+    }
+    // Inside the border the corners are rounder by its width.
+    assert_eq!(p.pixel(231, 11), 0xffffff);
+    assert_eq!(p.pixel(230 + 14, 10 + 14), 0xff0000);
+    assert_eq!(p.pixel(230 + 17, 10 + 17), 0xffff00);
+    assert_eq!(p.pixel(230 + 50, 10 + 50), 0xffff00);
+}

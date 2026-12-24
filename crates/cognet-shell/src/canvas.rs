@@ -17,6 +17,19 @@ pub struct Canvas {
     glyphs: HashMap<GlyphKey, cognet_engine::webfont::Glyph>,
 }
 
+/// The pixels behind the round corners of a box.
+pub struct Corners(Vec<Corner>);
+
+struct Corner {
+    from: (u32, u32),
+    to: (u32, u32),
+    centre: (f32, f32),
+    radius: f32,
+    left: bool,
+    top: bool,
+    behind: Vec<tiny_skia::PremultipliedColorU8>,
+}
+
 /// tan(14°): the slant of synthesized oblique text (CSS Fonts 4 default).
 const OBLIQUE_SLANT: f32 = 0.2493;
 
@@ -79,6 +92,80 @@ impl Canvas {
         p.set_color(sk_color(c));
         p.anti_alias = false;
         p
+    }
+
+    /// What is behind the corners of a box with round ones, before anything
+    /// in the box is drawn. [`Canvas::round_off`] puts it back afterwards.
+    pub fn corners(&self, r: Rect, radii: [f32; 4]) -> Corners {
+        let s = self.scale;
+        let (x0, y0) = (r.x * s, r.y * s);
+        let (x1, y1) = (r.right() * s, r.bottom() * s);
+        let (w, h) = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        let mut all = Vec::new();
+        for (i, radius) in radii.iter().enumerate() {
+            let (left, top) = (matches!(i, 0 | 3), i < 2);
+            let radius = radius * s;
+            let cx = if left { x0 + radius } else { x1 - radius };
+            let cy = if top { y0 + radius } else { y1 - radius };
+            let xs = if left { (x0, cx) } else { (cx, x1) };
+            let ys = if top { (y0, cy) } else { (cy, y1) };
+            let px = |v: f32, most: f32| v.clamp(0.0, most) as u32;
+            let (fx, tx) = (px(xs.0.floor(), w), px(xs.1.ceil(), w));
+            let (fy, ty) = (px(ys.0.floor(), h), px(ys.1.ceil(), h));
+            if radius < 0.5 || fx >= tx || fy >= ty {
+                continue;
+            }
+            let width = self.pixmap.width() as usize;
+            let pixels = self.pixmap.pixels();
+            let mut behind = Vec::with_capacity(((tx - fx) * (ty - fy)) as usize);
+            for y in fy as usize..ty as usize {
+                behind.extend_from_slice(&pixels[y * width + fx as usize..y * width + tx as usize]);
+            }
+            all.push(Corner {
+                from: (fx, fy),
+                to: (tx, ty),
+                centre: (cx, cy),
+                radius,
+                left,
+                top,
+                behind,
+            });
+        }
+        Corners(all)
+    }
+
+    pub fn round_off(&mut self, c: Corners) {
+        let width = self.pixmap.width() as usize;
+        let pixels = self.pixmap.pixels_mut();
+        for c in c.0 {
+            let mut behind = c.behind.iter();
+            for y in c.from.1..c.to.1 {
+                let row = &mut pixels[y as usize * width..][c.from.0 as usize..c.to.0 as usize];
+                let dy = y as f32 + 0.5 - c.centre.1;
+                for (x, (now, before)) in (c.from.0..).zip(row.iter_mut().zip(&mut behind)) {
+                    let dx = x as f32 + 0.5 - c.centre.0;
+                    // Beyond the centre the box goes straight on.
+                    let dx = if c.left { dx.min(0.0) } else { dx.max(0.0) };
+                    let dy = if c.top { dy.min(0.0) } else { dy.max(0.0) };
+                    let out = (dx * dx + dy * dy).sqrt() - c.radius + 0.5;
+                    if out <= 0.0 || now == before {
+                        continue;
+                    }
+                    let out = (out.min(1.0) * 256.0) as u32;
+                    let mix =
+                        |a: u8, b: u8| ((a as u32 * (256 - out) + b as u32 * out + 128) >> 8) as u8;
+                    let a = mix(now.alpha(), before.alpha());
+                    let part = |n: u8, b: u8| mix(n, b).min(a);
+                    let mixed = tiny_skia::PremultipliedColorU8::from_rgba(
+                        part(now.red(), before.red()),
+                        part(now.green(), before.green()),
+                        part(now.blue(), before.blue()),
+                        a,
+                    );
+                    *now = mixed.unwrap_or(*before);
+                }
+            }
+        }
     }
 
     /// Fill `r` (logical px), clipped to `clip`.

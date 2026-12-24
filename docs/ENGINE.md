@@ -217,6 +217,9 @@ start page as "Images (v0.3)").
   is on disk too, 5 million characters for a site.
 - **Mouse, pointer, wheel and key events** come as the standards say, also
   `setPointerCapture`. No dragging and dropping, no touch.
+- **Round corners** (`Clip` and `Round` in `display.rs`) clip pictures, frames,
+  background pictures and what `overflow` keeps inside. Clicks still count in
+  the corners.
 - **Borders** in all styles (`borders.rs`). The background of `<html>` or
   `<body>` covers the canvas.
 - Find in page, the Tab key and Select all stay in the page they were begun in
@@ -1225,7 +1228,7 @@ WebGL, service workers, shadow
 trees, container queries, CSS nesting inside unusual rules, sync between devices, importing from other browsers,
 extensions, media playback, uploading files from forms, AVIF and other image formats beyond
 PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, `subgrid`,
-multiple background layers, rounded clipping of images and children,
+multiple background layers,
 the few flexbox details listed above as unsupported, table column
 backgrounds, `empty-cells`, `counter()` in generated content,
 media features other than min-/max-width, complex text shaping

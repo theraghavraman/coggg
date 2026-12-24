@@ -3,7 +3,7 @@
 //! defaults); this draws what is inside: text, ticks, arrows, the slider.
 
 use crate::css::values::Color;
-use crate::display::{DisplayItem, Paint};
+use crate::display::{Clip, DisplayItem, Paint};
 use crate::dom::NodeId;
 use crate::forms::ControlType;
 use crate::layout::{ControlPaint, Rect, SELECT_ARROW_W};
@@ -34,7 +34,7 @@ const SELECTED_ROW: Color = Color {
     a: 255,
 };
 
-fn push(out: &mut Vec<DisplayItem>, node: NodeId, clip: Option<Rect>, paint: Paint) {
+fn push(out: &mut Vec<DisplayItem>, node: NodeId, clip: Option<Clip>, paint: Paint) {
     out.push(DisplayItem {
         node: Some(node),
         paint,
@@ -50,7 +50,7 @@ pub(crate) fn paint_control(
     node: NodeId,
     content: Rect,
     c: &ControlPaint,
-    clip: Option<Rect>,
+    clip: Option<Clip>,
     out: &mut Vec<DisplayItem>,
 ) {
     // Text is clipped to the content box, and to any ancestor clip.

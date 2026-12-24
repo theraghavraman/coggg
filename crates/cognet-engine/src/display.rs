@@ -111,9 +111,41 @@ pub enum GradientGeometry {
 pub struct DisplayItem {
     pub node: Option<NodeId>,
     pub paint: Paint,
-    /// Clip rectangle in document coordinates (from `overflow` other than
-    /// `visible` on an ancestor, or a background's border box).
-    pub clip: Option<Rect>,
+    /// What keeps it inside (from `overflow` other than `visible` on an
+    /// ancestor, or a background's border box), in document coordinates.
+    pub clip: Option<Clip>,
+}
+
+/// A clip: a rectangle, and the round corners inside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clip {
+    pub rect: Rect,
+    /// Its innermost [`Round`] in [`DisplayList::rounds`], counted from 1;
+    /// 0 if there is none.
+    pub round: u32,
+}
+
+impl From<Rect> for Clip {
+    fn from(rect: Rect) -> Clip {
+        Clip { rect, round: 0 }
+    }
+}
+
+impl std::ops::Deref for Clip {
+    type Target = Rect;
+    fn deref(&self) -> &Rect {
+        &self.rect
+    }
+}
+
+/// A box with round corners that what is in it doesn't reach over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Round {
+    pub rect: Rect,
+    /// Top left, top right, bottom right, bottom left.
+    pub radii: [f32; 4],
+    /// The one around it, as in [`Clip::round`].
+    pub within: u32,
 }
 
 impl DisplayItem {
@@ -212,9 +244,23 @@ pub struct DisplayList {
     pub painted: bool,
     pub width: f32,
     pub height: f32,
+    /// What [`Clip::round`] refers to.
+    pub rounds: Vec<Round>,
 }
 
 impl DisplayList {
+    /// The round corners of a clip, from the outside in.
+    pub fn rounds_of(&self, clip: Option<Clip>) -> Vec<u32> {
+        let mut all = Vec::new();
+        let mut at = clip.map_or(0, |c| c.round);
+        while let Some(r) = self.rounds.get((at as usize).wrapping_sub(1)) {
+            all.push(at);
+            at = r.within;
+        }
+        all.reverse();
+        all
+    }
+
     pub fn items_for(&self, node: NodeId) -> usize {
         self.items.iter().filter(|i| i.node == Some(node)).count()
     }
@@ -241,6 +287,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
     let painted = skip_bg.is_some();
     let mut items = Vec::new();
     let mut fixed = Vec::new();
+    let mut rounds = Vec::new();
     if let Some(root) = &layout.root {
         let p = Painter {
             styles,
@@ -249,6 +296,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             backgrounds: &layout.backgrounds,
             clips: &layout.clips,
             scrollers: &layout.scrollers,
+            rounds: Default::default(),
             fixed: std::cell::RefCell::new(Vec::new()),
             doc,
             window: Rect::new(0.0, 0.0, layout.viewport_width, layout.viewport_height),
@@ -257,6 +305,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             p.paint_canvas(n, root, layout, &mut items);
         }
         p.paint_stack(root, None, &mut items);
+        rounds = p.rounds.into_inner();
         let mut layers = p.fixed.into_inner();
         layers.sort_by_key(|(z, _)| *z);
         fixed = layers.into_iter().flat_map(|(_, v)| v).collect();
@@ -270,6 +319,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         painted,
         width: layout.viewport_width,
         height: layout.height,
+        rounds,
     }
 }
 
@@ -278,17 +328,10 @@ fn paint_inline_box(
     node: NodeId,
     st: &ComputedStyle,
     bb: Rect,
-    clip: Option<Rect>,
+    clip: Option<Clip>,
     out: &mut Vec<DisplayItem>,
 ) {
-    let radii: [f32; 4] = std::array::from_fn(|i| {
-        st.border_radius[i]
-            .resolve(bb.width)
-            .unwrap_or(0.0)
-            .min(bb.width / 2.0)
-            .min(bb.height / 2.0)
-            .max(0.0)
-    });
+    let radii = radii_of(st, bb);
     let rounded = radii.iter().any(|r| *r > 0.0);
     if !st.background_color.is_transparent() {
         out.push(DisplayItem {
@@ -323,8 +366,8 @@ fn fit_object(
     st: &ComputedStyle,
     img: &RgbaImage,
     content: Rect,
-    clip: Option<Rect>,
-) -> (Rect, Option<Rect>) {
+    clip: Option<Clip>,
+) -> (Rect, Option<Clip>) {
     let (iw, ih) = (img.css_size().0 as f32, img.css_size().1 as f32);
     if st.object_fit == ObjectFit::Fill || iw <= 0.0 || ih <= 0.0 {
         return (content, clip);
@@ -363,7 +406,7 @@ fn paint_image(
     content: Rect,
     info: Option<&ImageLayoutInfo>,
     styles: &Styles,
-    clip: Option<Rect>,
+    clip: Option<Clip>,
     out: &mut Vec<DisplayItem>,
 ) {
     let Some(info) = info else { return };
@@ -436,6 +479,7 @@ struct Painter<'a> {
     backgrounds: &'a HashMap<NodeId, Arc<RgbaImage>>,
     clips: &'a HashMap<NodeId, Rect>,
     scrollers: &'a [crate::layout::Scroller],
+    rounds: std::cell::RefCell<Vec<Round>>,
     /// Fixed layers found while painting: (z-index, their paint).
     fixed: std::cell::RefCell<Vec<(i32, Vec<DisplayItem>)>>,
     doc: &'a Document,
@@ -519,25 +563,98 @@ impl Painter<'_> {
     }
 }
 
-fn clip_with(a: Option<Rect>, b: Rect) -> Option<Rect> {
-    match a {
-        Some(a) => Some(a.intersection(&b).unwrap_or(Rect::new(b.x, b.y, 0.0, 0.0))),
-        None => Some(b),
-    }
+pub(crate) fn clip_with(a: Option<Clip>, b: Rect) -> Option<Clip> {
+    Some(match a {
+        Some(a) => Clip {
+            rect: a.intersection(&b).unwrap_or(Rect::new(b.x, b.y, 0.0, 0.0)),
+            round: a.round,
+        },
+        None => b.into(),
+    })
+}
+
+/// The radii of a box's corners, of its border box `bb`.
+fn radii_of(st: &ComputedStyle, bb: Rect) -> [f32; 4] {
+    std::array::from_fn(|i| {
+        st.border_radius[i]
+            .resolve(bb.width)
+            .unwrap_or(0.0)
+            .min(bb.width / 2.0)
+            .min(bb.height / 2.0)
+            .max(0.0)
+    })
 }
 
 impl Painter<'_> {
+    /// `clip` with the box `inner` inside it, whose corners are as round as
+    /// those of the border box `bb` leave them.
+    fn clip_round(
+        &self,
+        clip: Option<Clip>,
+        st: &ComputedStyle,
+        bb: Rect,
+        inner: Rect,
+    ) -> Option<Clip> {
+        let radii = radii_of(st, bb);
+        let clip = clip_with(clip, inner)?;
+        let by = [
+            inner.y - bb.y,
+            bb.right() - inner.right(),
+            bb.bottom() - inner.bottom(),
+            inner.x - bb.x,
+        ];
+        let (rect, radii) = borders::shrunk(bb, radii, by);
+        if radii.iter().all(|r| *r < 0.5) {
+            return Some(clip);
+        }
+        let mut rounds = self.rounds.borrow_mut();
+        let new = Round {
+            rect,
+            radii,
+            within: clip.round,
+        };
+        // The same one is asked for more than once.
+        if rounds.last() != Some(&new) {
+            rounds.push(new);
+        }
+        Some(Clip {
+            round: rounds.len() as u32,
+            ..clip
+        })
+    }
+
+    /// The clip for a picture or page that is a box's content, if the box
+    /// has round corners.
+    fn clip_content(
+        &self,
+        clip: Option<Clip>,
+        node: NodeId,
+        bb: Rect,
+        content: Rect,
+    ) -> Option<Clip> {
+        match self.styles.get(node) {
+            Some(st) if radii_of(st, bb).iter().any(|r| *r > 0.0) => {
+                let control = self.images.get(&node).is_some_and(|i| i.control.is_some());
+                if control {
+                    return clip;
+                }
+                self.clip_round(clip, st, bb, content)
+            }
+            _ => clip,
+        }
+    }
+
     /// Paint a box as the root of a stacking layer: positioned boxes with a
     /// negative z-index first, then the box and its normal-flow content,
     /// then floats, then positioned boxes by z-index (document order for
     /// equal values).
-    fn paint_stack(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
+    fn paint_stack(&self, b: &LayoutBox, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
         let mut normal = Vec::new();
-        let mut floats: Vec<(&LayoutBox, Option<Rect>)> = Vec::new();
+        let mut floats: Vec<(&LayoutBox, Option<Clip>)> = Vec::new();
         // Each with the clip where it was found: a positioned box sits under
         // its containing block in the layout tree, so that is the clip of
         // the boxes that really contain it.
-        let mut positioned: Vec<(i32, &LayoutBox, Option<Rect>)> = Vec::new();
+        let mut positioned: Vec<(i32, &LayoutBox, Option<Clip>)> = Vec::new();
         self.paint_flow(b, clip, true, &mut normal, &mut floats, &mut positioned);
         positioned.sort_by_key(|(z, b, _)| (*z, b.order));
         for (_, pb, pclip) in positioned.iter().filter(|(z, ..)| *z < 0) {
@@ -555,11 +672,11 @@ impl Painter<'_> {
     fn paint_flow<'b>(
         &self,
         b: &'b LayoutBox,
-        clip: Option<Rect>,
+        clip: Option<Clip>,
         is_root: bool,
         out: &mut Vec<DisplayItem>,
-        floats: &mut Vec<(&'b LayoutBox, Option<Rect>)>,
-        positioned: &mut Vec<(i32, &'b LayoutBox, Option<Rect>)>,
+        floats: &mut Vec<(&'b LayoutBox, Option<Clip>)>,
+        positioned: &mut Vec<(i32, &'b LayoutBox, Option<Clip>)>,
     ) {
         if !is_root {
             match b.layer {
@@ -594,7 +711,7 @@ impl Painter<'_> {
                     b.dims.content,
                     self.images.get(&node),
                     self.styles,
-                    clip,
+                    self.clip_content(clip, node, b.dims.border_box(), b.dims.content),
                     out,
                 );
             }
@@ -612,7 +729,7 @@ impl Painter<'_> {
                 });
             }
             if let Some(r) = self.clips.get(&node) {
-                child_clip = clip_with(clip, *r);
+                child_clip = self.clip_round(clip, st, b.dims.border_box(), *r);
             }
         }
         for c in &b.children {
@@ -624,7 +741,7 @@ impl Painter<'_> {
 
     /// A thin bar at the right of a scrolling box that shows how far its
     /// content is scrolled.
-    fn paint_scroll_thumb(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
+    fn paint_scroll_thumb(&self, b: &LayoutBox, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
         let Some(node) = b.node else {
             return;
         };
@@ -660,18 +777,11 @@ impl Painter<'_> {
         b: &LayoutBox,
         node: NodeId,
         st: &ComputedStyle,
-        clip: Option<Rect>,
+        clip: Option<Clip>,
         out: &mut Vec<DisplayItem>,
     ) {
         let bb = b.dims.border_box();
-        let radii: [f32; 4] = std::array::from_fn(|i| {
-            st.border_radius[i]
-                .resolve(bb.width)
-                .unwrap_or(0.0)
-                .min(bb.width / 2.0)
-                .min(bb.height / 2.0)
-                .max(0.0)
-        });
+        let radii = radii_of(st, bb);
         let rounded = radii.iter().any(|r| *r > 0.0);
         // Outer shadows go under the background, last layer first.
         for sh in st.box_shadow.iter().rev().filter(|s| !s.inset) {
@@ -728,6 +838,11 @@ impl Painter<'_> {
         let own = Some(node) != self.skip_bg;
         if let Some(img) = self.backgrounds.get(&node).filter(|_| own) {
             let b = (b.dims.padding_box(), b.dims.border_box());
+            let clip = if rounded {
+                self.clip_round(clip, st, bb, bb)
+            } else {
+                clip
+            };
             if !masked {
                 let how = (
                     st.background_size,
@@ -780,7 +895,7 @@ impl Painter<'_> {
         borders::paint(node, bb, &borders, clip, out);
     }
 
-    fn paint_lines(&self, b: &LayoutBox, clip: Option<Rect>, out: &mut Vec<DisplayItem>) {
+    fn paint_lines(&self, b: &LayoutBox, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
         for line in &b.lines {
             for ib in &line.inline_boxes {
                 // An image or form control paints its own box below.
@@ -836,7 +951,7 @@ impl Painter<'_> {
                         content,
                         self.images.get(&f.owner),
                         self.styles,
-                        clip,
+                        self.clip_content(clip, f.owner, f.rect, content),
                         out,
                     );
                     continue;
@@ -892,7 +1007,7 @@ fn paint_background_image(
     (size, position, repeat): (BgSize, (BgPos, BgPos), BgRepeat),
     (area, paint_area): (Rect, Rect),
     img: &Arc<RgbaImage>,
-    clip: Option<Rect>,
+    clip: Option<Clip>,
     out: &mut Vec<DisplayItem>,
 ) {
     if img.width == 0 || img.height == 0 || area.width <= 0.0 || area.height <= 0.0 {
@@ -977,7 +1092,7 @@ fn gradient_item(
     g: &crate::style::effects::Gradient,
     bb: Rect,
     radii: [f32; 4],
-    clip: Option<Rect>,
+    clip: Option<Clip>,
 ) -> DisplayItem {
     use crate::style::effects::GradientKind;
     let (geometry, len) = match g.kind {

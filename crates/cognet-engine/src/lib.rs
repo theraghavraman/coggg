@@ -34,7 +34,7 @@ pub mod top;
 pub mod validity;
 pub mod webfont;
 
-pub use display::{DisplayItem, DisplayList, Paint};
+pub use display::{Clip, DisplayItem, DisplayList, Paint};
 pub use dom::{Document, NodeId};
 pub use layout::{LayoutTree, Rect};
 pub use style::Styles;

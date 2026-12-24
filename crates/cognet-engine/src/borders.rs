@@ -2,7 +2,7 @@
 //! styles that look like something carved or raised.
 
 use crate::css::values::Color;
-use crate::display::{DisplayItem, Paint};
+use crate::display::{Clip, DisplayItem, Paint};
 use crate::dom::NodeId;
 use crate::layout::Rect;
 use crate::style::BorderStyle;
@@ -200,7 +200,7 @@ fn band(line: &[(f32, f32)], w: f32) -> Vec<(f32, f32)> {
 
 struct Painting<'a> {
     node: NodeId,
-    clip: Option<Rect>,
+    clip: Option<Clip>,
     out: &'a mut Vec<DisplayItem>,
 }
 
@@ -346,7 +346,7 @@ impl Painting<'_> {
 }
 
 /// `bb` and its corners without `by` of the border's width on each side.
-fn shrunk(bb: Rect, radii: [f32; 4], by: [f32; 4]) -> (Rect, [f32; 4]) {
+pub(crate) fn shrunk(bb: Rect, radii: [f32; 4], by: [f32; 4]) -> (Rect, [f32; 4]) {
     let [t, r, b, l] = by;
     let rect = Rect::new(
         bb.x + l,
@@ -364,7 +364,7 @@ pub(crate) fn paint(
     node: NodeId,
     bb: Rect,
     b: &Borders,
-    clip: Option<Rect>,
+    clip: Option<Clip>,
     out: &mut Vec<DisplayItem>,
 ) {
     use BorderStyle::*;
