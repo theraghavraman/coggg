@@ -43,6 +43,14 @@ pub fn floor(x: f32) -> f32 {
     }
 }
 
+/// A whole number, already without a fraction, as an integer; anything for
+/// very large ones.
+#[inline(always)]
+pub fn whole(x: f32) -> i32 {
+    const BIG: f32 = 12_582_912.0;
+    ((x + BIG).to_bits() as i32).wrapping_sub(BIG.to_bits() as i32)
+}
+
 #[inline(always)]
 pub fn round(x: f32) -> f32 {
     if x.abs() < 4_194_304.0 {

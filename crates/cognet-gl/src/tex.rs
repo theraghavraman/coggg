@@ -357,8 +357,8 @@ type Wholes = [i32; N];
 
 /// Two neighbours along one direction, and how far it is to the second.
 #[inline(always)]
-fn along(p: &Floats, size: &Floats, off: i32, how: Wrap, smooth: bool) -> ([Wholes; 2], Floats) {
-    use crate::math::floor;
+fn along(p: &Floats, (size, wide): (&Floats, &Wholes), off: i32, how: Wrap, smooth: bool) -> ([Wholes; 2], Floats) {
+    use crate::math::{floor, whole};
     let (mut a, mut b, mut t) = ([0; N], [0; N], [0.0; N]);
     let half = if smooth { 0.5 } else { 0.0 };
     macro_rules! each {
@@ -368,8 +368,8 @@ fn along(p: &Floats, size: &Floats, off: i32, how: Wrap, smooth: bool) -> ([Whol
                 let v = $first - half;
                 let f = floor(v);
                 t[k] = v - f;
-                let $m = $n as i32;
-                let i = f as i32 + off;
+                let $m = wide[k];
+                let i = whole(f) + off;
                 let last = $m - 1;
                 a[k] = {
                     let $i = i;
@@ -629,12 +629,19 @@ impl<'a> Bound<'a> {
             level[i] = which[i] * per + sides[i];
         }
         let one = self.all[which[0] as usize * per as usize];
-        let mut size = [one.width as f32, one.height as f32, one.depth as f32].map(|v| [v; N]);
-        if which.iter().any(|w| *w != which[0]) {
+        let same = level.iter().fold(0, |a, l| a | (l ^ level[0])) == 0;
+        let size = |l: &Level| [l.width as i32, l.height as i32, l.depth as i32];
+        let mut wide = size(one).map(|v| [v; N]);
+        if !same {
             for i in 0..N {
-                let l = self.all[level[i] as usize];
-                (size[0][i], size[1][i], size[2][i]) =
-                    (l.width as f32, l.height as f32, l.depth as f32);
+                let s = size(self.all[level[i] as usize]);
+                (0..3).for_each(|k| wide[k][i] = s[k]);
+            }
+        }
+        let mut size = [[0f32; N]; 3];
+        for (s, w) in size.iter_mut().zip(&wide) {
+            for i in 0..N {
+                s[i] = w[i] as f32;
             }
         }
         let ways = if dim == Dim::Cube {
@@ -642,41 +649,35 @@ impl<'a> Bound<'a> {
         } else {
             self.how.wrap
         };
-        let (xs, tx) = along(&at[0], &size[0], l.offset[0], ways[0], smooth);
-        let (ys, ty) = along(&at[1], &size[1], l.offset[1], ways[1], smooth);
+        let (xs, tx) = along(&at[0], (&size[0], &wide[0]), l.offset[0], ways[0], smooth);
+        let (ys, ty) = along(&at[1], (&size[1], &wide[1]), l.offset[1], ways[1], smooth);
         let mut zs = [[0i32; N]; 2];
         let mut tz = [0f32; N];
         if dim == Dim::D3 {
-            (zs, tz) = along(&at[2], &size[2], l.offset[2], ways[2], smooth);
+            (zs, tz) = along(&at[2], (&size[2], &wide[2]), l.offset[2], ways[2], smooth);
         } else if dim == Dim::Array {
             for i in 0..N {
                 zs[0][i] = (at[2][i].round_ties_even() as i32)
                     .max(0)
-                    .min(size[2][i] as i32 - 1);
+                    .min(wide[2][i] - 1);
             }
         }
         let compare = l.compare.as_ref().zip(self.how.compare);
-        if !smooth {
-            let mut c = [[0f32; N]; 4];
-            self.read(
-                &level,
-                &place(&size, &xs[0], &ys[0], &zs[0]),
-                compare,
-                l.want,
-                &mut c,
-            );
-            *out = c;
-            return;
-        }
         let flat = Flat {
             b: self,
             level: &level,
-            size: &size,
+            same,
+            wide: &wide,
             places: [&xs, &ys],
             t: [&tx, &ty],
             compare,
             want: l.want,
         };
+        if !smooth {
+            let p = flat.row(0, &zs[0]);
+            flat.read(&add(&p, &xs[0]), out);
+            return;
+        }
         flat.mix(&zs[0], out);
         if dim == Dim::D3 {
             let mut more = [[0f32; N]; 4];
@@ -694,44 +695,121 @@ impl<'a> Bound<'a> {
             }
         }
     }
+}
+
+#[inline(always)]
+fn add(a: &Wholes, b: &Wholes) -> Wholes {
+    let mut p = [0; N];
+    for i in 0..N {
+        p[i] = a[i].wrapping_add(b[i]);
+    }
+    p
+}
+
+/// Texels of one layer for 64 pixels.
+struct Flat<'a> {
+    b: &'a Bound<'a>,
+    /// Which size and side each looks at, and whether all look at one.
+    level: &'a [u32; N],
+    same: bool,
+    wide: &'a [Wholes; 3],
+    /// Each pixel's two columns and rows, and how far between them it is.
+    places: [&'a [Wholes; 2]; 2],
+    t: [&'a Floats; 2],
+    compare: Option<(&'a Floats, u32)>,
+    want: [bool; 4],
+}
+
+impl Flat<'_> {
+    /// Where the texels of a row begin.
+    #[inline(always)]
+    fn row(&self, n: usize, z: &Wholes) -> Wholes {
+        let (y, [w, h, _]) = (&self.places[1][n], self.wide);
+        let mut p = [0; N];
+        for i in 0..N {
+            p[i] = z[i]
+                .wrapping_mul(h[i])
+                .wrapping_add(y[i])
+                .wrapping_mul(w[i]);
+        }
+        p
+    }
+
+    #[inline(always)]
+    fn words(&self, place: &Wholes, raw: &mut [u32; N]) {
+        let one = self.b.all[self.level[0] as usize];
+        if let (true, Texels::Byte(v)) = (self.same, &one.texels) {
+            for i in 0..N {
+                if let Some(t) = v.get(place[i] as u32 as usize) {
+                    raw[i] = u32::from_le_bytes(*t);
+                }
+            }
+            return;
+        }
+        for i in 0..N {
+            if let Texels::Byte(v) = &self.b.all[self.level[i] as usize].texels {
+                if let Some(t) = v.get(place[i] as u32 as usize) {
+                    raw[i] = u32::from_le_bytes(*t);
+                }
+            }
+        }
+    }
+
+    /// The mix of four neighbours.
+    #[inline(always)]
+    fn mix(&self, z: &Wholes, out: &mut [Floats; 4]) {
+        let ([xs, _], [tx, ty]) = (self.places, self.t);
+        let rows = [self.row(0, z), self.row(1, z)];
+        let one = self.b.all[self.level[0] as usize];
+        if matches!(one.texels, Texels::Byte(_)) && !one.srgb && self.compare.is_none() {
+            let mut raw = [[0u32; N]; 4];
+            for (k, raw) in raw.iter_mut().enumerate() {
+                self.words(&add(&rows[k >> 1], &xs[k & 1]), raw);
+            }
+            let [a, b, c, d] = &raw;
+            for (k, o) in out.iter_mut().enumerate().filter(|k| self.want[k.0]) {
+                let part = |v: u32| (v >> (8 * k) & 255) as i32 as f32;
+                for i in 0..N {
+                    let (a, b, c, d) = (part(a[i]), part(b[i]), part(c[i]), part(d[i]));
+                    let top = a + (b - a) * tx[i];
+                    let low = c + (d - c) * tx[i];
+                    o[i] = (top + (low - top) * ty[i]) * (1.0 / 255.0);
+                }
+            }
+            return;
+        }
+        let mut four = [[[0f32; N]; 4]; 4];
+        for (k, c) in four.iter_mut().enumerate() {
+            self.read(&add(&rows[k >> 1], &xs[k & 1]), c);
+        }
+        for (k, o) in out.iter_mut().enumerate().filter(|k| self.want[k.0]) {
+            let [a, b, c, d] = &four;
+            let (a, b, c, d) = (&a[k], &b[k], &c[k], &d[k]);
+            for i in 0..N {
+                let top = a[i] + (b[i] - a[i]) * tx[i];
+                let low = c[i] + (d[i] - c[i]) * tx[i];
+                o[i] = top + (low - top) * ty[i];
+            }
+        }
+    }
 
     /// Texels by their places.
     #[inline(always)]
-    fn read(
-        &self,
-        level: &[u32; N],
-        place: &[u32; N],
-        compare: Option<(&Floats, u32)>,
-        want: [bool; 4],
-        c: &mut [Floats; 4],
-    ) {
-        let same = level.iter().all(|l| *l == level[0]);
-        let one = self.all[level[0] as usize];
+    fn read(&self, place: &Wholes, c: &mut [Floats; 4]) {
+        let want = self.want;
+        let one = self.b.all[self.level[0] as usize];
         let of = |i: usize| {
-            if same {
+            if self.same {
                 one
             } else {
-                self.all[level[i] as usize]
+                self.b.all[self.level[i] as usize]
             }
         };
+        let at = |i: usize| place[i] as u32 as usize;
         match &one.texels {
-            Texels::Byte(v) => {
+            Texels::Byte(_) => {
                 let mut raw = [0u32; N];
-                if same {
-                    for i in 0..N {
-                        raw[i] = u32::from_le_bytes(
-                            v.get(place[i] as usize).copied().unwrap_or_default(),
-                        );
-                    }
-                } else {
-                    for i in 0..N {
-                        if let Texels::Byte(v) = &of(i).texels {
-                            raw[i] = u32::from_le_bytes(
-                                v.get(place[i] as usize).copied().unwrap_or_default(),
-                            );
-                        }
-                    }
-                }
+                self.words(place, &mut raw);
                 let plain = if one.srgb { 3 } else { 0 };
                 for (k, c) in c.iter_mut().enumerate().filter(|k| want[k.0]) {
                     let by = 8 * k as u32;
@@ -750,16 +828,18 @@ impl<'a> Bound<'a> {
             Texels::Float(_) => {
                 for i in 0..N {
                     if let Texels::Float(v) = &of(i).texels {
-                        let t = v.get(place[i] as usize).copied().unwrap_or_default();
-                        (0..4).for_each(|k| c[k][i] = t[k]);
+                        if let Some(t) = v.get(at(i)) {
+                            (0..4).for_each(|k| c[k][i] = t[k]);
+                        }
                     }
                 }
             }
             Texels::Int(_) => {
                 for i in 0..N {
                     if let Texels::Int(v) = &of(i).texels {
-                        let t = v.get(place[i] as usize).copied().unwrap_or_default();
-                        (0..4).for_each(|k| c[k][i] = f32::from_bits(t[k]));
+                        if let Some(t) = v.get(at(i)) {
+                            (0..4).for_each(|k| c[k][i] = f32::from_bits(t[k]));
+                        }
                     }
                 }
             }
@@ -769,65 +849,20 @@ impl<'a> Bound<'a> {
                 }
                 for i in 0..N {
                     if let Texels::Depth(v) = &of(i).texels {
-                        c[0][i] = v.get(place[i] as usize).copied().unwrap_or_default();
+                        if let Some(t) = v.get(at(i)) {
+                            c[0][i] = *t;
+                        }
                     }
                 }
             }
         }
-        if let Some((r, how)) = compare {
+        if let Some((r, how)) = self.compare {
             for i in 0..N {
                 let yes = compares(how, r[i].max(0.0).min(1.0), c[0][i]);
                 c[0][i] = yes as u32 as f32;
             }
             if want != [true, false, false, false] {
                 (c[1], c[2], c[3]) = ([0.0; N], [0.0; N], [1.0; N]);
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn place(size: &[Floats; 3], x: &Wholes, y: &Wholes, z: &Wholes) -> [u32; N] {
-    let mut p = [0; N];
-    for i in 0..N {
-        let (w, h) = (size[0][i] as i32, size[1][i] as i32);
-        p[i] = z[i]
-            .wrapping_mul(h)
-            .wrapping_add(y[i])
-            .wrapping_mul(w)
-            .wrapping_add(x[i]) as u32;
-    }
-    p
-}
-
-/// Four neighbours in one layer.
-struct Flat<'a> {
-    b: &'a Bound<'a>,
-    level: &'a [u32; N],
-    size: &'a [Floats; 3],
-    places: [&'a [Wholes; 2]; 2],
-    t: [&'a Floats; 2],
-    compare: Option<(&'a Floats, u32)>,
-    want: [bool; 4],
-}
-
-impl Flat<'_> {
-    /// Their mix.
-    #[inline(always)]
-    fn mix(&self, z: &Wholes, out: &mut [Floats; 4]) {
-        let ([xs, ys], [tx, ty]) = (self.places, self.t);
-        let mut four = [[[0f32; N]; 4]; 4];
-        for (k, c) in four.iter_mut().enumerate() {
-            let p = place(self.size, &xs[k & 1], &ys[k >> 1], z);
-            self.b.read(self.level, &p, self.compare, self.want, c);
-        }
-        for (k, o) in out.iter_mut().enumerate().filter(|k| self.want[k.0]) {
-            let [a, b, c, d] = &four;
-            let (a, b, c, d) = (&a[k], &b[k], &c[k], &d[k]);
-            for i in 0..N {
-                let top = a[i] + (b[i] - a[i]) * tx[i];
-                let low = c[i] + (d[i] - c[i]) * tx[i];
-                o[i] = top + (low - top) * ty[i];
             }
         }
     }
