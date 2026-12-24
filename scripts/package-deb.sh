@@ -45,13 +45,16 @@ Maintainer: The CoGgg authors <noreply@github.com>
 Installed-Size: $size
 Depends: libc6 (>= 2.39), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0
 Recommends: libwayland-client0, xdg-utils, fonts-noto-core
+Replaces: cognet
+Breaks: cognet
 Section: web
 Priority: optional
 Homepage: https://github.com/theraghavraman/cognet
 Description: Small browser that explains how it rendered any page
- CoGgg is an independent web browser with its own rendering engine. Turn on
- Inspect and click anything on a page to see which CSS rule won, which it
- beat, what was inherited and how the box got its size.
+ CoGgg (until 3.3 called Cognet) is an independent web browser with its own
+ rendering engine. Turn on Inspect and click anything on a page to see which
+ CSS rule won, which it beat, what was inherited and how the box got its
+ size.
 C
 mkdir -p "$OUT"
 dpkg-deb --root-owner-group --build "$root" "$OUT/$file" > /dev/null
