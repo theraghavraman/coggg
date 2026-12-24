@@ -1,7 +1,7 @@
-# Releasing Cognet
+# Releasing CoGgg
 
 GitHub Actions (`.github/workflows/build.yml`) builds, tests and packages
-Cognet for Linux, Windows and macOS on every push. Publishing a release
+CoGgg for Linux, Windows and macOS on every push. Publishing a release
 attaches the three builds to it.
 
 ## 1. Publish a release
@@ -14,17 +14,17 @@ attaches the three builds to it.
    version (for example `v2.0.0`), write what changed (CHANGELOG.md has it),
    and publish.
 4. The workflow runs again for the tag and attaches, each with a `.sha256`:
-   - `Cognet-VERSION-macos-universal.dmg` and `.zip`
-   - `cognet-VERSION-windows-x64-setup.exe` and `cognet-VERSION-windows-x64.zip`
-   - `cognet_VERSION_amd64.deb` and `cognet-VERSION-linux-x86_64.tar.gz`
+   - `CoGgg-VERSION-macos-universal.dmg` and `.zip`
+   - `coggg-VERSION-windows-x64-setup.exe` and `coggg-VERSION-windows-x64.zip`
+   - `coggg_VERSION_amd64.deb` and `coggg-VERSION-linux-x86_64.tar.gz`
 
-The update check in Cognet (`cognet://update`) asks the releases of the
+The update check in CoGgg (`coggg://update`) asks the releases of the
 repository that built it, so people see the new version once it is published.
 
 ## 2. Your app identifier (macOS)
 
-The app is `io.github.theraghavraman.cognet`. To use another reverse-DNS name
-you own, add it as `COGNET_BUNDLE_ID` under Settings > Secrets and variables >
+The app is `io.github.theraghavraman.coggg`. To use another reverse-DNS name
+you own, add it as `COGGG_BUNDLE_ID` under Settings > Secrets and variables >
 Actions > Variables. macOS ties permissions and notarization to it: settle it
 before the first signed release and keep it.
 
@@ -63,7 +63,7 @@ notarized app, which macOS still warns about.
 | `WINDOWS_CERTIFICATE` | The certificate as a `.pfx`, base64-encoded (PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx"))`) |
 | `WINDOWS_CERTIFICATE_PASSWORD` | The `.pfx` password |
 
-The workflow signs `cognet.exe` and the installer with SHA-256 and a timestamp. Certificates kept on a hardware token or in a cloud signing service
+The workflow signs `coggg.exe` and the installer with SHA-256 and a timestamp. Certificates kept on a hardware token or in a cloud signing service
 can't be exported as a `.pfx`; those need that provider's own signing step
 in place of this one.
 
@@ -75,5 +75,5 @@ in place of this one.
   `SECURITY.md` sends people there.
 - Run `scripts/site-check.sh` on a Mac to screenshot the sites in
   `docs/sites.txt` and look for pages that break.
-- Open `cognet://update` in the new build: it should say you have the
+- Open `coggg://update` in the new build: it should say you have the
   newest version.

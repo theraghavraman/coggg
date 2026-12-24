@@ -1,9 +1,9 @@
-# Checking Cognet on real sites
+# Checking CoGgg on real sites
 
 `docs/sites.txt` lists 22 sites that between them use the layouts the web
 is built from: plain documents, old table and float layouts, modern CSS
 with variables, flexbox and grid, forms, and image-heavy news pages.
-`scripts/site-check.sh` loads each one in Cognet, takes a screenshot and
+`scripts/site-check.sh` loads each one in CoGgg, takes a screenshot and
 writes `site-check/report.html` with all of them on one page.
 
 ```sh
@@ -25,7 +25,7 @@ For each screenshot, compare with the same page in your usual browser:
 4. **Images** appear at a sensible size and don't push the text off the
    page.
 5. **Forms** (search boxes, buttons) are drawn as controls and can be typed
-   into: run `cognet <address>` and try them.
+   into: run `coggg <address>` and try them.
 
 ## What is expected not to work yet
 
@@ -37,7 +37,7 @@ For each screenshot, compare with the same page in your usual browser:
   `translate()`.
 - Video and audio.
 
-When a page looks wrong, `cognet --explain ELEMENT_ID ADDRESS` (or Inspect
+When a page looks wrong, `coggg --explain ELEMENT_ID ADDRESS` (or Inspect
 in the window) shows which rule won each property and how the box was
 sized, which is usually enough to see which missing feature is to blame.
 
@@ -58,7 +58,7 @@ which is too seldom for machine code.
 
 The JavaScript engine is new, so the scripts were looked at most. All of this
 was done on a machine that can't reach most websites, in Chrome 159
-and in Cognet with the same steps.
+and in CoGgg with the same steps.
 
 **The same small app in 13 frameworks**, each in the version current in
 December 2026: React 19.3, Vue 3.5 (built, and compiled in the page), Svelte
@@ -76,7 +76,7 @@ gone through by its links and Back: the same as in Chrome at every step.
 
 **Elements and their functions**: about 180 questions about fields, forms,
 tables, ranges, style sheets, dialogs, popovers, events and `innerText` have the
-same answers as in Chrome. They are tests now (`crates/cognet-shell/tests/elements.rs`).
+same answers as in Chrome. They are tests now (`crates/coggg-shell/tests/elements.rs`).
 
 **Python** 3.14 through Pyodide starts in about 20 seconds (2 in Chrome) and
 then gives the right answers.
@@ -90,7 +90,7 @@ fit beside it.
 
 The list above has not been run for 2.3 yet: the machine it was built on
 can't reach most websites. Instead, copies of these sites were opened in
-Cognet and in Chrome side by side: the Rust Blog, Jekyll, PostCSS, Vue 2,
+CoGgg and in Chrome side by side: the Rust Blog, Jekyll, PostCSS, Vue 2,
 Bevy, Normalize.css, PyPI (one project page), mdBook, Python's list of PEPs,
 Tacit, Underscore, Tufte CSS, water.css, al-folio, and Bootstrap 2.1, 5.3 and
 6.0. Layout, colours, spacing and, with web fonts, line breaks agree closely.
@@ -106,8 +106,8 @@ Differences seen:
 **Frameworks.** The TodoMVC project has the same to-do app written with many
 frameworks. In each one that comes with all its files, a to-do was added by
 clicking and typing: 30 of 32 work. The two others, GWT and Enyo, load
-themselves in ways Cognet doesn't follow yet. In 23 of
-them a longer list was gone through in Cognet and in Chrome: add three, tick
+themselves in ways CoGgg doesn't follow yet. In 23 of
+them a longer list was gone through in CoGgg and in Chrome: add three, tick
 one, change one with a double click, show active and completed ones, clear,
 delete with the button that shows under the mouse, tick all, Back, Reload.
 React (three versions), Vue, Svelte, Angular, Preact, jQuery, Backbone,
@@ -119,7 +119,7 @@ apart from `RegExp.$1` and the text of functions made with `new Function`.
 
 ## Speed
 
-`cargo run --release -p cognet-engine --example bench` times each stage on
+`cargo run --release -p coggg-engine --example bench` times each stage on
 a generated page with 40,000 nodes and 2,400 style rules (or pass a saved
 `.html` file). On the build machine for 1.0:
 

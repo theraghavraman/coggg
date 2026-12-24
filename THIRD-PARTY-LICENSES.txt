@@ -1,6 +1,6 @@
-Software and fonts included in Cognet
+Software and fonts included in CoGgg
 
-Cognet itself is under the MIT licence or the Apache licence 2.0, at your
+CoGgg itself is under the MIT licence or the Apache licence 2.0, at your
 choice. It contains the packages below, each under its own licence. The
 licence texts follow the list.
 

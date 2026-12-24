@@ -1,11 +1,11 @@
 # Privacy
 
-Cognet collects nothing about you. It has no accounts, no analytics and no
+CoGgg collects nothing about you. It has no accounts, no analytics and no
 advertising, and it sends nothing to the people who make it.
 
 ## What stays on your computer
 
-Cognet keeps these in its own folder, so it can show them to you again:
+CoGgg keeps these in its own folder, so it can show them to you again:
 
 - history and bookmarks
 - cookies that sites set, what they keep with `localStorage`, IndexedDB,
@@ -15,8 +15,8 @@ Cognet keeps these in its own folder, so it can show them to you again:
 - crash reports: the page's address without the part after `?`, the error and
   the version. They are never sent; attach one to an issue if you want to.
 
-The folder is `~/Library/Application Support/Cognet` on macOS,
-`%APPDATA%\Cognet` on Windows and `~/.local/share/cognet` on Linux. On macOS
+The folder is `~/Library/Application Support/CoGgg` on macOS,
+`%APPDATA%\CoGgg` on Windows and `~/.local/share/coggg` on Linux. On macOS
 and Linux only your user account can read it. The files are not encrypted.
 
 **Settings > Clear browsing data** removes all of it except bookmarks,
@@ -30,7 +30,7 @@ Your network and the sites you visit can still see your visits.
 - **Pages you open**, and the pictures, styles, scripts and fonts they use, are
   asked for from their own servers (Google's, for the many sites that use
   Google Fonts), which see your internet address as with any
-  browser. Cognet names itself and its version, says it prefers English, and
+  browser. CoGgg names itself and its version, says it prefers English, and
   sends no `Referer`. (When a page's script asks another site for data, or its
   form is sent to one, that site is told the first site's name, as the web's
   rules require.) Cookies are sent only to the site of the page you are on;
@@ -46,6 +46,6 @@ Your network and the sites you visit can still see your visits.
 - **Extensions** you add may ask servers of their own, as their makers have
   decided. The page Extensions says what each one may do.
 
-Nothing else. In particular, Cognet does not check addresses against a list of
+Nothing else. In particular, CoGgg does not check addresses against a list of
 dangerous sites, because that would mean telling someone what you visit; it
 can't warn you about them either.

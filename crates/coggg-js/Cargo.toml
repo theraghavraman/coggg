@@ -1,0 +1,34 @@
+[package]
+name = "coggg-js"
+version = "0.3.1"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "CoGgg's own JavaScript engine: parser, interpreter, compiler to machine code, garbage collector and standard library, written from scratch without dependencies."
+
+[lib]
+name = "coggg_js"
+
+[[bin]]
+name = "cjs"
+path = "src/bin/cjs.rs"
+
+[[bin]]
+name = "test262"
+path = "src/bin/test262.rs"
+
+[[bin]]
+name = "wasmspec"
+path = "src/bin/wasmspec.rs"
+
+[features]
+default = ["jit"]
+# Machine code for what runs often. Without it the engine has no unsafe code.
+jit = []
+# Count which instructions run; for work on the engine itself.
+stats = []
+# Make machine code at once, to test it.
+eager = ["jit"]
+
+[dependencies]
+

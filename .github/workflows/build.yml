@@ -96,32 +96,32 @@ jobs:
 
       - name: Build
         env:
-          # The update check (cognet://update) asks this repository's releases.
-          COGNET_UPDATE_REPO: ${{ github.repository }}
+          # The update check (coggg://update) asks this repository's releases.
+          COGGG_UPDATE_REPO: ${{ github.repository }}
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
             cargo build --release --locked --target aarch64-apple-darwin
             cargo build --release --locked --target x86_64-apple-darwin
             mkdir -p target/release
-            lipo -create -output target/release/cognet \
-              target/aarch64-apple-darwin/release/cognet \
-              target/x86_64-apple-darwin/release/cognet
-            lipo -archs target/release/cognet
+            lipo -create -output target/release/coggg \
+              target/aarch64-apple-darwin/release/coggg \
+              target/x86_64-apple-darwin/release/coggg
+            lipo -archs target/release/coggg
           else
             cargo build --release --locked
           fi
 
       - name: Headless smoke test
         run: |
-          bin=target/release/cognet
-          [ "$RUNNER_OS" = Windows ] && bin=target/release/cognet.exe
+          bin=target/release/coggg
+          [ "$RUNNER_OS" = Windows ] && bin=target/release/coggg.exe
           "$bin" --version | tee version.txt
-          grep -q "cognet $VERSION" version.txt
-          "$bin" --screenshot select.png --size 1280x900 --select-all cognet://demo/select.html > select.txt
+          grep -q "coggg $VERSION" version.txt
+          "$bin" --screenshot select.png --size 1280x900 --select-all coggg://demo/select.html > select.txt
           grep -q "Visible start, then visible end." select.txt
           grep -q '        return f"Hello, {name}!"' select.txt
           if grep -Eq "screen reader label|never shown" select.txt; then echo "hidden text was copied" >&2; exit 1; fi
-          "$bin" --find lantern --find-next --screenshot find.png cognet://demo/find.html | tee find.txt
+          "$bin" --find lantern --find-next --screenshot find.png coggg://demo/find.html | tee find.txt
           grep -q 'find: "lantern" 2 of 8' find.txt
 
       - name: Window opens (Linux, virtual display)
@@ -130,7 +130,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q xvfb libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6
           set +e
-          xvfb-run -a timeout 8 target/release/cognet cognet://demo/select.html
+          xvfb-run -a timeout 8 target/release/coggg coggg://demo/select.html
           code=$?
           set -e
           echo "exit code $code (124 = still running when stopped)"
@@ -140,9 +140,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath target/release/cognet.exe -ArgumentList "cognet://demo/select.html" -PassThru
+          $p = Start-Process -FilePath target/release/coggg.exe -ArgumentList "coggg://demo/select.html" -PassThru
           Start-Sleep -Seconds 8
-          if ($p.HasExited) { Write-Error "cognet exited with code $($p.ExitCode)"; exit 1 }
+          if ($p.HasExited) { Write-Error "coggg exited with code $($p.ExitCode)"; exit 1 }
           if ($p.MainWindowTitle -eq "") { $p.Refresh() }
           Write-Host "window title: $($p.MainWindowTitle)"
           Stop-Process -Id $p.Id
@@ -150,7 +150,7 @@ jobs:
       - name: Window opens (macOS)
         if: runner.os == 'macOS'
         run: |
-          target/release/cognet cognet://demo/select.html &
+          target/release/coggg coggg://demo/select.html &
           pid=$!
           sleep 8
           kill -0 "$pid"
@@ -186,16 +186,16 @@ jobs:
           $pfx = Join-Path $env:RUNNER_TEMP "cert.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
-          & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target/release/cognet.exe
+          & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target/release/coggg.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $signtool.FullName verify /pa target/release/cognet.exe
+          & $signtool.FullName verify /pa target/release/coggg.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item $pfx
 
       - name: Package
         env:
-          COGNET_BUNDLE_ID: ${{ vars.COGNET_BUNDLE_ID }}
-          COGNET_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          COGGG_BUNDLE_ID: ${{ vars.COGGG_BUNDLE_ID }}
+          COGGG_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
@@ -205,13 +205,13 @@ jobs:
             Linux)
               scripts/package-linux.sh
               scripts/package-deb.sh
-              file="cognet-$VERSION-linux-x86_64.tar.gz"
-              extra="cognet_${VERSION}_amd64.deb"
+              file="coggg-$VERSION-linux-x86_64.tar.gz"
+              extra="coggg_${VERSION}_amd64.deb"
               ;;
             Windows)
-              name="cognet-$VERSION-windows-x64"
+              name="coggg-$VERSION-windows-x64"
               mkdir -p "dist/$name"
-              cp target/release/cognet.exe README.md PRIVACY.md LICENSE-MIT LICENSE-APACHE \
+              cp target/release/coggg.exe README.md PRIVACY.md LICENSE-MIT LICENSE-APACHE \
                 THIRD-PARTY-LICENSES.txt "dist/$name/"
               (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
               file="$name.zip"
@@ -227,28 +227,28 @@ jobs:
                 iscc=$(find_iscc || true)
               fi
               [ -n "$iscc" ] || { echo "Inno Setup's ISCC.exe was not found" >&2; exit 1; }
-              MSYS2_ARG_CONV_EXCL='*' "$iscc" /Q "/DVersion=$VERSION" 'packaging\windows\cognet.iss'
-              extra="cognet-$VERSION-windows-x64-setup.exe"
+              MSYS2_ARG_CONV_EXCL='*' "$iscc" /Q "/DVersion=$VERSION" 'packaging\windows\coggg.iss'
+              extra="coggg-$VERSION-windows-x64-setup.exe"
               ;;
             macOS)
-              COGNET_REQUIRE_UNIVERSAL=1 scripts/package-macos.sh
-              file="Cognet-$VERSION-macos-universal.zip"
-              (cd dist && ditto -c -k --keepParent Cognet.app "$file")
+              COGGG_REQUIRE_UNIVERSAL=1 scripts/package-macos.sh
+              file="CoGgg-$VERSION-macos-universal.zip"
+              (cd dist && ditto -c -k --keepParent CoGgg.app "$file")
               # Notarize when the Apple account secrets are set: Apple scans
               # the app, then the ticket is stapled so it opens without a
               # warning, even offline.
-              if [ -n "$COGNET_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
+              if [ -n "$COGGG_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
                 xcrun notarytool submit "dist/$file" --apple-id "$APPLE_ID" \
                   --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
-                xcrun stapler staple dist/Cognet.app
+                xcrun stapler staple dist/CoGgg.app
                 rm "dist/$file"
-                (cd dist && ditto -c -k --keepParent Cognet.app "$file")
-                spctl --assess --type execute --verbose dist/Cognet.app
+                (cd dist && ditto -c -k --keepParent CoGgg.app "$file")
+                spctl --assess --type execute --verbose dist/CoGgg.app
               fi
               # The disk image people drag the app out of.
               scripts/package-dmg.sh
-              extra="Cognet-$VERSION-macos-universal.dmg"
-              if [ -n "$COGNET_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
+              extra="CoGgg-$VERSION-macos-universal.dmg"
+              if [ -n "$COGGG_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
                 xcrun notarytool submit "dist/$extra" --apple-id "$APPLE_ID" \
                   --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
                 xcrun stapler staple "dist/$extra"
@@ -262,31 +262,31 @@ jobs:
           case "$RUNNER_OS" in
             Linux)
               tar -C "$check" -xzf "dist/$file"
-              scripts/smoke-test.sh "$check/cognet-$VERSION-linux-x86_64/cognet" "$VERSION"
+              scripts/smoke-test.sh "$check/coggg-$VERSION-linux-x86_64/coggg" "$VERSION"
               # Install the package as people will, and run what it installed.
               sudo apt-get install -y -q "./dist/$extra"
-              /usr/bin/cognet --version | grep -q "cognet $VERSION"
+              /usr/bin/coggg --version | grep -q "coggg $VERSION"
               ;;
             Windows)
               7z x -o"$check" "dist/$file" > /dev/null
-              "$check/cognet-$VERSION-windows-x64/cognet.exe" --version | grep -q "cognet $VERSION"
+              "$check/coggg-$VERSION-windows-x64/coggg.exe" --version | grep -q "coggg $VERSION"
               # Install for this user without questions, run, uninstall.
               MSYS2_ARG_CONV_EXCL='*' "dist/$extra" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-              installed="$LOCALAPPDATA/Programs/Cognet"
-              "$installed/cognet.exe" --version | grep -q "cognet $VERSION"
+              installed="$LOCALAPPDATA/Programs/CoGgg"
+              "$installed/coggg.exe" --version | grep -q "coggg $VERSION"
               MSYS2_ARG_CONV_EXCL='*' "$installed/unins000.exe" /VERYSILENT /NORESTART
               if [ "$HAS_WINDOWS_CERT" = true ]; then
                 signtool=$(ls "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/signtool.exe | sort | tail -1)
-                "$signtool" verify //pa //v "$check/cognet-$VERSION-windows-x64/cognet.exe"
+                "$signtool" verify //pa //v "$check/coggg-$VERSION-windows-x64/coggg.exe"
               fi
               ;;
             macOS)
-              if [ -n "$COGNET_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
+              if [ -n "$COGGG_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ]; then
                 scripts/verify-macos.sh "dist/$file" "$VERSION"
               else
                 ditto -x -k "dist/$file" "$check"
-                lipo "$check/Cognet.app/Contents/MacOS/cognet" -verify_arch arm64 x86_64
-                codesign --verify --deep --strict "$check/Cognet.app"
+                lipo "$check/CoGgg.app/Contents/MacOS/coggg" -verify_arch arm64 x86_64
+                codesign --verify --deep --strict "$check/CoGgg.app"
               fi
               ;;
           esac

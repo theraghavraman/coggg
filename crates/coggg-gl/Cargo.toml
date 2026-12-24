@@ -1,0 +1,9 @@
+[package]
+name = "coggg-gl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "CoGgg's 3D canvas: WebGL drawn by the processor, with a compiler for shaders."
+
+[dependencies]

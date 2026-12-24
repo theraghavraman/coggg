@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Local HTTP server for measuring how Cognet handles slow pages (2.0.1).
+"""Local HTTP server for measuring how CoGgg handles slow pages (2.0.1).
 
 Serves only 127.0.0.1 and logs each request with the time since the server
 started, so the order and length of every fetch can be read from the log:
 
     python3 fixtures/network/slow-server.py 8765 > server.log &
-    time target/release/cognet --timing --screenshot out.png \
+    time target/release/coggg --timing --screenshot out.png \
         http://127.0.0.1:8765/news.html
 
 Routes
@@ -18,7 +18,7 @@ Routes
   /slow-first-byte    waits 5 s before answering
   /trickle.html       a 200 KB page sent in small pieces over about 45 s
   /redirect           302 to /news.html
-  /broken-render      HTML that is served fast (the failure is Cognet's)
+  /broken-render      HTML that is served fast (the failure is CoGgg's)
 """
 
 import sys

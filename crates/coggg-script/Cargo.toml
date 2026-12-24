@@ -1,0 +1,21 @@
+[package]
+name = "coggg-script"
+description = "CoGgg JavaScript support: runs page scripts with CoGgg's own engine against CoGgg's own document tree, events and timers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+coggg-canvas = { path = "../coggg-canvas" }
+coggg-engine = { path = "../coggg-engine" }
+coggg-gl = { path = "../coggg-gl" }
+coggg-js = { path = "../coggg-js" }
+encoding_rs = "0.8"
+ring = "0.17"
+stacker = "0.1"
+url = "2"
+
+# The clock's time zone. Elsewhere the engine reads the system's own files.
+[target.'cfg(windows)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

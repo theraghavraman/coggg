@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Screenshot every site in docs/sites.txt with Cognet and write a report.
+# Screenshot every site in docs/sites.txt with CoGgg and write a report.
 #
-#   scripts/site-check.sh [COGNET_BINARY] [OUT_DIR]
+#   scripts/site-check.sh [COGGG_BINARY] [OUT_DIR]
 #
-# Defaults: ./target/release/cognet and ./site-check. Open OUT_DIR/report.html
+# Defaults: ./target/release/coggg and ./site-check. Open OUT_DIR/report.html
 # in any browser to look through the results. Each page gets 60 seconds;
 # pages that need JavaScript will look empty or partial, which is expected.
 set -u
-BIN="${1:-./target/release/cognet}"
+BIN="${1:-./target/release/coggg}"
 OUT="${2:-./site-check}"
 LIST="$(dirname "$0")/../docs/sites.txt"
 if [ ! -x "$BIN" ]; then
-  echo "Build first: cargo build --release   (or pass the path to cognet)" >&2
+  echo "Build first: cargo build --release   (or pass the path to coggg)" >&2
   exit 1
 fi
 # macOS has no `timeout` unless coreutils is installed (as gtimeout).
@@ -21,10 +21,10 @@ else T=""; fi
 mkdir -p "$OUT"
 REPORT="$OUT/report.html"
 {
-  echo '<!DOCTYPE html><meta charset="utf-8"><title>Cognet site check</title>'
+  echo '<!DOCTYPE html><meta charset="utf-8"><title>CoGgg site check</title>'
   echo '<style>body{font-family:sans-serif;margin:20px} .site{display:inline-block;width:420px;margin:0 16px 24px 0;vertical-align:top}'
   echo 'img{width:400px;border:1px solid #ccc} .bad{color:#b91c1c} .ok{color:#15803d} code{font-size:12px}</style>'
-  echo "<h1>Cognet site check</h1><p>$("$BIN" --version 2>/dev/null) · $(date)</p>"
+  echo "<h1>CoGgg site check</h1><p>$("$BIN" --version 2>/dev/null) · $(date)</p>"
 } > "$REPORT"
 n=0
 while IFS= read -r url; do

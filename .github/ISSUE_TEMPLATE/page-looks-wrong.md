@@ -8,6 +8,6 @@ labels: page
 
 **What you see, and what another browser shows** (screenshots help):
 
-**Cognet version** (menu > Settings, at the bottom) **and system:**
+**CoGgg version** (menu > Settings, at the bottom) **and system:**
 
 <!-- If you can: turn on Inspect, click the wrong part, and paste what the panel says. -->

@@ -1,4 +1,4 @@
-# Sites for the Cognet 1.0 check. One address per line; lines starting
+# Sites for the CoGgg 1.0 check. One address per line; lines starting
 # with # are comments. Chosen to cover the layouts real sites use, without
 # needing JavaScript to show their main content.
 

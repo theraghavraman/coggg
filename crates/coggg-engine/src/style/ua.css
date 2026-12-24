@@ -1,0 +1,115 @@
+/* CoGgg user-agent style sheet. Every rule here shows up in the inspector as
+   "user-agent stylesheet, line N" when it wins. */
+
+html, body, address, blockquote, center, dd, details, dialog, dir, div, dl, dt,
+fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header,
+hgroup, hr, legend, main, menu, nav, ol, p, pre, section, article, aside,
+summary, ul, li {
+  display: block;
+}
+
+table { display: table; border-spacing: 2px; border-collapse: separate; }
+caption { display: table-caption; }
+colgroup { display: table-column-group; }
+col { display: table-column; }
+thead { display: table-header-group; vertical-align: middle; }
+tbody { display: table-row-group; vertical-align: middle; }
+tfoot { display: table-footer-group; vertical-align: middle; }
+tr { display: table-row; vertical-align: inherit; }
+td, th { display: table-cell; vertical-align: inherit; }
+
+li { display: list-item; }
+
+head, style, script, title, meta, link, base, template, datalist,
+param, area, map, source, track, audio, video, object, embed {
+  display: none;
+}
+
+iframe { border: 2px inset #eee; }
+
+/* The hidden attribute (HTML standard, 15.3.1). Pages can still override
+   it with their own display value, as in other browsers. */
+[hidden]:not([hidden=until-found i]) { display: none; }
+
+/* Dialogs and popovers show when they are opened (HTML standard, 15.3.3). */
+dialog {
+  position: absolute; left: 0; right: 0; width: fit-content; height: fit-content;
+  margin: auto; border: solid; padding: 1em; background-color: white; color: black;
+}
+dialog:not([open]) { display: none; }
+dialog:modal {
+  position: fixed; top: 0; bottom: 0; overflow: auto;
+  max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);
+}
+dialog::backdrop { background-color: rgba(0, 0, 0, 0.1); }
+[popover] {
+  position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content;
+  height: fit-content; margin: auto; border: solid; padding: 0.25em;
+  overflow: auto; background-color: white; color: black;
+}
+[popover]:not(:popover-open):not(dialog[open]) { display: none; }
+
+body { margin: 8px; }
+
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold; }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; font-weight: bold; }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; font-weight: bold; }
+h4 { font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold; }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold; }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold; }
+
+p, dl, figure, pre { margin-top: 1em; margin-bottom: 1em; }
+blockquote { margin: 1em 40px; }
+figure { margin-left: 40px; margin-right: 40px; }
+dd { margin-left: 40px; }
+
+ul, ol, menu, dir { margin-top: 1em; margin-bottom: 1em; padding-left: 40px; }
+ul, menu, dir { list-style-type: disc; }
+ol { list-style-type: decimal; }
+ul ul, ol ul { list-style-type: circle; margin-top: 0; margin-bottom: 0; }
+ul ul ul, ol ul ul, ul ol ul { list-style-type: square; }
+ol ol, ul ol { margin-top: 0; margin-bottom: 0; }
+
+a[href] { color: #0000ee; text-decoration: underline; }
+
+b, strong, th, dt, legend { font-weight: bold; }
+details > summary { display: list-item; list-style: disclosure-closed inside; }
+details[open] > summary { list-style-type: disclosure-open; }
+pre, code, kbd, samp, tt, var { font-family: monospace; }
+pre, xmp, plaintext, listing { white-space: pre; }
+textarea { white-space: pre-wrap; }
+small, sub, sup { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
+big { font-size: larger; }
+mark { background-color: yellow; color: black; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+center { text-align: center; }
+th { text-align: center; }
+td, th { padding: 1px; }
+i, em, cite, var, dfn, address { font-style: italic; }
+caption { text-align: center; }
+
+hr { border-top: 1px solid #a0a0a0; margin-top: 0.5em; margin-bottom: 0.5em; }
+fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0; }
+/* Form controls (drawn by CoGgg; see layout/control.rs). */
+input, textarea, select, button { font-size: 13.333px; font-family: sans-serif; font-weight: normal; font-style: normal; color: black; line-height: normal; text-align: start; }
+input, textarea { background-color: white; border: 1px solid #767676; border-radius: 2px; padding: 1px 2px; }
+textarea { font-family: monospace; padding: 2px; }
+input[type=hidden] { display: none; }
+input[type=checkbox], input[type=radio] { border: 0; padding: 0; background-color: transparent; margin: 3px 3px 3px 4px; }
+input[type=radio] { margin: 3px 3px 0 5px; }
+input[type=range] { border: 0; padding: 0; background-color: transparent; margin: 2px; }
+input[type=file] { border: 0; padding: 0; background-color: transparent; }
+input[type=color] { background-color: #efefef; padding: 1px 2px; border-radius: 3px; }
+button, input[type=submit], input[type=reset], input[type=button], input[type=image] {
+  border: 1px solid #767676; border-radius: 3px; padding: 1px 6px; background-color: #efefef;
+  box-sizing: border-box; text-transform: none;
+}
+button { display: inline-block; text-align: center; }
+select { box-sizing: border-box; background-color: white; border: 1px solid #767676; border-radius: 3px; padding: 0 0 0 4px; }
+select[multiple], select[size] { padding: 0; border-radius: 0; }
+input:disabled, textarea:disabled, select:disabled { background-color: #fafafa; border-color: #c4c4c4; }
+button:disabled, input[type=submit]:disabled, input[type=reset]:disabled, input[type=button]:disabled { background-color: #f6f6f6; border-color: #c4c4c4; color: #757575; }
+option, optgroup { display: none; }

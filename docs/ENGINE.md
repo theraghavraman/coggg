@@ -1,31 +1,31 @@
-# How Cognet renders pages
+# How CoGgg renders pages
 
 What the engine supports, feature by feature, in the words of each release
 note, followed by the full property table and the layout rules. To download or
-use Cognet, start at the [README](../README.md). Newest changes:
+use CoGgg, start at the [README](../README.md). Newest changes:
 [CHANGELOG](../CHANGELOG.md).
 
 A later release can lift a limit an older section mentions; the changelog is
 the authority.
 
-**New in 0.2: responsive layout.** Cognet evaluates `@media (min-width)` and
+**New in 0.2: responsive layout.** CoGgg evaluates `@media (min-width)` and
 `@media (max-width)` against the page viewport and re-runs the cascade and
 layout when the window is resized, and it lays out a single-line subset of
 Flexbox. The inspector tells you which breakpoint a winning declaration came
 from (condition, line and the viewport width it matched at) and, for a flex
 item, its flex base size, its share of the free space and its resulting size.
-Try it at **`cognet://demo/responsive.html`** (linked from the start page as
+Try it at **`coggg://demo/responsive.html`** (linked from the start page as
 "Responsive cards (v0.2)").
 
 **New in 0.3: images.** `<img>` elements load real PNG and JPEG files, from
 the bundled demo or over HTTPS, and are laid out, painted, hit-tested and
-explained by Cognet's own engine. Sizing follows the HTML `width`/`height`
+explained by CoGgg's own engine. Sizing follows the HTML `width`/`height`
 attributes, CSS `width`, `height` and `max-width` (CSS wins over the
 attributes), and the image's own aspect ratio when one dimension is
 automatic. Clicking an image in Inspect mode shows its resolved address, load
 status, intrinsic size, rendered size and which inputs decided each
 dimension; an image that fails to load keeps a box with its alt text and the
-inspector says why. Try it at **`cognet://demo/images.html`** (linked from the
+inspector says why. Try it at **`coggg://demo/images.html`** (linked from the
 start page as "Images (v0.3)").
 
 **New in 0.4: usability.**
@@ -39,7 +39,7 @@ start page as "Images (v0.3)").
   highlighted, the bar shows "3 of 12", Enter and Shift+Enter (or Cmd+G and
   Shift+Cmd+G) move between matches and scroll the active one into view, and
   Esc closes it. Highlights stay aligned after scrolling, resizing and image
-  loads, and are recomputed for a new page. Try `cognet://demo/find.html`.
+  loads, and are recomputed for a new page. Try `coggg://demo/find.html`.
 - **Navigation:** links to `#fragments` of the same page scroll without
   reloading; Back/Forward return to the scroll position you left; Esc stops a
   page load or, once the page is shown, the remaining image loads; image
@@ -49,12 +49,12 @@ start page as "Images (v0.3)").
   monospace` now uses the monospace face; screen-reader-only text and skip
   links (`position: absolute` with a 1px box or a large negative `left`/`top`)
   are no longer drawn in the page; inline images inside flex columns are
-  painted where their line is. Offline copies: `cognet://demo/reading.html`.
+  painted where their line is. Offline copies: `coggg://demo/reading.html`.
 
 **New in 0.5: select and copy page text.**
 - Drag across page text to select it. Selection runs across words, bold,
   emphasis, inline code and links, over wrapped lines and across paragraphs.
-  Highlights are placed from Cognet's own line boxes, so they stay on the
+  Highlights are placed from CoGgg's own line boxes, so they stay on the
   words after scrolling, resizing and image loads.
 - Cmd+C (Ctrl+C) copies the selection when the page has focus. Copied text
   follows document order: wrapped lines are joined with spaces, paragraphs
@@ -69,23 +69,23 @@ start page as "Images (v0.3)").
   link selects text instead. In Inspect mode a click still selects the
   element. Going to another page clears the selection.
 - Cmd+W or Cmd+Q closes the window.
-- Try it at **`cognet://demo/select.html`** (linked from the start page as
+- Try it at **`coggg://demo/select.html`** (linked from the start page as
   "Select and copy (v0.5)").
 
 **New in 2.0 beta: safer, and closer to real sites.**
 - **Crash safety.** A bug in the engine on one page no longer closes the
-  browser: that page is replaced by a "Cognet stopped this page" page (Reload
+  browser: that page is replaced by a "CoGgg stopped this page" page (Reload
   tries again) and every other tab keeps working. A short report (the page's
   address without its query, the error, the version) is saved in the
   profile's `crash-reports` folder; private windows and headless runs save
   nothing.
-- **Downloads.** A link to something Cognet doesn't display (a zip, a PDF, an
+- **Downloads.** A link to something CoGgg doesn't display (a zip, a PDF, an
   installer) or that the server marks as an attachment is streamed to your
-  Downloads folder (`COGNET_DOWNLOAD_DIR` or `--download-dir` picks another).
+  Downloads folder (`COGGG_DOWNLOAD_DIR` or `--download-dir` picks another).
   The page stays and the status bar says what was saved. Names come from the
   server or the address, can't leave the folder, never overwrite a file
   (`report (1).pdf`), and a broken download leaves no half file behind.
-  `cognet://downloads` lists them. Cognet never opens or runs a download.
+  `coggg://downloads` lists them. CoGgg never opens or runs a download.
   An image opened on its own is shown on a page of its own.
 - **Interaction styles.** `:hover`, `:active`, `:focus`, `:focus-visible`,
   `:focus-within` and `:target` now match, and the page restyles as you
@@ -106,9 +106,9 @@ start page as "Images (v0.3)").
 
 **New in 2.0 release candidate: JavaScript.**
 - **Page scripts run.** Inline and external classic `<script>` elements run
-  in order after the page loads (since 3.0 on Cognet's own engine, before that on
-  Boa). Scripts change Cognet's own document
-  tree, so the layout, the painting and the inspector stay Cognet's own, and
+  in order after the page loads (since 3.0 on CoGgg's own engine, before that on
+  Boa). Scripts change CoGgg's own document
+  tree, so the layout, the painting and the inspector stay CoGgg's own, and
   Inspect still explains every box a script makes.
 - **The DOM most pages use:** `document.querySelector`/`All`, `getElementById`,
   creating, inserting, moving and removing elements, `textContent`,
@@ -129,7 +129,7 @@ start page as "Images (v0.3)").
   can't reach your own computer or local network.
 - **Safe by design:** scripts can't read files, can't open windows, and a
   runaway loop or deep recursion is stopped (the page shows the error in its
-  console) instead of freezing the browser. `--no-js` (or `COGNET_NO_JS=1`)
+  console) instead of freezing the browser. `--no-js` (or `COGGG_NO_JS=1`)
   turns scripts off. `--eval CODE` runs a line in the page for testing.
 - **Scrolling boxes.** `overflow: auto` and `overflow: scroll` boxes scroll
   with the mouse wheel (the box first, then the page once the box reaches
@@ -137,9 +137,9 @@ start page as "Images (v0.3)").
   from being clicked. Scripts can read and set `scrollTop`.
 - **Padding, margins and borders on inline text** (tags, badges, highlighted
   words) now take room on the line and paint around the text.
-- Try it at **`cognet://demo/script.html`** (a counter, tabs, a to-do list,
+- Try it at **`coggg://demo/script.html`** (a counter, tabs, a to-do list,
   form checks, a `fetch` and timers) and the new last section of
-  **`cognet://demo/effects.html`**.
+  **`coggg://demo/effects.html`**.
 
 **New in 2.1: icons, page grids and pictures as on live sites.**
 - **Inline `<svg>`** icons and logos are drawn, in the colours the page's CSS
@@ -155,7 +155,7 @@ start page as "Images (v0.3)").
   rest.
 - Not yet: SVG text, `subgrid`, rotation
   and scaling, gradient masks.
-- Try it at **`cognet://demo/icons.html`**.
+- Try it at **`coggg://demo/icons.html`**.
 
 **New in 2.2: everyday layouts.**
 - **Heights.** A percentage height counts when the box around it has a height
@@ -191,8 +191,8 @@ start page as "Images (v0.3)").
   names; `<meta http-equiv="refresh">`.
 
 **New in 3.3: extensions, 3D graphics and apps that work offline.**
-- **Extensions** (`cognet-browser/src/extensions/`, `cognet-shell/src/extensions.rs`,
-  `cognet-script/src/extension.js`). Manifest version 3 only. Content scripts have
+- **Extensions** (`coggg-browser/src/extensions/`, `coggg-shell/src/extensions.rs`,
+  `coggg-script/src/extension.js`). Manifest version 3 only. Content scripts have
   a world of their own: a second global object on the page's memory, with the
   page's document lent to it (`worlds.rs`), so nodes are shared and objects are
   not. Events, `postMessage` and records of changes cross as plain values.
@@ -202,9 +202,9 @@ start page as "Images (v0.3)").
   `bookmarks`, `notifications`, `identity.launchWebAuthFlow` and `i18n`. Not there:
   events of `webRequest`, `debugger`, `devtools`, `userScripts`, `tabCapture`,
   other programs (`nativeMessaging`), and manifest version 2.
-  `COGNET_EXTENSION_LOG=1` prints what their scripts write to the terminal, `calls`
+  `COGGG_EXTENSION_LOG=1` prints what their scripts write to the terminal, `calls`
   what they ask for too; `--extension FOLDER` adds one on the command line.
-- **WebGL 1 and 2** (`crates/cognet-gl`): the whole of the shader language, instances,
+- **WebGL 1 and 2** (`crates/coggg-gl`): the whole of the shader language, instances,
   uniform blocks, float and depth textures, several targets, antialiasing.
   Not there: transform feedback, compressed textures. A drawing that takes
   longer than ten seconds is given up, and the context with it.
@@ -230,7 +230,7 @@ start page as "Images (v0.3)").
   `frame-ancestors`; no other parts of a Content-Security-Policy. Storage,
   cookies and channels are kept apart for each site around a frame
   (`framed.rs`).
-- **Canvas** (`crates/cognet-canvas`): the whole of `CanvasRenderingContext2D`
+- **Canvas** (`crates/coggg-canvas`): the whole of `CanvasRenderingContext2D`
   but `filter`, `OffscreenCanvas`, `ImageBitmap`, `ImageData`. Up to 16,384 pixels
   a side. Pictures come out as PNG, whatever kind was asked for. The processor
   draws, not the graphics card.
@@ -251,7 +251,7 @@ start page as "Images (v0.3)").
   and don't go into frames.
 
 **New in 3.0: a JavaScript engine of its own.**
-- **The language** is run by `crates/cognet-js`; its README says what it passes
+- **The language** is run by `crates/coggg-js`; its README says what it passes
   and how fast it is, its DESIGN how it works. Differences to other browsers:
   no `Temporal`, `Intl` only for American English.
 - **Machine code** (3.1) for functions that run often; `--no-jit` turns it off.
@@ -261,7 +261,7 @@ start page as "Images (v0.3)").
   than the ten other scripts have while a page loads.
 - **TypeScript**: modules whose address ends in `.ts` or `.mts` run as they are.
   Other browsers don't do that.
-- **Limits.** `COGNET_SCRIPT_SECONDS=60` gives scripts another time limit than
+- **Limits.** `COGGG_SCRIPT_SECONDS=60` gives scripts another time limit than
   10 seconds for loading and 4 for an event.
 - **Requests** carry bytes both ways and can be read while they arrive
   (`response.body`), up to 64 MB. `EventSource`, `Request`, `Blob`, `File`,
@@ -336,24 +336,24 @@ start page as "Images (v0.3)").
   arriving is no longer cut off 30 seconds after it started; a connection
   is given up only after 30 seconds of silence (2 minutes at most for a
   page). Timeout pages say whether the server never answered or stopped
-  midway, and that it was a network delay; a page Cognet failed to build
-  says it was Cognet's problem.
-- `cognet --timing --screenshot out.png ADDRESS` prints where a load's time
+  midway, and that it was a network delay; a page CoGgg failed to build
+  says it was CoGgg's problem.
+- `coggg --timing --screenshot out.png ADDRESS` prints where a load's time
   went: page request, parsing, each style sheet and script, style, layout,
   paint and images. Addresses are printed without their query.
 
 **New in 2.0: ready to hand out.**
-- **Update check, only when you ask.** `cognet://update` (linked from the
+- **Update check, only when you ask.** `coggg://update` (linked from the
   start page as "Check for updates") shows your version; **Check now** asks
   the project's GitHub Releases once whether a newer version is out and
-  links to it. Cognet never checks in the background and never downloads or
+  links to it. CoGgg never checks in the background and never downloads or
   installs anything by itself.
 - **Signed builds when you add the keys.** The GitHub Actions build signs
   the Windows `.exe`, and signs and notarizes the Mac app, when the signing
   secrets are set in the repository; without them it builds unsigned as
-  before. Your own app identifier goes in the `COGNET_BUNDLE_ID` repository
+  before. Your own app identifier goes in the `COGGG_BUNDLE_ID` repository
   variable. Steps: [docs/RELEASING.md](RELEASING.md).
-- Try it at **`cognet://demo/effects.html`** (linked from the start page as
+- Try it at **`coggg://demo/effects.html`** (linked from the start page as
   "Effects and interaction (v2.0)").
 
 **Fixed in 1.0.1.**
@@ -389,17 +389,17 @@ start page as "Images (v0.3)").
   Rows, named areas and `grid-row` came in 2.1.
 - **Faster styling:** rules are indexed by the ID, class or tag of their
   last selector part, so the cascade on a 40,000-element page went from
-  about 720 ms to 220 ms. `cargo run --release -p cognet-engine --example
+  about 720 ms to 220 ms. `cargo run --release -p coggg-engine --example
   bench` times each stage.
 - **Site check:** `scripts/site-check.sh` loads the 22 sites in
   `docs/sites.txt` and writes a report with a screenshot of each;
   `docs/site-checks.md` says what to look for and what isn't expected to
   work yet (JavaScript, web fonts and the rest listed below).
-- Try it at **`cognet://demo/modern.html`** (linked from the start page as
+- Try it at **`coggg://demo/modern.html`** (linked from the start page as
   "Modern CSS (v1.0)").
 
 **New in 0.9: forms.**
-- **Controls drawn by Cognet:** text, search, email and password fields,
+- **Controls drawn by CoGgg:** text, search, email and password fields,
   text areas, tick boxes, radio buttons, drop-downs and list boxes
   (`<select multiple>`), buttons (`<button>`, submit, reset, image),
   sliders, colour wells and file pickers. Each is sized from its font and
@@ -428,9 +428,9 @@ start page as "Images (v0.3)").
   and the form states `:checked`, `:disabled`, `:enabled`, `:required`,
   `:optional`, `:placeholder-shown`, `:read-only` and `:read-write`, which
   follow what you type and tick. Rules with `:hover`, `:focus` and other
-  states Cognet doesn't track now load but never match; rules with
+  states CoGgg doesn't track now load but never match; rules with
   pseudo-elements (`::before`) load and match nothing.
-- Try it at **`cognet://demo/forms.html`** (linked from the start page as
+- Try it at **`coggg://demo/forms.html`** (linked from the start page as
   "Forms (v0.9)"); it sends to a bundled page that shows what was sent.
 
 **New in 0.8: GIF, WebP, SVG and text in more scripts.**
@@ -445,17 +445,17 @@ start page as "Images (v0.3)").
   icons.
 - **Font fallback.** Characters the bundled DejaVu fonts don't have
   (Chinese, Japanese, Korean and many symbols) are drawn with a system
-  font that has them. Cognet looks in the usual font folders the first
+  font that has them. CoGgg looks in the usual font folders the first
   time such a character appears, tries well-known families first (Noto,
   PingFang, Hiragino, Microsoft YaHei, …), and remembers each file's
-  coverage. `COGNET_FONT_DIRS` picks other folders and
-  `COGNET_NO_SYSTEM_FONTS=1` turns the search off. Scripts that need
+  coverage. `COGGG_FONT_DIRS` picks other folders and
+  `COGGG_NO_SYSTEM_FONTS=1` turns the search off. Scripts that need
   shaping (Arabic, Devanagari and others) show their letters unjoined.
-- Try it at **`cognet://demo/media.html`** (linked from the start page as
+- Try it at **`coggg://demo/media.html`** (linked from the start page as
   "GIF, WebP, SVG and other scripts (v0.8)").
 
 **New in 0.7: tabs, history, bookmarks, cookies and a cache.**
-- **Tabs.** Cmd+T opens a new tab (with Cognet's new-tab page of
+- **Tabs.** Cmd+T opens a new tab (with CoGgg's new-tab page of
   bookmarks and recent pages), Cmd+W closes one, Cmd+Shift+T reopens the
   last closed tab, Ctrl+Tab / Ctrl+Shift+Tab, Cmd+Shift+] / [ and
   Cmd+1…9 switch between them. Cmd+click or middle-click opens a link in
@@ -464,12 +464,12 @@ start page as "Images (v0.3)").
   positions, find bar and inspector selection. With two or more tabs a tab
   strip appears under the toolbar; middle-click a tab to close it.
 - **History.** Every page you visit is recorded with its title and time.
-  Cmd+Y (Ctrl+H on Windows and Linux) opens `cognet://history`, newest
+  Cmd+Y (Ctrl+H on Windows and Linux) opens `coggg://history`, newest
   first.
 - **Bookmarks.** The ☆ button or Cmd+D bookmarks the page (★ when it is
   bookmarked; press again to remove it). Cmd+Shift+B opens
-  `cognet://bookmarks`.
-- **Cookies.** Cognet keeps cookies the way RFC 6265 describes
+  `coggg://bookmarks`.
+- **Cookies.** CoGgg keeps cookies the way RFC 6265 describes
   (`Expires`, `Max-Age`, `Domain`, `Path`, `Secure`, `HttpOnly`, and the
   `__Secure-` / `__Host-` prefixes) and sends them back to the sites that
   set them. Third-party cookies are blocked: a style sheet or image from
@@ -479,9 +479,9 @@ start page as "Images (v0.3)").
   with `ETag` / `Last-Modified` and reused on `304 Not Modified`. Reload
   revalidates everything on the page.
 - **A profile folder.** History, bookmarks, persistent cookies and the
-  cache are kept in `~/Library/Application Support/Cognet` (macOS),
-  `%APPDATA%\Cognet` (Windows) or `~/.local/share/cognet` (Linux), as plain
-  text files. `cognet --private` keeps nothing on disk and `--profile DIR`
+  cache are kept in `~/Library/Application Support/CoGgg` (macOS),
+  `%APPDATA%\CoGgg` (Windows) or `~/.local/share/coggg` (Linux), as plain
+  text files. `coggg --private` keeps nothing on disk and `--profile DIR`
   uses another folder. Cmd+Shift+Backspace clears history, cookies and
   the cache (bookmarks stay). The headless tools use no profile unless
   `--profile` is given.
@@ -512,7 +512,7 @@ start page as "Images (v0.3)").
 - **Inspector.** A flex item shows its base size, its hypothetical size
   after min/max, the free space on its line, how much it grew or shrank and
   why, any min/max size that stopped it, and how it was aligned.
-- Try it at **`cognet://demo/flexbox.html`** (linked from the start page as
+- Try it at **`coggg://demo/flexbox.html`** (linked from the start page as
   "Flexbox (v0.6.2)").
 
 **New in 0.6.1: floats, positioning, rounded corners and background
@@ -534,7 +534,7 @@ images.**
   in `z-index` order (negative ones below it). `fixed` is placed like
   `absolute` against the page and `sticky` like `relative` without offsets.
 - **Overflow.** `overflow: hidden` (and `scroll`, `auto`, `clip`) clips the
-  content to the padding box; Cognet doesn't scroll inside boxes.
+  content to the padding box; CoGgg doesn't scroll inside boxes.
 - **Rounded corners.** `border-radius` (and its longhands) rounds
   backgrounds and borders.
 - **Background images.** `background-image: url(...)` (PNG and JPEG),
@@ -545,7 +545,7 @@ images.**
 - **Inspector.** Floats say where they were placed and whether they had to
   move down, cleared boxes how far `clear` moved them, positioned boxes
   which containing block they were placed against.
-- Try it at **`cognet://demo/layout.html`** (linked from the start page as
+- Try it at **`coggg://demo/layout.html`** (linked from the start page as
   "Floats and positioning (v0.6.1)").
 
 **New in 0.6: tables and italic text.**
@@ -584,17 +584,17 @@ images.**
   `<cite>`, `<var>`, `<dfn>`, `<address>`) draw the regular face slanted by
   14°, CSS's synthesized oblique, since the bundled fonts have no italic
   faces. Measurements don't change, so line breaks are the same.
-- Try it at **`cognet://demo/tables.html`** (linked from the start page as
+- Try it at **`coggg://demo/tables.html`** (linked from the start page as
   "Tables and italic (v0.6)").
 
 No Chromium, Gecko, WebKit, Electron, WebView or third-party HTML/CSS renderer
-is involved. Cognet uses established libraries only for the window (`winit`),
+is involved. CoGgg uses established libraries only for the window (`winit`),
 pixel buffer (`softbuffer`), the system clipboard (`arboard`), 2D fills (`tiny-skia`), font metrics and glyph
 rasterization (`fontdue`), URLs (`url`), HTTP + TLS (`ureq` with `rustls`,
 certificates verified against the operating system's trust store), and
 decoding PNG (`png`) and JPEG (`jpeg-decoder`) bytes into pixels. Everything
 else about images (fetching, limits, sizing, placement, scaling and blending
-the pixels, hit testing and the inspector) is Cognet's own code; no platform
+the pixels, hit testing and the inspector) is CoGgg's own code; no platform
 image decoder is used.
 
 ## Setup
@@ -620,13 +620,13 @@ From the repository root:
 
 ```sh
 cargo build --release
-cargo run --release -p cognet-shell            # opens the window on the bundled demo
-cargo run --release -p cognet-shell -- https://example.org/
-./target/release/cognet                        # the same binary, run directly
+cargo run --release -p coggg-shell            # opens the window on the bundled demo
+cargo run --release -p coggg-shell -- https://example.org/
+./target/release/coggg                        # the same binary, run directly
 ```
 
 On a Mac, `scripts/package-macos.sh` wraps the release binary in an ad-hoc
-signed `dist/Cognet.app`.
+signed `dist/CoGgg.app`.
 
 Checks that CI or a reviewer would run:
 
@@ -646,29 +646,29 @@ renderer and inspector on a machine with no display:
 
 ```sh
 # PNG of the window as it would look, with Inspect on and an element clicked
-./target/release/cognet --screenshot out.png --size 1280x800 --inspect --click 300,400
+./target/release/coggg --screenshot out.png --size 1280x800 --inspect --click 300,400
 
 # Follow a link, go back, type an address (actions run in order)
-./target/release/cognet --screenshot out.png --click 190,162 --back --address cognet://demo/guide/next.html
+./target/release/coggg --screenshot out.png --click 190,162 --back --address coggg://demo/guide/next.html
 
 # The inspector report for an element (by id, or the first element with a tag)
-./target/release/cognet --explain winner cognet://demo/index.html
+./target/release/coggg --explain winner coggg://demo/index.html
 
 # The parsed document tree
-./target/release/cognet --dump-tree cognet://demo/malformed.html
+./target/release/coggg --dump-tree coggg://demo/malformed.html
 
 # v0.2: inspect a card at a given window size, then resize the window
-./target/release/cognet --screenshot wide.png --size 1280x860 --select card-b cognet://demo/responsive.html
-./target/release/cognet --screenshot narrow.png --size 1280x860 --select card-b --resize 1000x860 cognet://demo/responsive.html
+./target/release/coggg --screenshot wide.png --size 1280x860 --select card-b coggg://demo/responsive.html
+./target/release/coggg --screenshot narrow.png --size 1280x860 --select card-b --resize 1000x860 coggg://demo/responsive.html
 
 # v0.3: the image demo at two widths, an image's report, and the inspector on a photo
-./target/release/cognet --screenshot images-600.png --size 600x1900 cognet://demo/images.html
-./target/release/cognet --screenshot images-900.png --size 900x1750 cognet://demo/images.html
-./target/release/cognet --explain photo-b --width 600 cognet://demo/images.html
-./target/release/cognet --screenshot inspect.png --size 1300x900 --inspect --select photo-b cognet://demo/images.html
+./target/release/coggg --screenshot images-600.png --size 600x1900 coggg://demo/images.html
+./target/release/coggg --screenshot images-900.png --size 900x1750 coggg://demo/images.html
+./target/release/coggg --explain photo-b --width 600 coggg://demo/images.html
+./target/release/coggg --screenshot inspect.png --size 1300x900 --inspect --select photo-b coggg://demo/images.html
 
 # v0.9: click a field, type, press Enter (the form is sent; the screenshot shows the answer)
-./target/release/cognet --screenshot sent.png --click 260,327 --type "rust browsers" --key Enter cognet://demo/forms.html
+./target/release/coggg --screenshot sent.png --click 260,327 --type "rust browsers" --key Enter coggg://demo/forms.html
 ```
 
 Headless runs load a page's images before rendering, so screenshots and
@@ -676,7 +676,7 @@ Headless runs load a page's images before rendering, so screenshots and
 
 ## Demo walkthrough
 
-Cognet opens `cognet://demo/index.html`, which is compiled into the binary, so
+CoGgg opens `coggg://demo/index.html`, which is compiled into the binary, so
 everything below works offline.
 
 1. **Wrapping.** Resize the window. The first card's paragraph re-flows; the
@@ -699,8 +699,8 @@ everything below works offline.
    collapsed margins, centring with `margin: 0 auto`). List items show where
    their marker was placed.
 5. **Navigation.** Leave Inspect mode (F12) and click "Old guide link
-   (redirects)". `cognet://demo/old-guide` redirects to
-   `cognet://demo/guide/about.html`; the status bar reports the redirect, and the
+   (redirects)". `coggg://demo/old-guide` redirects to
+   `coggg://demo/guide/about.html`; the status bar reports the redirect, and the
    page's relative links resolve against the final address. Use Back, Forward
    and Reload in the toolbar, or Alt+Left, Alt+Right and F5.
 6. **Errors.** "A broken address" opens a readable error page. "Malformed HTML
@@ -711,7 +711,7 @@ everything below works offline.
    whose certificate fails verification gets an error page instead.
 
 8. **Responsive cards (v0.2).** Open "Responsive cards (v0.2)" from the start
-   page, or `cognet://demo/responsive.html`. With the page wider than 720px
+   page, or `coggg://demo/responsive.html`. With the page wider than 720px
    (the green banner says so) the three cards sit in a row; narrow the window
    until the page is below 720px and they stack (amber banner and accent
    borders). Turn on Inspect and click card B: in the row layout the panel's
@@ -725,9 +725,9 @@ everything below works offline.
    shows the viewport width it used.
 
 9. **Images (v0.3).** Open "Images (v0.3)" from the start page, or
-   `cognet://demo/images.html`. The page shows the window first and fills in
+   `coggg://demo/images.html`. The page shows the window first and fills in
    each picture as it is fetched and decoded in the background.
-   - *Inline image:* the Cognet icon sits in a sentence on the text baseline;
+   - *Inline image:* the CoGgg icon sits in a sentence on the text baseline;
      inspect it to see `Width from: HTML width attribute (24px)` and the
      height derived from the PNG's 64:64 ratio.
    - *Card photos:* the 480×240 JPEG in each card has `max-width: 100%;
@@ -775,13 +775,13 @@ work everywhere); "Option" means Option on macOS and Ctrl elsewhere.
 
 ```
 crates/
-  cognet-engine/   rendering engine, no window or network code, runs headless
-  cognet-js/       JavaScript engine: no page, no network, no dependencies
-  cognet-canvas/   2D drawing for scripts
-  cognet-gl/       WebGL: shaders and triangles, on the processor
-  cognet-script/   the page as scripts see it, on that engine
-  cognet-browser/  networking, bundled demo, page loading, history
-  cognet-shell/    the window, custom-drawn controls and the inspector panel (binary: cognet)
+  coggg-engine/   rendering engine, no window or network code, runs headless
+  coggg-js/       JavaScript engine: no page, no network, no dependencies
+  coggg-canvas/   2D drawing for scripts
+  coggg-gl/       WebGL: shaders and triangles, on the processor
+  coggg-script/   the page as scripts see it, on that engine
+  coggg-browser/  networking, bundled demo, page loading, history
+  coggg-shell/    the window, custom-drawn controls and the inspector panel (binary: coggg)
 demo/            the bundled demo pages (compiled into the binary)
 assets/fonts/    DejaVu Sans, Sans Bold and Sans Mono (license included)
 ```
@@ -803,7 +803,7 @@ every matched declaration), the layout box (with its sizing notes) and the
 display list, and builds the report the panel shows. The shell only rasterizes
 the display list and never looks at the DOM to paint.
 
-Images (v0.3) enter the pipeline as data, not code: `cognet-browser`'s
+Images (v0.3) enter the pipeline as data, not code: `coggg-browser`'s
 `images` module resolves each `<img>`'s `src`, fetches it with the page
 fetcher and decodes it into an `image::ImageSet` keyed by `NodeId`.
 `StyledDocument::render_with_images` passes that set to layout, which sizes
@@ -818,9 +818,9 @@ Install Rust from https://rustup.rs if needed, then clone and run:
 
 ```sh
 git clone https://github.com/theraghavraman/cognet.git
-cd cognet
+cd coggg
 cargo build --release
-./target/release/cognet cognet://demo/select.html
+./target/release/coggg coggg://demo/select.html
 ```
 
 1. **Select and copy.** Drag from the middle of the first paragraph to the
@@ -840,7 +840,7 @@ cargo build --release
    the clipboard has the address, not the page text. Press Cmd+F, type a
    word, Cmd+A, Cmd+C: the clipboard has that word.
 6. **0.4 checks on macOS.** Cmd+L then Cmd+V a pasted address with spaces
-   around it; Cmd+F and Cmd+G on `cognet://demo/find.html`; scroll the start
+   around it; Cmd+F and Cmd+G on `coggg://demo/find.html`; scroll the start
    page, open a link, Cmd+[ returns to the same scroll position; in Inspect,
    resize the window and check the outline follows the element.
 
@@ -853,16 +853,16 @@ cargo test --workspace
 cargo build --release
 
 # Drag-select headless and print what Cmd+C would copy
-./target/release/cognet --screenshot select.png --size 1280x900 --drag 380,329,600,400 cognet://demo/select.html
+./target/release/coggg --screenshot select.png --size 1280x900 --drag 380,329,600,400 coggg://demo/select.html
 # Select the whole page and print it
-./target/release/cognet --screenshot select-all.png --size 1280x900 --select-all cognet://demo/select.html
+./target/release/coggg --screenshot select-all.png --size 1280x900 --select-all coggg://demo/select.html
 ```
 
-The new tests: `crates/cognet-engine/tests/textmap.rs` (formatted text,
+The new tests: `crates/coggg-engine/tests/textmap.rs` (formatted text,
 wrapped lines and resize, words split across lines, paragraph and list
 separators, `<br>` and `<pre>` indentation, hidden text, word and position
 lookup, image reflow, the bundled demo) and
-`crates/cognet-shell/tests/selection.rs` (drag and Cmd+C, select all,
+`crates/coggg-shell/tests/selection.rs` (drag and Cmd+C, select all,
 clipboard focus for the address and find fields, link click on release,
 drag from a link, Inspect clicks, double-click and Shift+click, highlight
 pixels after image reflow, resize and scroll, navigation clearing the
@@ -874,12 +874,12 @@ Build and open the start page:
 
 ```sh
 cargo build --release
-./target/release/cognet
+./target/release/coggg
 ```
 
 1. **Address bar.** Press Cmd+L (Ctrl+L): the address is selected. Press
    Cmd+C, then Cmd+V somewhere else (a text editor) to see the address.
-   Copy `   cognet://demo/find.html   ` with spaces or a line break from your
+   Copy `   coggg://demo/find.html   ` with spaces or a line break from your
    editor, press Cmd+L, Cmd+V, Enter: the find demo opens. Press Cmd+L,
    Option+Left twice, Shift+Option+Right: a word is selected. Esc restores
    the address.
@@ -909,23 +909,23 @@ cargo test --workspace
 cargo build --release
 
 # Find, headless: open the find bar, type a query, step to the next match
-./target/release/cognet --screenshot find.png --size 1100x800 --find lantern --find-next cognet://demo/find.html
+./target/release/coggg --screenshot find.png --size 1100x800 --find lantern --find-next coggg://demo/find.html
 # prints: find: "lantern" 2 of 8
 
 # The reading fixes, and the inspector on a visually hidden label
-./target/release/cognet --screenshot reading.png --size 1100x1250 cognet://demo/reading.html
-./target/release/cognet --explain search-label cognet://demo/reading.html
+./target/release/coggg --screenshot reading.png --size 1100x1250 coggg://demo/reading.html
+./target/release/coggg --explain search-label coggg://demo/reading.html
 ```
 
-The new tests: `crates/cognet-shell/src/textfield.rs` (selection, words,
-paste trimming, cut), `crates/cognet-shell/tests/usability.rs` (Cmd and Ctrl
+The new tests: `crates/coggg-shell/src/textfield.rs` (selection, words,
+paste trimming, cut), `crates/coggg-shell/tests/usability.rs` (Cmd and Ctrl
 shortcuts, clipboard only on explicit actions, keys scoped to the focused
 field, mouse selection, find counts, wrap-around, scroll into view, Esc,
 highlight pixels, results after resize, image reflow and a new document,
 find-bar buttons, same-page fragment links, scroll restore, superseded loads
 and late image results, Stop, a bad address replacing a load),
-`crates/cognet-engine/tests/find.rs` (matching across formatting and line
-wraps, hidden text, new layouts) and `crates/cognet-engine/tests/reading.rs`
+`crates/coggg-engine/tests/find.rs` (matching across formatting and line
+wraps, hidden text, new layouts) and `crates/coggg-engine/tests/reading.rs`
 (the three reading fixes, each from a few lines of HTML).
 
 ## Verifying v0.3
@@ -939,22 +939,22 @@ cargo test --workspace
 cargo build --release
 
 # Image reports for card B's photo and the oversized image at 600px and 900px
-./target/release/cognet --explain photo-b --width 600 cognet://demo/images.html
-./target/release/cognet --explain photo-b --width 900 cognet://demo/images.html
-./target/release/cognet --explain huge --width 600 cognet://demo/images.html
+./target/release/coggg --explain photo-b --width 600 coggg://demo/images.html
+./target/release/coggg --explain photo-b --width 900 coggg://demo/images.html
+./target/release/coggg --explain huge --width 600 coggg://demo/images.html
 
 # Screenshots of both layouts
-./target/release/cognet --screenshot images-600.png --size 600x1900 cognet://demo/images.html
-./target/release/cognet --screenshot images-900.png --size 900x1750 cognet://demo/images.html
+./target/release/coggg --screenshot images-600.png --size 600x1900 coggg://demo/images.html
+./target/release/coggg --screenshot images-900.png --size 900x1750 coggg://demo/images.html
 
 # The window
-./target/release/cognet cognet://demo/images.html
+./target/release/coggg coggg://demo/images.html
 ```
 
 At 600px card B's photo reports `Rendered content size: 474px × 237px` and
 `Width from: max-width 100% (474px), clamped from 480px`; at 900px the cards
 are in a row and it reports `229px × 114.5px`. `huge` reports `failed: the
-image is 30000×30000 px; Cognet decodes images up to 8192 px on a side` and a
+image is 30000×30000 px; CoGgg decodes images up to 8192 px on a side` and a
 fallback box sized to its alt text. The 25 image tests cover `src`
 resolution (relative paths, `../`, root paths, scheme-relative, `<base
 href>`, `data:` refused), images over HTTP from a local test server
@@ -977,8 +977,8 @@ cargo test --workspace
 cargo build --release
 
 # The inspector report for card B below and above the 720px breakpoint
-./target/release/cognet --explain card-b --width 600 cognet://demo/responsive.html
-./target/release/cognet --explain card-b --width 900 cognet://demo/responsive.html
+./target/release/coggg --explain card-b --width 600 coggg://demo/responsive.html
+./target/release/coggg --explain card-b --width 900 coggg://demo/responsive.html
 ```
 
 At 600px the report says `flex: Flex item 2 of 3 in a column container` and
@@ -989,7 +989,7 @@ says `Flex base size 120px`, `Free space 178px`, `Share 89px … (50%)`,
 and above the breakpoint (719, 720, 721px), cascade order with media rules,
 flex sizing, a window resize across the breakpoint (selection, overlays and
 hit testing), and that resizing does not refetch style sheets. To check the
-window itself, run `./target/release/cognet cognet://demo/responsive.html` and
+window itself, run `./target/release/coggg coggg://demo/responsive.html` and
 resize it across about 730px wide (Inspect closed) or 1150px (Inspect open).
 
 ## Supported HTML and CSS (v0.6)
@@ -1013,7 +1013,7 @@ HTML table insertion modes and are laid out as tables (see below).
 combinators, structural, logical (`:not`, `:is`, `:where`) and form
 pseudo-classes (see 0.9 above), selector lists. Specificity, source order
 across sheets, origin and `!important` follow CSS rules; `style`
-attributes rank above all selectors. A rule with a selector Cognet can't
+attributes rank above all selectors. A rule with a selector CoGgg can't
 parse is dropped, as CSS requires.
 
 **Media queries.** `@media` blocks with comma-separated queries made of an
@@ -1034,7 +1034,7 @@ attribute of `<link>` and `<style>` works the same way, so a
 `media="print"` sheet doesn't change the screen.
 
 **`@supports` and `@layer` (2.0.1).** `@supports` blocks apply when their
-condition holds: `(property: value)` for properties Cognet knows (and, for
+condition holds: `(property: value)` for properties CoGgg knows (and, for
 `display`, values it lays out), `selector(...)`, `not`, `and`, `or`.
 `@layer` blocks and `@layer a, b;` statements follow CSS cascade layers:
 unlayered rules beat layered ones, later layers beat earlier ones,
@@ -1074,7 +1074,7 @@ inspector names the source and line of every declaration.
 | `background-color`, `background` (color, first image, repeat, position, size) | colors | no |
 | `font-size` | px, em, rem, %, pt, keywords, `smaller`, `larger` | yes |
 | `font-weight` | `normal`, `bold`, `bolder`, `lighter`, 1–1000 (≥ 600 renders bold) | yes |
-| `font-family` | the first family Cognet can classify wins: generic families (`monospace`, `serif`, `sans-serif`, `system-ui`), and names that say what they are (`… Mono`, `… Code`, Courier, Consolas, Menlo → mono; Times, Georgia → serif; Helvetica, Arial, `… Sans` → sans). Other named fonts are skipped, so `"Source Code Pro", monospace` is mono; a list of only unknown names renders in sans | yes |
+| `font-family` | the first family CoGgg can classify wins: generic families (`monospace`, `serif`, `sans-serif`, `system-ui`), and names that say what they are (`… Mono`, `… Code`, Courier, Consolas, Menlo → mono; Times, Georgia → serif; Helvetica, Arial, `… Sans` → sans). Other named fonts are skipped, so `"Source Code Pro", monospace` is mono; a list of only unknown names renders in sans | yes |
 | `font` | shorthand: weight, size/line-height, family | yes |
 | `line-height` | `normal`, number, length, % | yes |
 | `text-align` | `left`, `right`, `center` (`justify` renders as left) | yes |
@@ -1199,7 +1199,7 @@ SVG, AVIF, BMP, ICO) fails with "not a PNG or JPEG image".
 
 **Loading.** `src` is resolved against the page's base URL (`<base href>`
 when present), exactly like links. `http:`, `https:`, `file:` and the bundled
-`cognet:` scheme are fetched with the page fetcher: the same redirect policy
+`coggg:` scheme are fetched with the page fetcher: the same redirect policy
 (up to 10), the same TLS verification, the same proxy settings. `data:` URLs
 and other schemes are refused with a reason. An `<img>` with no `src` fails.
 `<img>` elements that use the same URL share one fetch and one decoded
@@ -1262,11 +1262,11 @@ media features other than min-/max-width, complex text shaping
 and right-to-left text (characters outside the bundled fonts need a system
 font that has them), selecting image alt text or list markers, find across separate blocks or
 in image alt text, text shadows, transforms other than `translate()`, animations, and broad website
-compatibility. Cognet stores only its own profile folder (see 0.7 above)
+compatibility. CoGgg stores only its own profile folder (see 0.7 above)
 and never reads, moves or changes
 any other browser's profile data.
 
 ## License
 
-Cognet is MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). The bundled DejaVu fonts are under their own
+CoGgg is MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). The bundled DejaVu fonts are under their own
 permissive license, included in `assets/fonts/DEJAVU-LICENSE.txt`.

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Cognet demo: how was this rendered?</title>
+<title>CoGgg demo: how was this rendered?</title>
 <link rel="stylesheet" href="style.css">
 <style>
   /* Competing rules for the "Who wins?" card. Inspect each line. */
@@ -19,7 +19,7 @@
 </head>
 <body>
 <header class="masthead">
-  <h1>Cognet <span class="version">v3.3.0</span></h1>
+  <h1>CoGgg <span class="version">v3.4.0</span></h1>
   <p class="tagline">A browser that can explain how it rendered any element. Turn on <strong>Inspect</strong> in the toolbar and click anything on this page.</p>
   <nav class="links">
     <a href="responsive.html">Responsive cards</a> &middot;
@@ -41,15 +41,15 @@
     <a href="malformed.html">Broken HTML</a> &middot;
     <a href="#lists">Jump to lists</a> &middot;
     <a href="https://example.com/">A page on the web</a> &middot;
-    <a href="https://cognet-demo.invalid/">An address that doesn't exist</a> &middot;
-    <a href="cognet://update">Check for updates</a>
+    <a href="https://coggg-demo.invalid/">An address that doesn't exist</a> &middot;
+    <a href="coggg://update">Check for updates</a>
   </nav>
 </header>
 
 <main class="page">
 <section class="card">
   <h2>Text wrapping</h2>
-  <p>Resize the window and watch this paragraph re-flow. Cognet breaks lines at spaces, keeps <em>inline elements</em> such as <a href="guide/about.html">this link</a> and <strong>bold text</strong> on a shared baseline, and splits a word only when it cannot fit on an empty line: Supercalifragilisticexpialidociouslylongwordthatkeepsgoingandgoing.</p>
+  <p>Resize the window and watch this paragraph re-flow. CoGgg breaks lines at spaces, keeps <em>inline elements</em> such as <a href="guide/about.html">this link</a> and <strong>bold text</strong> on a shared baseline, and splits a word only when it cannot fit on an empty line: Supercalifragilisticexpialidociouslylongwordthatkeepsgoingandgoing.</p>
   <p class="narrow">This paragraph has <code>max-width: 260px</code>, so it wraps sooner and stays narrow even in a wide window.</p>
   <p class="centered">This line uses <code>text-align: center</code>.</p>
 </section>
@@ -99,6 +99,6 @@
 </section>
 </main>
 
-<footer class="foot">Rendered by Cognet with its own HTML parser, CSS cascade, layout and painter. This page is built in and works offline.</footer>
+<footer class="foot">Rendered by CoGgg with its own HTML parser, CSS cascade, layout and painter. This page is built in and works offline.</footer>
 </body>
 </html>

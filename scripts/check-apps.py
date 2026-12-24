@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Add two to-dos in each to-do app of a folder, in Cognet, and say in which
+"""Add two to-dos in each to-do app of a folder, in CoGgg, and say in which
 it worked. Made for the examples of TodoMVC (one folder per app, each with
 an index.html), and for any app that keeps its to-dos as `li` elements of
 `.todo-list` and adds one when Enter is pressed in `.new-todo`.
 
     cargo build --release
-    scripts/check-apps.py path/to/todomvc/examples [--cognet PATH]
+    scripts/check-apps.py path/to/todomvc/examples [--coggg PATH]
 
-The folder is served on a local port. For each app Cognet types "one",
+The folder is served on a local port. For each app CoGgg types "one",
 Enter, "two", Enter into the new to-do box and counts the to-dos. A built
 app whose files are elsewhere (a `dist` folder) is found when the folder has
 an index.html there instead.
@@ -25,7 +25,7 @@ import threading
 here = pathlib.Path(__file__).resolve().parent
 p = argparse.ArgumentParser()
 p.add_argument("dir")
-p.add_argument("--cognet", default=str(here.parent / "target" / "release" / "cognet"))
+p.add_argument("--coggg", default=str(here.parent / "target" / "release" / "coggg"))
 p.add_argument("--limit", type=float, default=90.0)
 a = p.parse_args()
 root = pathlib.Path(a.dir).resolve()
@@ -51,7 +51,7 @@ worked = 0
 for name, place in apps:
     url = f"http://127.0.0.1:{port}/{place.as_posix()}/".replace("//", "/").replace("http:/", "http://")
     with tempfile.TemporaryDirectory() as tmp:
-        cmd = [a.cognet, "--screenshot", os.path.join(tmp, "s.png"), "--wait", "1500",
+        cmd = [a.coggg, "--screenshot", os.path.join(tmp, "s.png"), "--wait", "1500",
                "--click-on", ".new-todo", "--type", "one", "--key", "Enter", "--wait", "500",
                "--type", "two", "--key", "Enter", "--wait", "1000", "--eval", count, url]
         try:

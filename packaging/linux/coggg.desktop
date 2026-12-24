@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=CoGgg
+GenericName=Web Browser
+Comment=A small browser that explains how it rendered any page
+Exec=coggg %u
+Icon=coggg
+Terminal=false
+Categories=Network;WebBrowser;Development;
+Keywords=web;browser;internet;inspect;css;html;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=coggg
+Actions=private;
+
+[Desktop Action private]
+Name=New Private Window
+Exec=coggg --private

@@ -2,7 +2,14 @@
 
 ## 3.4.0
 
-Each site in a process of its own, in a sandbox.
+Each site in a process of its own, in a sandbox, and a new name.
+
+- **Cognet is now CoGgg**, its rendering engine CoGgg Engine and its
+  JavaScript engine CoGgg JS. The program is `coggg`, its own pages are
+  `coggg://`, and the first start moves the profile from Cognet's folder to
+  CoGgg's (on macOS `~/Library/Application Support/CoGgg`, on Windows
+  `%APPDATA%\CoGgg`, elsewhere `~/.local/share/coggg`), with history,
+  bookmarks, cookies, settings, extensions and what sites keep.
 
 - **Separate processes.** The pages of each site run in a process of their
   own, a room, which runs their scripts and draws everything below the
@@ -10,7 +17,7 @@ Each site in a process of its own, in a sandbox.
   extensions' pages, and sends a room only the parts of the picture that
   changed. A link, redirect or form to another site moves the tab to that
   site's room, and Back and Forward go across rooms. When a room crashes,
-  only its own pages are lost; the others go on. `cognet://processes` lists
+  only its own pages are lost; the others go on. `coggg://processes` lists
   the rooms.
 - **A room asks the window for everything outside it**: the network,
   cookies, the cache, what sites keep (storage, IndexedDB, the Cache

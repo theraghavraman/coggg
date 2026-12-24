@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Collect the licences of everything Cognet is built from.
+"""Collect the licences of everything CoGgg is built from.
 
     scripts/licenses.py            write THIRD-PARTY-LICENSES.txt
     scripts/licenses.py --check    fail if it is out of date, or if a new
                                    dependency has a licence not listed below
 
 Run it after changing dependencies. The file goes into every package and is
-shown at cognet://licenses, because most of these licences ask for that.
+shown at coggg://licenses, because most of these licences ask for that.
 """
 import collections
 import json
@@ -17,7 +17,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "THIRD-PARTY-LICENSES.txt"
-# Licences that allow Cognet to be given away and sold under its own.
+# Licences that allow CoGgg to be given away and sold under its own.
 ALLOWED = {
     "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause",
     "BSD-3-Clause", "ISC", "Zlib", "Unlicense", "0BSD", "CC0-1.0", "Unicode-3.0",
@@ -70,7 +70,7 @@ def allowed(expr):
 
 
 def main():
-    tree = run("cargo", "tree", "--locked", "-p", "cognet-shell", "-e", "normal",
+    tree = run("cargo", "tree", "--locked", "-p", "coggg-shell", "-e", "normal",
                "--target", "all", "--prefix", "none", "-f", "{p}")
     used = {tuple(l.split()[:2]) for l in tree.splitlines() if l.strip()}
     meta = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1"))
@@ -78,7 +78,7 @@ def main():
     bad = []
     listing = []
     for p in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
-        if (p["name"], "v" + p["version"]) not in used or p["name"].startswith("cognet-"):
+        if (p["name"], "v" + p["version"]) not in used or p["name"].startswith("coggg-"):
             continue
         lic = p["license"] or "see its licence file"
         if not p["license"] or not allowed(p["license"]):
@@ -98,8 +98,8 @@ def main():
 
     line = "=" * 78
     parts = [
-        "Software and fonts included in Cognet\n",
-        "Cognet itself is under the MIT licence or the Apache licence 2.0, at your\n"
+        "Software and fonts included in CoGgg\n",
+        "CoGgg itself is under the MIT licence or the Apache licence 2.0, at your\n"
         "choice. It contains the packages below, each under its own licence. The\n"
         "licence texts follow the list.\n",
         "Packages:\n" + "\n".join(listing) + "\n",
@@ -111,7 +111,7 @@ def main():
     fonts = ROOT / "assets/fonts"
     for title, name in [("Liberation fonts", "LIBERATION-LICENSE.txt"), ("DejaVu Sans", "DEJAVU-LICENSE.txt")]:
         parts.append(f"{line}\n{title}\n{line}\n\n{(fonts / name).read_text('utf-8').strip()}\n")
-    unicode = (ROOT / "crates/cognet-js/LICENSE-UNICODE").read_text("utf-8").strip()
+    unicode = (ROOT / "crates/coggg-js/LICENSE-UNICODE").read_text("utf-8").strip()
     parts.append(f"{line}\nUnicode data in the JavaScript engine\n{line}\n\n{unicode}\n")
     new = "\n".join(parts)
     if "--check" in sys.argv:

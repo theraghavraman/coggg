@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Start each extension of a folder (such as a copy of Google's
-chrome-extensions-samples) in Cognet and say which start without an error.
+chrome-extensions-samples) in CoGgg and say which start without an error.
 
     cargo build --release
     git clone https://github.com/GoogleChrome/chrome-extensions-samples
-    scripts/check-sample-extensions.py chrome-extensions-samples [--cognet PATH]
+    scripts/check-sample-extensions.py chrome-extensions-samples [--coggg PATH]
 
 Every folder with a manifest.json of manifest version 3 counts. Each is
 added with --extension and the tour page is opened for five seconds, with
-COGNET_EXTENSION_LOG=1 so that what its scripts write comes out. It "started"
-when Cognet took it, nothing it wrote looks like an error, and Cognet ended
+COGGG_EXTENSION_LOG=1 so that what its scripts write comes out. It "started"
+when CoGgg took it, nothing it wrote looks like an error, and CoGgg ended
 by itself. The lines of the others are printed under them.
 """
 import argparse
@@ -24,7 +24,7 @@ import tempfile
 here = pathlib.Path(__file__).resolve().parent
 p = argparse.ArgumentParser()
 p.add_argument("dir")
-p.add_argument("--cognet", default=str(here.parent / "target" / "release" / "cognet"))
+p.add_argument("--coggg", default=str(here.parent / "target" / "release" / "coggg"))
 p.add_argument("--limit", type=float, default=60.0)
 a = p.parse_args()
 
@@ -45,9 +45,9 @@ for ext in found:
     name = os.path.relpath(ext, a.dir)
     with tempfile.TemporaryDirectory() as profile:
         shot = os.path.join(profile, "shot.png")
-        cmd = [a.cognet, "--profile", profile, "--extension", str(ext), "--screenshot", shot,
-               "--wait", "5000", "cognet://demo/index.html"]
-        env = dict(os.environ, COGNET_EXTENSION_LOG="1")
+        cmd = [a.coggg, "--profile", profile, "--extension", str(ext), "--screenshot", shot,
+               "--wait", "5000", "coggg://demo/index.html"]
+        env = dict(os.environ, COGGG_EXTENSION_LOG="1")
         try:
             r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, timeout=a.limit)
             lines = r.stderr.decode(errors="replace").splitlines()

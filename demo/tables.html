@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Cognet demo: tables and italic text</title>
+<title>CoGgg demo: tables and italic text</title>
 <link rel="stylesheet" href="style.css">
 <style>
   table.grid { border-collapse: collapse; }
@@ -42,7 +42,7 @@
     <thead><tr><th>Engine</th><th>Language</th><th>Tables</th></tr></thead>
     <tfoot><tr><td colspan="3">The footer group is written first in the source but placed last.</td></tr></tfoot>
     <tbody>
-      <tr><td>Cognet</td><td>Rust</td><td class="alert" id="alert">v0.6</td></tr>
+      <tr><td>CoGgg</td><td>Rust</td><td class="alert" id="alert">v0.6</td></tr>
       <tr><td class="top">Top-aligned</td><td>A cell with enough words to wrap onto a second line in a narrow window</td><td class="bottom">Bottom</td></tr>
     </tbody>
   </table>
@@ -50,13 +50,13 @@
 
 <section class="card" id="css-cells">
   <h2>Cells without a table</h2>
-  <p>These two <code>div</code>s have <code>display: table-cell</code> and no table around them, so Cognet generates an anonymous table, as CSS requires.</p>
+  <p>These two <code>div</code>s have <code>display: table-cell</code> and no table around them, so CoGgg generates an anonymous table, as CSS requires.</p>
   <div class="cell" id="cell-a">First cell</div><div class="cell b" id="cell-b">Second cell, a little longer</div>
 </section>
 
 <section class="card" id="italic">
   <h2>Italic text</h2>
-  <p id="italic-line"><em>Emphasis</em>, <i>i</i>, <cite>cite</cite> and <span style="font-style: oblique">oblique</span> are slanted now. Cognet has no italic font file, so it draws the regular face slanted by 14°, which CSS calls synthesized oblique.</p>
+  <p id="italic-line"><em>Emphasis</em>, <i>i</i>, <cite>cite</cite> and <span style="font-style: oblique">oblique</span> are slanted now. CoGgg has no italic font file, so it draws the regular face slanted by 14°, which CSS calls synthesized oblique.</p>
 </section>
 
 </main>

@@ -10,9 +10,9 @@ credit in the release notes if you'd like it.
 
 Only the newest release gets fixes.
 
-## What Cognet protects
+## What CoGgg protects
 
-- A web page can't read files on the computer or open Cognet's own pages (such
+- A web page can't read files on the computer or open CoGgg's own pages (such
   as settings), whether by a link, a script, a form or a server's redirect.
 - A page on the internet can't load anything from your local network, ask it
   for data or send forms to it. It can link to an address there, as in other
@@ -37,7 +37,7 @@ Only the newest release gets fixes.
   and the window refuses anything that belongs to another site. Links,
   redirects and forms to another site move the tab to that site's room.
   Pages on this computer share one room; a `data:` page gets one to itself.
-  Cognet's own pages and extensions' pages stay in the window.
+  CoGgg's own pages and extensions' pages stay in the window.
 - **Each room in a sandbox** (since 3.4), set up before the room reads any
   page:
   - Linux: no new privileges, Landlock (no file may be opened, no connection
@@ -50,7 +50,7 @@ Only the newest release gets fixes.
     network, no extension points, strict handles).
 
   Each room checks its own walls when it starts, by trying to open a file,
-  list a folder, write a file, connect and start a program. `cognet://processes`
+  list a folder, write a file, connect and start a program. `coggg://processes`
   shows every room with what is in place; a part the system doesn't offer
   (an older Linux without Landlock, for example) is named there, and the room
   runs without it.
@@ -68,22 +68,22 @@ Only the newest release gets fixes.
 Know these before you rely on it:
 
 - **Frames of another site stay in the page's room.** Chrome puts each such
-  frame in its site's process; Cognet keeps it in the process of the page
+  frame in its site's process; CoGgg keeps it in the process of the page
   around it, so a room can hold another site's frame. Its cookies and data
   stay apart as before, but a room that a bug took over could read that
   frame's page.
 - **The window itself has no sandbox.** It holds the profile and talks to the
   network for the rooms, so a bug in the window, in how it checks the rooms'
   requests or in an extension's background script runs with your user
-  account's rights. Cognet's own pages and extensions' pages run there.
-- `--one-process` (or `COGNET_ONE_PROCESS=1`) runs every page in the window
+  account's rights. CoGgg's own pages and extensions' pages run there.
+- `--one-process` (or `COGGG_ONE_PROCESS=1`) runs every page in the window
   again, without rooms or a sandbox; `--no-sandbox` keeps the rooms but leaves
   out their sandbox. The headless tools (`--screenshot` and the like) always
   run in one process.
 - **Machine code** (since 3.1). In every browser the compiler for scripts is
   where most dangerous mistakes were found, because Rust can't check what it
-  writes. Cognet's is tested with the official suite and with random programs,
-  but it is new. `cognet --no-jit` runs without it: slower, and with one thing
+  writes. CoGgg's is tested with the official suite and with random programs,
+  but it is new. `coggg --no-jit` runs without it: slower, and with one thing
   less to go wrong.
 - **Extensions are not checked by anybody.** There is no shop that looks at
   them first, and one that may "read and change every page you open" can read
