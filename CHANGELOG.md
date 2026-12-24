@@ -39,6 +39,8 @@ Each site in a process of its own, in a sandbox, and a new name.
   (`scripts/check-hostile.py`, with 55 such pages), to-do apps
   (`scripts/check-apps.py`) and sample extensions
   (`scripts/check-sample-extensions.py`).
+- **Starts on macOS again.** Builds made since 3.1 ended there before the
+  window opened: the memory allocator took a lock that needs memory itself.
 
 ## 3.3.0
 
@@ -194,7 +196,7 @@ Pages:
 - `scrollIntoView` scrolls the box around an element, not only the page.
 
 Tools:
-- `cjs`, the engine by itself, is in `crates/cognet-js`.
+- `cjs`, the engine by itself, is in `crates/coggg-js`.
 - `COGNET_SCRIPT_SECONDS` sets how long scripts may take. `--wait` goes through
   a page's timers one after the other.
 

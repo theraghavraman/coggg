@@ -12,7 +12,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
 use std::ptr::null_mut;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Blocks up to this size come from here.
 const LARGEST: usize = 512;
@@ -51,7 +52,7 @@ struct Local(UnsafeCell<Lists>);
 impl Drop for Local {
     fn drop(&mut self) {
         let l = self.0.get_mut();
-        let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = SHARED.lock();
         for k in 1..KINDS {
             let first = std::mem::replace(&mut l.first[k], null_mut());
             l.count[k] = 0;
@@ -83,11 +84,80 @@ struct Shared {
 // SAFETY: the pointers lead to free memory that belongs to no thread.
 unsafe impl Send for Shared {}
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared {
+static SHARED: Lock = Lock::new(Shared {
     lists: [null_mut(); KINDS],
     at: null_mut(),
     left: 0,
 });
+
+/// The lock around what is shared. It isn't a `std::sync::Mutex`, as that one
+/// allocates on macOS when it is first locked: it would come back here for
+/// memory, find itself not ready, and so on until the stack is full.
+struct Lock {
+    held: AtomicBool,
+    shared: UnsafeCell<Shared>,
+}
+
+// SAFETY: `shared` is only reached through a `Held`, and there is one at most.
+unsafe impl Sync for Lock {}
+
+/// The right to use what is shared, until it is dropped.
+struct Held<'a>(&'a Lock);
+
+impl Lock {
+    const fn new(shared: Shared) -> Lock {
+        Lock {
+            held: AtomicBool::new(false),
+            shared: UnsafeCell::new(shared),
+        }
+    }
+
+    /// It is held for a few instructions, or for one call to the system, so
+    /// looking again soon is nearly always enough. Nothing here allocates.
+    #[inline]
+    fn lock(&self) -> Held<'_> {
+        let mut tries = 0u32;
+        while self
+            .held
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            tries = tries.saturating_add(1);
+            match tries {
+                0..=64 => std::hint::spin_loop(),
+                65..=256 => std::thread::yield_now(),
+                // The thread that holds it may be less important than this
+                // one, and needs a processor to get done.
+                _ => std::thread::sleep(Duration::from_micros(50)),
+            }
+        }
+        Held(self)
+    }
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Shared;
+    #[inline]
+    fn deref(&self) -> &Shared {
+        // SAFETY: the lock is held, by this alone.
+        unsafe { &*self.0.shared.get() }
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Shared {
+        // SAFETY: the lock is held, by this alone.
+        unsafe { &mut *self.0.shared.get() }
+    }
+}
+
+impl Drop for Held<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::Release);
+    }
+}
 
 impl Shared {
     unsafe fn give(&mut self, kind: usize, list: *mut Free) {
@@ -129,7 +199,7 @@ impl Shared {
 #[cold]
 #[inline(never)]
 unsafe fn refill(l: *mut Lists, kind: usize) -> *mut u8 {
-    let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = SHARED.lock();
     let (list, n) = all.take(kind);
     if list.is_null() {
         return null_mut();
@@ -155,14 +225,14 @@ unsafe fn pass_on(l: *mut Lists, kind: usize) {
     (*l).first[kind] = (*last).next;
     (*l).count[kind] -= n;
     (*last).next = null_mut();
-    let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = SHARED.lock();
     all.give(kind, first);
 }
 
 /// For a thread that is about to end, whose lists are gone already.
 #[cold]
 unsafe fn without_lists(kind: usize, back: *mut u8) -> *mut u8 {
-    let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = SHARED.lock();
     if back.is_null() {
         let (list, _) = all.take(kind);
         if !list.is_null() && !(*list).next.is_null() {
