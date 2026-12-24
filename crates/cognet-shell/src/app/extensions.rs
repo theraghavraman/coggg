@@ -362,7 +362,13 @@ impl BrowserApp {
         for (i, slot) in self.tabs.iter().enumerate() {
             let (id, window, page, loading, remote) = match slot {
                 Some(t) => (t.tab_id, t.window.0, &t.page, &t.loading, &t.remote),
-                None => (self.tab_id, self.window.0, &self.page, &self.loading, &self.remote),
+                None => (
+                    self.tab_id,
+                    self.window.0,
+                    &self.page,
+                    &self.loading,
+                    &self.remote,
+                ),
             };
             let there = page.as_ref().map(|p| (p.url.to_string(), p.title.clone()));
             let coming = loading.as_ref().map(|l| l.url.to_string());

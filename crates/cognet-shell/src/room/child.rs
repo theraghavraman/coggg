@@ -633,7 +633,10 @@ impl Room {
                     self.app.mail().put(crate::mail::Letter {
                         page,
                         id,
-                        what: crate::mail::What::News(kind, values.into_iter().map(|v| v.0).collect()),
+                        what: crate::mail::What::News(
+                            kind,
+                            values.into_iter().map(|v| v.0).collect(),
+                        ),
                     });
                 }
             }

@@ -165,7 +165,10 @@ impl BrowserApp {
         // The room knows the extensions' scripts before the page comes.
         self.tell_rooms_extensions_if(true);
         let room = match rooms.room_for(site, size, self.zoom) {
-            Ok(r) => r,
+            Ok(r) => {
+                self.note_processes();
+                r
+            }
             Err(e) => {
                 self.status_message = Some(e);
                 return;
@@ -278,7 +281,27 @@ impl BrowserApp {
                 News::Gone(room, why) => self.room_gone(room, &why),
             }
         }
+        if any {
+            self.note_processes();
+        }
         any
+    }
+
+    /// What `cognet://processes` shows.
+    pub fn note_processes(&self) {
+        let Some(rooms) = &self.rooms else { return };
+        let rows = rooms
+            .list()
+            .into_iter()
+            .map(
+                |(_, site, pid, sandbox, tabs)| cognet_browser::settings::ProcessRow {
+                    site,
+                    pid,
+                    sandbox,
+                    tabs,
+                },
+            );
+        self.fetcher.set_processes(Some(rows.collect()));
     }
 
     fn room_said(&mut self, room: u64, m: FromRoom) {
@@ -589,8 +612,50 @@ impl BrowserApp {
 
     /// Note a page shown from a room in the history list (the window's
     /// profile), once it has a title.
+    /// Start every room again, with the pages its tabs show: after what sites
+    /// keep was cleared, no room holds on to a copy.
+    pub(crate) fn restart_rooms(&mut self) {
+        let Some(rooms) = self.rooms.clone() else {
+            return;
+        };
+        let all = rooms.list();
+        if all.is_empty() {
+            return;
+        }
+        for (id, ..) in &all {
+            self.room_extensions_gone(*id);
+        }
+        let mut again = Vec::new();
+        for i in 0..self.tabs.len() {
+            let url = self.with_tab(i, |app| app.remote.take().and_then(|r| r.url));
+            again.extend(url.map(|u| (i, u)));
+        }
+        rooms.end_all();
+        for (i, url) in again {
+            self.with_tab(i, |app| {
+                app.request_with(NavRequest::Replace(url), None, None)
+            });
+        }
+    }
+
+    /// A page a room has shown goes into the history (the room keeps none).
     fn note_visit(&mut self, i: usize) {
-        let _ = i;
+        let visit = self.with_tab(i, |app| {
+            let r = app.remote.as_mut()?;
+            let url = r.url.clone().filter(|_| !r.loading && !r.error)?;
+            if r.visited.as_ref() == Some(&url) {
+                return None;
+            }
+            r.visited = Some(url.clone());
+            Some((url, r.title.clone()))
+        });
+        if let Some((url, title)) = visit {
+            self.fetcher.profile().record_visit(
+                url.as_str(),
+                &title,
+                cognet_browser::profile::now(),
+            );
+        }
     }
 
     /// Draw the tab's page as its room last drew it.

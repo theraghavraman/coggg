@@ -327,6 +327,9 @@ pub struct NetState {
     link: OnceLock<Linked>,
     /// In a room: its site, and whether the window keeps things on disk.
     room: OnceLock<(String, bool)>,
+    /// In the window: its rooms, for `cognet://processes` (none in
+    /// one-process mode).
+    processes: Mutex<Option<Vec<crate::settings::ProcessRow>>>,
 }
 
 /// A [`Broker`] in a [`NetState`].
@@ -395,6 +398,7 @@ impl Fetcher {
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
             link: OnceLock::new(),
+            processes: Mutex::new(None),
             room: OnceLock::new(),
         })
     }
@@ -425,6 +429,7 @@ impl Fetcher {
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
             link: OnceLock::new(),
+            processes: Mutex::new(None),
             room: OnceLock::new(),
         })
     }
@@ -486,6 +491,7 @@ impl Fetcher {
             guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
             link: OnceLock::new(),
+            processes: Mutex::new(None),
             room: OnceLock::new(),
         });
         let _ = f.state.link.set(Linked(link));
@@ -759,6 +765,23 @@ impl Fetcher {
     }
 
     /// The extensions there are, on or off.
+    /// The window's rooms, as `cognet://processes` shows them.
+    pub fn set_processes(&self, rows: Option<Vec<crate::settings::ProcessRow>>) {
+        *self
+            .state
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = rows;
+    }
+
+    pub fn processes(&self) -> Option<Vec<crate::settings::ProcessRow>> {
+        self.state
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn extensions(&self) -> &Extensions {
         &self.state.extensions
     }
@@ -957,6 +980,7 @@ impl Fetcher {
                 crate::extensions::list_html(all, note)
             }
             "help" => crate::settings::help_html(),
+            "processes" => crate::settings::processes_html(&self.processes()),
             "licenses" => crate::settings::licenses_html(),
             _ => return None,
         };

@@ -89,6 +89,9 @@ impl Content {
 /// Reads a file of an extension kept by another process.
 pub type FarFiles = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
+/// Reads a file of any of them: `read(id, path)`.
+pub type FarReader = Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
+
 enum Files {
     /// In a folder, where they may change.
     Folder(PathBuf),
@@ -905,11 +908,7 @@ impl Extensions {
     /// In a room: the extensions are the window's, with their files read
     /// through `read(id, path)`. Each is `(id, scripts, more)` as
     /// [`Extension::far_state`] gives them.
-    pub fn set_far(
-        &self,
-        list: &[(String, Vec<String>, Vec<String>)],
-        read: Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>,
-    ) {
+    pub fn set_far(&self, list: &[(String, Vec<String>, Vec<String>)], read: FarReader) {
         let mut changed = false;
         {
             let mut all = self.all.write().unwrap_or_else(|e| e.into_inner());

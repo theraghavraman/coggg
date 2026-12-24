@@ -130,6 +130,8 @@ pub struct Remote {
     pub told: (f32, f32, f32),
     /// A mouse button went down over the page.
     pub pressed: bool,
+    /// The page last written into the history.
+    pub visited: Option<Url>,
     /// Pictures and bytes of pixels that came, for measuring.
     pub pictures: u64,
     pub bytes: u64,

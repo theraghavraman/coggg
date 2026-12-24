@@ -83,7 +83,8 @@ impl BrowserApp {
                 };
                 let home = Address { mail: relay, page };
                 let refuse = |why: &str| home.tell(id, "refused", vec![why.into()]);
-                let (Some(manager), Some(e)) = (self.manager(), self.fetcher.extensions().get(&ext))
+                let (Some(manager), Some(e)) =
+                    (self.manager(), self.fetcher.extensions().get(&ext))
                 else {
                     refuse("Could not establish connection. Receiving end does not exist.");
                     return true;
@@ -216,7 +217,9 @@ impl BrowserApp {
         };
         let e = w.side.ext.clone();
         let url = self.remote_url_of(tab);
-        let may = url.as_ref().is_some_and(|u| w.side.all.may_use_tab(&e, tab, u));
+        let may = url
+            .as_ref()
+            .is_some_and(|u| w.side.all.may_use_tab(&e, tab, u));
         if !may {
             let u = url.map(|u| u.to_string()).unwrap_or_default();
             w.answer(Err(format!("Cannot access contents of the page \"{u}\". Extension manifest must request permission to access the respective host.")));

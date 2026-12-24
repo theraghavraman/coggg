@@ -469,6 +469,51 @@ pub(crate) fn help_html() -> String {
 }
 
 /// `cognet://licenses`: the licences of everything Cognet is built from.
+/// One of the window's processes: what it is for, its number, its sandbox
+/// and how many tabs it has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessRow {
+    pub site: String,
+    pub pid: u32,
+    pub sandbox: String,
+    pub tabs: usize,
+}
+
+/// `cognet://processes`: the window and its rooms.
+pub(crate) fn processes_html(rows: &Option<Vec<ProcessRow>>) -> String {
+    let Some(rows) = rows else {
+        return page(
+            "Processes",
+            "<p>Every page runs in the window's own process (started with <code>--one-process</code>), with no sandbox.</p>",
+        );
+    };
+    let mut body = format!(
+        "<p>Each site's pages run in a process of their own, a room, which asks the window for everything outside it. The window is process {}.</p><table><tr><th>Site</th><th>Process</th><th>Tabs</th><th>Sandbox</th></tr>",
+        std::process::id()
+    );
+    for r in rows {
+        let site = if r.site == "file:" {
+            "Files on this computer".to_string()
+        } else if r.site.starts_with("opaque:") {
+            "A page of no site (data:)".to_string()
+        } else {
+            r.site.clone()
+        };
+        body += &format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&site),
+            r.pid,
+            r.tabs,
+            esc(&r.sandbox)
+        );
+    }
+    body += "</table>";
+    if rows.is_empty() {
+        body += "<p>No room is open now.</p>";
+    }
+    page("Processes", &body)
+}
+
 pub(crate) fn licenses_html() -> String {
     page(
         "Open-source licences",

@@ -44,7 +44,7 @@ const HELP: &str = concat!(
 
 USAGE:
     cognet [--profile DIR | --private] [--download-dir DIR] [--no-js]
-         [--extension FOLDER] [ADDRESS]
+         [--extension FOLDER] [--one-process] [--no-sandbox] [ADDRESS]
     cognet --screenshot OUT.png [--size WxH] [--inspect] [--click X,Y] [--hover X,Y]
          [--click-on SELECTOR] [--double-click-on SELECTOR]
          [--hover-on SELECTOR]
@@ -82,6 +82,12 @@ the page's timers forward.
 --extension adds an extension made for Chrome from its folder or its .zip or
 .crx file; cognet://extensions lists what was added. COGNET_EXTENSION_LOG=1
 prints what their scripts write.
+
+The window runs each site's pages in a process of its own, a room, in a
+sandbox, and draws the toolbar and tabs itself; cognet://processes lists the
+rooms. --one-process (or COGNET_ONE_PROCESS=1) runs every page in the
+window's process, as before 3.4; --no-sandbox (or COGNET_NO_SANDBOX=1) keeps
+the rooms but starts them without their sandbox.
 
 --timing prints where the load's time went (page request, parsing, each
 style sheet and script, style, layout, paint and images) to standard error.
@@ -553,6 +559,7 @@ fn run() -> Result<(), String> {
             .javascript
             .set(!no_js && fetcher.settings().javascript);
         app.rooms = Some(Rc::new(rooms));
+        app.note_processes();
     }
     // The window uses the system clipboard, opened on the first Copy, Cut
     // or Paste.

@@ -149,6 +149,14 @@ fn a_page_runs_and_draws_in_its_own_process() {
             list[0].3
         );
     }
+    // cognet://processes lists the room, in the window's own process.
+    app.note_processes();
+    app.open_tab(Url::parse("cognet://processes").unwrap());
+    assert!(app.remote_room().is_none());
+    headless::settle(&mut app, &f);
+    let text = app.eval_script("document.body.textContent");
+    assert!(text.contains("Files on this computer"), "{text}");
+    assert!(text.contains(&list[0].2.to_string()), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -487,9 +495,10 @@ fn extensions_work_beside_pages_in_rooms() {
     let top = app.chrome_height();
     app.context_menu(300.0, top + 100.0);
     assert!(
-        wait(&mut app, &f, |a| a
-            .menu()
-            .is_some_and(|m| m.items.iter().any(|i| i.label == "Tell the page"))),
+        wait(&mut app, &f, |a| a.menu().is_some_and(|m| m
+            .items
+            .iter()
+            .any(|i| i.label == "Tell the page"))),
         "the menu has the extension's entry"
     );
     let item = app
@@ -540,7 +549,8 @@ fn blocking_rules_and_registered_scripts_reach_rooms() {
     for (n, t) in files {
         std::fs::write(dir.join(n), t).unwrap();
     }
-    let (port, seen) = serve(|path| match path {
+    let (port, seen) = serve(|path| {
+        match path {
         "/blocked.js" => (
             "text/javascript".into(),
             "document.documentElement.dataset.ran = 'blocked';".into(),
@@ -550,6 +560,7 @@ fn blocking_rules_and_registered_scripts_reach_rooms() {
             "document.documentElement.dataset.ran = (document.documentElement.dataset.ran || '') + 'ok';".into(),
         ),
         _ => html("<title>Page</title><script src=/blocked.js></script><script src=/ok.js></script>"),
+    }
     });
     let (mut app, f) = window();
     f.extensions().add(dir.to_str().unwrap()).unwrap();
@@ -581,7 +592,8 @@ fn blocking_rules_and_registered_scripts_reach_rooms() {
 /// frame, and a page that changes all over. Prints what it measured.
 #[test]
 fn drawing_speed() {
-    let (port, _) = serve(|path| match path {
+    let (port, _) = serve(|path| {
+        match path {
         "/all" => html(
             "<title>All</title><body style='margin:0'><div id=d style='width:100%;height:600px'></div><script>
              let n = 0; function f() { n++; d.style.background = n % 2 ? 'rgb(200,0,0)' : 'rgb(0,0,200)'; requestAnimationFrame(f) } f();
@@ -592,11 +604,14 @@ fn drawing_speed() {
              let n = 0; function f() { n++; d.style.left = (n % 400) + 'px'; requestAnimationFrame(f) } f();
              </script>",
         ),
+    }
     });
     for (path, name) in [("/", "a moving box"), ("/all", "the whole page")] {
         let (mut app, f) = window();
         app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap());
-        assert!(wait(&mut app, &f, |a| a.remote_counts().is_some_and(|c| c.0 > 3)));
+        assert!(wait(&mut app, &f, |a| a
+            .remote_counts()
+            .is_some_and(|c| c.0 > 3)));
         let (p0, b0) = app.remote_counts().unwrap();
         let start = Instant::now();
         let mut canvas = cognet_shell::canvas::Canvas::new(900, 600, 1.0);
@@ -610,7 +625,9 @@ fn drawing_speed() {
         let secs = start.elapsed().as_secs_f64();
         let pictures = (p1 - p0) as f64 / secs;
         let kb = (b1 - b0) as f64 / (p1 - p0).max(1) as f64 / 1024.0;
-        eprintln!("drawing speed, {name} at 900 x 600: {pictures:.0} pictures a second, {kb:.0} KB each");
+        eprintln!(
+            "drawing speed, {name} at 900 x 600: {pictures:.0} pictures a second, {kb:.0} KB each"
+        );
         assert!(pictures > 5.0, "{name}: {pictures} pictures a second");
     }
 }

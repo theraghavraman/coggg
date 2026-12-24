@@ -148,6 +148,9 @@ impl Inside {
     }
 }
 
+/// Who gets the answer to a wish, when not its scripts.
+pub type WishAnswer = Box<dyn FnOnce(Result<Json, String>) + Send>;
+
 /// Something that only the window can do.
 pub struct Wish {
     pub side: Arc<Side>,
@@ -157,7 +160,7 @@ pub struct Wish {
     id: u64,
     all: Arc<Manager>,
     /// Who gets the answer instead (in a room: the window).
-    then: Option<Box<dyn FnOnce(Result<Json, String>) + Send>>,
+    then: Option<WishAnswer>,
 }
 
 impl std::fmt::Debug for Wish {
@@ -175,12 +178,7 @@ impl Wish {
     }
 
     /// A wish the window hands to a room, answered by `then`.
-    pub fn far(
-        side: Arc<Side>,
-        what: String,
-        args: Json,
-        then: Box<dyn FnOnce(Result<Json, String>) + Send>,
-    ) -> Wish {
+    pub fn far(side: Arc<Side>, what: String, args: Json, then: WishAnswer) -> Wish {
         Wish {
             all: side.all.clone(),
             side,
@@ -232,8 +230,14 @@ pub enum FarCall {
         ask: Ask,
     },
     /// The scripts of that page are gone.
-    Gone { page: u64 },
-    MenuClick { ext: String, tab: u64, info: String },
+    Gone {
+        page: u64,
+    },
+    MenuClick {
+        ext: String,
+        tab: u64,
+        info: String,
+    },
 }
 
 type FarHook = Box<dyn Fn(FarCall) + Send + Sync>;

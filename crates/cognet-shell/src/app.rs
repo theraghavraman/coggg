@@ -2206,6 +2206,7 @@ impl BrowserApp {
     /// cookies and the cache (bookmarks stay).
     pub fn clear_browsing_data(&mut self) {
         self.fetcher.clear_browsing_data();
+        self.restart_rooms();
         self.status_message = Some("Cleared history, cookies and the cache".into());
     }
 
