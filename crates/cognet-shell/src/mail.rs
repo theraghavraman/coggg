@@ -158,6 +158,8 @@ pub struct Window {
     pub name: String,
     /// The one whose script opened this tab.
     pub opener: Option<u64>,
+    /// The element was told that its empty first page is there.
+    pub told: bool,
     /// The scripts of the page in it, and that page's origin.
     home: Option<Address>,
     pub origin: String,
@@ -280,6 +282,7 @@ impl Office {
             node,
             name: String::new(),
             opener,
+            told: false,
             home: None,
             origin: "null".into(),
         });

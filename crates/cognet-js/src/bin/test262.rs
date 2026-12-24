@@ -27,7 +27,6 @@ const WITHOUT: &[&str] = &[
     "import-defer",
     "tail-call-optimization",
     "IsHTMLDDA",
-    "cross-realm",
     "canonical-tz",
     "immutable-arraybuffer",
     "joint-iteration",
@@ -147,6 +146,32 @@ fn gc(vm: &mut Vm, _: Args) -> Res<Value> {
     Ok(Value::Undefined)
 }
 
+fn create_realm(vm: &mut Vm, _: Args) -> Res<Value> {
+    let r = vm.new_realm();
+    let o = vm.in_realm(r, helpers);
+    vm.guard(o);
+    Ok(Value::Obj(o))
+}
+
+/// What tests find as `$262` in the realm that runs.
+fn helpers(vm: &mut Vm) -> cognet_js::value::ObjId {
+    let g = vm.global;
+    vm.add_fn(g, "print", 1, print);
+    let o = vm.new_object();
+    vm.add_fn(o, "evalScript", 1, eval_script);
+    vm.add_fn(o, "createRealm", 0, create_realm);
+    vm.add_fn(o, "detachArrayBuffer", 1, detach);
+    vm.add_fn(o, "gc", 0, gc);
+    let k = vm.atom("global");
+    vm.def(o, k, g, WC);
+    let agent = vm.new_object();
+    let k = vm.atom("agent");
+    vm.def(o, k, agent, WC);
+    let k = vm.atom("$262");
+    vm.def(g, k, o, WC);
+    o
+}
+
 struct Suite {
     /// How often to collect garbage, to find what is freed too early.
     every: Option<usize>,
@@ -168,19 +193,7 @@ fn run(s: &Suite, path: &str, text: &str, m: &Meta, strict: bool) -> Result<(), 
     vm.limits.until = Some(Instant::now() + Duration::from_secs(20));
     vm.limits.heap = 1 << 30;
     vm.limits.frames = 4000;
-    let g = vm.global;
-    vm.add_fn(g, "print", 1, print);
-    let o = vm.new_object();
-    vm.add_fn(o, "evalScript", 1, eval_script);
-    vm.add_fn(o, "detachArrayBuffer", 1, detach);
-    vm.add_fn(o, "gc", 0, gc);
-    let k = vm.atom("global");
-    vm.def(o, k, g, WC);
-    let agent = vm.new_object();
-    let k = vm.atom("agent");
-    vm.def(o, k, agent, WC);
-    let k = vm.atom("$262");
-    vm.def(g, k, o, WC);
+    helpers(&mut vm);
     let raw = m.flags.iter().any(|f| f == "raw");
     let is_async = m.flags.iter().any(|f| f == "async");
     if !raw {
@@ -370,7 +383,6 @@ fn one(s: &Suite, path: &str, quiet: bool, counts: &Mutex<BTreeMap<String, [usiz
             .or_default()[i] += 1;
     };
     let out = m.features.iter().any(|f| WITHOUT.contains(&f.as_str()))
-        || text.contains("$262.createRealm")
         || text.contains("$262.agent")
         || text.contains("$262.AbstractModuleSource")
         || m.includes.iter().any(|i| i == "atomicsHelper.js")

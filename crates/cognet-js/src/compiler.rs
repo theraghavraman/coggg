@@ -869,6 +869,7 @@ impl<'a> Comp<'a> {
     pub fn proto(&mut self, f: &Rc<Func>, name: Atom, named: bool) -> Rc<Proto> {
         let length = f.params.iter().take_while(|p| p.init.is_none()).count();
         Rc::new(Proto {
+            realm: Default::default(),
             name,
             kind: f.kind,
             is_async: f.is_async,

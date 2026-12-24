@@ -17,6 +17,7 @@ pub fn prototype(vm: &mut Vm, object: ObjId) -> ObjId {
         name: n::EMPTY,
         length: 0,
         data: Vec::new(),
+        realm: vm.realm,
     }));
     let f = vm.heap.alloc(Some(object), kind);
     vm.heap.obj_mut(f).flags |= flag::CALLABLE;
@@ -140,10 +141,11 @@ impl Vm {
             });
             compiler::compile_program(&p, unit, None, atoms)
         });
-        let code = match made {
+        let mut code = match made {
             Ok(c) => c,
             Err(e) => return self.throw_syntax(&e, &source),
         };
+        code.settle(self.realm);
         let proto = code.constants.iter().find_map(|c| match c {
             Constant::Function(p) => Some(p.clone()),
             _ => None,

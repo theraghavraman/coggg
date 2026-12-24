@@ -2,6 +2,7 @@
 //! windowing library so it can be driven headlessly in tests.
 
 mod background;
+mod family;
 mod forms;
 mod frames;
 pub mod menu;
@@ -296,6 +297,7 @@ struct TabState {
     /// Tells `sessionStorage` of one tab from another's.
     tab_id: u64,
     window: Rc<Seat>,
+    family: Rc<family::Family>,
     frames: Vec<frames::Frame>,
     frame_focus: Option<NodeId>,
     touched_at: Option<Instant>,
@@ -345,11 +347,12 @@ struct TabState {
 }
 
 impl TabState {
-    fn fresh(zoom: f32) -> TabState {
+    fn fresh(zoom: f32, window: Seat) -> TabState {
         TabState {
             zoom,
             tab_id: next_tab_id(),
-            window: Rc::new(Seat::new(None, 0, None)),
+            window: Rc::new(window),
+            family: Default::default(),
             frames: Vec::new(),
             frame_focus: None,
             touched_at: None,
@@ -423,6 +426,11 @@ pub struct BrowserApp {
     /// The pages in the page's frames; and, in the app of a frame, what the
     /// page around says. See [`frames`].
     frames: Vec<frames::Frame>,
+    family: Rc<family::Family>,
+    /// The page while it is lent to scripts, and what these did with it when
+    /// they were another page's.
+    bench: Option<scripting::Bench>,
+    late: Vec<cognet_script::Outcome>,
     within: Option<frames::Within>,
     frames_placed: Option<PlaceKey>,
     /// Which of them has the keyboard, is under the mouse, and holds it.
@@ -698,14 +706,19 @@ impl BrowserApp {
         let settings = fetcher.settings();
         let javascript = settings.javascript && !no_js_forced;
         fetcher.set_scripts_enabled(javascript);
-        let mut app = BrowserApp::bare(fetcher, javascript, settings.zoom as f32 / 100.0);
+        let window = Rc::new(Seat::new(None, 0, None));
+        let zoom = settings.zoom as f32 / 100.0;
+        let mut app = BrowserApp::bare(fetcher, javascript, zoom, window);
         app.no_js_forced = no_js_forced;
         app
     }
 
-    fn bare(fetcher: Fetcher, javascript: bool, zoom: f32) -> BrowserApp {
+    fn bare(fetcher: Fetcher, javascript: bool, zoom: f32, window: Rc<Seat>) -> BrowserApp {
         BrowserApp {
-            window: Rc::new(Seat::new(None, 0, None)),
+            window,
+            family: Default::default(),
+            bench: None,
+            late: Vec::new(),
             frames: Vec::new(),
             within: None,
             frames_placed: None,
@@ -1454,6 +1467,7 @@ impl BrowserApp {
         self.plan_refresh();
         self.sync_frames();
         self.start_page_scripts();
+        self.tell_frames();
         self.note_empty_page();
     }
 
@@ -1664,6 +1678,7 @@ impl BrowserApp {
         TabState {
             tab_id: self.tab_id,
             window: self.window.clone(),
+            family: self.family.clone(),
             frames: std::mem::take(&mut self.frames),
             frame_focus: self.frame_focus.take(),
             touched_at: self.touched_at,
@@ -1719,6 +1734,7 @@ impl BrowserApp {
     fn unstash(&mut self, t: TabState) {
         self.tab_id = t.tab_id;
         self.window = t.window;
+        self.family = t.family;
         self.frames = t.frames;
         self.frames_placed = None;
         self.frame_focus = t.frame_focus;
@@ -1838,7 +1854,7 @@ impl BrowserApp {
         self.tabs.insert(at, None);
         self.active = at;
         self.address.blur();
-        self.unstash(TabState::fresh(self.default_zoom()));
+        self.unstash(TabState::fresh(self.default_zoom(), Seat::new(None, 0, None)));
         self.navigate_to(url);
         self.relayout_panel();
     }

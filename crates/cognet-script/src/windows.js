@@ -37,6 +37,9 @@ globalThis.__c_windows = function (nat, page) {
   });
 
   // ------------------------------------------------------- windows of others
+  // The page there itself, if this one may use it: one of the same site in
+  // the same tab.
+  const inside = (n) => nat.window(n);
   const go = (n, url, replace) => {
     if (n === own().n) { goTo(url, replace); return; }
     nat.ask("window-go", n, resolve(String(url)), !!replace);
@@ -72,7 +75,7 @@ globalThis.__c_windows = function (nat, page) {
     });
     const get = (k) => {
       switch (k) {
-        case "window": case "self": case "frames": return w;
+        case "window": case "self": case "frames": case "globalThis": return w;
         case "location": return place;
         case "closed": return look().length === 0;
         case "length": return about("frames", n).length;
@@ -86,14 +89,29 @@ globalThis.__c_windows = function (nat, page) {
       if (QUIET.has(k)) return undefined;
       throw denied(`"${String(k)}"`);
     };
+    // What is the same to everybody, and what this page has to do itself.
+    const OWN = new Set(["window", "self", "frames", "globalThis", "parent", "top", "opener", "length", "closed", "postMessage", "close"]);
     const w = new Proxy(Object.create(null), {
-      get: (t, k) => get(k),
-      set(t, k, v) { if (k !== "location") throw denied(`"${String(k)}"`); go(n, v, false); return true; },
-      has(t, k) { if (PARTS.includes(k) || (isIndex(k) && k < about("frames", n).length)) return true; if (QUIET.has(k)) return false; throw denied(`"${String(k)}"`); },
-      ownKeys: () => [...about("frames", n).map((_, i) => String(i)), ...PARTS],
-      getOwnPropertyDescriptor(t, k) { if (QUIET.has(k)) return { value: undefined, configurable: true, enumerable: false, writable: false }; return { value: get(k), configurable: true, enumerable: isIndex(k), writable: k === "location" }; },
-      getPrototypeOf: () => null, setPrototypeOf: () => false, isExtensible: () => true, preventExtensions: () => false,
-      defineProperty() { throw denied("a property"); }, deleteProperty() { throw denied("a property"); },
+      get(t, k) {
+        const g = OWN.has(k) || isIndex(k) ? undefined : inside(n);
+        return g === undefined ? get(k) : g[k];
+      },
+      set(t, k, v) {
+        if (k === "location") { go(n, v, false); return true; }
+        const g = inside(n);
+        if (g !== undefined) { g[k] = v; return true; }
+        throw denied(`"${String(k)}"`);
+      },
+      has(t, k) { const g = inside(n); if (g !== undefined) return k in g; if (PARTS.includes(k) || (isIndex(k) && k < about("frames", n).length)) return true; if (QUIET.has(k)) return false; throw denied(`"${String(k)}"`); },
+      ownKeys: () => inside(n) !== undefined ? Reflect.ownKeys(inside(n)) : [...about("frames", n).map((_, i) => String(i)), ...PARTS],
+      getOwnPropertyDescriptor(t, k) {
+        const g = inside(n);
+        if (g !== undefined) { const d = Reflect.getOwnPropertyDescriptor(g, k); return d && { ...d, configurable: true }; }
+        if (QUIET.has(k)) return { value: undefined, configurable: true, enumerable: false, writable: false }; return { value: get(k), configurable: true, enumerable: isIndex(k), writable: k === "location" };
+      },
+      getPrototypeOf: () => { const g = inside(n); return g === undefined ? null : Object.getPrototypeOf(g); }, setPrototypeOf: () => false, isExtensible: () => true, preventExtensions: () => false,
+      defineProperty(t, k, d) { const g = inside(n); if (g === undefined) throw denied("a property"); return Reflect.defineProperty(g, k, d); },
+      deleteProperty(t, k) { const g = inside(n); if (g === undefined) throw denied("a property"); return Reflect.deleteProperty(g, k); },
     });
     made.set(n, w);
     return w;
@@ -124,7 +142,10 @@ globalThis.__c_windows = function (nat, page) {
   reads("frames", () => G);
   reads("length", () => (nat.env("framed") ? about("frames", own().n).length : 0));
   reads("closed", () => about("look", own().n).length === 0 && own().n !== 0, true);
-  reads("frameElement", () => null, true);
+  reads("frameElement", () => {
+    const { n, parent } = own(), g = parent === null ? undefined : inside(parent);
+    return g === undefined ? null : g.__cognet_wrap(about("look", n)[4]);
+  }, true);
   let name;
   Object.defineProperty(G, "name", {
     get() { return (name ??= about("look", own().n)[0] ?? ""); },
@@ -132,13 +153,13 @@ globalThis.__c_windows = function (nat, page) {
   });
   Object.defineProperties(IFrame.prototype, {
     contentWindow: { get() { return this.isConnected ? windowOf(about("of", this[ID])[0]) : null; }, configurable: true, enumerable: true },
-    contentDocument: { get() { return null; }, configurable: true, enumerable: true },
+    contentDocument: { get() { const g = this.isConnected ? inside(about("of", this[ID])[0]) : undefined; return g === undefined ? null : g.document; }, configurable: true, enumerable: true },
   });
   // `frames[0]`, `frames.menu`
-  const inside = (k) => {
+  const named = (k) => {
     if (!nat.env("framed")) return undefined;
     const n = isIndex(k) ? about("frames", own().n)[k] : about("called", own().n, k)[0];
     return n === undefined ? undefined : windowOf(n);
   };
-  return { windowOf, inside, api: { open, postMessage, close() { nat.ask("window-close", own().n); }, focus() {}, blur() {} } };
+  return { windowOf, named, api: { open, postMessage, close() { nat.ask("window-close", own().n); }, focus() {}, blur() {} } };
 };

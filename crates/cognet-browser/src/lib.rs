@@ -475,15 +475,7 @@ impl Page {
     /// URL that relative links resolve against: `<base href>` if present
     /// (itself resolved against the final URL), else the final URL.
     pub fn base_url(&self) -> Url {
-        let doc = &self.styled.doc;
-        if let Some(base) = doc.find_first("base") {
-            if let Some(href) = doc.element(base).and_then(|e| e.attr("href")) {
-                if let Ok(u) = self.base.as_ref().unwrap_or(&self.url).join(href.trim()) {
-                    return u;
-                }
-            }
-        }
-        self.base.as_ref().unwrap_or(&self.url).clone()
+        base_in(&self.styled.doc, self.base.as_ref().unwrap_or(&self.url))
     }
 
     /// Resolve an `href` against the base URL.
@@ -532,6 +524,13 @@ impl Page {
             }
         }
     }
+}
+
+/// What the relative links of a document at `url` go by.
+pub fn base_in(doc: &cognet_engine::Document, url: &Url) -> Url {
+    let base = doc.find_first("base").and_then(|b| doc.element(b));
+    let base = base.and_then(|e| url.join(e.attr("href")?.trim()).ok());
+    base.unwrap_or_else(|| url.clone())
 }
 
 /// Build a page from HTML that has already been fetched. Linked style

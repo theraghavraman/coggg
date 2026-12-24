@@ -188,6 +188,7 @@ impl Frame {
             m.objs.push(ObjId(self.func));
         }
         m.objs.extend(self.target);
+        m.realm(self.code.realm);
         self.code.jit.trace(m);
         if let Some(x) = &self.more {
             m.objs.extend(x.co);
@@ -229,10 +230,10 @@ macro_rules! intrinsics {
         #[derive(Clone, Copy, Debug)]
         pub struct Intrinsics { $(pub $id: ObjId),* }
         impl Intrinsics {
-            fn none() -> Self {
+            pub(crate) fn none() -> Self {
                 Intrinsics { $($id: ObjId(0)),* }
             }
-            fn all(&self) -> [ObjId; [$(stringify!($id)),*].len()] {
+            pub(crate) fn all(&self) -> [ObjId; [$(stringify!($id)),*].len()] {
                 [$(self.$id),*]
             }
         }
@@ -391,6 +392,12 @@ pub struct Vm {
     pub jit: crate::jit::Jit,
     /// Only for the command line; browsers have their own.
     pub timers: crate::cli::Timers,
+    /// The realm that runs, and what the others have: see [`crate::realm`].
+    pub realm: u32,
+    pub(crate) realm_let_go: bool,
+    /// How deep the last call into another realm was, and where from.
+    pub(crate) abroad: (usize, u32),
+    pub(crate) worlds: crate::realm::Worlds,
 }
 
 /// A value the host holds on to; give it back with [`Vm::release`].
@@ -454,6 +461,10 @@ impl Vm {
             wasm: Default::default(),
             jit: Default::default(),
             timers: Default::default(),
+            realm: 0,
+            realm_let_go: false,
+            abroad: (0, 0),
+            worlds: Default::default(),
         };
         crate::builtins::setup(&mut vm);
         vm.note_known();
@@ -519,6 +530,7 @@ impl Vm {
             name,
             length,
             data,
+            realm: self.realm,
         }));
         let proto = self.heap.proto(P::Function);
         let o = self.heap.alloc_function(proto, 0, kind);
@@ -850,9 +862,14 @@ impl Vm {
             internal,
             typed_classes,
             jit,
+            worlds,
             ..
         } = self;
-        let due = heap.collect(&mut |m| {
+        let due = heap.collect(&mut |which, m| {
+            worlds.trace(which, m);
+            if which.is_some() {
+                return;
+            }
             m.values(&stack[..top]);
             m.values(temps);
             frames.iter().for_each(|f| f.trace(m));
@@ -886,6 +903,9 @@ impl Vm {
             wasm.trace(m);
             internal.values().for_each(|v| m.value(v));
         });
+        let used = &self.heap.realms;
+        self.worlds
+            .forget(&|r| used.get(r as usize) == Some(&true));
         self.unpin();
         for (f, v) in due {
             self.jobs.push_back(Job::Call(Value::Obj(f), vec![v]));
@@ -938,6 +958,10 @@ impl Vm {
         let old = self.sp;
         self.sp = at + 1 + argc;
         let r = match &self.heap.obj(id).kind {
+            Kind::Function(c) if self.is_abroad(c) => {
+                let realm = c.proto.realm.get();
+                self.in_realm(realm, |vm| vm.call_placed(at, argc))
+            }
             Kind::Function(_) => match self.call_quick(id, at, argc) {
                 Some(r) => r,
                 None => self
@@ -945,7 +969,7 @@ impl Vm {
                     .and_then(|_| self.run()),
             },
             Kind::Native(f) => {
-                let f = f.f;
+                let f = (f.f, f.realm);
                 self.call_native(
                     f,
                     Args {
@@ -962,6 +986,13 @@ impl Vm {
         };
         self.sp = old;
         r
+    }
+
+    /// Whether a function is of another realm than the one that runs.
+    #[inline]
+    fn is_abroad(&self, c: &Closure) -> bool {
+        let r = c.proto.realm.get();
+        r != self.realm && self.has_realm(r)
     }
 
     /// Call a bound function or a proxy.
@@ -982,9 +1013,13 @@ impl Vm {
         self.type_error(&format!("{s} is not a function"))
     }
 
-    pub fn call_native(&mut self, f: NativeFn, a: Args) -> Res<Value> {
+    /// Call a built-in function of a realm.
+    pub fn call_native(&mut self, (f, realm): (NativeFn, u32), a: Args) -> Res<Value> {
         if crate::stack::low() {
             return self.range_error("Maximum call stack size exceeded");
+        }
+        if realm != self.realm && self.has_realm(realm) {
+            return self.in_realm(realm, |vm| vm.call_native((f, realm), a));
         }
         let was = std::mem::replace(&mut self.in_native, true);
         let mark = self.temps.len();
@@ -1007,9 +1042,10 @@ impl Vm {
         match made {
             Ok(mut c) => {
                 c.source = Some(p.source.clone());
+                c.settle(p.realm.get());
                 c.plain = p.is_gen || !p.is_async;
                 c.quick = c.plain && !c.extra;
-                c.jit.callable(c.quick, c.old_this);
+                c.jit.callable(c.quick, c.old_this, c.realm);
                 self.heap.bytes += c.ops.len() * 16;
                 #[cfg(feature = "stats")]
                 if std::env::var("CJS_CODE").is_ok() {
@@ -1044,6 +1080,10 @@ impl Vm {
             unreachable!()
         };
         let (proto, env) = (c.proto.clone(), c.env);
+        let realm = proto.realm.get();
+        if realm != self.realm && self.has_realm(realm) {
+            return self.enter_abroad(realm, id, at, argc, target, ret, flags);
+        }
         if target.is_none() && self.heap.has_flag(id, flag::CLASS) {
             let name = self.function_name(id);
             return self.type_error(&format!(
@@ -1061,6 +1101,34 @@ impl Vm {
             promise = Some(self.new_promise());
         }
         self.enter_code(code, id.0, env, at, argc, target, ret, flags, promise)
+    }
+
+    /// Call a function of another realm, to its end. What called it finds the
+    /// result where it would be, and goes on.
+    #[allow(clippy::too_many_arguments)]
+    fn enter_abroad(
+        &mut self,
+        realm: u32,
+        id: ObjId,
+        at: usize,
+        argc: usize,
+        target: Option<ObjId>,
+        ret: R,
+        flags: u8,
+    ) -> Res<()> {
+        debug_assert!(flags & ENTRY == 0);
+        let pc = self.pc;
+        self.sp = at + 1 + argc;
+        let v = self.construct_abroad(realm, |vm| {
+            vm.enter(id, at, argc, target, 0, flags & CONSTRUCT | ENTRY)?;
+            vm.run()
+        })?;
+        self.pc = pc;
+        let f = self.frames.last().expect("a frame");
+        let base = f.base as usize;
+        self.sp = base + f.code.registers as usize;
+        self.stack[base + ret as usize] = v;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1145,13 +1213,17 @@ impl Vm {
             return self.type_error(&format!("{s} is not a constructor"));
         }
         match &self.heap.obj(f).kind {
+            Kind::Function(c) if self.is_abroad(c) => {
+                let realm = c.proto.realm.get();
+                self.construct_abroad(realm, |vm| vm.construct_placed(f, at, argc, target))
+            }
             Kind::Function(_) => {
                 self.make_this(f, at, target)?;
                 self.enter(f, at, argc, Some(target), 0, ENTRY | CONSTRUCT)?;
                 self.run()
             }
             Kind::Native(x) => {
-                let x = x.f;
+                let x = (x.f, x.realm);
                 self.call_native(
                     x,
                     Args {
@@ -1236,7 +1308,10 @@ impl Vm {
                     Some((t, _)) => t,
                     None => return self.type_error("Cannot use a proxy that has been revoked"),
                 },
-                _ => return Ok(self.heap.proto(usual)),
+                _ => {
+                    let realm = self.realm_of(at);
+                    return Ok(self.heap.proto_in(realm, usual));
+                }
             };
         }
     }
@@ -1314,6 +1389,7 @@ impl Vm {
         match made {
             Ok(mut c) => {
                 c.source = Some(source.clone());
+                c.settle(self.realm);
                 Ok(Rc::new(c))
             }
             Err(e) => self.throw_syntax(&e, source),
@@ -1329,6 +1405,9 @@ impl Vm {
         this: &Value,
         target: Option<ObjId>,
     ) -> Res<Value> {
+        if code.realm != self.realm && self.has_realm(code.realm) {
+            return self.in_realm(code.realm, |vm| vm.run_code(code, func, env, this, target));
+        }
         let at = self.place_args(&Value::Undefined, this, &[])?;
         let old = self.sp;
         self.sp = at + 1;

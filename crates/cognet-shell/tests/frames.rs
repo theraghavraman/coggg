@@ -436,3 +436,97 @@ fn it_does_not_go_on_for_ever() {
     let n = count(&mut p.app);
     assert!((2..600).contains(&n), "{n}");
 }
+
+#[test]
+fn pages_of_one_site_use_each_other() {
+    let mut p = open(&[
+        ("/", &format!("{PLACE}<h1>out</h1><iframe id=f src=/in></iframe><iframe id=x src=http://localhost:PORT/in></iframe><iframe id=s sandbox=allow-scripts src=/in></iframe><script>var mine = 'outer', w = f.contentWindow; function hello(x) {{ return mine + x + (this === undefined); }}</script>")),
+        ("/in", "<title>inner</title><p id=t>text</p><div id=box style='width:50%;height:20px'></div><script>var mine = 'inner', log = []; function add(a, b) { return a + b; } var Pt = class { constructor(x) { this.x = x; } }; t.addEventListener('ping', (e) => log.push(e.detail));</script>"),
+    ]);
+    for (code, want) in [
+        ("w.mine + ' ' + w.document.title + ' ' + f.contentDocument.getElementById('t').textContent", "inner inner text"),
+        ("w.add(2, 3) + ' ' + (new w.Pt(4)).x + ' ' + typeof w.missing", "5 4 undefined"),
+        ("(w.document instanceof Document) + ' ' + (w.document instanceof w.Document) + ' ' + (w.Array === Array)", "false true false"),
+        ("f.contentDocument.body.insertAdjacentHTML('beforeend', '<b id=n>new</b>'); w.document.querySelector('#n').textContent", "new"),
+        ("w.set = { a: 1 }; w.eval('set.a + mine')", "1inner"),
+        ("f.contentDocument.getElementById('t').dispatchEvent(new w.CustomEvent('ping', { detail: 7 })); w.log.join()", "7"),
+        ("getComputedStyle(f.contentDocument.getElementById('box')).width + ' ' + f.contentDocument.getElementById('box').getBoundingClientRect().height", "142px 20"),
+        ("(w.parent === window) + ' ' + (w.frameElement === f) + ' ' + w.document.defaultView.innerWidth + ' ' + w.location.pathname", "true true 300 /in"),
+        ("f.contentWindow === w", "true"),
+        ("x.contentDocument === null && s.contentDocument === null", "true"),
+        ("try { x.contentWindow.mine } catch (e) { e.name }", "SecurityError"),
+        ("try { s.contentWindow.document } catch (e) { e.name }", "SecurityError"),
+        ("'mine' in w && Object.keys(w).includes('mine') && delete w.set && !('set' in w)", "true"),
+    ] {
+        assert_eq!(p.eval(code), want, "{code}");
+    }
+    // The other way round.
+    for (code, want) in [
+        ("parent.mine + ' ' + parent.hello(1) + ' ' + top.document.querySelector('h1').textContent", "outer outer1false out"),
+        ("(frameElement.id) + ' ' + (parent.frames[0] === window) + ' ' + (parent.f.contentWindow.mine)", "f true inner"),
+        ("frameElement.style.height = '77px'; parent.document.querySelector('h1').textContent = 'changed'; parent.fromChild = () => mine; 1", "1"),
+    ] {
+        assert_eq!(p.in_frame(0, code), want, "{code}");
+    }
+    p.pixel(0, 0);
+    assert_eq!(p.in_frame(0, "innerHeight"), "77");
+    assert_eq!(p.eval("fromChild() + document.querySelector('h1').textContent"), "innerchanged");
+    assert_eq!(p.in_frame(1, "try { parent.mine } catch (e) { e.name }"), "SecurityError");
+    // One frame by way of the page around.
+    p.eval("var g = document.createElement('iframe'); g.src = '/in'; document.body.append(g)");
+    assert_eq!(p.in_frame(0, "var o = parent.g.contentWindow; o.mine = 'x'; o.document.title + parent.length"), "inner4");
+    assert_eq!(p.in_frame(3, "mine"), "x");
+    // An element that moves from page to page stays what it is.
+    assert_eq!(p.eval("var d = document.createElement('div'); d.id = 'moved'; d.innerHTML = '<i>1</i>2'; var i = d.firstChild, hits = 0; d.addEventListener('click', () => hits++); f.contentDocument.body.append(d); f.contentDocument.getElementById('moved').click(); [hits, d.isConnected, d.ownerDocument === f.contentDocument, d.firstChild === i, d.outerHTML].join()"),
+        "1,true,true,true,<div id=\"moved\"><i>1</i>2</div>");
+    // A page that goes takes its things out of reach, but not the memory.
+    p.eval("var keep = w.add, arr = w.eval('[1,2]'); f.src = '/in?2'");
+    p.until("w.location.search", "?2");
+    assert_eq!(p.eval("keep(1, 1) + ' ' + arr.map((x) => x * 2) + ' ' + w.log.length + ' ' + w.mine"), "2 2,4 0 inner");
+}
+
+#[test]
+fn scripts_write_the_page_of_a_frame() {
+    let mut p = open(&[
+        ("/", &format!("{PLACE}<body><script>
+            var log = [], i = document.createElement('iframe'); i.onload = () => log.push('load');
+            document.body.appendChild(i);
+            var d = i.contentWindow.document, first = d.readyState + d.body.innerHTML + i.contentWindow.location.href;
+            d.open(); d.write('<!DOCTYPE html><title>w</title><body style=\"margin:0;background:#0f0\"><p id=q>', 'one</p><script>var seen = q.textContent + (parent.i === frameElement); parent.log.push(\"in\")<\\/script>'); d.write('<p>two</p>'); d.close();
+            var j = document.createElement('iframe'); document.body.appendChild(j); j.contentDocument.body.innerHTML = '<b>direct</b>';
+            var clean = document.createElement('iframe'); clean.style.display = 'none'; document.body.appendChild(clean); var A = clean.contentWindow.Array; clean.remove();
+        </script>")),
+    ]);
+    assert_eq!(p.eval("first"), "completeabout:blank");
+    p.until("log.join()", "load,in,load");
+    assert_eq!(p.eval("i.contentWindow.seen + ' ' + i.contentDocument.title + ' ' + i.contentDocument.querySelectorAll('p').length + i.contentDocument.compatMode"), "onetrue w 2CSS1Compat");
+    assert_eq!(p.pixel(5, 100), 0x00ff00);
+    assert_eq!(p.in_frame(1, "document.body.innerHTML"), "<b>direct</b>");
+    assert_eq!(p.eval("var a = new A(1, 2); a.push(3); a.join() + (a instanceof Array)"), "1,2,3false");
+}
+
+#[test]
+fn a_family_ends_together() {
+    let mut p = open(&[
+        ("/", &format!("{PLACE}<iframe id=f src=/in></iframe><script>var x = 1</script>")),
+        ("/in", "<script>var y = 2; function endless() { for (;;); }</script>"),
+        ("/after", "<iframe src=/in></iframe><script>var z = 3</script>"),
+    ]);
+    assert_eq!(p.eval("f.contentWindow.y"), "2");
+    p.app.in_frame(0, |a| a.set_script_patience(Duration::from_millis(200)));
+    p.in_frame(0, "endless()");
+    assert_eq!(p.eval("x"), "");
+    p.go("/after");
+    assert_eq!(p.eval("z + frames[0].y"), "5");
+}
+
+#[test]
+fn many_frames_come_and_go() {
+    let mut p = open(&[
+        ("/", "<body><script>var kept = [], n = 0; function turn() { const i = document.createElement('iframe'); document.body.append(i); i.contentWindow.big = new Array(10000).fill(n++); if (n % 10 == 0) kept.push(i.contentWindow.Object); i.remove(); }</script>"),
+    ]);
+    for _ in 0..60 {
+        p.eval("turn()");
+    }
+    assert_eq!(p.eval("kept.length + ' ' + new (kept[0])().constructor.name + document.querySelectorAll('iframe').length"), "6 Object0");
+}

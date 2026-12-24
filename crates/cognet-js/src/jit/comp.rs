@@ -3316,17 +3316,16 @@ impl Comp<'_> {
             self.a.jump_if(Cond::Eq, long);
             None
         };
-        let how = sure.map_or(0, |s| s.0);
+        let how = sure.map_or(0, |s| s.0 & 3);
+        let realm = (self.vm.realm as i32) << 2;
         let this_known = self.ty(b + 1) == Ty::Obj;
         if how == 0 {
             let fine = self.a.label();
             self.a.load(Width::U8, S0, S3, code_how());
-            if !this_known {
-                self.a.cmp32_imm(S0, 1);
-                self.a.jump_if(Cond::Eq, fine);
-            }
-            self.a.cmp32_imm(S0, 0);
-            self.a.jump_if(Cond::Eq, long);
+            self.a.cmp32_imm(S0, realm | 1);
+            self.a.jump_if(Cond::Eq, fine);
+            self.a.cmp32_imm(S0, realm | 2);
+            self.a.jump_if(Cond::Ne, long);
             if !this_known {
                 self.a.cmp_mem_imm(REGS, slot(b + 1), tag::OBJ);
                 self.a.jump_if(Cond::Ne, long);
@@ -3430,7 +3429,8 @@ impl Comp<'_> {
             return None;
         };
         let code = c.proto.code.get()?;
-        let fine = x.flags & flag::CLASS == 0 && code.jit.how.get() != 0;
+        let fine =
+            x.flags & flag::CLASS == 0 && code.jit.how.get() != 0 && code.realm == self.vm.realm;
         fine.then(|| (id.0, c.env.0, code.clone()))
     }
 

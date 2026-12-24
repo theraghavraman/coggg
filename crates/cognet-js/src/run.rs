@@ -564,7 +564,8 @@ impl Vm {
                         let argc = n as usize;
                         match &x.kind {
                             Kind::Function(c) => {
-                                let next = c.proto.code.get().filter(|c| c.quick);
+                                let next = c.proto.code.get();
+                                let next = next.filter(|c| c.quick && c.realm == self.realm);
                                 let room = at + argc + 2 * WINDOW < stack.len()
                                     && self.frames.len() < self.limits.frames;
                                 let fits =
@@ -600,7 +601,7 @@ impl Vm {
                                 }
                             }
                             Kind::Native(f) => {
-                                let f = f.f;
+                                let f = (f.f, f.realm);
                                 let top = self.frames.top();
                                 top.pc = pc as u32;
                                 std::mem::swap(&mut code, &mut top.code);
@@ -635,7 +636,8 @@ impl Vm {
                                 && self.frames.len() < self.limits.frames;
                             let known = m.of == x.shape
                                 && m.room != Made::NOT_MADE
-                                && c.proto.code.get().is_some_and(|c| c.quick)
+                                && (c.proto.code.get())
+                                    .is_some_and(|c| c.quick && c.realm == self.realm)
                                 && matches!(x.slots[m.slot as usize],
                                     Value::Obj(p) if p.0 == m.proto);
                             if known && room {
@@ -1757,7 +1759,7 @@ impl Vm {
                         return Ok(Flow::Reload);
                     }
                     Kind::Native(f) => {
-                        let f = f.f;
+                        let f = (f.f, f.realm);
                         self.sp = at + 1 + argc;
                         let v = self.call_native(
                             f,
@@ -1907,13 +1909,15 @@ impl Vm {
                     Value::Undefined => {
                         let v = r!(this).clone();
                         if v.is_empty() {
-                            return self.no_this();
+                            let from = self.caller_realm();
+                            return self.in_realm(from, |vm| vm.no_this());
                         }
                         v
                     }
                     _ => {
-                        return self
-                            .type_error("Derived constructors may only return object or undefined")
+                        let m = "Derived constructors may only return object or undefined";
+                        let from = self.caller_realm();
+                        return self.in_realm(from, |vm| vm.type_error(m));
                     }
                 };
                 self.signal = Signal::Done;
@@ -3861,6 +3865,14 @@ impl Vm {
     pub fn resume(&mut self, co: ObjId, how: u8, v: Value) -> Res<Value> {
         if self.frames.len() >= self.limits.frames || crate::stack::low() {
             return self.range_error("Maximum call stack size exceeded");
+        }
+        let now = self.realm;
+        let Some(c) = self.coroutine(co) else {
+            return Ok(Value::Undefined);
+        };
+        let realm = c.frame.as_ref().map_or(now, |f| f.code.realm);
+        if realm != now && self.has_realm(realm) {
+            return self.in_realm(realm, |vm| vm.resume(co, how, v));
         }
         let Some(c) = self.coroutine(co) else {
             return Ok(Value::Undefined);

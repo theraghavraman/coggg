@@ -196,7 +196,8 @@ pub struct CodeJit {
     /// Where it begins, 0 if there is none.
     entry: Cell<usize>,
     /// How it may be called from machine code: 0 only by the engine, 1 just
-    /// so, 2 if `this` is an object.
+    /// so, 2 if `this` is an object. The realm it is of is above that, as
+    /// only functions of that realm may call it like this.
     how: Cell<u8>,
     /// Below 0: worth it.
     heat: Cell<i32>,
@@ -254,11 +255,11 @@ impl CodeJit {
             all.push(c);
         }
     }
-    pub fn callable(&self, quick: bool, old_this: bool) {
-        self.how.set(match (quick, old_this) {
+    pub fn callable(&self, quick: bool, old_this: bool, realm: u32) {
+        self.how.set(match (quick && realm < 63, old_this) {
             (false, _) => 0,
-            (true, false) => 1,
-            (true, true) => 2,
+            (true, false) => 1 | (realm as u8) << 2,
+            (true, true) => 2 | (realm as u8) << 2,
         });
     }
 }
@@ -276,7 +277,7 @@ pub struct Jit {
     pub back: usize,
     _gate: Option<mem::Piece>,
     /// Functions of the engine that machine code knows.
-    known: Vec<(u32, Known)>,
+    known: KnownList,
     /// Functions that machine code calls directly, and whose code that is.
     pins: Vec<(u32, Weak<Code>)>,
     // For machine code, which finds these by their place:
@@ -355,13 +356,25 @@ impl Jit {
     }
     /// Objects that code relies on being there.
     pub fn trace(&self, m: &mut Marker) {
-        m.objs.extend(self.known.iter().map(|x| ObjId(x.0)));
+        trace_known(&self.known, m);
     }
+
+    /// The built-in functions of another realm.
+    pub fn swap_known(&mut self, known: &mut KnownList) {
+        std::mem::swap(&mut self.known, known);
+    }
+}
+
+/// Built-in functions that machine code has a short way for.
+pub type KnownList = Vec<(u32, Known)>;
+
+pub fn trace_known(known: &KnownList, m: &mut Marker) {
+    m.objs.extend(known.iter().map(|x| ObjId(x.0)));
 }
 
 /// What machine code has a short way for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Known {
+pub enum Known {
     Math(MathFn),
     Push,
     Pop,
@@ -395,7 +408,7 @@ impl Known {
 
 /// Functions of `Math` that machine code does itself, or calls directly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MathFn {
+pub enum MathFn {
     Sqrt,
     Abs,
     Floor,
@@ -1011,6 +1024,7 @@ impl Vm {
             return false;
         };
         let fine = code.plain
+            && code.realm == self.realm
             && (target.is_some() || x.flags & flag::CLASS == 0)
             && (!code.old_this || matches!(self.stack[at], Value::Obj(_)))
             && at + argc + 2 * WINDOW < self.stack.len()
@@ -1050,7 +1064,7 @@ impl Vm {
         self.frames.top().pc = pc as u32 + 1;
         self.sp = at + 1 + n;
         if let Kind::Native(x) = &self.heap.obj(f).kind {
-            let x = x.f;
+            let x = (x.f, x.realm);
             self.stack[at - 1] = Value::Obj(f);
             let args = Args {
                 at,
@@ -1198,8 +1212,9 @@ impl Vm {
         let Kind::Function(c) = &self.heap.obj(f).kind else {
             return None;
         };
-        let to = c.proto.code.get()?.jit.entry.get();
-        if to == 0 || crate::stack::low() || !self.begin(f, at, argc, 0, None) {
+        let code = c.proto.code.get()?;
+        let to = code.jit.entry.get();
+        if to == 0 || code.realm != self.realm || crate::stack::low() || !self.begin(f, at, argc, 0, None) {
             return None;
         }
         let top = self.frames.top();
@@ -1575,7 +1590,7 @@ native! {
                 let at = base + b as usize + 1;
                 if let Value::Obj(id) = vm.stack[at - 1] {
                     if let Kind::Native(x) = &vm.heap.objs[id.0 as usize].kind {
-                        let x = x.f;
+                        let x = (x.f, x.realm);
                         let known = vm.jit.known.iter().find(|k| k.0 == id.0);
                         let known = known.map(|k| k.1);
                         if let Some(Known::Call | Known::Apply) = known {

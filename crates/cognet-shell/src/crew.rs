@@ -279,6 +279,13 @@ impl Crew {
             }
             // The one that the element `n` is.
             "of" => vec![or_none(Some(office.frame(own, n as usize)))],
+            "told" => {
+                let number = office.frame(own, n as usize);
+                if let Some(w) = office.window_mut(number) {
+                    w.told = true;
+                }
+                Vec::new()
+            }
             "look" => match office.window(n) {
                 Some(w) => vec![
                     w.name.as_str().into(),

@@ -175,6 +175,7 @@ impl Vm {
             Err(e) => return self.throw_syntax(&e, &source),
         };
         code.source = Some(source);
+        code.settle(self.realm);
         let mut m = p.module.take().expect("a module");
         if options.ts {
             drop_types(&mut m, &vars);

@@ -294,6 +294,7 @@ pub fn setup(vm: &mut Vm) {
     global::setup(vm);
     console::setup(vm);
     crate::wasm::setup(vm);
+    vm.heap.note_protos(vm.realm);
     vm.temps.clear();
     vm.in_native = false;
 }

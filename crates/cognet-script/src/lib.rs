@@ -21,6 +21,7 @@ macro_rules! native {
     };
 }
 
+mod agent;
 mod bytes;
 mod canvas;
 mod geometry;
@@ -36,7 +37,7 @@ use cognet_engine::top::Change;
 use cognet_js::heap::{Args, State, P};
 use cognet_js::stack;
 use cognet_js::value::Value;
-use cognet_js::vm::{Halt, Res, Vm};
+use cognet_js::vm::{Halt, Res};
 use modules::{Modules, PageHost, Progress};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -45,6 +46,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use cognet_js::vm::Vm;
+pub use agent::{Agent, Lent, Near, NearBy};
 pub use canvas::Looks;
 pub use geometry::{Geometry, Measure};
 
@@ -205,6 +208,8 @@ pub struct Env {
     pub measure: Option<Measure>,
     /// The page's pictures and fonts, for its canvases.
     pub looks: Option<LooksOf>,
+    /// The pages around, which its scripts may want to use.
+    pub near: Option<NearBy>,
     /// Reads a script at once, for `importScripts`.
     pub load: Option<Load>,
     /// Does what scripts want done in the background.
@@ -528,6 +533,8 @@ impl EventInit {
 }
 
 struct Host {
+    /// Whose page this is, when it is borrowed: see [`agent`].
+    owner: Option<Box<PageScript>>,
     doc: Document,
     env: Env,
     /// When this turn of the page's scripts began, at `env.now_ms`.
@@ -594,10 +601,6 @@ impl Host {
     }
 }
 
-thread_local! {
-    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
-}
-
 /// Why a native function can't do what it was asked.
 enum Wrong {
     Type(String),
@@ -608,15 +611,17 @@ type Does<T> = Result<T, Wrong>;
 
 fn host<R>(vm: &mut Vm, f: impl FnOnce(&mut Host) -> Does<R>) -> Res<R> {
     let mut made = 0;
-    let r = HOST.with(|h| match h.borrow_mut().as_mut() {
-        Some(host) => {
+    let r = if agent::fetch(vm.realm) {
+        agent::with(vm.realm, |host| {
             let before = host.doc.nodes.len();
             let r = f(host);
             made = host.doc.nodes.len().saturating_sub(before);
             r
-        }
-        None => Err(type_err("the page is not available")),
-    });
+        })
+    } else {
+        None
+    };
+    let r = r.unwrap_or_else(|| Err(type_err("the page is not available")));
     // One call can make a great many nodes: that is work, and memory, and
     // the script has to be stopped when it is too much.
     if made > 0 {
@@ -1668,6 +1673,11 @@ fn register_natives(vm: &mut Vm) {
         vm.run_jobs()?;
         Ok(Value::Undefined)
     });
+    // The global object of another window, if that is to be used here.
+    native!(vm, "__c_window", 1, |vm, a| {
+        let n = vm.arg(a, 0).num().unwrap_or(0.0) as u64;
+        Ok(agent::window(vm, n).unwrap_or(Value::Undefined))
+    });
     native!(vm, "__c_unique", 0, |_vm, _a| Ok(Value::from(unique() as f64)));
     native!(vm, "__c_load", 1, |vm, a| {
         let url = arg_str(vm, a, 0)?;
@@ -1799,7 +1809,8 @@ fn register_natives(vm: &mut Vm) {
 
 /// One tab's scripting context.
 pub struct PageScript {
-    vm: Vm,
+    agent: Rc<Agent>,
+    realm: u32,
     /// Everything the page logged, newest last (kept short).
     pub console: Vec<String>,
     /// Uncaught errors, newest last.
@@ -1821,8 +1832,14 @@ pub struct PageScript {
     /// `load` also waits for the page's pictures; and it is their turn.
     hold: bool,
     held: bool,
-    storage: [StorageArea; 2],
+    storage: RefCell<[StorageArea; 2]>,
     store: canvas::Store,
+}
+
+impl Drop for PageScript {
+    fn drop(&mut self) {
+        self.agent.move_out(self.realm);
+    }
 }
 
 impl Default for PageScript {
@@ -1844,18 +1861,55 @@ fn patience() -> Option<Duration> {
 
 impl PageScript {
     pub fn new() -> PageScript {
-        let modules: Rc<Modules> = Rc::default();
         let mut vm = Vm::new();
-        vm.set_host(Box::new(PageHost(modules.clone())));
-        register_natives(&mut vm);
-        for part in PARTS.iter().chain([&PRELUDE]) {
-            if let Err(e) = vm.run_script(part, PRELUDE_NAME) {
-                panic!("Cognet's script prelude failed: {}", describe(&e, &mut vm));
-            }
-        }
+        let modules = match furnish(&mut vm) {
+            Ok(m) => m,
+            Err(e) => panic!("Cognet's script prelude failed: {}", describe(&e, &mut vm)),
+        };
         vm.temps.clear();
+        PageScript::of(Rc::new(Agent::new(vm)), 0, modules)
+    }
+
+    /// The scripts of a page that may use the pages of `agent`, and they it.
+    /// `vm` is the agent's memory, if it is in use: then the page is `loaded`
+    /// already, and another wants to see it.
+    pub fn beside(agent: &Rc<Agent>, vm: Option<&mut Vm>) -> Option<PageScript> {
+        let loaded = vm.is_some();
+        let mut own = None;
+        let vm = match vm {
+            Some(vm) => vm,
+            None => &mut **own.insert(agent.vm.try_borrow_mut().ok()?),
+        };
+        if agent.dead.get() || vm.stopped.is_some() {
+            return None;
+        }
+        let realm = vm.new_realm();
+        let mark = vm.temps.len();
+        let modules = vm.in_realm(realm, |vm| {
+            let m = furnish(vm)?;
+            if loaded {
+                call_global(vm, "__cognet_already", &[])?;
+            }
+            Ok::<_, Halt>(m)
+        });
+        vm.temps.truncate(mark);
+        drop(own);
+        Some(PageScript::of(agent.clone(), realm, modules.ok()?))
+    }
+
+    pub fn agent(&self) -> &Rc<Agent> {
+        &self.agent
+    }
+
+    /// The window its page is in.
+    pub fn move_in(&self, window: u64) {
+        self.agent.move_in(window, self.realm);
+    }
+
+    fn of(agent: Rc<Agent>, realm: u32, modules: Rc<Modules>) -> PageScript {
         PageScript {
-            vm,
+            agent,
+            realm,
             console: Vec::new(),
             errors: Vec::new(),
             deadline: None,
@@ -1875,8 +1929,8 @@ impl PageScript {
     }
 
     /// The site's `localStorage` and `sessionStorage`.
-    pub fn set_storage(&mut self, areas: [StorageArea; 2]) {
-        self.storage = areas;
+    pub fn set_storage(&self, areas: [StorageArea; 2]) {
+        *self.storage.borrow_mut() = areas;
     }
 
     /// Use other time limits (tests).
@@ -1888,7 +1942,7 @@ impl PageScript {
     /// The scripts ran past their time limit and were stopped. Nothing of
     /// this page's runs any more.
     pub fn stopped(&self) -> bool {
-        self.stopped
+        self.stopped || self.agent.dead.get()
     }
 
     /// Lend `doc` to the context, run `f`, then any inline scripts it
@@ -1916,82 +1970,87 @@ impl PageScript {
         env: Env,
         f: impl FnOnce(&mut Vm) -> Res<Value>,
     ) -> (Option<Value>, Outcome) {
-        if self.stopped {
+        let agent = self.agent.clone();
+        let Ok(mut vm) = agent.vm.try_borrow_mut() else {
+            return (None, Outcome::default());
+        };
+        if agent.busy.replace(true) {
+            // The scripts before didn't come to an end.
+            agent.dead.set(true);
+        }
+        if self.stopped() {
             return (None, Outcome::default());
         }
+        let vm = &mut *vm;
+        agent.tidy(vm);
+        *agent.near.borrow_mut() = env.near.clone();
         let until = self
             .deadline
             .unwrap_or_else(|| Instant::now() + self.event_limit);
-        self.vm.limits.until = Some(until);
-        self.vm.limits.wasm = WASM_TIME;
-        self.vm.limits.memory = Some((allocated, allocated() + SCRIPT_MEMORY));
-        let lent = std::mem::take(doc);
-        let (new_rules, stale) = (env.new_rules, env.restyle_due);
-        HOST.with(|h| {
-            *h.borrow_mut() = Some(Host {
-                doc: lent,
-                env,
-                begun: Instant::now(),
-                out: Outcome::default(),
-                pending_inline: VecDeque::new(),
-                current: None,
-                pending_modules: Vec::new(),
-                new_rules,
-                stale,
-                probe: None,
-                storage: self.storage.clone(),
-                store: std::mem::take(&mut self.store),
-                measuring: (Duration::ZERO, (until - Instant::now()) / 5),
-            })
-        });
-        let mut errors = Vec::new();
-        let value = match f(&mut self.vm) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                let text = describe(&e, &mut self.vm);
-                let heard = match &e {
-                    Halt::Throw(v) => self.tell("__cognet_uncaught", std::slice::from_ref(v)),
-                    Halt::Stop => false,
-                };
-                if !heard {
-                    errors.push(text);
-                }
-                None
-            }
-        };
-        let _ = self.vm.run_jobs();
-        // Hearing of one can lead to the next, but not for ever.
-        for _ in 0..10 {
-            let all = self.vm.take_unhandled_promises();
-            if all.is_empty() {
-                break;
-            }
-            for (p, v) in &all {
-                self.vm.guard(*p);
-                self.vm.keep(v);
-            }
-            for (p, v) in all {
-                let text = describe(&Halt::Throw(v.clone()), &mut self.vm);
-                if !self.tell("__cognet_unhandled", &[Value::Obj(p), v]) {
-                    errors.push(text);
-                }
-            }
-            let _ = self.vm.run_jobs();
-        }
-        self.vm.temps.clear();
-        if self.vm.stopped.is_some() {
+        vm.limits.until = Some(until);
+        vm.limits.wasm = WASM_TIME;
+        vm.limits.memory = Some((allocated, allocated() + SCRIPT_MEMORY));
+        let host = self.at_work(std::mem::take(doc), env);
+        agent::begin(Some(&agent), self.realm, host);
+        let (value, mut errors) = vm.in_realm(self.realm, |vm| run_to_the_end(vm, f));
+        vm.temps.clear();
+        vm.limits.until = None;
+        vm.limits.memory = None;
+        if vm.stopped.is_some() {
             self.stopped = true;
             errors.retain(|e| e != STOPPED);
             errors.push(STOPPED.into());
         }
-        self.vm.limits.until = None;
-        self.vm.limits.memory = None;
-        if self.stopped {
+        let mut hosts = agent::end();
+        let host = hosts.remove(0).1;
+        agent::give_back(&agent, vm, hosts);
+        let (own, out) = vm.in_realm(self.realm, |vm| self.done(vm, host, errors));
+        *doc = own;
+        *agent.near.borrow_mut() = None;
+        if self.stopped() {
             // Nothing of the page runs again: give its memory back.
-            self.vm = Vm::new();
+            agent.dead.set(true);
+            *vm = Vm::new();
         }
-        let mut host = HOST.with(|h| h.borrow_mut().take()).expect("host");
-        *doc = std::mem::take(&mut host.doc);
+        agent.busy.set(false);
+        (value, out)
+    }
+
+    /// The page as its scripts have it while they run.
+    pub(crate) fn at_work(&mut self, doc: Document, env: Env) -> Host {
+        let until = self
+            .deadline
+            .unwrap_or_else(|| Instant::now() + self.event_limit);
+        let (new_rules, stale) = (env.new_rules, env.restyle_due);
+        Host {
+            owner: None,
+            doc,
+            env,
+            begun: Instant::now(),
+            out: Outcome::default(),
+            pending_inline: VecDeque::new(),
+            current: None,
+            pending_modules: Vec::new(),
+            new_rules,
+            stale,
+            probe: None,
+            storage: self.storage.borrow().clone(),
+            store: std::mem::take(&mut self.store),
+            measuring: (
+                Duration::ZERO,
+                until.saturating_duration_since(Instant::now()) / 5,
+            ),
+        }
+    }
+
+    /// Scripts are done with the page: what they did with it.
+    pub(crate) fn done(
+        &mut self,
+        vm: &mut Vm,
+        mut host: Host,
+        mut errors: Vec<String>,
+    ) -> (Document, Outcome) {
+        let mut doc = std::mem::take(&mut host.doc);
         self.store = std::mem::take(&mut host.store);
         if host.out.mutated && doc.limit_depth(MAX_SCRIPT_TREE_DEPTH) {
             errors.push(
@@ -2001,13 +2060,13 @@ impl PageScript {
         host.out.errors.extend(errors);
         host.out.new_rules |= host.new_rules;
         host.out.laid_out = host.env.laid_out;
-        for m in std::mem::take(&mut host.pending_modules) {
-            match self.add_module(&m) {
-                Ok(a) => self.loose.push((a, m.node)),
-                Err(e) => host.out.errors.push(e),
+        if !self.stopped() && vm.stopped.is_none() {
+            for m in std::mem::take(&mut host.pending_modules) {
+                match self.add_module(vm, &m) {
+                    Ok(a) => self.loose.push((a, m.node)),
+                    Err(e) => host.out.errors.push(e),
+                }
             }
-        }
-        if !self.stopped {
             host.out.load_modules.extend(self.modules.take_wanted());
         }
         self.console.extend(host.out.console.iter().cloned());
@@ -2019,18 +2078,18 @@ impl PageScript {
         };
         keep(&mut self.console);
         keep(&mut self.errors);
-        (value, host.out)
+        (doc, host.out)
     }
 
-    /// Tell the page's scripts of an error of theirs: whether they say that
-    /// it needn't be noted.
-    fn tell(&mut self, name: &str, args: &[Value]) -> bool {
-        self.vm.stopped.is_none()
-            && args.iter().all(|a| {
-                self.vm.keep(a);
-                true
-            })
-            && call_global(&mut self.vm, name, args).is_ok_and(|v| v.truthy())
+    /// Something with the memory between the runs of scripts.
+    fn with_vm<R>(&mut self, f: impl FnOnce(&mut PageScript, &mut Vm) -> R) -> Option<R> {
+        let agent = self.agent.clone();
+        let mut vm = agent.vm.try_borrow_mut().ok()?;
+        if self.stopped() {
+            return None;
+        }
+        let realm = self.realm;
+        Some(vm.in_realm(realm, |vm| f(self, vm)))
     }
 
     /// Run the page's scripts in document order, then fire
@@ -2069,7 +2128,8 @@ impl PageScript {
         total.merge(self.run_all(doc, env.clone(), scripts));
         if total.navigate.is_none() {
             for m in &modules.list {
-                match self.add_module(m) {
+                let added = self.with_vm(|s, vm| s.add_module(vm, m));
+                match added.unwrap_or(Err(STOPPED.into())) {
                     Ok(a) => self.queue.push_back((a, m.node)),
                     Err(e) => total.errors.push(e),
                 }
@@ -2082,7 +2142,7 @@ impl PageScript {
     }
 
     /// Note a module of the page, and return the address it is known by.
-    fn add_module(&mut self, m: &ModuleSource) -> Result<String, String> {
+    fn add_module(&mut self, vm: &mut Vm, m: &ModuleSource) -> Result<String, String> {
         if let Some(src) = &m.src {
             return self.modules.want_from_page(src);
         }
@@ -2093,7 +2153,7 @@ impl PageScript {
         // Parsing needs the same room as running.
         stacker::grow(SCRIPT_STACK, || {
             let before = stack::set_room(SCRIPT_STACK - STACK_RESERVE);
-            modules.arrived(&address, &base, &m.text, &mut self.vm);
+            modules.arrived(&address, &base, &m.text, vm);
             stack::restore(before);
         });
         Ok(address)
@@ -2102,7 +2162,8 @@ impl PageScript {
     /// Run the modules whose files are all here.
     fn advance(&mut self, doc: &mut Document, env: Env) -> Outcome {
         let mut total = Outcome::default();
-        if !self.vm.waiting_imports.is_empty() {
+        let waiting = self.with_vm(|_, vm| !vm.waiting_imports.is_empty());
+        if waiting == Some(true) {
             let (_, out) = self.enter(doc, env.clone(), |vm| {
                 vm.retry_imports()?;
                 Ok(Value::Undefined)
@@ -2146,7 +2207,7 @@ impl PageScript {
 
     /// Whether only pictures are missing for `load`.
     pub fn waits_for_files(&self) -> bool {
-        self.held && !self.stopped
+        self.held && !self.stopped()
     }
 
     /// All of the page's pictures are here, or won't come.
@@ -2208,18 +2269,19 @@ impl PageScript {
         address: &str,
         file: Result<(String, String), String>,
     ) -> Outcome {
-        if self.stopped {
+        if self.stopped() {
             return Outcome::default();
         }
         self.deadline = Some(Instant::now() + self.load_limit);
         match file {
             Err(e) => self.modules.failed(address, &e),
             Ok((found_at, text)) => {
-                let modules = self.modules.clone();
-                stacker::grow(SCRIPT_STACK, || {
-                    let before = stack::set_room(SCRIPT_STACK - STACK_RESERVE);
-                    modules.arrived(address, &found_at, &text, &mut self.vm);
-                    stack::restore(before);
+                self.with_vm(|s, vm| {
+                    stacker::grow(SCRIPT_STACK, || {
+                        let before = stack::set_room(SCRIPT_STACK - STACK_RESERVE);
+                        s.modules.arrived(address, &found_at, &text, vm);
+                        stack::restore(before);
+                    })
                 });
             }
         }
@@ -2252,7 +2314,7 @@ impl PageScript {
 
     /// Whether the page's modules are still arriving.
     pub fn waits_for_modules(&self) -> bool {
-        self.loading && !self.stopped
+        self.loading && !self.stopped()
     }
 
     fn run_all(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
@@ -2345,7 +2407,7 @@ impl PageScript {
     /// Whether anything in the page waits for one of these kinds of events
     /// (with spaces between them).
     pub fn wants(&mut self, doc: &mut Document, env: Env, kinds: &str) -> bool {
-        if self.stopped {
+        if self.stopped() {
             return false;
         }
         let kinds = [s(kinds)];
@@ -2412,7 +2474,7 @@ impl PageScript {
     ) -> Outcome {
         const LONG: Duration = Duration::from_secs(1 << 30);
         self.set_time_limits(LONG, LONG);
-        self.vm.limits.cancel = Some(cancel);
+        self.with_vm(|_, vm| vm.limits.cancel = Some(cancel));
         let args = [Value::from(shared), s(name)];
         let mut doc = Document::new();
         self.enter(&mut doc, env, |vm| call_global(vm, "__cognet_worker", &args))
@@ -2442,17 +2504,20 @@ impl PageScript {
 
     /// Ask the prelude something without lending it the page.
     fn ask(&mut self, name: &str, args: &[Value]) -> Res<Value> {
-        self.vm.limits.until = Some(Instant::now() + self.event_limit);
-        let v = call_global(&mut self.vm, name, args);
-        self.vm.limits.until = None;
-        self.vm.temps.clear();
-        self.stopped |= self.vm.stopped.is_some();
-        v
+        let r = self.with_vm(|s, vm| {
+            vm.limits.until = Some(Instant::now() + s.event_limit);
+            let v = call_global(vm, name, args);
+            vm.limits.until = None;
+            vm.temps.clear();
+            s.stopped |= vm.stopped.is_some();
+            v
+        });
+        r.unwrap_or(Err(Halt::Stop))
     }
 
     /// When the next timer is due (page milliseconds), if any.
     pub fn next_timer(&mut self) -> Option<f64> {
-        if self.stopped {
+        if self.stopped() {
             return None;
         }
         // A page could replace this function with a slow one.
@@ -2464,13 +2529,13 @@ impl PageScript {
 
     /// Whether there is more to do at once, not at a time.
     pub fn busy(&mut self) -> bool {
-        !self.stopped && self.ask("__cognet_busy", &[]).is_ok_and(|v| v.truthy())
+        !self.stopped() && self.ask("__cognet_busy", &[]).is_ok_and(|v| v.truthy())
     }
 
     /// Whether the page wants to know when the window scrolls (`scroll`)
     /// or changes size (`resize`).
     pub fn window_listens(&mut self, kind: &str) -> bool {
-        if self.stopped {
+        if self.stopped() {
             return false;
         }
         let v = self.ask("__cognet_windowListens", &[s(kind)]);
@@ -2503,7 +2568,7 @@ impl PageScript {
 
     /// Whether `node` itself has a listener or handler for `kind`.
     pub fn listens(&mut self, doc: &mut Document, env: Env, node: NodeId, kind: &str) -> bool {
-        if self.stopped {
+        if self.stopped() {
             return false;
         }
         let args = [Value::from(node.0 as f64), s(kind)];
@@ -2524,10 +2589,10 @@ impl PageScript {
     pub fn eval(&mut self, doc: &mut Document, env: Env, code: &str) -> (String, Outcome) {
         let (v, out) = self.enter(doc, env, |vm| vm.run_script(code, ""));
         let text = match v {
-            Some(v) => match self.vm.to_str(&v) {
-                Ok(s) => s.to_rust(),
-                Err(_) => String::new(),
-            },
+            Some(v) => {
+                let s = self.with_vm(|_, vm| vm.to_str(&v).map(|s| s.to_rust()));
+                s.and_then(|s| s.ok()).unwrap_or_default()
+            }
             None => out.errors.last().cloned().unwrap_or_default(),
         };
         (text, out)
@@ -2551,6 +2616,69 @@ fn describe(e: &Halt, vm: &mut Vm) -> String {
     };
     let line = text.lines().next().unwrap_or("");
     line.chars().take(500).collect()
+}
+
+/// Everything a page's scripts find at the start, in the realm that runs.
+fn furnish(vm: &mut Vm) -> Res<Rc<Modules>> {
+    let modules: Rc<Modules> = Rc::default();
+    vm.set_host(Box::new(PageHost(modules.clone())));
+    register_natives(vm);
+    for part in PARTS.iter().chain([&PRELUDE]) {
+        vm.run_script(part, PRELUDE_NAME)?;
+    }
+    Ok(modules)
+}
+
+/// Run `f`, and then all that promises have left to do.
+fn run_to_the_end(
+    vm: &mut Vm,
+    f: impl FnOnce(&mut Vm) -> Res<Value>,
+) -> (Option<Value>, Vec<String>) {
+    let mut errors = Vec::new();
+    let value = match f(vm) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let text = describe(&e, vm);
+            let heard = match &e {
+                Halt::Throw(v) => tell(vm, "__cognet_uncaught", std::slice::from_ref(v)),
+                Halt::Stop => false,
+            };
+            if !heard {
+                errors.push(text);
+            }
+            None
+        }
+    };
+    let _ = vm.run_jobs();
+    // Hearing of one can lead to the next, but not for ever.
+    for _ in 0..10 {
+        let all = vm.take_unhandled_promises();
+        if all.is_empty() {
+            break;
+        }
+        for (p, v) in &all {
+            vm.guard(*p);
+            vm.keep(v);
+        }
+        for (p, v) in all {
+            let text = describe(&Halt::Throw(v.clone()), vm);
+            if !tell(vm, "__cognet_unhandled", &[Value::Obj(p), v]) {
+                errors.push(text);
+            }
+        }
+        let _ = vm.run_jobs();
+    }
+    (value, errors)
+}
+
+/// Tell the page's scripts of an error of theirs: whether they say that it
+/// needn't be noted.
+fn tell(vm: &mut Vm, name: &str, args: &[Value]) -> bool {
+    if vm.stopped.is_some() {
+        return false;
+    }
+    args.iter().for_each(|a| vm.keep(a));
+    call_global(vm, name, args).is_ok_and(|v| v.truthy())
 }
 
 /// Every classic `<script>` of a document in order: inline text, or the

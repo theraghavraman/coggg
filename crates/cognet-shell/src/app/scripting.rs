@@ -8,7 +8,7 @@ use cognet_browser::scriptnet::{ScriptPart, ScriptResponse};
 use cognet_engine::dom::Document;
 use cognet_engine::image::ImageStatus;
 use cognet_script::{
-    Env, EventInit, FetchPart, Geometry, Measure, Outcome, PageScript, ScriptSource,
+    Env, EventInit, FetchPart, Geometry, Lent, Measure, Outcome, PageScript, ScriptSource,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -75,7 +75,7 @@ fn address_of(p: &Page) -> String {
 
 /// A page lent to its scripts, without its document; and the layout they had
 /// made, if any.
-type Bench = Rc<RefCell<(Page, Option<(f32, cognet_engine::Rendering)>)>>;
+pub(crate) type Bench = Rc<RefCell<(Page, Option<(f32, cognet_engine::Rendering)>)>>;
 
 /// The page's pictures and fonts, for its canvases.
 struct PageLooks {
@@ -178,6 +178,7 @@ impl BrowserApp {
             new_rules: page.is_some_and(|p| p.restyle_due == Some(true)),
             restyle_due: page.is_some_and(|p| p.restyle_due.is_some()),
             measure: None,
+            near: None,
             looks: None,
             load: None,
             ask: self.hands(),
@@ -199,13 +200,31 @@ impl BrowserApp {
         &mut self,
         f: impl FnOnce(&mut PageScript, &mut Document, Env) -> R,
     ) -> Option<R> {
+        // A page in a frame has to know how large it is.
+        if self.frames_placed.is_none() && self.script.is_some() {
+            self.place_frames();
+        }
+        let maker = self.maker()?;
+        let mut lent = self.lend()?;
+        let frames = Rc::new(RefCell::new(std::mem::take(&mut self.frames)));
+        let mut env = std::mem::take(&mut lent.env);
+        env.near = self.around(maker, &frames, lent.script.agent().clone());
+        let r = f(&mut lent.script, &mut lent.doc, env);
+        self.frames = std::mem::take(&mut *frames.borrow_mut());
+        self.take_back(lent);
+        self.settle();
+        Some(r)
+    }
+
+    /// Give the page out of hand, with all its scripts want to know of it.
+    pub(crate) fn lend(&mut self) -> Option<Lent> {
         self.script.as_ref()?;
         self.page.as_ref()?;
         // For `matches(":hover")` and the styles that go with it.
         self.sync_dynamic_state();
         let mut env = self.script_env();
         let mut page = self.page.take()?;
-        let mut doc = std::mem::take(&mut page.styled.doc);
+        let doc = std::mem::take(&mut page.styled.doc);
         let url = page.url.clone();
         let (view, fonts) = (env.viewport, self.fonts.clone());
         // The rest of the page waits here, in case a script measures.
@@ -232,15 +251,23 @@ impl BrowserApp {
             *last = Some((view.0, laid));
             Some(geometry)
         })));
-        let mut script = self.script.take()?;
-        let r = f(&mut script, &mut doc, env);
+        let script = self.script.take()?;
+        self.bench = Some(bench);
+        Some(Lent { script, doc, env })
+    }
+
+    pub(crate) fn take_back(&mut self, lent: Lent) {
+        let Lent { script, doc, env } = lent;
+        // The scripts' side of it is gone with this.
+        drop(env);
         self.script = Some(script);
-        // The script's side of it is gone by now.
-        let (mut page, last) = Rc::into_inner(bench)?.into_inner();
+        let bench = self.bench.take().and_then(Rc::into_inner);
+        let Some((mut page, last)) = bench.map(RefCell::into_inner) else {
+            return;
+        };
         page.styled.doc = doc;
         self.page = Some(page);
         self.measured = last;
-        Some(r)
     }
 
     /// The page was just shown: run its scripts, then `DOMContentLoaded`
@@ -296,10 +323,9 @@ impl BrowserApp {
         self.script_clock = Instant::now();
         self.script_clock_offset = 0.0;
         let url = page.url.clone();
-        let mut ps = PageScript::new();
-        let site = self.fetcher.site_key(&page.url);
-        ps.set_storage(self.fetcher.storage().of(site, self.tab_id));
-        ps.hold_load(page.images.pending() > 0 || self.frames_pending());
+        let pictures = page.images.pending() > 0;
+        let mut ps = self.new_script(&url);
+        ps.hold_load(pictures || self.frames_pending());
         self.new_crew(url);
         self.script = Some(ps);
         let out = self.with_scripts(|ps, doc, env| ps.run_page(doc, env, &sources, &modules));
@@ -683,6 +709,13 @@ impl BrowserApp {
         stop_all(&mut self.script_running);
     }
 
+    /// Let the page's scripts take only so long (tests).
+    pub fn set_script_patience(&mut self, most: Duration) {
+        if let Some(s) = self.script.as_mut() {
+            s.set_time_limits(most, most);
+        }
+    }
+
     /// Evaluate JavaScript on the current page (headless `--eval`).
     pub fn eval_script(&mut self, code: &str) -> String {
         if self.page.is_none() {
@@ -690,13 +723,10 @@ impl BrowserApp {
         }
         if self.script.is_none() {
             self.script_clock = Instant::now();
-            let mut ps = PageScript::new();
             if let Some(u) = self.page.as_ref().map(|p| p.url.clone()) {
-                let site = self.fetcher.site_key(&u);
-                ps.set_storage(self.fetcher.storage().of(site, self.tab_id));
+                self.script = Some(self.new_script(&u));
                 self.new_crew(u);
             }
-            self.script = Some(ps);
         }
         let done = self.with_scripts(|ps, doc, env| ps.eval(doc, env, code));
         let Some((text, out)) = done else {
@@ -833,6 +863,7 @@ impl BrowserApp {
         }
         if out.mutated {
             self.sync_frames();
+            self.tell_frames();
         }
         if !out.images.is_empty() {
             for n in &out.images {
@@ -1048,6 +1079,12 @@ impl BrowserApp {
                 }
             }
             "window-close" => self.close_window(a.id),
+            "window-written" => {
+                let own = self.window.0;
+                if let Some(w) = self.within.as_mut() {
+                    w.up.push(frames::Up::Written(own));
+                }
+            }
             _ => {}
         }
     }

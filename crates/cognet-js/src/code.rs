@@ -1139,6 +1139,8 @@ pub struct Proto {
     pub source: Rc<Source>,
     pub pending: RefCell<Option<Pending>>,
     pub code: OnceCell<Rc<Code>>,
+    /// The realm it is of: see [`crate::realm`].
+    pub realm: Cell<u32>,
 }
 
 impl Proto {
@@ -1158,6 +1160,7 @@ impl Proto {
             source: Source::new(nothing.clone(), nothing),
             pending: RefCell::default(),
             code: OnceCell::new(),
+            realm: Cell::new(0),
         }
     }
 }
@@ -1189,6 +1192,7 @@ pub struct Code {
     pub quick: bool,
     /// The module it belongs to.
     pub module: Option<u32>,
+    pub realm: u32,
     pub source: Option<Rc<Source>>,
     /// Which slot of its memory each parameter has, for `arguments`.
     pub mapped: Vec<Option<u32>>,
@@ -1197,6 +1201,16 @@ pub struct Code {
 }
 
 impl Code {
+    /// It and the functions in it are of this realm.
+    pub fn settle(&mut self, realm: u32) {
+        self.realm = realm;
+        for c in &self.constants {
+            if let Constant::Function(p) = c {
+                p.realm.set(realm);
+            }
+        }
+    }
+
     pub fn place(&self, pc: usize) -> u32 {
         let i = self.places.partition_point(|p| p.0 as usize <= pc);
         i.checked_sub(1).map_or(0, |i| self.places[i].1)

@@ -1610,6 +1610,7 @@ impl Comp<'_> {
                     FnKind::Ctor
                 };
                 Rc::new(Proto {
+                    realm: Default::default(),
                     name,
                     kind,
                     is_async: false,

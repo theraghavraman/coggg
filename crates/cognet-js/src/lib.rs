@@ -43,6 +43,7 @@ pub mod ops;
 mod parse_expr;
 mod parse_ts;
 pub mod parser;
+pub mod realm;
 pub mod regexp;
 pub mod resolve;
 mod run;

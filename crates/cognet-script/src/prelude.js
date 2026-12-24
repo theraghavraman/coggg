@@ -12,7 +12,7 @@
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -51,6 +51,29 @@
   const lost = new FinalizationRegistry((id) => { if (!loose.get(id)?.deref()) loose.delete(id); });
   const settle = (id) => { const w = loose.get(id)?.deref(); if (w) wrappers.set(id, w); loose.delete(id); };
   const out = (kind, v, flag) => nat.out(kind, v === undefined ? "" : v, !!flag);
+  // A node of another page (one in a frame, or the one around): what it is
+  // like, for a page that it comes to.
+  const ABROAD = Symbol.for("cognet.abroad");
+  const isAbroad = (n) => n !== null && typeof n === "object" && n[ID] === undefined && typeof n[ABROAD] === "function";
+  // Make it a node of this page and return its number. With `stay` it stays
+  // where it is and this is a copy; or else the very object comes along.
+  const bring = (n, stay) => {
+    const d = n[ABROAD](stay);
+    let id;
+    if (d.type === 1 || d.type === 11) {
+      id = nat.create(d.type === 11 ? "cognet-fragment" : d.tag);
+      if (d.space && d.space !== HTML_NS) namespaces.set(id, d.space);
+      for (const [k, v] of d.attributes) nat.setAttr(id, k, v);
+      for (const c of d.children) nat.insert(id, bring(c, stay), -1);
+    } else id = nat.createText(d.text, d.type === 8);
+    if (!stay) {
+      Object.setPrototypeOf(n, Object.getPrototypeOf(wrap(id)));
+      Object.defineProperty(n, ID, { value: id });
+      wrappers.set(id, n);
+      if (d.heard) { listeners.set(id, d.heard); for (const t of Object.keys(d.heard)) interest.add(t); }
+    }
+    return id;
+  };
   const idOf = (n) => {
     if (n === null || n === undefined || n[ID] === undefined) throw new TypeError("Argument is not a Node");
     return n[ID];
@@ -102,7 +125,17 @@
     if (typeof el[name] === "function") try { el[name](...args); } catch (e) { reportError(e); }
   }
   // Elements were put into or taken out of the tree at or below `id`.
+  // A frame without an address has loaded as soon as it is in the page.
+  function framesIn(id) {
+    for (const i of nat.tag(id) === "iframe" ? [id] : nat.qsa(id, "iframe")) {
+      const src = nat.getAttr(i, "src");
+      if ((src && src !== "about:blank") || nat.getAttr(i, "srcdoc") !== null || !onPage(wrap(i))) continue;
+      nat.db("window-told", i);
+      dispatchEvent(wrap(i), new Event("load"));
+    }
+  }
   function moved(id, inserted) {
+    if (inserted && nat.nodeType(id) === 1 && nat.env("framed")) framesIn(id);
     if (!registry.size || nat.nodeType(id) !== 1) return;
     const all = registry.has(nat.tag(id)) ? [id] : [];
     for (const name of registry.keys()) all.push(...nat.qsa(id, name));
@@ -471,8 +504,15 @@
     get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 ? nat.text(this[ID]) : null; }
     set nodeValue(v) { const t = this.nodeType; if (t === 3 || t === 8) nat.setText(this[ID], String(v)); }
     hasChildNodes() { return nat.near(this[ID], 0) >= 0; }
-    contains(n) { if (!n) return false; const me = this[ID]; let i = idOf(n); while (i >= 0) { if (i === me) return true; i = nat.parent(i); } return false; }
+    [ABROAD](stay) {
+      const id = this[ID], type = this.nodeType;
+      if (!stay && this.parentNode) this.remove();
+      if (type !== 1 && type !== 11) return { type, text: this.data ?? "" };
+      return { type, tag: type === 1 ? this.localName : "", space: type === 1 ? this.namespaceURI : null, attributes: type === 1 ? nat.attrNames(id).map((k) => [k, nat.getAttr(id, k)]) : [], children: [...this.childNodes], heard: listeners.get(id) };
+    }
+    contains(n) { if (!n || isAbroad(n)) return false; const me = this[ID]; let i = idOf(n); while (i >= 0) { if (i === me) return true; i = nat.parent(i); } return false; }
     _adopt(n) {
+      if (isAbroad(n)) bring(n, false);
       if (n instanceof DocumentFragment) {
         const kids = nat.children(n[ID]);
         return kids;
@@ -498,6 +538,7 @@
     isSameNode(o) { return o === this; }
     compareDocumentPosition(o) {
       if (o === this) return 0;
+      if (isAbroad(o)) return 37;
       const path = (n) => { const p = []; for (let i = idOf(n); i >= 0; i = nat.parent(i)) p.unshift(i); return p; };
       const a = path(this), b = path(o);
       if (a[0] !== b[0]) return 37;
@@ -519,7 +560,7 @@
     lookupNamespaceURI() { return null; }
     isDefaultNamespace() { return true; }
     _nodes(args) {
-      return args.map((a) => (a instanceof Node ? a : document.createTextNode(String(a))));
+      return args.map((a) => (a instanceof Node || isAbroad(a) ? a : document.createTextNode(String(a))));
     }
     append(...a) { for (const n of this._nodes(a)) this.appendChild(n); }
     prepend(...a) { const f = this.firstChild; for (const n of this._nodes(a)) this.insertBefore(n, f); }
@@ -687,6 +728,7 @@
 
   // What the cascade made of an element, as of the last layout.
   function getComputedStyle(el, pseudo) {
+    if (isAbroad(el)) return el.ownerDocument.defaultView.getComputedStyle(el, pseudo);
     const id = idOf(el);
     const value = (p) => {
       if (pseudo && !/^:?:?$/.test(pseudo)) return p === "content" ? "none" : "";
@@ -1420,8 +1462,8 @@
     createAttributeNS(ns, n) { return new Attr(String(n), null); }
     createCDATASection(t) { return this.createTextNode(t); }
     createProcessingInstruction(t, d) { return this.createComment(t + " " + d); }
-    importNode(n, deep) { return n.cloneNode(deep); }
-    adoptNode(n) { if (n.parentNode) n.remove(); return n; }
+    importNode(n, deep) { if (!isAbroad(n)) return n.cloneNode(deep); const c = wrap(bring(n, true)); return deep ? c : c.cloneNode(false); }
+    adoptNode(n) { if (isAbroad(n)) { bring(n, false); return n; } if (n.parentNode) n.remove(); return n; }
     createTextNode(t) { return wrap(nat.createText(String(t), false)); }
     createComment(t) { return wrap(nat.createText(String(t), true)); }
     createDocumentFragment() { return new DocumentFragment(); }
@@ -1475,6 +1517,24 @@
     write(...s) {
       // While the page loads, what a script writes goes right after it. All
       // it has written so far is read again, as tags may come in pieces.
+      if (this[ID] === 0 && opened) {
+        opened.text += s.join("");
+        // Tags may come in pieces: all is read again, unless scripts have
+        // begun to work with what is there.
+        if (opened.version !== -1 && opened.version !== version && this.body) {
+          const last = this.body.lastChild;
+          nat.insertHTML(this.body[ID], 2, s.join(""));
+          startScripts(last ? following(last) : [...this.body.childNodes]);
+          return;
+        }
+        for (const n of [...this.childNodes]) n.remove();
+        const [d] = [].concat(nat.newDoc(opened.text, false));
+        for (const n of [...wrap(d).childNodes]) nat.insert(0, n[ID], -1);
+        version++;
+        opened.version = version;
+        startScripts([...this.childNodes]);
+        return;
+      }
       const at = this.currentScript, b = this.body;
       if (!at || !at.parentNode || this.readyState !== "loading") {
         if (b) { const last = b.lastChild; nat.insertHTML(b[ID], 2, s.join("")); startScripts(last ? following(last) : [...b.childNodes]); }
@@ -1491,12 +1551,32 @@
       if (whole > written.ran) { const from = written.ran; written.ran = whole; startScripts(written.nodes, from, whole); }
     }
     writeln(...s) { this.write(...s, "\n"); }
-    open() {} close() {}
+    // A page that is there already gets to be another one. Mostly done to the
+    // empty page of a frame.
+    open(...a) {
+      if (a.length > 2) return G.open(...a);
+      if (this[ID] !== 0 || opened || (this.readyState === "loading" && this.currentScript)) return this;
+      for (const n of [...this.childNodes]) n.remove();
+      opened = { text: "", version: -1 };
+      this.readyState = "loading";
+      return this;
+    }
+    close() {
+      if (this[ID] !== 0 || !opened) return;
+      if (!opened.text) this.write("");
+      opened = null;
+      this.readyState = "complete";
+      addTimer(() => {
+        dispatchEvent(document, new Event("DOMContentLoaded", { bubbles: true }));
+        dispatchEvent(G, new Event("load"));
+        nat.ask("window-written", 0);
+      }, 0, [], false);
+    }
     execCommand() { return false; }
     getSelection() { return G.getSelection(); }
   }
   // What the script now running has written into the page.
-  let written = null;
+  let written = null, opened = null;
   const following = (n) => { const l = []; while ((n = n.nextSibling)) l.push(n); return l; };
   // Markup's own scripts don't run; new copies of them do.
   function startScripts(nodes, from, to) {
@@ -2365,10 +2445,10 @@
   // An element with an id is reachable by that name: `<p id=total>` as
   // `total`, unless a script or the browser uses the name.
   Object.setPrototypeOf(G, new Proxy(Object.getPrototypeOf(G), {
-    has(t, k) { return Reflect.has(t, k) || (typeof k === "string" && !k.startsWith("__") && (nat.byId(k) >= 0 || windows.inside(k) !== undefined)); },
+    has(t, k) { return Reflect.has(t, k) || (typeof k === "string" && !k.startsWith("__") && (nat.byId(k) >= 0 || windows.named(k) !== undefined)); },
     get(t, k, r) {
       if (Reflect.has(t, k) || typeof k !== "string" || k.startsWith("__")) return Reflect.get(t, k, r);
-      const f = windows.inside(k);
+      const f = windows.named(k);
       if (f !== undefined) return f;
       const id = nat.byId(k);
       return id >= 0 ? wrap(id) : undefined;
@@ -2391,6 +2471,9 @@
     written = null;
     startScripts(w.nodes, w.ran);
   });
+  hidden("__cognet_wrap", wrap);
+  // The page was shown before it had any scripts.
+  hidden("__cognet_already", () => { document.readyState = "complete"; });
   telling("__cognet_ready", () => {
     document.readyState = "interactive";
     dispatchEvent(document, new Event("readystatechange"));

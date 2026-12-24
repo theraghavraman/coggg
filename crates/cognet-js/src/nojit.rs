@@ -20,7 +20,7 @@ impl CodeJit {
     }
     #[inline(always)]
     pub fn seen(&self, _: u32, _: Cache) {}
-    pub fn callable(&self, _: bool, _: bool) {}
+    pub fn callable(&self, _: bool, _: bool, _: u32) {}
     pub fn trace(&self, _: &mut Marker) {}
 }
 
@@ -35,7 +35,11 @@ impl Jit {
         false
     }
     pub fn trace(&self, _: &mut Marker) {}
+    pub fn swap_known(&mut self, _: &mut KnownList) {}
 }
+
+pub type KnownList = ();
+pub fn trace_known(_: &KnownList, _: &mut Marker) {}
 
 impl Vm {
     pub(crate) fn note_known(&mut self) {}

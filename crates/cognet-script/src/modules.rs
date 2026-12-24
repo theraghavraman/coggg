@@ -4,7 +4,7 @@
 //! The host fetches the files. A module runs once every file it imports,
 //! directly or not, has arrived; until then the page goes on without it.
 
-use crate::{describe, HOST};
+use crate::{agent, describe};
 use cognet_js::vm::{Host, ModuleAnswer, Res, Vm};
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -294,13 +294,9 @@ impl Host for PageHost {
     /// Errors in what promises left to do.
     fn print(&mut self, _: &str, text: &str) {
         let text = text.strip_prefix("Uncaught ").unwrap_or(text);
-        HOST.with(|h| {
-            if let Ok(mut h) = h.try_borrow_mut() {
-                if let Some(h) = h.as_mut() {
-                    let line = text.lines().next().unwrap_or("");
-                    h.out.errors.push(line.chars().take(500).collect());
-                }
-            }
+        agent::with_first(|h| {
+            let line = text.lines().next().unwrap_or("");
+            h.out.errors.push(line.chars().take(500).collect());
         });
     }
 

@@ -209,6 +209,8 @@ pub struct Native {
     pub length: u32,
     /// What the function was made with.
     pub data: Vec<Value>,
+    /// The realm it is of: see [`crate::realm`].
+    pub realm: u32,
 }
 
 #[derive(Debug)]
@@ -614,6 +616,23 @@ protos! {
     CompileError LinkError RuntimeError
 }
 
+/// What of the heap each realm has of its own.
+pub struct HeapWorld {
+    pub protos: Protos,
+    plain_shape: u32,
+    array_shape: u32,
+}
+
+impl Default for HeapWorld {
+    fn default() -> Self {
+        HeapWorld {
+            protos: Protos([ObjId(0); PROTOS]),
+            plain_shape: u32::MAX,
+            array_shape: u32::MAX,
+        }
+    }
+}
+
 pub struct Heap {
     pub objs: Vec<Obj>,
     free: Vec<u32>,
@@ -636,6 +655,10 @@ pub struct Heap {
     pub live: usize,
     plain_shape: u32,
     array_shape: u32,
+    /// Realms with functions that were alive at the last collection.
+    pub realms: Vec<bool>,
+    /// The prototypes of each realm.
+    pub all_protos: Vec<Protos>,
 }
 
 impl Default for Heap {
@@ -651,6 +674,12 @@ const KEPT_ROOM: usize = 8;
 const FIRST_COLLECTION: usize = 8 << 20;
 
 impl Heap {
+    pub fn swap_world(&mut self, w: &mut HeapWorld) {
+        std::mem::swap(&mut self.protos, &mut w.protos);
+        std::mem::swap(&mut self.plain_shape, &mut w.plain_shape);
+        std::mem::swap(&mut self.array_shape, &mut w.array_shape);
+    }
+
     pub fn new() -> Heap {
         let symbols = sym::NAMES
             .iter()
@@ -674,6 +703,8 @@ impl Heap {
             live: 0,
             plain_shape: u32::MAX,
             array_shape: u32::MAX,
+            realms: Vec::new(),
+            all_protos: Vec::new(),
         }
     }
 
@@ -695,6 +726,18 @@ impl Heap {
     }
     pub fn proto(&self, p: P) -> ObjId {
         self.protos.0[p as usize]
+    }
+    /// That of another realm.
+    pub fn proto_in(&self, realm: u32, p: P) -> ObjId {
+        let all = self.all_protos.get(realm as usize);
+        all.map_or(self.proto(p), |x| x.0[p as usize])
+    }
+    /// The prototypes there are now are those of this realm.
+    pub fn note_protos(&mut self, realm: u32) {
+        let n = self.all_protos.len().max(realm as usize + 1);
+        let new = self.protos.clone();
+        self.all_protos.resize(n, new.clone());
+        self.all_protos[realm as usize] = new;
     }
     pub fn has_flag(&self, id: ObjId, f: u16) -> bool {
         self.obj(id).flags & f != 0
@@ -999,9 +1042,11 @@ impl Heap {
             return;
         }
         o.flags &= !flag::LAZY;
+        let mut realm = 0;
         let (length, name, proto) = match &o.kind {
             Kind::Function(c) => {
                 let p = &c.proto;
+                realm = p.realm.get();
                 let proto = match p.kind {
                     _ if p.is_gen && p.is_async => Some(P::AsyncGenerator),
                     _ if p.is_gen => Some(P::Generator),
@@ -1021,7 +1066,7 @@ impl Heap {
         self.add(id, Key::Str(n::LENGTH), Value::Num(length as f64), C);
         self.add(id, Key::Str(n::NAME), name, C);
         if let Some((k, is_gen)) = proto {
-            let p = self.alloc(Some(self.proto(k)), Kind::Ordinary);
+            let p = self.alloc(Some(self.proto_in(realm, k)), Kind::Ordinary);
             if !is_gen {
                 self.add(p, Key::Str(n::CONSTRUCTOR), Value::Obj(id), WC);
             }
@@ -1378,13 +1423,20 @@ impl Heap {
 
     /// Take back everything that can't be reached from `roots`. Returns
     /// callbacks of `FinalizationRegistry` that are due.
-    pub fn collect(&mut self, roots: &mut dyn FnMut(&mut Marker)) -> Vec<(ObjId, Value)> {
+    /// `roots` is asked for what is needed in any case, and then for what
+    /// functions of another realm need that turn out to be alive.
+    pub fn collect(
+        &mut self,
+        roots: &mut dyn FnMut(Option<u32>, &mut Marker),
+    ) -> Vec<(ObjId, Value)> {
         let mut m = Marker {
+            realms: Vec::new(),
+            known: Vec::new(),
             objs: Vec::new(),
             envs: Vec::new(),
             maybe: Vec::new(),
         };
-        roots(&mut m);
+        roots(None, &mut m);
         m.objs.extend(self.protos.0);
         let mut weak = Vec::new();
         loop {
@@ -1407,12 +1459,16 @@ impl Heap {
             let new = |o: &ObjId| !self.has_flag(*o, flag::MARK);
             m.objs.retain(new);
             m.envs.retain(|e| !self.envs[e.0 as usize].mark);
+            for r in std::mem::take(&mut m.realms) {
+                roots(Some(r), &mut m);
+            }
             if m.objs.is_empty() && m.envs.is_empty() {
                 break;
             }
         }
-        let due = self.clear_weak();
+        let due = self.clear_weak(&mut m, roots);
         self.sweep();
+        self.realms = m.known;
         due
     }
 
@@ -1464,7 +1520,11 @@ impl Heap {
         }
     }
 
-    fn clear_weak(&mut self) -> Vec<(ObjId, Value)> {
+    fn clear_weak(
+        &mut self,
+        m: &mut Marker,
+        roots: &mut dyn FnMut(Option<u32>, &mut Marker),
+    ) -> Vec<(ObjId, Value)> {
         let mut due = Vec::new();
         for i in 0..self.objs.len() {
             let f = self.objs[i].flags;
@@ -1507,14 +1567,15 @@ impl Heap {
             self.objs[i].kind = kind;
         }
         // What is told to a callback must survive until then.
-        let mut m = Marker {
-            objs: Vec::new(),
-            envs: Vec::new(),
-            maybe: Vec::new(),
-        };
         due.iter().for_each(|d: &(ObjId, Value)| m.value(&d.1));
-        self.trace(&mut m, &mut Vec::new());
-        due
+        loop {
+            self.trace(m, &mut Vec::new());
+            let new = std::mem::take(&mut m.realms);
+            if new.is_empty() {
+                return due;
+            }
+            new.into_iter().for_each(|r| roots(Some(r), m));
+        }
     }
 
     /// Free every object and scope that wasn't marked.
@@ -1580,9 +1641,22 @@ pub struct Marker {
     pub envs: Vec<EnvId>,
     /// What looks like an object in WebAssembly's registers.
     pub maybe: Vec<ObjId>,
+    /// Realms whose functions were found: those not looked at yet, and all.
+    realms: Vec<u32>,
+    known: Vec<bool>,
 }
 
 impl Marker {
+    /// A function of this realm is alive.
+    #[inline]
+    pub fn realm(&mut self, r: u32) {
+        let r = r as usize;
+        if self.known.get(r) != Some(&true) {
+            self.known.resize(self.known.len().max(r + 1), false);
+            self.known[r] = true;
+            self.realms.push(r as u32);
+        }
+    }
     #[inline]
     pub fn value(&mut self, v: &Value) {
         match v {
@@ -1627,11 +1701,15 @@ impl Kind {
         match self {
             Kind::Mapped(x) => m.envs.push(x.env),
             Kind::Function(c) => {
+                m.realm(c.proto.realm.get());
                 m.envs.push(c.env);
                 m.objs.extend(c.home);
                 m.objs.extend(c.fields);
             }
-            Kind::Native(f) => m.values(&f.data),
+            Kind::Native(f) => {
+                m.realm(f.realm);
+                m.values(&f.data)
+            }
             Kind::Bound(b) => {
                 m.objs.push(b.target);
                 m.value(&b.this);

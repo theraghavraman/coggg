@@ -105,6 +105,8 @@ pub(crate) enum Up {
     /// Another page for a window.
     Go(Going),
     Close(u64),
+    /// A script wrote another page into this window.
+    Written(u64),
 }
 
 pub(crate) struct Opening {
@@ -168,6 +170,10 @@ pub(crate) fn every_app(frames: &[Frame], f: &mut dyn FnMut(&BrowserApp)) {
 }
 
 impl Asked {
+    fn is_empty(&self) -> bool {
+        matches!(self.src.as_str(), "" | "about:blank") && self.text.is_none()
+    }
+
     fn of(doc: &cognet_engine::Document, node: NodeId) -> Asked {
         let attr = |k: &str| doc.element(node).and_then(|e| e.attr(k));
         let is = |k: &str, v: &str| attr(k).is_some_and(|x| x.trim().eq_ignore_ascii_case(v));
@@ -182,7 +188,120 @@ impl Asked {
     }
 }
 
+/// Makes the frames of a page, also while the page itself is lent to its
+/// scripts.
+pub(crate) struct Maker {
+    /// The address of the page the frames are in.
+    pub owner: Url,
+    around: Vec<Url>,
+    may: May,
+    fetcher: Fetcher,
+    javascript: bool,
+    zoom: f32,
+    mail: Arc<crate::mail::Mailbox>,
+    fonts: Rc<FontSet>,
+    clipboard: SharedClipboard,
+    scale: f32,
+    keys_released: bool,
+    anim_clock: Option<Instant>,
+    private: bool,
+    tab_id: u64,
+    window: u64,
+    family: Rc<super::family::Family>,
+}
+
+impl Maker {
+    fn frame(&self, node: NodeId, asked: Asked) -> Frame {
+        let may = May::of(asked.sandbox.as_deref(), self.may);
+        let mut around = vec![self.owner.clone()];
+        around.extend(self.around.clone());
+        let framed = Arc::new(Framed {
+            around,
+            scripts: may.scripts,
+            alone: !may.same_origin,
+        });
+        let fetcher = self.fetcher.framed(Some(framed.clone()));
+        let window = office().frame(self.window, node.0);
+        let scripts = self.javascript && may.scripts;
+        let mut app = BrowserApp::bare(fetcher, scripts, self.zoom, Rc::new(Seat(window)));
+        app.mail = self.mail.clone();
+        app.fonts = self.fonts.clone();
+        app.clipboard = self.clipboard.clone();
+        app.family = self.family.clone();
+        app.scale = self.scale;
+        app.keys_released = self.keys_released;
+        app.anim_clock = self.anim_clock;
+        app.private = self.private;
+        // Its `sessionStorage` is the tab's.
+        app.tab_id = self.tab_id;
+        app.within = Some(Within {
+            place: Rect::default(),
+            seen: Rect::default(),
+            bar: false,
+            bars: asked.bars,
+            framed,
+            may,
+            up: Vec::new(),
+        });
+        // The script that put it there has heard already.
+        let empty = asked.is_empty();
+        let told = empty && office().window(window).is_some_and(|w| w.told);
+        let waits = asked.lazy;
+        Frame {
+            node,
+            app: Box::new(app),
+            asked,
+            waits,
+            told,
+        }
+    }
+
+    /// The frame of an element that a script has just put into the page and
+    /// already asks about: with the empty page it has at first. What it is
+    /// to show comes later, by [`BrowserApp::sync_frames`].
+    pub(crate) fn first_frame(&self, node: NodeId, doc: &cognet_engine::Document) -> Frame {
+        let asked = Asked::of(doc, node);
+        let mut f = self.frame(node, asked.clone());
+        let base = cognet_browser::base_in(doc, &self.owner);
+        f.app.show_nothing(self.owner.clone(), base);
+        f.asked = Asked {
+            src: String::new(),
+            text: None,
+            ..asked
+        };
+        f
+    }
+}
+
 impl BrowserApp {
+    /// The address of the page shown, also while it is lent.
+    fn page_url(&self) -> Option<Url> {
+        let own = self.page.as_ref().map(|p| p.url.clone());
+        own.or_else(|| Some(self.bench.as_ref()?.borrow().0.url.clone()))
+    }
+
+    pub(crate) fn maker(&self) -> Option<Maker> {
+        let within = self.within.as_ref();
+        Some(Maker {
+            owner: self.page_url()?,
+            around: within.map_or(Vec::new(), |w| w.framed.around.clone()),
+            may: within.map_or(ALL, |w| w.may),
+            fetcher: self.fetcher.clone(),
+            javascript: self.javascript,
+            zoom: self.zoom,
+            mail: self.mail.clone(),
+            fonts: self.fonts.clone(),
+            clipboard: self.clipboard.clone(),
+            scale: self.scale,
+            keys_released: self.keys_released,
+            anim_clock: self.anim_clock,
+            private: self.private,
+            tab_id: self.tab_id,
+            window: self.window.0,
+            family: self.family.clone(),
+        })
+    }
+
     /// The frames of the page shown, for tests and tools.
     pub fn frame_count(&self) -> usize {
         self.frames.len()
@@ -234,15 +353,18 @@ impl BrowserApp {
         f: impl FnOnce(&mut BrowserApp) -> R,
     ) -> Option<R> {
         let i = self.frames.iter().position(|x| x.node == node)?;
-        let app = &mut *self.frames[i].app;
-        let r = f(app);
-        app.catch_up();
-        let said = app.status_message.take();
-        let up = app.within.as_mut().map(|w| std::mem::take(&mut w.up));
+        let r = self.beside_frame(i, |app| {
+            let r = f(app);
+            app.catch_up();
+            let said = app.status_message.take();
+            let up = app.within.as_mut().map(|w| std::mem::take(&mut w.up));
+            (r, said, up.unwrap_or_default())
+        });
+        let (r, said, up) = r?;
         if said.is_some() {
             self.status_message = said;
         }
-        for u in up.unwrap_or_default() {
+        for u in up {
             self.hear(u);
         }
         self.tell_frames();
@@ -293,11 +415,21 @@ impl BrowserApp {
                 Up::History(h) => self.history_from_page(h),
                 Up::Go(g) => self.go_window(g),
                 Up::Close(w) => self.close_window(w),
+                Up::Written(w) => self.written(w),
             }
+        } else if let Up::Written(w) = u {
+            self.written(w);
         } else if let Up::Go(g) = u {
             self.go_window(g);
         } else if let Some(w) = self.within.as_mut() {
             w.up.push(u);
+        }
+    }
+
+    /// The page in a frame has loaded once more.
+    fn written(&mut self, window: u64) {
+        for f in self.frames.iter_mut().filter(|f| f.app.window.0 == window) {
+            f.told = false;
         }
     }
 
@@ -391,10 +523,8 @@ impl BrowserApp {
             return;
         }
         let at = self.active + 1;
-        let mut tab = TabState::fresh(self.default_zoom());
-        if let Some(n) = o.window {
-            tab.window = Rc::new(Seat(n));
-        }
+        let window = o.window.map_or_else(|| Seat::new(None, 0, None), Seat);
+        let tab = TabState::fresh(self.default_zoom(), window);
         if let Some(w) = office().window_mut(tab.window.0) {
             w.name = o.name;
         }
@@ -482,6 +612,8 @@ impl BrowserApp {
             nodes.clear();
         }
         let asked: Vec<Asked> = nodes.iter().map(|n| Asked::of(doc, *n)).collect();
+        let Some(maker) = self.maker() else { return };
+        let before: Vec<NodeId> = self.frames.iter().map(|f| f.node).collect();
         self.frames.retain(|f| nodes.contains(&f.node));
         for (node, asked) in nodes.iter().zip(asked) {
             let known = self.frames.iter().position(|f| f.node == *node);
@@ -498,8 +630,7 @@ impl BrowserApp {
                     i
                 }
                 None => {
-                    let frame = self.new_frame(*node, asked);
-                    self.frames.push(frame);
+                    self.frames.push(maker.frame(*node, asked));
                     let i = self.frames.len() - 1;
                     self.name_frame(i);
                     i
@@ -513,56 +644,15 @@ impl BrowserApp {
         self.frames.sort_by_key(place);
         let order: Vec<u64> = self.frames.iter().map(|f| f.app.window.0).collect();
         office().order_frames(&order);
-        self.frames_placed = None;
-        self.tell_frames();
+        if before != nodes {
+            self.frames_placed = None;
+        }
     }
 
     fn name_frame(&mut self, i: usize) {
         let f = &self.frames[i];
         if let Some(w) = office().window_mut(f.app.window.0) {
             w.name = f.asked.name.clone();
-        }
-    }
-
-    fn new_frame(&self, node: NodeId, asked: Asked) -> Frame {
-        let around = self.within.as_ref();
-        let may = May::of(asked.sandbox.as_deref(), around.map_or(ALL, |w| w.may));
-        let mut pages: Vec<Url> = self.page.iter().map(|p| p.url.clone()).collect();
-        pages.extend(around.iter().flat_map(|w| w.framed.around.clone()));
-        let framed = Arc::new(Framed {
-            around: pages,
-            scripts: may.scripts,
-            alone: !may.same_origin,
-        });
-        let fetcher = self.fetcher.framed(Some(framed.clone()));
-        let mut app = BrowserApp::bare(fetcher, self.javascript && may.scripts, self.zoom);
-        app.mail = self.mail.clone();
-        app.fonts = self.fonts.clone();
-        app.clipboard = self.clipboard.clone();
-        app.scale = self.scale;
-        app.keys_released = self.keys_released;
-        app.anim_clock = self.anim_clock;
-        app.private = self.private;
-        // Its `sessionStorage` is the tab's.
-        app.tab_id = self.tab_id;
-        let window = office().frame(self.window.0, node.0);
-        app.window = Rc::new(Seat(window));
-        app.within = Some(Within {
-            place: Rect::default(),
-            seen: Rect::default(),
-            bar: false,
-            bars: asked.bars,
-            framed,
-            may,
-            up: Vec::new(),
-        });
-        let waits = asked.lazy;
-        Frame {
-            node,
-            app: Box::new(app),
-            asked,
-            waits,
-            told: false,
         }
     }
 
@@ -573,7 +663,7 @@ impl BrowserApp {
         let base = page.base_url();
         let encoding = page.encoding;
         let f = &mut self.frames[i];
-        f.told = false;
+        f.told &= f.asked.is_empty();
         if let Some(text) = &f.asked.text {
             return f.app.show_text(owner, base, text);
         }

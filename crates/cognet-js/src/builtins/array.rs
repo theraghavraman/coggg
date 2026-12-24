@@ -195,7 +195,12 @@ impl Vm {
                     return self.array_of_length(len);
                 }
             }
-            c = self.get(x, sym::SPECIES)?;
+            // What another realm's `Array` would make is made here instead.
+            c = if self.is_foreign_array(x) {
+                Value::Undefined
+            } else {
+                self.get(x, sym::SPECIES)?
+            };
             if matches!(c, Value::Null) {
                 c = Value::Undefined;
             }
