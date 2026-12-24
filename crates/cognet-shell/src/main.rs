@@ -549,7 +549,9 @@ fn run() -> Result<(), String> {
             Arc::new(wake),
         );
         rooms.sandbox = !no_sandbox;
-        rooms.javascript.set(!no_js && fetcher.settings().javascript);
+        rooms
+            .javascript
+            .set(!no_js && fetcher.settings().javascript);
         app.rooms = Some(Rc::new(rooms));
     }
     // The window uses the system clipboard, opened on the first Copy, Cut

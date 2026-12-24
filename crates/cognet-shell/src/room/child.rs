@@ -233,6 +233,39 @@ pub fn run() -> i32 {
         next: AtomicU64::new(1),
         waiting: Default::default(),
     });
+    // The first message says what the room is for. It is read before any
+    // other thread starts, so the sandbox covers every one.
+    let mut input = std::io::stdin();
+    let hello = loop {
+        let frame = match read_frame(&mut input) {
+            Ok(Some(f)) => f,
+            _ => return 0,
+        };
+        if let Ok(h @ ToRoom::Hello { .. }) = from_bytes::<ToRoom>(&frame) {
+            break h;
+        }
+    };
+    let ToRoom::Hello {
+        site,
+        width,
+        height,
+        scale,
+        javascript,
+        zoom: _,
+        sandbox,
+        keeps,
+    } = hello
+    else {
+        return 0;
+    };
+    let size = (width, height, scale);
+    cognet_engine::text::set_font_source(Box::new(Fonts(link.clone(), Mutex::new(None))));
+    let fetcher = Fetcher::for_room(link.clone(), &site, keeps);
+    let walls = if sandbox {
+        super::sandbox::enter()
+    } else {
+        "off".to_string()
+    };
     let (tx, rx) = channel::<Event>();
     // Messages from the window, on a thread of their own: answers go
     // straight to whoever waits for them.
@@ -242,7 +275,7 @@ pub fn run() -> i32 {
         std::thread::Builder::new()
             .name("from the window".into())
             .spawn(move || {
-                let mut input = std::io::stdin().lock();
+                let mut input = std::io::stdin();
                 loop {
                     let frame = match read_frame(&mut input) {
                         Ok(Some(f)) => f,
@@ -263,31 +296,6 @@ pub fn run() -> i32 {
             })
             .expect("thread");
     }
-    // The first message says what the room is for.
-    let (site, size, javascript, sandbox, keeps) = loop {
-        match rx.recv() {
-            Ok(Event::Msg(ToRoom::Hello {
-                site,
-                width,
-                height,
-                scale,
-                javascript,
-                zoom: _,
-                sandbox,
-                keeps,
-            })) => break (site, (width, height, scale), javascript, sandbox, keeps),
-            Ok(Event::Gone) | Err(_) => return 0,
-            Ok(_) => continue,
-        }
-    };
-    cognet_engine::text::set_font_source(Box::new(Fonts(link.clone(), Mutex::new(None))));
-    let fetcher = Fetcher::for_room(link.clone(), &site, keeps);
-    // The sandbox goes up once the process has all it needs to start.
-    let walls = if sandbox {
-        super::sandbox::enter()
-    } else {
-        "off".to_string()
-    };
     let mut room = Room::new(
         fetcher,
         &site,

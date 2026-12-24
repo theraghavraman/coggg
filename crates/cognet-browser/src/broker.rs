@@ -1125,7 +1125,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let f = Fetcher::with_profile(&dir);
         let now = crate::profile::now();
-        for (site, cookie) in [("https://bank.example/", "money=1"), ("https://a.example/", "mine=1")] {
+        for (site, cookie) in [
+            ("https://bank.example/", "money=1"),
+            ("https://a.example/", "mine=1"),
+        ] {
             f.cookies()
                 .store_from_script(&u(site), cookie, now)
                 .unwrap();
@@ -1230,7 +1233,11 @@ mod tests {
             hop("file:///etc/passwd", None, "document"),
             hop("file:///etc/passwd", Some("https://a.example/"), "image"),
             hop("cognet://settings/", None, "document"),
-            hop("https://bank.example/x.png", Some("https://bank.example/"), "image"),
+            hop(
+                "https://bank.example/x.png",
+                Some("https://bank.example/"),
+                "image",
+            ),
         ] {
             assert!(no(&ask(a.clone())), "{a:?}");
         }

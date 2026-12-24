@@ -6,12 +6,12 @@
 
 use crate::crew::{Plan, Role, WorkerHold};
 use crate::mail::{Address, Letter, Mailbox, Work};
-use cognet_browser::sitefiles::{Folder, SiteFiles};
 use cognet_browser::caches::{escape, headers_from, unescape};
 use cognet_browser::clients::{Behalf, Client, Controller, Guide, Said, Wanted};
 use cognet_browser::framed::Framed;
 use cognet_browser::net::Seed;
 use cognet_browser::scriptnet::{How, ScriptPart, ScriptRequest, ScriptResponse};
+use cognet_browser::sitefiles::{Folder, SiteFiles};
 use cognet_browser::Fetcher;
 use cognet_script::{unique, Ask, Datum};
 use std::any::Any;
@@ -700,7 +700,9 @@ impl Services {
             let names = self.files.as_ref().map(|f| f.list()).unwrap_or_default();
             for (name, _) in names {
                 let bytes = self.files.as_ref().and_then(|f| f.read(&name));
-                let text = bytes.and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+                let text = bytes
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default();
                 if let Some(r) = self.read(&text) {
                     i.all.push(r);
                 }

@@ -18,8 +18,7 @@ pub fn name_ok(n: &str) -> bool {
         && n.len() <= 100
         && n != "."
         && n != ".."
-        && n
-            .chars()
+        && n.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 

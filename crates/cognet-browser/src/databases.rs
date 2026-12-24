@@ -8,10 +8,10 @@
 //! kept apart. What a file holds is a list of changes: a commit adds to its
 //! end, and once it has grown much beyond what is in it, it is written anew.
 
+use crate::sitefiles::{Folder, SiteFiles};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::ops::Bound;
-use crate::sitefiles::{Folder, SiteFiles};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -1641,7 +1641,8 @@ mod tests {
             let only_a = [t("s"), t("a"), t("a"), Word::Flag(false), Word::Flag(false)];
             s.run(11, "delete", &only_a).unwrap();
             s.finish(11, true);
-            dir.join(file_name("https://a.example")).join(s.file("d").unwrap())
+            dir.join(file_name("https://a.example"))
+                .join(s.file("d").unwrap())
         };
         let whole = std::fs::read(&file).unwrap();
         // Once whole, once with its last piece cut off.
@@ -1663,7 +1664,9 @@ mod tests {
             put(&s, 24, "z", "last", &[]).unwrap();
             s.finish(24, true);
             assert_eq!(
-                read(&std::fs::read(&file).unwrap()).unwrap().1.stores["s"].records.len(),
+                read(&std::fs::read(&file).unwrap()).unwrap().1.stores["s"]
+                    .records
+                    .len(),
                 2 + (cut > 0) as usize
             );
         }
