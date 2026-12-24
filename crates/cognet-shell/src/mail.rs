@@ -315,7 +315,12 @@ impl Office {
 
     /// The frames are in this order in the page.
     pub fn order_frames(&mut self, order: &[u64]) {
-        let place = |w: &Window| order.iter().position(|n| *n == w.number).unwrap_or(usize::MAX);
+        let place = |w: &Window| {
+            order
+                .iter()
+                .position(|n| *n == w.number)
+                .unwrap_or(usize::MAX)
+        };
         self.windows.sort_by_key(place);
     }
 
@@ -334,7 +339,8 @@ impl Office {
         let tab = self.top(from);
         let all = || self.windows.iter().filter(|w| w.name == name);
         let near = all().find(|w| self.top(w.number) == tab);
-        near.or(all().find(|w| w.opener.is_some())).map(|w| w.number)
+        near.or(all().find(|w| w.opener.is_some()))
+            .map(|w| w.number)
     }
 
     /// Another page is in the window.

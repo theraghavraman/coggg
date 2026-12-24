@@ -123,6 +123,15 @@ const MOST_VERSIONS: u32 = 40;
 const COLD: i32 = if cfg!(feature = "eager") { 6 } else { 600 };
 const CALL_HEAT: i32 = 4;
 
+/// Making machine code takes longer for a long function, so it has to be run
+/// more often before that pays.
+fn cold(code: &Code) -> i32 {
+    if cfg!(feature = "eager") {
+        return COLD;
+    }
+    (code.ops.len().min(20_000) as i32 * 2).max(COLD)
+}
+
 /// Which guess it was.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum What {
@@ -201,6 +210,8 @@ pub struct CodeJit {
     how: Cell<u8>,
     /// Below 0: worth it.
     heat: Cell<i32>,
+    /// A long function was given more time than others.
+    waited: Cell<bool>,
     versions: Cell<u32>,
     learned: RefCell<Option<Box<Learned>>>,
 }
@@ -211,6 +222,7 @@ impl Default for CodeJit {
             entry: Cell::new(0),
             how: Cell::new(0),
             heat: Cell::new(COLD),
+            waited: Cell::new(false),
             versions: Cell::new(0),
             learned: RefCell::default(),
         }
@@ -521,6 +533,11 @@ impl Vm {
         if !self.jit.on {
             return never(j);
         }
+        let more = cold(&code) - COLD;
+        if more > 0 && !j.waited.replace(true) {
+            j.heat.set(more);
+            return None;
+        }
         for _ in 0..2 {
             if j.entry.get() == 0 && self.compile(&code, pc).is_none() {
                 return never(j);
@@ -778,7 +795,8 @@ impl Vm {
         // Until there is new code, the interpreter runs it for a while.
         j.entry.set(0);
         let found = what == What::Shape;
-        j.heat.set(if found { COLD / 2 } else { COLD / 10 });
+        let cold = cold(&code);
+        j.heat.set(if found { cold / 2 } else { cold / 10 });
     }
 
     fn shape_hint(&self, code: &Code, pc: usize, base: usize, l: &mut Learned) -> u16 {
@@ -1214,7 +1232,11 @@ impl Vm {
         };
         let code = c.proto.code.get()?;
         let to = code.jit.entry.get();
-        if to == 0 || code.realm != self.realm || crate::stack::low() || !self.begin(f, at, argc, 0, None) {
+        if to == 0
+            || code.realm != self.realm
+            || crate::stack::low()
+            || !self.begin(f, at, argc, 0, None)
+        {
             return None;
         }
         let top = self.frames.top();

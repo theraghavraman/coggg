@@ -92,9 +92,18 @@ pub fn straighten(p: &mut [u8; 4]) {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Along {
-    Line { from: (f64, f64), to: (f64, f64) },
-    Circles { from: (f64, f64, f64), to: (f64, f64, f64) },
-    Round { angle: f64, center: (f64, f64) },
+    Line {
+        from: (f64, f64),
+        to: (f64, f64),
+    },
+    Circles {
+        from: (f64, f64, f64),
+        to: (f64, f64, f64),
+    },
+    Round {
+        angle: f64,
+        center: (f64, f64),
+    },
 }
 
 /// How finely a gradient's colours are worked out.
@@ -321,7 +330,13 @@ impl Laid<'_> {
                     }
                 }
             }
-            for (i, (p, sum)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&sums).enumerate() {
+            for (i, (p, sum)) in line
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&sums)
+                .enumerate()
+            {
                 let wide = (sw - i * kx).min(kx) as u32;
                 let n = wide * tall;
                 *p = sum.map(|v| ((v + n / 2) / n) as u8);
@@ -393,7 +408,14 @@ impl Laid<'_> {
 
     /// For one row of an upright picture: which pixels lie to the left and
     /// right of each of the canvas's from `from` on, and how far between.
-    fn columns(at: f64, step: f64, from: i32, n: usize, lim: (i32, i32), smooth: bool) -> Vec<(u32, u32, u32)> {
+    fn columns(
+        at: f64,
+        step: f64,
+        from: i32,
+        n: usize,
+        lim: (i32, i32),
+        smooth: bool,
+    ) -> Vec<(u32, u32, u32)> {
         let keep = |x: i32| x.clamp(lim.0, lim.1 - 1) as u32;
         (0..n)
             .map(|i| {
@@ -456,7 +478,14 @@ impl Laid<'_> {
                 *p = if fx == 0 && fy == 0 {
                     [a[l], a[l + 1], a[l + 2], a[l + 3]]
                 } else {
-                    between(&a[l..l + 4], &a[r..r + 4], &b[l..l + 4], &b[r..r + 4], fx, fy)
+                    between(
+                        &a[l..l + 4],
+                        &a[r..r + 4],
+                        &b[l..l + 4],
+                        &b[r..r + 4],
+                        fx,
+                        fy,
+                    )
                 };
             }
             row(area.y0 + i as i32, &line);
@@ -482,7 +511,12 @@ impl Pattern {
                 return [0; 4];
             }
             let i = (y as usize * w as usize + x as usize) * 4;
-            [pic.data[i], pic.data[i + 1], pic.data[i + 2], pic.data[i + 3]]
+            [
+                pic.data[i],
+                pic.data[i + 1],
+                pic.data[i + 2],
+                pic.data[i + 3],
+            ]
         };
         let near = |v: f64| (v - v.round()).abs() < 1.0 / 512.0;
         let whole = back.is_upright() && back.a == 1.0 && back.d == 1.0;
@@ -498,7 +532,14 @@ impl Pattern {
                     let fy = ((fv - y) * 256.0) as u32;
                     let (x, y) = (x as i32, y as i32);
                     let (x1, y1) = (x.saturating_add(1), y.saturating_add(1));
-                    between(&texel(x, y), &texel(x1, y), &texel(x, y1), &texel(x1, y1), fx, fy)
+                    between(
+                        &texel(x, y),
+                        &texel(x1, y),
+                        &texel(x, y1),
+                        &texel(x1, y1),
+                        fx,
+                        fy,
+                    )
                 } else {
                     texel((u + 1e-6).floor() as i32, (v + 1e-6).floor() as i32)
                 };

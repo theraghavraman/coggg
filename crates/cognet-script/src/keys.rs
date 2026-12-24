@@ -23,7 +23,11 @@ const DEEPEST: usize = 100;
 fn put_number(out: &mut Vec<u8>, kind: u8, v: f64) {
     // There is one zero.
     let bits = (if v == 0.0 { 0.0 } else { v }).to_bits();
-    let bits = if bits >> 63 == 1 { !bits } else { bits | 1 << 63 };
+    let bits = if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | 1 << 63
+    };
     out.push(kind);
     out.extend(bits.to_be_bytes());
 }
@@ -90,7 +94,11 @@ fn number(b: &mut &[u8]) -> Option<f64> {
     let (n, rest) = b.split_first_chunk::<8>()?;
     *b = rest;
     let bits = u64::from_be_bytes(*n);
-    let bits = if bits >> 63 == 1 { bits & !(1 << 63) } else { !bits };
+    let bits = if bits >> 63 == 1 {
+        bits & !(1 << 63)
+    } else {
+        !bits
+    };
     Some(f64::from_bits(bits))
 }
 

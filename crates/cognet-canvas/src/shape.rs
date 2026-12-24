@@ -295,14 +295,7 @@ impl Shape {
             let ((s0, c0), (s1, c1)) = (a.sin_cos(), b.sin_cos());
             self.cubic_to(
                 m,
-                [
-                    c0 - k * s0,
-                    s0 + k * c0,
-                    c1 + k * s1,
-                    s1 - k * c1,
-                    c1,
-                    s1,
-                ],
+                [c0 - k * s0, s0 + k * c0, c1 + k * s1, s1 - k * c1, c1, s1],
             );
             a = b;
         }
@@ -378,9 +371,7 @@ impl Shape {
                 Seg::Move(p) => b.move_to(f(p).0, f(p).1),
                 Seg::Line(p) => b.line_to(f(p).0, f(p).1),
                 Seg::Quad(a, p) => b.quad_to(f(a).0, f(a).1, f(p).0, f(p).1),
-                Seg::Cubic(a, c, p) => {
-                    b.cubic_to(f(a).0, f(a).1, f(c).0, f(c).1, f(p).0, f(p).1)
-                }
+                Seg::Cubic(a, c, p) => b.cubic_to(f(a).0, f(a).1, f(c).0, f(c).1, f(p).0, f(p).1),
                 Seg::Close => b.close(),
             }
         }
@@ -645,7 +636,15 @@ fn svg(s: &mut Shape, d: &str) -> Option<()> {
                 let (large, sweep) = (r.flag()?, r.flag()?);
                 let [x, y] = r.numbers()?;
                 let to = (base.0 + x, base.1 + y);
-                svg_arc(s, pen, (rx.abs(), ry.abs()), turn.to_radians(), large, sweep, to);
+                svg_arc(
+                    s,
+                    pen,
+                    (rx.abs(), ry.abs()),
+                    turn.to_radians(),
+                    large,
+                    sweep,
+                    to,
+                );
                 pen = to;
             }
             b'Z' => {
@@ -680,10 +679,7 @@ fn svg_arc(s: &mut Shape, from: Pt, r: Pt, turn: f64, large: bool, sweep: bool, 
     }
     let (sin, cos) = turn.sin_cos();
     let half = ((from.0 - to.0) / 2.0, (from.1 - to.1) / 2.0);
-    let p = (
-        cos * half.0 + sin * half.1,
-        -sin * half.0 + cos * half.1,
-    );
+    let p = (cos * half.0 + sin * half.1, -sin * half.0 + cos * half.1);
     let (mut rx, mut ry) = r;
     let need = (p.0 / rx).powi(2) + (p.1 / ry).powi(2);
     if need > 1.0 {

@@ -42,12 +42,19 @@ impl FrameRules {
         options: impl IntoIterator<Item = &'a str>,
         policies: impl IntoIterator<Item = &'a str>,
     ) -> FrameRules {
-        let list = |t: &str| t.split(',').map(|v| v.trim().to_string()).collect::<Vec<_>>();
+        let list = |t: &str| {
+            t.split(',')
+                .map(|v| v.trim().to_string())
+                .collect::<Vec<_>>()
+        };
         let options = options.into_iter().flat_map(list);
         let mut ancestors = Vec::new();
         for policy in policies.into_iter().flat_map(list) {
             let of = policy.split(';').find_map(|d| {
-                let (name, rest) = d.trim().split_once(char::is_whitespace).unwrap_or((d.trim(), ""));
+                let (name, rest) = d
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((d.trim(), ""));
                 // Nobody named: nobody may.
                 let rest = Some(rest.trim()).filter(|r| !r.is_empty());
                 name.eq_ignore_ascii_case("frame-ancestors")
@@ -122,7 +129,10 @@ fn source_fits(source: &str, a: &Url, own: &Url) -> bool {
                     && a.scheme() == "https"
                     && a.host_str() == own.host_str())
         }
-        "*" => return matches!(a.scheme(), "http" | "https" | "ws" | "wss") || a.scheme() == own.scheme(),
+        "*" => {
+            return matches!(a.scheme(), "http" | "https" | "ws" | "wss")
+                || a.scheme() == own.scheme()
+        }
         _ => {}
     }
     if let Some(s) = lower.strip_suffix(':') {
@@ -153,7 +163,10 @@ fn source_fits(source: &str, a: &Url, own: &Url) -> bool {
     let port_fits = match wants_port {
         Some("*") => true,
         Some(p) => p.parse().ok() == port(a),
-        None => matches!((a.scheme(), port(a)), ("http", Some(80)) | ("https", Some(443))),
+        None => matches!(
+            (a.scheme(), port(a)),
+            ("http", Some(80)) | ("https", Some(443))
+        ),
     };
     host_fits && port_fits
 }
@@ -246,7 +259,10 @@ mod tests {
     #[test]
     fn rules_survive_the_cache() {
         for r in [
-            rules(&["SAMEORIGIN, DENY"], &["frame-ancestors 'self' https://a.b"]),
+            rules(
+                &["SAMEORIGIN, DENY"],
+                &["frame-ancestors 'self' https://a.b"],
+            ),
             rules(&[], &["frame-ancestors 'none'"]),
             rules(&["deny"], &[]),
         ] {

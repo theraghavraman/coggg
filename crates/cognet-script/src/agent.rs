@@ -158,7 +158,12 @@ pub(crate) fn fetch(realm: u32) -> bool {
     let Some(window) = agent.window_of(realm) else {
         return false;
     };
-    let Some(Lent { mut script, doc, env }) = near.0.lend(window) else {
+    let Some(Lent {
+        mut script,
+        doc,
+        env,
+    }) = near.0.lend(window)
+    else {
         return false;
     };
     let mut host = script.at_work(doc, env);

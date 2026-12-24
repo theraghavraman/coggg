@@ -9,7 +9,7 @@ use crate::css::values::Color;
 use crate::dom::{Document, NodeId};
 use crate::image::RgbaImage;
 use crate::layout::{ImageLayoutInfo, Layer, LayoutBox, LayoutTree, Rect};
-use crate::style::{BgPos, BorderStyle, BgRepeat, BgSize, ComputedStyle, ObjectFit, Styles};
+use crate::style::{BgPos, BgRepeat, BgSize, BorderStyle, ComputedStyle, ObjectFit, Styles};
 use crate::text::FontSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -232,8 +232,12 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         })
     };
     let skip_bg = html.filter(has).or(body.filter(has));
-    let color = skip_bg.and_then(|n| styles.get(n)).map(|s| s.background_color);
-    let canvas = color.filter(|c| !c.is_transparent()).unwrap_or(Color::WHITE);
+    let color = skip_bg
+        .and_then(|n| styles.get(n))
+        .map(|s| s.background_color);
+    let canvas = color
+        .filter(|c| !c.is_transparent())
+        .unwrap_or(Color::WHITE);
     let painted = skip_bg.is_some();
     let mut items = Vec::new();
     let mut fixed = Vec::new();

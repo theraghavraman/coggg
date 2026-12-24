@@ -10,7 +10,9 @@ mod shape;
 mod text;
 mod thin;
 
-pub use paint::{from_straight, premultiply, straighten, Along, Area, Gradient, Pattern, Picture, Style};
+pub use paint::{
+    from_straight, premultiply, straighten, Along, Area, Gradient, Pattern, Picture, Style,
+};
 pub use shape::{Matrix, Shape};
 pub use text::{Align, Baseline, Letters, Measured};
 
@@ -420,7 +422,14 @@ impl Canvas {
         let wide = p.width as usize;
         // Where pieces meet, a pixel is covered once.
         let once = path.len() <= 2;
-        let mut cover = vec![0u8; if once { 0 } else { area.width() * area.height() }];
+        let mut cover = vec![
+            0u8;
+            if once {
+                0
+            } else {
+                area.width() * area.height()
+            }
+        ];
         let n = area.width();
         let size = (n as i32, area.height() as i32);
         let (ox, oy) = (area.x0 as f32, area.y0 as f32);
@@ -430,7 +439,12 @@ impl Canvas {
                 Some(m) => c * m.data()[at] as u32 / 255,
                 None => c,
             };
-            paint::over_covered(&mut p.data[at * 4..at * 4 + 4], &color, 256, [c].into_iter());
+            paint::over_covered(
+                &mut p.data[at * 4..at * 4 + 4],
+                &color,
+                256,
+                [c].into_iter(),
+            );
         };
         thin::pieces(&path, |a, b| {
             let line = ((a.0 - ox, a.1 - oy), (b.0 - ox, b.1 - oy));
@@ -528,7 +542,13 @@ impl Canvas {
         };
         paint.set_color_rgba8(0, 0, 0, 255);
         let mask = mask.as_deref();
-        target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
+        target.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            mask,
+        );
     }
 
     /// Draw part of `pic` (left, top, width, height, in its pixels) into a
@@ -606,7 +626,15 @@ impl Canvas {
                 return;
             };
             laid.shade(area, colors.data_mut());
-            fill_with(target, &path, FillRule::Winding, &colors, area, (blend, alpha), mask);
+            fill_with(
+                target,
+                &path,
+                FillRule::Winding,
+                &colors,
+                area,
+                (blend, alpha),
+                mask,
+            );
         });
     }
 
@@ -869,7 +897,12 @@ impl Canvas {
         }
         // Only what is on the canvas is drawn by `draw`; the rest is filled
         // from the shape, which is all its shadow needs.
-        let room = Area::new(from.x0 - reach, from.y0 - reach, from.x1 + reach, from.y1 + reach);
+        let room = Area::new(
+            from.x0 - reach,
+            from.y0 - reach,
+            from.x1 + reach,
+            from.y1 + reach,
+        );
         let (w, h) = (room.width(), room.height());
         let mut alpha = vec![0u8; w * h];
         let on = from.meet(all);

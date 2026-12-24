@@ -6,9 +6,9 @@
 use crate::bundled;
 use crate::cache::{self, CachedResponse, HttpCache};
 use crate::charset;
+use crate::cookies::{same_site, CookieJar, SentBy};
 use crate::databases::Databases;
 use crate::framed::{FrameRules, Framed};
-use crate::cookies::{same_site, CookieJar, SentBy};
 use crate::profile::{self, ProfileData};
 use crate::settings::Settings;
 use crate::sitedata::SiteStorage;
@@ -1059,8 +1059,10 @@ impl Fetcher {
             .header("content-type")
             .unwrap_or("text/html")
             .to_ascii_lowercase();
-        let frame_rules =
-            FrameRules::from_headers(resp.all("x-frame-options"), resp.all("content-security-policy"));
+        let frame_rules = FrameRules::from_headers(
+            resp.all("x-frame-options"),
+            resp.all("content-security-policy"),
+        );
         // A page load that isn't something Cognet shows (or that the server
         // marks as an attachment) is streamed to the downloads folder.
         let disposition = resp.header("content-disposition").map(str::to_string);

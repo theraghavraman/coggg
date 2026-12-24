@@ -26,6 +26,7 @@ pub(crate) struct Frame {
     waits: bool,
     /// The page around was told that it is here.
     told: bool,
+    _counted: super::family::Counted,
 }
 
 /// What an `<iframe>` element says.
@@ -155,9 +156,7 @@ fn frame_with(frames: &[Frame], w: Whose) -> Option<usize> {
 }
 
 fn frame_that_is(frames: &[Frame], window: u64) -> Option<usize> {
-    let is = |f: &Frame| {
-        f.app.window.0 == window || frame_that_is(&f.app.frames, window).is_some()
-    };
+    let is = |f: &Frame| f.app.window.0 == window || frame_that_is(&f.app.frames, window).is_some();
     frames.iter().position(is)
 }
 
@@ -211,7 +210,8 @@ pub(crate) struct Maker {
 }
 
 impl Maker {
-    fn frame(&self, node: NodeId, asked: Asked) -> Frame {
+    fn frame(&self, node: NodeId, asked: Asked) -> Option<Frame> {
+        let counted = self.family.one_more()?;
         let may = May::of(asked.sandbox.as_deref(), self.may);
         let mut around = vec![self.owner.clone()];
         around.extend(self.around.clone());
@@ -247,21 +247,22 @@ impl Maker {
         let empty = asked.is_empty();
         let told = empty && office().window(window).is_some_and(|w| w.told);
         let waits = asked.lazy;
-        Frame {
+        Some(Frame {
             node,
             app: Box::new(app),
             asked,
             waits,
             told,
-        }
+            _counted: counted,
+        })
     }
 
     /// The frame of an element that a script has just put into the page and
     /// already asks about: with the empty page it has at first. What it is
     /// to show comes later, by [`BrowserApp::sync_frames`].
-    pub(crate) fn first_frame(&self, node: NodeId, doc: &cognet_engine::Document) -> Frame {
+    pub(crate) fn first_frame(&self, node: NodeId, doc: &cognet_engine::Document) -> Option<Frame> {
         let asked = Asked::of(doc, node);
-        let mut f = self.frame(node, asked.clone());
+        let mut f = self.frame(node, asked.clone())?;
         let base = cognet_browser::base_in(doc, &self.owner);
         f.app.show_nothing(self.owner.clone(), base);
         f.asked = Asked {
@@ -269,7 +270,7 @@ impl Maker {
             text: None,
             ..asked
         };
-        f
+        Some(f)
     }
 }
 
@@ -504,7 +505,10 @@ impl BrowserApp {
                 from,
                 front: true,
                 window: None,
-                name: Some(target).filter(|t| !t.starts_with('_')).unwrap_or("").into(),
+                name: Some(target)
+                    .filter(|t| !t.starts_with('_'))
+                    .unwrap_or("")
+                    .into(),
             }),
         }
     }
@@ -630,7 +634,10 @@ impl BrowserApp {
                     i
                 }
                 None => {
-                    self.frames.push(maker.frame(*node, asked));
+                    let Some(frame) = maker.frame(*node, asked) else {
+                        break;
+                    };
+                    self.frames.push(frame);
                     let i = self.frames.len() - 1;
                     self.name_frame(i);
                     i

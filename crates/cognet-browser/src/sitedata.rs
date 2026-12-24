@@ -207,7 +207,10 @@ mod tests {
         assert_eq!(get(&session, "k"), None);
         s.clear();
         assert!(!dir.exists());
-        assert_eq!(get(&SiteStorage::in_dir(dir).of(Some(url), 1)[0], "k"), None);
+        assert_eq!(
+            get(&SiteStorage::in_dir(dir).of(Some(url), 1)[0], "k"),
+            None
+        );
     }
 
     #[test]

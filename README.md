@@ -41,10 +41,10 @@ what is listed below, and anyone learning or debugging CSS.
 
 It isn't a replacement for your main browser yet. These don't work:
 
-- video and audio, `<canvas>`, WebGL, WebSockets, workers, and pages inside
-  pages (`<iframe>`), which many sign-in and payment forms need
-- the largest web apps (mail, maps, editors), databases in the page
-  (IndexedDB), and components with styles of their own (shadow trees)
+- video, audio and calls
+- 3D graphics (WebGL), service workers (apps that work offline), and components
+  with styles of their own (shadow trees); so many of the largest web apps
+  (maps, office suites) don't work, or only in part
 - long calculations at Chrome's speed: since 3.1 Cognet turns busy scripts into
   machine code, but in the Octane tests it is still 3 to 20 times slower than
   Chrome's engine; WebAssembly isn't turned into machine code yet

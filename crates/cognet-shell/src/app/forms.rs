@@ -5,9 +5,9 @@
 //! `cognet_engine::forms`), then the page is laid out again, so what is
 //! drawn always comes from the engine.
 
-use crate::clipboard::Clipboard;
 use super::{edit_field, BrowserApp, Edit, Key, Mods};
 use crate::canvas::{rgb, rgba, Canvas};
+use crate::clipboard::Clipboard;
 use crate::textfield::TextField;
 use cognet_engine::dom::NodeId;
 use cognet_engine::forms::{self, ControlType, Method, SelectOption};

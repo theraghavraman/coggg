@@ -92,7 +92,13 @@ pub fn canvas_size(doc: &crate::dom::Document, node: NodeId) -> (u32, u32) {
 }
 
 /// A canvas or a frame: always there, whatever it shows.
-type Shown = (String, bool, Option<String>, Option<(u32, u32)>, Option<Arc<RgbaImage>>);
+type Shown = (
+    String,
+    bool,
+    Option<String>,
+    Option<(u32, u32)>,
+    Option<Arc<RgbaImage>>,
+);
 
 fn shows_itself(ctx: &Ctx, node: NodeId) -> Option<Shown> {
     let live = ctx.doc.canvases.get(&node);
@@ -106,9 +112,7 @@ fn shows_itself(ctx: &Ctx, node: NodeId) -> Option<Shown> {
             };
             Some((status, true, None, Some(size), pixels))
         }
-        Some("iframe") => {
-            Some(("shows a page of its own".into(), true, None, None, None))
-        }
+        Some("iframe") => Some(("shows a page of its own".into(), true, None, None, None)),
         _ => None,
     }
 }

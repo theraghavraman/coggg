@@ -94,11 +94,7 @@ impl cognet_script::Looks for PageLooks {
         Some((e.status.clone(), clean))
     }
 
-    fn font(
-        &self,
-        name: &str,
-        node: Option<NodeId>,
-    ) -> Option<(cognet_engine::FontSpec, String)> {
+    fn font(&self, name: &str, node: Option<NodeId>) -> Option<(cognet_engine::FontSpec, String)> {
         let page = &self.bench.borrow().0;
         let parent = node.and_then(|n| page.styled.styles.get(n));
         page.styled.canvas_font(name, parent)
@@ -508,7 +504,9 @@ impl BrowserApp {
     /// Whether a page in a frame has to be told that its files are here.
     fn frames_have_news(&self) -> bool {
         let news = |a: &BrowserApp| a.images_news && a.script.is_some();
-        self.frames.iter().any(|f| news(&f.app) || f.app.frames_have_news())
+        self.frames
+            .iter()
+            .any(|f| news(&f.app) || f.app.frames_have_news())
     }
 
     /// When the page's next timer is due.
@@ -1047,8 +1045,7 @@ impl BrowserApp {
                 let Ok(url) = url else { return };
                 let known = matches!(url.scheme(), "http" | "https" | "cognet" | "file" | "about");
                 if !known || cognet_browser::net::check_reach(&from, &url).is_err() {
-                    self.status_message =
-                        Some(format!("Blocked: the page tried to open {url}"));
+                    self.status_message = Some(format!("Blocked: the page tried to open {url}"));
                     return;
                 }
                 let on = |i: usize| a.values.get(i) == Some(&cognet_script::Datum::Flag(true));

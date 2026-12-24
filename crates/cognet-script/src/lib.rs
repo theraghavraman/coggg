@@ -37,7 +37,7 @@ use cognet_engine::top::Change;
 use cognet_js::heap::{Args, State, P};
 use cognet_js::stack;
 use cognet_js::value::Value;
-use cognet_js::vm::{Halt, Res};
+use cognet_js::vm::{Halt, ReadScript, Res};
 use modules::{Modules, PageHost, Progress};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -46,9 +46,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub use cognet_js::vm::Vm;
 pub use agent::{Agent, Lent, Near, NearBy};
 pub use canvas::Looks;
+pub use cognet_js::vm::Vm;
 pub use geometry::{Geometry, Measure};
 
 /// The JavaScript side of the web API.
@@ -86,7 +86,7 @@ const SCRIPT_MEMORY: usize = 1536 * 1024 * 1024;
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
 /// How much memory the program uses, if it counts that.
-fn allocated() -> usize {
+pub fn allocated() -> usize {
     (ALLOCATED.load(Ordering::Relaxed) as isize).max(0) as usize
 }
 
@@ -1678,7 +1678,9 @@ fn register_natives(vm: &mut Vm) {
         let n = vm.arg(a, 0).num().unwrap_or(0.0) as u64;
         Ok(agent::window(vm, n).unwrap_or(Value::Undefined))
     });
-    native!(vm, "__c_unique", 0, |_vm, _a| Ok(Value::from(unique() as f64)));
+    native!(vm, "__c_unique", 0, |_vm, _a| Ok(Value::from(
+        unique() as f64
+    )));
     native!(vm, "__c_load", 1, |vm, a| {
         let url = arg_str(vm, a, 0)?;
         let load = host(vm, |h| Ok(h.env.load.clone()))?;
@@ -1861,7 +1863,7 @@ fn patience() -> Option<Duration> {
 
 impl PageScript {
     pub fn new() -> PageScript {
-        let mut vm = Vm::new();
+        let mut vm = Vm::with_atoms(with_prelude(|p| p.atoms.clone()));
         let modules = match furnish(&mut vm) {
             Ok(m) => m,
             Err(e) => panic!("Cognet's script prelude failed: {}", describe(&e, &mut vm)),
@@ -2187,8 +2189,9 @@ impl PageScript {
             }
         }
         if std::mem::take(&mut self.loading) {
-            let (_, out) =
-                self.enter(doc, env.clone(), |vm| call_global(vm, "__cognet_ready", &[]));
+            let (_, out) = self.enter(doc, env.clone(), |vm| {
+                call_global(vm, "__cognet_ready", &[])
+            });
             total.merge(out);
             self.held = self.hold;
             if !self.held && total.navigate.is_none() {
@@ -2477,8 +2480,10 @@ impl PageScript {
         self.with_vm(|_, vm| vm.limits.cancel = Some(cancel));
         let args = [Value::from(shared), s(name)];
         let mut doc = Document::new();
-        self.enter(&mut doc, env, |vm| call_global(vm, "__cognet_worker", &args))
-            .1
+        self.enter(&mut doc, env, |vm| {
+            call_global(vm, "__cognet_worker", &args)
+        })
+        .1
     }
 
     /// Something happened in the background: see [`Ask`].
@@ -2623,10 +2628,43 @@ fn furnish(vm: &mut Vm) -> Res<Rc<Modules>> {
     let modules: Rc<Modules> = Rc::default();
     vm.set_host(Box::new(PageHost(modules.clone())));
     register_natives(vm);
-    for part in PARTS.iter().chain([&PRELUDE]) {
-        vm.run_script(part, PRELUDE_NAME)?;
+    let parts = with_prelude(|p| p.parts.clone());
+    for part in &parts {
+        vm.run_read(part)?;
     }
     Ok(modules)
+}
+
+/// The prelude as this thread has read it, for all scripts that begin here.
+struct Prelude {
+    /// The names it uses, by the numbers the parts know them by.
+    atoms: cognet_js::string::Atoms,
+    parts: Vec<Rc<ReadScript>>,
+}
+
+fn with_prelude<R>(f: impl FnOnce(&Prelude) -> R) -> R {
+    thread_local! {
+        static READ: std::cell::OnceCell<Prelude> = const { std::cell::OnceCell::new() };
+    }
+    READ.with(|r| {
+        f(r.get_or_init(|| {
+            let mut vm = Vm::new();
+            let mut parts = Vec::new();
+            for text in PARTS.iter().chain([&PRELUDE]) {
+                match vm.read_script(text, PRELUDE_NAME) {
+                    Ok(p) => parts.push(Rc::new(p)),
+                    Err(e) => panic!(
+                        "Cognet's script prelude is wrong: {}",
+                        describe(&e, &mut vm)
+                    ),
+                }
+            }
+            Prelude {
+                atoms: vm.heap.atoms.clone(),
+                parts,
+            }
+        }))
+    })
 }
 
 /// Run `f`, and then all that promises have left to do.

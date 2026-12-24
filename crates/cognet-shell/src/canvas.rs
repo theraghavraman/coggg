@@ -827,27 +827,32 @@ impl Canvas {
             return;
         }
         // Its own pixels or, larger or smaller, a mix of the nearest four.
-        let exact = (dst.width * s - w as f32).abs() < 0.01 && (dst.height * s - h as f32).abs() < 0.01;
-        let places = |from: i32, to: i32, at: f32, step: f32, most: usize| -> Vec<(usize, usize, u32)> {
-            let keep = |v: f32| (v.max(0.0) as usize).min(most - 1);
-            (from..to)
-                .map(|i| {
-                    if exact {
-                        let v = keep((i as f32 - at.round()).max(0.0));
-                        return (v, v, 0);
-                    }
-                    let v = (i as f32 + 0.5 - at) * step - 0.5;
-                    let low = v.floor();
-                    (keep(low), keep(low + 1.0), ((v - low) * 256.0) as u32)
-                })
-                .collect()
-        };
+        let exact =
+            (dst.width * s - w as f32).abs() < 0.01 && (dst.height * s - h as f32).abs() < 0.01;
+        let places =
+            |from: i32, to: i32, at: f32, step: f32, most: usize| -> Vec<(usize, usize, u32)> {
+                let keep = |v: f32| (v.max(0.0) as usize).min(most - 1);
+                (from..to)
+                    .map(|i| {
+                        if exact {
+                            let v = keep((i as f32 - at.round()).max(0.0));
+                            return (v, v, 0);
+                        }
+                        let v = (i as f32 + 0.5 - at) * step - 0.5;
+                        let low = v.floor();
+                        (keep(low), keep(low + 1.0), ((v - low) * 256.0) as u32)
+                    })
+                    .collect()
+            };
         let cols = places(x0, x1, dst.x * s, w as f32 / (dst.width * s), w);
         let rows = places(y0, y1, dst.y * s, h as f32 / (dst.height * s), h);
         let data = self.pixmap.data_mut();
         for (py, &(top, low, fy)) in (y0..y1).zip(&rows) {
             let row = &mut data[((py * pw + x0) * 4) as usize..][..(x1 - x0) as usize * 4];
-            let (a, b) = (&p.data[top * w * 4..][..w * 4], &p.data[low * w * 4..][..w * 4]);
+            let (a, b) = (
+                &p.data[top * w * 4..][..w * 4],
+                &p.data[low * w * 4..][..w * 4],
+            );
             for (d, &(l, r, fx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
                 let mut q = [a[l * 4], a[l * 4 + 1], a[l * 4 + 2], a[l * 4 + 3]];
                 if fx != 0 || fy != 0 {

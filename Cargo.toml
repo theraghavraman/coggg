@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/cognet-js", "crates/cognet-engine", "crates/cognet-canvas", "crates/cognet-browser", "crates/cognet-script", "crates/cognet-shell"]
 
 [workspace.package]
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.91"

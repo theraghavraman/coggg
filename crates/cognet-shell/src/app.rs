@@ -27,8 +27,8 @@ use cognet_engine::image::ImageStatus;
 use cognet_engine::inspect::{BoxInfo, Explanation};
 use cognet_engine::textmap::{TextMap, TextPos};
 use cognet_engine::webfont::FontData;
-use frames::Whose;
 use cognet_engine::{FontSet, FontSpec, NodeId, Paint, Rect, Rendering, TextMeasurer};
+use frames::Whose;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -1187,7 +1187,9 @@ impl BrowserApp {
 
     /// The next font to fetch, for any tab.
     pub fn take_font_job(&mut self) -> Option<FontJob> {
-        self.take_from(&mut |app| app.pending_fonts.pop(), &mut |t| t.pending_fonts.pop())
+        self.take_from(&mut |app| app.pending_fonts.pop(), &mut |t| {
+            t.pending_fonts.pop()
+        })
     }
 
     /// The pages around, in the app of a frame.
@@ -1854,7 +1856,10 @@ impl BrowserApp {
         self.tabs.insert(at, None);
         self.active = at;
         self.address.blur();
-        self.unstash(TabState::fresh(self.default_zoom(), Seat::new(None, 0, None)));
+        self.unstash(TabState::fresh(
+            self.default_zoom(),
+            Seat::new(None, 0, None),
+        ));
         self.navigate_to(url);
         self.relayout_panel();
     }
@@ -2668,7 +2673,11 @@ impl BrowserApp {
         };
         // The page's scripts see the click first and may cancel the link.
         if let Some(n) = press.node.filter(|_| self.script.is_some()) {
-            let here = if press.dragged { self.mouse } else { press.start };
+            let here = if press.dragged {
+                self.mouse
+            } else {
+                press.start
+            };
             let mut init = self.mouse_init(here);
             init.detail = 1 + press.double as u8;
             let up = if press.dragged {

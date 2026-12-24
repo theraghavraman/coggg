@@ -1,7 +1,7 @@
 //! What each instruction reads and writes, and which registers are still
 //! wanted where.
 
-use crate::code::{Code, Op, R};
+use crate::code::{Code, Handler, Op, R};
 
 /// A set of registers.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -27,9 +27,9 @@ impl Set {
         }
         *self != before
     }
-    fn less(&mut self, o: &Set) {
+    fn only(&mut self, o: &Set) {
         for (a, b) in self.0.iter_mut().zip(o.0) {
-            *a &= !b;
+            *a &= b;
         }
     }
 }
@@ -240,31 +240,58 @@ pub fn target(mut op: Op) -> Option<usize> {
 pub fn wanted(code: &Code) -> Vec<Set> {
     let n = code.ops.len();
     let mut want = vec![Set::default(); n + 1];
+    // What each does, looked up once: does the next one follow, where does it
+    // jump, what is written for sure and what is read.
+    let does: Vec<_> = code
+        .ops
+        .iter()
+        .map(|&op| {
+            let e = effect(op);
+            let sure = e.sure && !e.maybe;
+            let kept = Set(e.writes.0.map(|w| if sure { !w } else { u64::MAX }));
+            (!ends(op), target(op), kept, e.reads)
+        })
+        .collect();
+    // The handlers there, for stretches that have the same ones.
+    let mut edges: Vec<usize> = code
+        .handlers
+        .iter()
+        .flat_map(|h| [h.from as usize, h.to as usize])
+        .chain([0, n])
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let stretches: Vec<_> = edges
+        .windows(2)
+        .map(|w| {
+            let here = |h: &&Handler| h.from as usize <= w[0] && w[0] < h.to as usize;
+            (w[0]..w[1], code.handlers.iter().filter(here).collect())
+        })
+        .collect::<Vec<(_, Vec<&Handler>)>>();
     loop {
         let mut changed = false;
-        for pc in (0..n).rev() {
-            let op = code.ops[pc];
-            let e = effect(op);
-            let mut s = if ends(op) {
-                Set::default()
-            } else {
-                want[pc + 1]
-            };
-            if let Some(t) = target(op) {
-                s.join(&want[t].clone());
-            }
-            if e.sure && !e.maybe {
-                s.less(&e.writes);
-            }
-            s.join(&e.reads);
-            // An error goes on at the handler with what is there by then.
-            for h in &code.handlers {
-                if h.from as usize <= pc && pc < h.to as usize {
-                    s.join(&want[h.target as usize].clone());
+        for (pcs, handlers) in stretches.iter().rev() {
+            for pc in pcs.clone().rev() {
+                let (goes_on, to, kept, reads) = &does[pc];
+                let mut s = if *goes_on {
+                    want[pc + 1]
+                } else {
+                    Set::default()
+                };
+                if let Some(t) = to {
+                    let there = want[*t];
+                    s.join(&there);
+                }
+                s.only(kept);
+                s.join(reads);
+                // An error goes on at the handler with what is there by then.
+                for h in handlers {
+                    let there = want[h.target as usize];
+                    s.join(&there);
                     s.add(h.env);
                 }
+                changed |= want[pc].join(&s);
             }
-            changed |= want[pc].join(&s);
         }
         if !changed {
             return want;

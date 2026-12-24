@@ -26,6 +26,9 @@ pub struct Options {
     pub privates: Vec<Atom>,
     /// The text may use `await` at its top (a developer's console).
     pub top_await: bool,
+    /// Other engines on this thread will run it too, so that all of its
+    /// texts need numbers that are the same everywhere.
+    pub shared: bool,
 }
 
 /// What the function being read allows.
@@ -118,6 +121,7 @@ pub struct Parser<'a> {
     pub(crate) exported: QuickSet<Atom>,
     hoisted_fns: Hoisted,
     pub(crate) ts: bool,
+    shared: bool,
     /// Where an `{a = 1}` was read that must turn out to be a pattern.
     pub(crate) cover: Option<u32>,
     pub(crate) await_pos: Option<u32>,
@@ -214,6 +218,12 @@ fn goes_on(t: &T) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    pub(crate) fn share(&mut self, s: &JsStr) {
+        if self.shared {
+            self.atoms.intern(s);
+        }
+    }
+
     fn new(src: &'a [u16], atoms: &'a mut Atoms, o: &Options) -> PResult<Parser<'a>> {
         let mut lx = Lexer::new(src, !o.module);
         let tok = lx.next(atoms)?;
@@ -241,6 +251,7 @@ impl<'a> Parser<'a> {
             exported: Default::default(),
             hoisted_fns: Default::default(),
             ts: o.ts,
+            shared: o.shared,
             cover: None,
             await_pos: None,
             yield_pos: None,

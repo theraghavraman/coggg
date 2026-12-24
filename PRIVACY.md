@@ -8,7 +8,8 @@ advertising, and it sends nothing to the people who make it.
 Cognet keeps these in its own folder, so it can show them to you again:
 
 - history and bookmarks
-- cookies that sites set, and a cache of pages and pictures
+- cookies that sites set, what they keep with `localStorage` and IndexedDB, and
+  a cache of pages and pictures
 - your settings, the list of downloads and the tabs you had open
 - crash reports: the page's address without the part after `?`, the error and
   the version. They are never sent; attach one to an issue if you want to.
@@ -16,9 +17,6 @@ Cognet keeps these in its own folder, so it can show them to you again:
 The folder is `~/Library/Application Support/Cognet` on macOS,
 `%APPDATA%\Cognet` on Windows and `~/.local/share/cognet` on Linux. On macOS
 and Linux only your user account can read it. The files are not encrypted.
-
-What sites keep with `localStorage` is held in memory only and is gone when
-Cognet closes.
 
 **Settings > Clear browsing data** removes all of it except bookmarks,
 settings and the files you downloaded. Deleting the folder removes everything.
@@ -35,7 +33,9 @@ Your network and the sites you visit can still see your visits.
   sends no `Referer`. (When a page's script asks another site for data, or its
   form is sent to one, that site is told the first site's name, as the web's
   rules require.) Cookies are sent only to the site of the page you are on;
-  third-party cookies are blocked.
+  third-party cookies are blocked. A page inside a page (`<iframe>`) of another
+  site gets none, and what it keeps on your computer is apart from what the same
+  site keeps when you open it yourself, so it can't recognise you by it.
 - **Searches** go to the search engine chosen in Settings (DuckDuckGo at
   first), and only when you press Enter or pick one. Nothing is sent while you
   type.

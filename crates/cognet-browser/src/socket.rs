@@ -368,7 +368,10 @@ impl Fetcher {
         };
         let _ = tcp.set_read_timeout(Some(PATIENCE));
         let tls = if secure {
-            let bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+            let bare = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
             let name = rustls::pki_types::ServerName::try_from(bare).map_err(|e| e.to_string())?;
             let c = rustls::ClientConnection::new(tls_settings()?, name);
             let mut c = c.map_err(|e| e.to_string())?;
@@ -420,7 +423,9 @@ impl Fetcher {
         }
         let protocol = header("sec-websocket-protocol").unwrap_or("").to_string();
         if !protocol.is_empty() && !call.protocols.contains(&protocol) {
-            return Err(format!("the server chose \"{protocol}\", which wasn't offered"));
+            return Err(format!(
+                "the server chose \"{protocol}\", which wasn't offered"
+            ));
         }
         if header("sec-websocket-extensions").is_some_and(|v| !v.is_empty()) {
             return Err("the server chose an extension nobody offered".into());
@@ -453,10 +458,12 @@ fn through(p: &Url, host: &str, port: u16) -> Result<TcpStream, String> {
     let tcp = dial(at, p.port_or_known_default().unwrap_or(80))?;
     let mut ask = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
     if !p.username().is_empty() {
-        let bytes = |s: &str| url::form_urlencoded::parse(format!("a={s}").as_bytes())
-            .next()
-            .map(|v| v.1.into_owned())
-            .unwrap_or_default();
+        let bytes = |s: &str| {
+            url::form_urlencoded::parse(format!("a={s}").as_bytes())
+                .next()
+                .map(|v| v.1.into_owned())
+                .unwrap_or_default()
+        };
         let who = format!(
             "{}:{}",
             bytes(p.username()),
@@ -617,7 +624,10 @@ mod tests {
             accepted("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
-        assert_eq!([base64(b"a"), base64(b"ab"), base64(b"abc")], ["YQ==", "YWI=", "YWJj"]);
+        assert_eq!(
+            [base64(b"a"), base64(b"ab"), base64(b"abc")],
+            ["YQ==", "YWI=", "YWJj"]
+        );
     }
 
     #[test]
@@ -630,9 +640,17 @@ mod tests {
         long.extend([7; 256]);
         let f = parse(&long).unwrap().unwrap();
         assert_eq!((f.last, f.op, f.body.len(), f.size), (false, 2, 256, 260));
-        for wrong in [&[0xc1, 0][..], &[0x81, 0x80], &[0x89, 126, 0, 200], &[0x09, 0]] {
+        for wrong in [
+            &[0xc1, 0][..],
+            &[0x81, 0x80],
+            &[0x89, 126, 0, 200],
+            &[0x09, 0],
+        ] {
             assert!(parse(wrong).is_err(), "{wrong:?}");
         }
-        assert!(parse(&[0x82, 127, 1, 0, 0, 0, 0, 0, 0, 0]).is_err(), "too long");
+        assert!(
+            parse(&[0x82, 127, 1, 0, 0, 0, 0, 0, 0, 0]).is_err(),
+            "too long"
+        );
     }
 }

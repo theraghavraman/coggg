@@ -551,7 +551,7 @@ impl Range {
     }
 
     /// The same for entries of an index, whose keys come in pairs.
-    fn pairs(&self) -> (Bound<(Key, Key)>, Bound<(Key, Key)>) {
+    fn pairs(&self) -> (Bound<Found>, Bound<Found>) {
         // After every key: no key begins with this.
         let last = || "\u{10ffff}".to_string();
         let low = match &self.low {
@@ -705,7 +705,10 @@ impl Site {
     /// The databases there are, with their versions.
     pub fn list(&self) -> Vec<(String, f64)> {
         let i = self.look();
-        let there = i.all.iter().filter(|(_, d)| d.exists && d.data.version > 0.0);
+        let there = i
+            .all
+            .iter()
+            .filter(|(_, d)| d.exists && d.data.version > 0.0);
         there.map(|(n, d)| (n.clone(), d.data.version)).collect()
     }
 
@@ -964,10 +967,7 @@ impl Site {
             if commit && why.is_none() {
                 db.exists = true;
                 if let Some(r) = r {
-                    let v = vec![
-                        Word::Number(db.data.version),
-                        Word::Text(db.data.plan()),
-                    ];
+                    let v = vec![Word::Number(db.data.version), Word::Text(db.data.plan())];
                     (t.tell)(t.id, "done", Vec::new());
                     (r.tell)(r.id, "opened", v);
                 }
@@ -1620,13 +1620,7 @@ mod tests {
             s.run(10, "next", &[t("s")]).unwrap();
             s.finish(10, true);
             s.begin(2, 11, vec!["s".into()], true);
-            let only_a = [
-                t("s"),
-                t("a"),
-                t("a"),
-                Word::Flag(false),
-                Word::Flag(false),
-            ];
+            let only_a = [t("s"), t("a"), t("a"), Word::Flag(false), Word::Flag(false)];
             s.run(11, "delete", &only_a).unwrap();
             s.finish(11, true);
             s.file("d").unwrap()
@@ -1650,7 +1644,10 @@ mod tests {
             assert_eq!(s.run(24, "next", &[t("s")]).unwrap(), [Word::Number(2.0)]);
             put(&s, 24, "z", "last", &[]).unwrap();
             s.finish(24, true);
-            assert_eq!(read(&file).unwrap().1.stores["s"].records.len(), 2 + (cut > 0) as usize);
+            assert_eq!(
+                read(&file).unwrap().1.stores["s"].records.len(),
+                2 + (cut > 0) as usize
+            );
         }
         Databases::new(Some(dir.clone())).clear();
         assert!(!dir.exists());

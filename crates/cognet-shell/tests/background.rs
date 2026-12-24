@@ -54,11 +54,21 @@ fn next(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
 }
 
 fn base64(b: &[u8]) -> String {
-    let set: Vec<char> = ('A'..='Z').chain('a'..='z').chain('0'..='9').chain(['+', '/']).collect();
+    let set: Vec<char> = ('A'..='Z')
+        .chain('a'..='z')
+        .chain('0'..='9')
+        .chain(['+', '/'])
+        .collect();
     let mut out = String::new();
     for c in b.chunks(3) {
         let n = c.iter().fold(0u32, |n, b| n << 8 | *b as u32) << (8 * (3 - c.len()));
-        let part = |i: usize| if i <= c.len() { set[(n >> (18 - 6 * i) & 63) as usize] } else { '=' };
+        let part = |i: usize| {
+            if i <= c.len() {
+                set[(n >> (18 - 6 * i) & 63) as usize]
+            } else {
+                '='
+            }
+        };
         out.extend((0..4).map(part));
     }
     out
@@ -110,7 +120,8 @@ fn serve(mut s: TcpStream, page: &str, files: &Files) {
         return;
     };
     if path == "/no" {
-        s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").unwrap();
+        s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
         return;
     }
     let sum = ring::digest::digest(
@@ -119,7 +130,12 @@ fn serve(mut s: TcpStream, page: &str, files: &Files) {
     );
     let accept = base64(sum.as_ref());
     let protocol = header("Sec-WebSocket-Protocol:")
-        .map(|p| format!("Sec-WebSocket-Protocol: {}\r\n", p.split(", ").last().unwrap()))
+        .map(|p| {
+            format!(
+                "Sec-WebSocket-Protocol: {}\r\n",
+                p.split(", ").last().unwrap()
+            )
+        })
         .unwrap_or_default();
     s.write_all(
         format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{protocol}\r\n").as_bytes(),
@@ -137,8 +153,16 @@ fn serve(mut s: TcpStream, page: &str, files: &Files) {
         s.write_all(&frame(0x89, b"?")).unwrap();
         s.write_all(&frame(0x00, "ü".as_bytes())).unwrap();
         s.write_all(&frame(0x80, "ße".as_bytes())).unwrap();
-        assert_eq!(next(&mut s), Some((10, b"?".to_vec())), "a ping is answered");
-        s.write_all(&frame(0x88, &[&4001u16.to_be_bytes()[..], b"enough"].concat())).unwrap();
+        assert_eq!(
+            next(&mut s),
+            Some((10, b"?".to_vec())),
+            "a ping is answered"
+        );
+        s.write_all(&frame(
+            0x88,
+            &[&4001u16.to_be_bytes()[..], b"enough"].concat(),
+        ))
+        .unwrap();
         assert_eq!(next(&mut s).map(|f| f.0), Some(8));
         return;
     }
@@ -202,7 +226,10 @@ fn a_socket_sends_and_receives() {
     p.becomes("l.join('; ')", "open b");
     assert_eq!(p.eval("w.url"), format!("ws://127.0.0.1:{port}/echo"));
     p.eval("w.send('häl'); w.send(new Uint8Array([1, 2, 255])); w.send('x'.repeat(100000)); w.send(new Uint8Array(70000).fill(7))");
-    p.becomes("l.map((s) => s.slice(0, 20) + s.length).join('; ')", "open b6; got häl7; got 1,2,25511; got xxxxxxxxxxxxxxxx100004; got 7,7,7,7,7,7,7,7,140003");
+    p.becomes(
+        "l.map((s) => s.slice(0, 20) + s.length).join('; ')",
+        "open b6; got häl7; got 1,2,25511; got xxxxxxxxxxxxxxxx100004; got 7,7,7,7,7,7,7,7,140003",
+    );
     p.becomes("w.bufferedAmount", "0");
     p.eval("l.length = 0; w.close(3001, 'bye')");
     assert_eq!(p.eval("w.readyState > 1"), "true");
@@ -212,7 +239,9 @@ fn a_socket_sends_and_receives() {
 
 #[test]
 fn the_server_learns_who_asks_and_may_say_goodbye() {
-    let (mut p, port) = open(&format!("{LOG}<script>const w = listen(new WebSocket('/greet'));</script>"));
+    let (mut p, port) = open(&format!(
+        "{LOG}<script>const w = listen(new WebSocket('/greet'));</script>"
+    ));
     p.becomes(
         "l.join('; ')",
         &format!("open ; got http://127.0.0.1:{port}|who=me; got grüße; closed 4001,enough,true"),
@@ -222,7 +251,10 @@ fn the_server_learns_who_asks_and_may_say_goodbye() {
 #[test]
 fn a_socket_that_fails_says_so() {
     let (mut p, _) = open(&format!("{LOG}<script>for (const u of ['/no', 'ws://127.0.0.1:1/']) listen(new WebSocket(u));</script>"));
-    p.becomes("l.join('; ')", "error; closed 1006,,false; error; closed 1006,,false");
+    p.becomes(
+        "l.join('; ')",
+        "error; closed 1006,,false; error; closed 1006,,false",
+    );
     p.eval("l.length = 0; listen(new WebSocket('/rude'))");
     p.becomes("l.join('; ')", "open ; error; closed 1006,,false");
     for (code, name) in [
@@ -232,14 +264,18 @@ fn a_socket_that_fails_says_so() {
         ("new WebSocket('/echo').send('early')", "InvalidStateError"),
         ("new WebSocket('/echo').close(1001)", "InvalidAccessError"),
     ] {
-        let got = p.eval(&format!("try {{ {code}; 'nothing' }} catch (e) {{ e.name }}"));
+        let got = p.eval(&format!(
+            "try {{ {code}; 'nothing' }} catch (e) {{ e.name }}"
+        ));
         assert_eq!(got, name, "{code}");
     }
 }
 
 #[test]
 fn sockets_end_with_their_page() {
-    let (mut p, _) = open(&format!("{LOG}<script>const w = listen(new WebSocket('/echo'));</script>"));
+    let (mut p, _) = open(&format!(
+        "{LOG}<script>const w = listen(new WebSocket('/echo'));</script>"
+    ));
     p.becomes("l.join('; ')", "open ");
     headless::type_address(&mut p.app, &p.fetcher, "cognet://demo/index.html");
     assert!(!p.app.has_beside());
@@ -259,10 +295,12 @@ fn a_worker_works_while_the_page_goes_on() {
         ("/bad.js", "nothing.here;".into()),
     ];
     let (mut p, _) = open_with(
-        &format!("{ASK}<script>
+        &format!(
+            "{ASK}<script>
          const w = new Worker('w.js', {{ name: 'joe' }}); w.onmessage = (e) => say(e.data.join());
          w.postMessage(5000000); say('first');
-         </script>"),
+         </script>"
+        ),
         files,
     );
     p.becomes(
@@ -301,13 +339,21 @@ fn values_reach_a_worker_whole() {
         ("Object(5)", "show(v) + v", "Number5"),
     ];
     for (value, look, want) in cases {
-        p.eval(&format!("globalThis.r = '-'; ask({value}).then((v) => {{ r = {look}; }})"));
+        p.eval(&format!(
+            "globalThis.r = '-'; ask({value}).then((v) => {{ r = {look}; }})"
+        ));
         p.becomes("r", want);
     }
     // What moves is gone here and there whole.
     p.eval("globalThis.r = '-'; const b = new ArrayBuffer(1000000); new Uint8Array(b)[999999] = 9; ask({ b }, [b]).then((v) => { r = [b.byteLength, b.detached, v.b.byteLength, new Uint8Array(v.b)[999999]].join(); })");
     p.becomes("r", "0,true,1000000,9");
-    for bad in ["() => 1", "document.body", "Symbol('x')", "{ f() {} }", "new WeakMap()"] {
+    for bad in [
+        "() => 1",
+        "document.body",
+        "Symbol('x')",
+        "{ f() {} }",
+        "new WeakMap()",
+    ] {
         let r = p.eval(&format!(
             "try {{ w.postMessage({bad}); 'went' }} catch (e) {{ e.name }}"
         ));
@@ -353,10 +399,7 @@ fn a_worker_draws_fetches_and_connects() {
         </script>"),
         vec![("/data", "some text".into())],
     );
-    p.becomes(
-        "l.slice().sort().join()",
-        "hi /echo,later,some text,true",
-    );
+    p.becomes("l.slice().sort().join()", "hi /echo,later,some text,true");
     let shot = headless::frame(&mut p.app, 800, 600);
     let r = p.app.page_rect();
     let q = shot.pixmap.pixel(r.x as u32 + 20, r.y as u32 + 20).unwrap();
@@ -480,7 +523,10 @@ fn a_database_takes_back_what_fails() {
         const n = db.transaction('s', 'readwrite'); n.objectStore('s').add({ k: 1 }).onerror = (e) => e.preventDefault(); n.objectStore('s').add({ k: 9 }); say(await over(n));
         return await done(db.transaction('s').objectStore('s').getAllKeys());
     })");
-    p.becomes("r + ' | ' + l.join()", "1,9 | complete,abort ConstraintError,abort ConstraintError,abort null,complete");
+    p.becomes(
+        "r + ' | ' + l.join()",
+        "1,9 | complete,abort ConstraintError,abort ConstraintError,abort null,complete",
+    );
     let wrong = [
         ("db.transaction('no')", "NotFoundError"),
         ("db.transaction('s').objectStore('s').put({ k: 1 })", "ReadOnlyError"),
@@ -519,10 +565,18 @@ fn pages_and_workers_share_a_database() {
     p.eval("run(async () => { const db = await open('e', 1, (db) => db.createObjectStore('s').put('x', 'k')); return 1; })");
     p.becomes("r", "1");
     p.app.open_new_tab();
-    headless::type_address(&mut p.app, &p.fetcher, &format!("http://127.0.0.1:{port}/other"));
+    headless::type_address(
+        &mut p.app,
+        &p.fetcher,
+        &format!("http://127.0.0.1:{port}/other"),
+    );
     p.eval("run(async () => { const db = await open('e'); return done(db.transaction('s').objectStore('s').get('k')); })");
     p.becomes("r", "x");
-    headless::type_address(&mut p.app, &p.fetcher, &format!("http://localhost:{port}/other"));
+    headless::type_address(
+        &mut p.app,
+        &p.fetcher,
+        &format!("http://localhost:{port}/other"),
+    );
     p.eval("run(async () => (await indexedDB.databases()).length)");
     p.becomes("r", "0");
 }

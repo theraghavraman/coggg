@@ -1,5 +1,38 @@
 # Changelog
 
+## 3.2.0
+
+Bigger web apps: pages that draw, stay connected, work in the background, keep
+data and hold other pages.
+
+- **Pages inside pages.** An `<iframe>` holds a whole page, with its own
+  scripts, scrolling, links and forms, as deep as eight pages in each other.
+  Pages of one site use each other's objects directly; pages of different sites
+  can only send each other messages. `sandbox`, `srcdoc`,
+  `X-Frame-Options` and `frame-ancestors` are obeyed, and what a frame of
+  another site keeps is apart from what that site keeps in a tab of its own.
+- **Tabs that scripts open** (`window.open`, links with a `target`) and the page
+  that opened them can send each other messages, as sign-in windows do.
+- **Canvas.** `<canvas>` with all of its 2D drawing: shapes, gradients,
+  patterns, pictures, letters, shadows, blending, clipping, single pixels and
+  `Path2D`; `OffscreenCanvas` and `ImageBitmap` too. No WebGL yet.
+- **WebSockets**, also encrypted ones.
+- **Workers.** Scripts that run beside the page on a thread and with an engine of
+  their own; shared workers, `MessageChannel` and `BroadcastChannel`.
+- **IndexedDB**, and `localStorage` that is still there the next time. Clear
+  browsing data removes both; a private window keeps nothing.
+- Scripts follow the moving mouse, its buttons, the wheel and the keyboard as in
+  other browsers (`mousemove`, `pointerdown`, `wheel`, `keydown` …), and
+  controls answer the click, not the press.
+- `document.open`, `document.write` and `document.close` write a page anew.
+- **Borders** can be dashed, dotted, double, carved (`groove`, `inset`) and
+  raised (`ridge`, `outset`). A page's background covers the whole window.
+- **Pages begin sooner.** What every page's scripts need first takes 6
+  thousandths of a second instead of 35 and a third of the memory, as it is read
+  only once.
+- Of the official tests of the language, 82,499 of the 82,500 that are run
+  pass; those about several pages in one memory are now among them.
+
 ## 3.1.0
 
 Busy scripts become machine code.

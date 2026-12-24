@@ -332,6 +332,12 @@ impl Host for NoHost {
     }
 }
 
+/// A script that has been read: see [`Vm::read_script`].
+pub struct ReadScript {
+    program: crate::ast::Program,
+    unit: Rc<Unit>,
+}
+
 pub struct Vm {
     pub heap: Heap,
     pub stack: Vec<Value>,
@@ -417,12 +423,18 @@ impl Default for Vm {
 
 impl Vm {
     pub fn new() -> Vm {
+        Vm::with_atoms(crate::string::Atoms::new())
+    }
+
+    /// One that can run what another has read (see [`Vm::read_script`]):
+    /// `atoms` are the names the other knew after that.
+    pub fn with_atoms(atoms: crate::string::Atoms) -> Vm {
         let nobody = ObjId(0);
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |t| t.as_nanos() as u64);
         let mut vm = Vm {
-            heap: Heap::new(),
+            heap: Heap::with_atoms(atoms),
             stack: vec![Value::Undefined; 4096],
             sp: 0,
             frames: Frames::default(),
@@ -904,8 +916,7 @@ impl Vm {
             internal.values().for_each(|v| m.value(v));
         });
         let used = &self.heap.realms;
-        self.worlds
-            .forget(&|r| used.get(r as usize) == Some(&true));
+        self.worlds.forget(&|r| used.get(r as usize) == Some(&true));
         self.unpin();
         for (f, v) in due {
             self.jobs.push_back(Job::Call(Value::Obj(f), vec![v]));
@@ -1347,6 +1358,46 @@ impl Vm {
         let f = self.call(&make, &Value::Undefined, args)?;
         self.internal.insert(name, f.clone());
         Ok(f)
+    }
+
+    /// Read a script to run it later, perhaps in several realms.
+    pub fn read_script(&mut self, text: &str, url: &str) -> Res<ReadScript> {
+        let source = Source::new(text.into(), url.into());
+        let units = source.text.units();
+        let atoms = &mut self.heap.atoms;
+        let options = Options {
+            shared: true,
+            ..Default::default()
+        };
+        let made = parser::parse_program(&units, atoms, &options).and_then(|(p, h)| {
+            let info = resolve::resolve(&p, &h, Mode::Script)?;
+            let unit = Rc::new(Unit {
+                info,
+                hoisted: h,
+                source: source.clone(),
+                mode: Mode::Script,
+            });
+            Ok(ReadScript { program: p, unit })
+        });
+        match made {
+            Ok(r) => Ok(r),
+            Err(e) => self.throw_syntax(&e, &source),
+        }
+    }
+
+    /// Run a script that was read before.
+    pub fn run_read(&mut self, r: &ReadScript) -> Res<Value> {
+        let atoms = &mut self.heap.atoms;
+        let source = r.unit.source.clone();
+        match compiler::compile_program(&r.program, r.unit.clone(), None, atoms) {
+            Ok(mut c) => {
+                c.source = Some(source);
+                c.settle(self.realm);
+                let global = Value::Obj(self.global);
+                self.run_code(Rc::new(c), u32::MAX, NO_ENV, &global, None)
+            }
+            Err(e) => self.throw_syntax(&e, &source),
+        }
     }
 
     /// Whether a script is right, without running it.

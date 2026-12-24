@@ -454,6 +454,7 @@ pub type QuickSet<K> = std::collections::HashSet<K, Quick>;
 pub struct Atom(pub u32);
 
 /// Every name in use.
+#[derive(Clone)]
 pub struct Atoms {
     list: Vec<JsStr>,
     table: Vec<u32>,

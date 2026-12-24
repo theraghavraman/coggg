@@ -681,6 +681,11 @@ impl Heap {
     }
 
     pub fn new() -> Heap {
+        Heap::with_atoms(Atoms::new())
+    }
+
+    /// One that knows these names already.
+    pub fn with_atoms(atoms: Atoms) -> Heap {
         let symbols = sym::NAMES
             .iter()
             .map(|s| (Some(JsStr::from(format!("Symbol.{s}"))), false))
@@ -693,7 +698,7 @@ impl Heap {
             shapes: Vec::with_capacity(1024),
             roots: Default::default(),
             own_shapes: OWN_SHAPE,
-            atoms: Atoms::new(),
+            atoms,
             symbols,
             epoch: 1,
             protos: Protos([ObjId(0); PROTOS]),
@@ -735,8 +740,8 @@ impl Heap {
     /// The prototypes there are now are those of this realm.
     pub fn note_protos(&mut self, realm: u32) {
         let n = self.all_protos.len().max(realm as usize + 1);
-        let new = self.protos.clone();
-        self.all_protos.resize(n, new.clone());
+        let new = self.protos;
+        self.all_protos.resize(n, new);
         self.all_protos[realm as usize] = new;
     }
     pub fn has_flag(&self, id: ObjId, f: u16) -> bool {

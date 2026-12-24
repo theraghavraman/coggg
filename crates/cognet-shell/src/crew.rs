@@ -10,11 +10,11 @@ use cognet_browser::Fetcher;
 use cognet_engine::image::{ImageStatus, RgbaImage};
 use cognet_engine::{FontSet, FontSpec, NodeId};
 use cognet_script::{
-    Answer, Ask, Datum, Db, Env, FetchPart, FetchReply, Load, LooksOf, ModuleSource, Now, Outcome, PageModules,
-    PageScript, ScriptSource,
+    Answer, Ask, Datum, Db, Env, FetchPart, FetchReply, Load, LooksOf, ModuleSource, Now, Outcome,
+    PageModules, PageScript, ScriptSource,
 };
-use std::collections::HashMap;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -302,7 +302,9 @@ impl Crew {
             }
             "called" => {
                 let name = values.get(1).map_or("", |v| v.text());
-                let one = office.frames(n).find(|w| w.name == name && !name.is_empty());
+                let one = office
+                    .frames(n)
+                    .find(|w| w.name == name && !name.is_empty());
                 one.map(|w| or_none(Some(w.number))).into_iter().collect()
             }
             "name" => {
@@ -388,7 +390,9 @@ impl Crew {
         };
         match Plan::start(plan, self.home.clone(), a.id, many) {
             Some(w) => drop(self.beside.insert(a.id, Beside::Worker(w))),
-            None => self.home.tell(a.id, "failed", vec!["too many workers".into()]),
+            None => self
+                .home
+                .tell(a.id, "failed", vec!["too many workers".into()]),
         }
     }
 
@@ -609,9 +613,7 @@ impl Worker {
             first: module.then(|| (here.clone(), code.clone())),
             closing: false,
         };
-        let out = w
-            .script
-            .become_worker(w.env.clone(), shared, &name, cancel);
+        let out = w.script.become_worker(w.env.clone(), shared, &name, cancel);
         w.apply(out);
         let env = w.now();
         let out = if module {
@@ -732,11 +734,8 @@ impl Worker {
                 body: f.body,
                 include_credentials: f.include_credentials,
             };
-            let (fetcher, page, home) = (
-                self.fetcher.clone(),
-                self.page.clone(),
-                self.home.clone(),
-            );
+            let (fetcher, page, home) =
+                (self.fetcher.clone(), self.page.clone(), self.home.clone());
             let cancel = self.cancel.clone();
             let id = f.id;
             let run = move || {
@@ -757,8 +756,7 @@ impl Worker {
         for m in out.load_modules {
             let file = match self.first.take_if(|f| f.0 == m) {
                 Some(f) => Ok(f),
-                None => read_any(&self.fetcher, &self.page, &m)
-                    .map(|(u, t)| (u.to_string(), t)),
+                None => read_any(&self.fetcher, &self.page, &m).map(|(u, t)| (u.to_string(), t)),
             };
             let env = self.now();
             let out = self.script.module_arrived(&mut self.doc, env, &m, file);

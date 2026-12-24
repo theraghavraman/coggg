@@ -97,5 +97,8 @@ fn one_that_is_let_go_stays_while_it_is_used() {
     assert!(vm.heap.live + 500 < before, "{} {before}", vm.heap.live);
     // Its number is free for the next.
     assert_eq!(vm.new_realm(), r);
-    assert_eq!(vm.in_realm(r, |vm| run(vm, "typeof secret + [1].map(String)")), "undefined1");
+    assert_eq!(
+        vm.in_realm(r, |vm| run(vm, "typeof secret + [1].map(String)")),
+        "undefined1"
+    );
 }

@@ -19,9 +19,32 @@ pub(crate) struct Family {
     /// is taken out of its place meanwhile, where a spare one stands in.
     parked: RefCell<Vec<Rc<RefCell<BrowserApp>>>>,
     spare: RefCell<Option<Box<BrowserApp>>>,
+    /// How many frames there are, one in the other or not.
+    frames: std::cell::Cell<usize>,
+}
+
+/// Most frames in all pages of a tab together.
+const MOST_IN_TAB: usize = 200;
+
+/// Counts a frame for as long as it is there.
+pub(crate) struct Counted(Rc<Family>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.frames.set(self.0.frames.get() - 1);
+    }
 }
 
 impl Family {
+    /// Room for one more frame, if there is any.
+    pub fn one_more(self: &Rc<Self>) -> Option<Counted> {
+        let n = self.frames.get();
+        (n < MOST_IN_TAB).then(|| {
+            self.frames.set(n + 1);
+            Counted(self.clone())
+        })
+    }
+
     /// The agent for pages of the site `key`, if there is one already.
     fn agent(&self, key: &str) -> Option<Rc<Agent>> {
         let mut all = self.agents.borrow_mut();
@@ -90,11 +113,11 @@ impl Near for Around {
             }
             if parent == self.window {
                 let f = self.maker.first_frame(node, asker);
-                self.frames.borrow_mut().push(f);
+                self.frames.borrow_mut().extend(f);
             } else {
                 self.app(parent, |a| {
                     if let Some(m) = a.maker() {
-                        a.frames.push(m.first_frame(node, asker));
+                        a.frames.extend(m.first_frame(node, asker));
                     }
                 });
             }

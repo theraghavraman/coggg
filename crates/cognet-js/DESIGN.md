@@ -68,6 +68,27 @@ bytes.
 
 Generators and async functions keep a copy of their registers while they wait.
 
+## Several worlds: realms
+
+A page and the frames in it may use each other's objects, but each has its
+own `Array`, its own `Object.prototype` and its own global variables. So one
+`Vm` can hold several *realms* (`realm.rs`): `new_realm()` makes one,
+`in_realm(r, f)` runs something in it. They share the heap, the shapes and
+the names; what differs is in `World`, which is swapped when a function of
+another realm is called. A function knows its realm (`Code.realm`,
+`Native.realm`), and so does every prototype object that belongs to one, so
+that `new other.Array()` makes an array of the other world. `let_go(r)` ends a
+realm: it stays alive only as long as one of its functions is still held.
+
+Machine code calls a function directly only if it is of the realm it was made
+for.
+
+## Reading once, running many times
+
+Every page needs the browser's own scripts first. `read_script` reads them
+once, `run_read` runs what was read in any engine of the same thread that was
+begun with the same names (`Vm::with_atoms`).
+
 ## Machine code
 
 `jit/` makes it, for functions that were called or went round a loop some

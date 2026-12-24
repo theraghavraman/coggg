@@ -190,6 +190,38 @@ start page as "Images (v0.3)").
   their callbacks (no shadow trees, no `is=`); elements by their `id` as
   names; `<meta http-equiv="refresh">`.
 
+**New in 3.2: pages that draw, stay connected and hold other pages.**
+- **Frames.** A page in a page (`<iframe>`) has
+  an app of its own (`app/frames.rs`), drawn straight into the page around it.
+  At most 100 in a page, 200 in a tab, 8 deep. `loading="lazy"` waits until it is
+  near. Pages of one site in one tab share the memory of their scripts
+  (`agent.rs`, `app/family.rs`), so that `parent.f()` and
+  `frame.contentDocument` work as they do elsewhere; to a page of another site
+  there are only `postMessage`, `location =`, `close` and `focus`.
+- **Windows.** `window.open`, `opener`, names and `target`. A page that a script
+  opened in a tab has an engine of its own, so even one of the same site can
+  only be sent messages.
+- **What frames may.** `sandbox` with its `allow-…` words, `X-Frame-Options`,
+  `frame-ancestors`; no other parts of a Content-Security-Policy. Storage,
+  cookies and channels are kept apart for each site around a frame
+  (`framed.rs`).
+- **Canvas** (`crates/cognet-canvas`): the whole of `CanvasRenderingContext2D`
+  but `filter`, `OffscreenCanvas`, `ImageBitmap`, `ImageData`. Up to 16,384 pixels
+  a side. Pictures come out as PNG, whatever kind was asked for. The processor
+  draws, not the graphics card. No WebGL or WebGPU.
+- **WebSockets** (`socket.rs`), messages up to 64 MB, without compression.
+- **Workers**, dedicated and shared, classic and modules, on threads of their
+  own; `MessageChannel`, `BroadcastChannel`, `structuredClone` with transfers. No
+  memory shared between them, no service workers, no worklets.
+- **IndexedDB** (`databases.rs`): all of it; 512 MB for a site. `localStorage`
+  is on disk too, 5 million characters for a site.
+- **Mouse, pointer, wheel and key events** come as the standards say, also
+  `setPointerCapture`. No dragging and dropping, no touch.
+- **Borders** in all styles (`borders.rs`). The background of `<html>` or
+  `<body>` covers the canvas.
+- Find in page, the Tab key and Select all stay in the page they were begun in
+  and don't go into frames.
+
 **New in 3.0: a JavaScript engine of its own.**
 - **The language** is run by `crates/cognet-js`; its README says what it passes
   and how fast it is, its DESIGN how it works. Differences to other browsers:
@@ -216,7 +248,6 @@ start page as "Images (v0.3)").
 - `ResizeObserver` and `IntersectionObserver` follow the page, `matchMedia`
   tells of changes, and `element.animate()` keeps time and sends its events,
   though nothing moves: the end is shown at once.
-- `WebSocket` is there but never connects; it fails like an unreachable server.
 - **Forms**: all checks of the HTML standard but those on typing (`tooLong`,
   `tooShort`, `badInput`), in the engine (`validity.rs`), so that scripts, `:invalid`
   and submitting agree.
@@ -226,9 +257,8 @@ start page as "Images (v0.3)").
   the mouse isn't in `getSelection()`.
 - **Margins** of a block and its first and last child come together
   (CSS 2.2, 8.3.1), and floats obey `clear`.
-- Known gaps: workers, IndexedDB, shadow trees (see 2.3), `mousemove` and the
-  other events of a moving mouse, `<canvas>`, and keeping
-  the place on the screen when something above it grows (scroll anchoring).
+- Known gaps: shadow trees (see 2.3), and keeping the place on the screen when
+  something above it grows (scroll anchoring).
 
 **New in 2.3: fonts, modules and frameworks.**
 - **Web fonts.** `@font-face` with `src` lists, `format()`, `unicode-range`,
@@ -1035,7 +1065,7 @@ inspector names the source and line of every declaration.
 | `background-size` | `auto`, `cover`, `contain`, lengths, % | no |
 | `margin` and longhands | length, %, `auto` (horizontal centring) | no |
 | `padding` and longhands | length, % | no |
-| `border`, `border-{side}`, `border-{width,style,color}` and longhands | widths, styles (all visible styles paint solid), colors | no |
+| `border`, `border-{side}`, `border-{width,style,color}` and longhands | widths, all styles, colors | no |
 
 Every property accepts `inherit`, `initial` and `unset`. Lengths: px, em, rem,
 %, pt, pc, in, cm, mm, vw, vh, vmin, vmax. Invalid declarations are ignored and the next valid
@@ -1191,9 +1221,8 @@ restarts.
 
 ## Not in this release
 
-Parts of JavaScript that need more than the document tree (`<canvas>`,
-WebGL, Web Workers, WebSockets, service workers, `<iframe>` pages, shadow
-trees), container queries, CSS nesting inside unusual rules, sync between devices, importing from other browsers,
+WebGL, service workers, shadow
+trees, container queries, CSS nesting inside unusual rules, sync between devices, importing from other browsers,
 extensions, media playback, uploading files from forms, AVIF and other image formats beyond
 PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, `subgrid`,
 multiple background layers, rounded clipping of images and children,

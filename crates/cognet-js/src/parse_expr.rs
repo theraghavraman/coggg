@@ -734,6 +734,7 @@ impl Parser<'_> {
             if cooked.is_none() && !tagged {
                 return self.err("Invalid escape sequence in template", self.tok.start);
             }
+            cooked.iter().chain([&raw]).for_each(|s| self.share(s));
             quasis.push(Quasi { cooked, raw });
             self.bump()?;
             if last {
@@ -801,6 +802,7 @@ impl Parser<'_> {
                     );
                 }
                 self.bump()?;
+                self.share(&s);
                 mk(E::Str(s))
             }
             T::Big(s) => {
@@ -821,6 +823,8 @@ impl Parser<'_> {
                 }
                 self.tok.end = self.lx.pos as u32;
                 self.bump()?;
+                self.share(&body);
+                self.share(&flags);
                 mk(E::Regex(body, flags))
             }
             T::P(P::LParen) => self.parenthesised(),

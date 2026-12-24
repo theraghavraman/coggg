@@ -13,6 +13,7 @@ CSS or HTML feature behind it and fix that, with a small page in the tests.
 | `crates/cognet-engine` | HTML, CSS, layout, the display list, hit testing, the inspector's explanations |
 | `crates/cognet-browser` | Network, cookies, cache, images, downloads, settings, Cognet's own pages |
 | `crates/cognet-js` | The JavaScript engine: language, library, WebAssembly, TypeScript; see its README and DESIGN. It is also a project of its own: copy it over whole after changing it there |
+| `crates/cognet-canvas` | What scripts draw on: shapes, pictures and letters on a `<canvas>` |
 | `crates/cognet-script` | What pages' scripts see: the DOM, events, `fetch` and the rest, on that engine |
 | `crates/cognet-shell` | The window, menus, tabs, the inspector panel and the command line |
 | `demo/` | The built-in tour, `cognet://demo/…` |

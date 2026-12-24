@@ -31,7 +31,10 @@ fn stronger(c: Color, to: impl Fn(f32) -> f32) -> Color {
 
 /// How far a colour is from a grey, squared.
 fn far(c: Color, grey: i32) -> i32 {
-    [c.r, c.g, c.b].map(|x| (i32::from(x) - grey).pow(2)).iter().sum()
+    [c.r, c.g, c.b]
+        .map(|x| (i32::from(x) - grey).pow(2))
+        .iter()
+        .sum()
 }
 
 /// The darker of the two shades of a border that looks raised or carved;
@@ -471,7 +474,10 @@ mod tests {
             })
             .collect();
         assert_eq!(top.first().map(|r| r.x), Some(10.0));
-        assert!((top.last().unwrap().right() - 110.0).abs() < 0.01, "{top:?}");
+        assert!(
+            (top.last().unwrap().right() - 110.0).abs() < 0.01,
+            "{top:?}"
+        );
         assert_eq!(top.len(), 9);
         assert!(top.iter().all(|r| (r.width - 8.0).abs() < 0.01));
     }
@@ -484,7 +490,9 @@ mod tests {
             let Paint::RoundedRect { rect, .. } = p else {
                 panic!("a dot")
             };
-            assert!(rect.x >= 9.9 && rect.right() <= 110.1 && rect.y >= 9.9 && rect.bottom() <= 60.1);
+            assert!(
+                rect.x >= 9.9 && rect.right() <= 110.1 && rect.y >= 9.9 && rect.bottom() <= 60.1
+            );
         }
     }
 

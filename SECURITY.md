@@ -22,6 +22,11 @@ Only the newest release gets fixes.
 - Scripts read other sites' answers only with those sites' permission (CORS),
   and third-party cookies are blocked, using the Public Suffix List to tell
   sites apart.
+- Pages of different sites that show each other in frames, or open each other in
+  tabs, can send each other messages and nothing else. A frame's `sandbox` is
+  obeyed, and a site can refuse to be shown in a frame (`X-Frame-Options`,
+  `frame-ancestors`). Frames of other sites get no cookies, and keep their data
+  apart for each site they are shown in.
 - On an `https` page, everything is loaded over `https`. A site whose
   certificate can't be verified is not opened, and there is no button to go on
   anyway.
@@ -34,8 +39,8 @@ Only the newest release gets fixes.
 
 Know these before you rely on it:
 
-- **No sandbox and no separate processes.** All tabs share one process with
-  your user account's rights. The engine is memory-safe Rust apart from small
+- **No sandbox around the program and no separate processes.** All tabs, and all
+  frames in them, share one process with your user account's rights. The engine is memory-safe Rust apart from small
   parts of its dependencies, the allocator and the compiler to machine code,
   but the big browsers have a second wall and Cognet doesn't.
 - **Machine code** (since 3.1). In every browser the compiler for scripts is

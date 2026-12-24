@@ -183,7 +183,10 @@ fn scripts_follow_the_mouse() {
         p.app.mouse_move(x, y);
     };
     go(&mut p, 150.0, 150.0);
-    assert_eq!(p.eval("take()"), "mouseover@a mouseenter=a mousemove@a:150,150/0");
+    assert_eq!(
+        p.eval("take()"),
+        "mouseover@a mouseenter=a mousemove@a:150,150/0"
+    );
     go(&mut p, 50.0, 60.0);
     assert_eq!(
         p.eval("take()"),

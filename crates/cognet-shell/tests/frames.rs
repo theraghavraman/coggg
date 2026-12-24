@@ -112,7 +112,10 @@ impl Page {
     }
 
     fn in_frame(&mut self, i: usize, code: &str) -> String {
-        let r = self.app.in_frame(i, |a| a.eval_script(code)).expect("a frame");
+        let r = self
+            .app
+            .in_frame(i, |a| a.eval_script(code))
+            .expect("a frame");
         self.settle();
         r
     }
@@ -126,7 +129,10 @@ impl Page {
             if got == want {
                 return;
             }
-            assert!(begun.elapsed() < Duration::from_secs(5), "{code}: {got:?}, not {want:?}");
+            assert!(
+                begun.elapsed() < Duration::from_secs(5),
+                "{code}: {got:?}, not {want:?}"
+            );
             std::thread::sleep(Duration::from_millis(5));
             self.app.advance_script_clock(5.0);
         }
@@ -163,8 +169,13 @@ fn a_page_in_a_page_is_drawn() {
     assert_eq!(p.pixel(95, 305), 0x0000ff);
     assert_eq!(p.pixel(50, 330), 0xffffff, "nothing in it");
     assert_eq!(p.in_frame(0, "innerWidth + 'x' + innerHeight"), "200x150");
-    assert_eq!(p.in_frame(1, "location.href + ' ' + origin + ' ' + document.body.textContent"),
-        format!("about:srcdoc http://127.0.0.1:{} & me", p.server.port));
+    assert_eq!(
+        p.in_frame(
+            1,
+            "location.href + ' ' + origin + ' ' + document.body.textContent"
+        ),
+        format!("about:srcdoc http://127.0.0.1:{} & me", p.server.port)
+    );
     // Out of the window at the top, it is cut off there.
     p.eval("document.body.style.height = '2000px'; scrollTo(0, 120)");
     assert_eq!(p.pixel(55, 5), 0xffff00);
@@ -189,7 +200,11 @@ fn it_scrolls_by_itself() {
         ("/in", "<body style='margin:0;background:#fff'><div style='height:100px;background:#f00'></div><div style='height:100px;background:#00f'></div>"),
     ]);
     p.pixel(0, 0);
-    assert_eq!(p.in_frame(0, "innerWidth + ' ' + document.documentElement.clientWidth"), "188 188", "the scroll bar takes room");
+    assert_eq!(
+        p.in_frame(0, "innerWidth + ' ' + document.documentElement.clientWidth"),
+        "188 188",
+        "the scroll bar takes room"
+    );
     p.app.mouse_move(50.0, 80.0);
     p.app.wheel(60.0);
     assert_eq!(p.in_frame(0, "scrollY"), "60");
@@ -224,9 +239,18 @@ fn pages_send_each_other_messages() {
     assert!(p.eval("got.shift()").starts_with("{\"got\":3,"));
     p.eval("var c = new MessageChannel(); c.port1.onmessage = (e) => got.push(e.data); f.contentWindow.postMessage('p', '*', [c.port2])");
     p.until("got.length", "2");
-    assert_eq!(p.eval("got.includes('by port') + ' ' + got.some((x) => x.includes('\"ports\":1'))"), "true true");
-    assert_eq!(p.eval("try { f.contentWindow.postMessage(1, 'no address') } catch (e) { e.name }"), "SyntaxError");
-    assert_eq!(p.eval("try { f.contentWindow.postMessage(() => 1, '*') } catch (e) { e.name }"), "DataCloneError");
+    assert_eq!(
+        p.eval("got.includes('by port') + ' ' + got.some((x) => x.includes('\"ports\":1'))"),
+        "true true"
+    );
+    assert_eq!(
+        p.eval("try { f.contentWindow.postMessage(1, 'no address') } catch (e) { e.name }"),
+        "SyntaxError"
+    );
+    assert_eq!(
+        p.eval("try { f.contentWindow.postMessage(() => 1, '*') } catch (e) { e.name }"),
+        "DataCloneError"
+    );
 }
 
 #[test]
@@ -250,8 +274,14 @@ fn what_a_page_sees_of_other_windows() {
     }
     assert_eq!(p.in_frame(0, "(parent === top) + ' ' + (parent === window) + ' ' + parent.length + ' ' + (parent.frames[0] === window) + ' ' + self.length"), "true false 2 true 0");
     // One that goes takes its window with it.
-    assert_eq!(p.eval("document.getElementById('a').remove(); w.closed + ' ' + length"), "false 2");
-    assert_eq!(p.eval("w.closed + ' ' + length + ' ' + (w.parent === null)"), "true 1 true");
+    assert_eq!(
+        p.eval("document.getElementById('a').remove(); w.closed + ' ' + length"),
+        "false 2"
+    );
+    assert_eq!(
+        p.eval("w.closed + ' ' + length + ' ' + (w.parent === null)"),
+        "true 1 true"
+    );
 }
 
 #[test]
@@ -263,7 +293,13 @@ fn load_waits_for_the_frames() {
     p.until("log.join()", "ready 2,one,all");
     p.pixel(0, 0);
     p.settle();
-    assert!(!p.server.asked.lock().unwrap().iter().any(|a| a.0.contains("far")));
+    assert!(!p
+        .server
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|a| a.0.contains("far")));
     p.eval("scrollTo(0, 9000)");
     p.pixel(0, 0);
     p.until("log.join()", "ready 2,one,all,far");
@@ -287,8 +323,17 @@ fn the_mouse_and_the_keyboard_reach_it() {
     ]);
     p.pixel(0, 0);
     p.click(30.0, 60.0);
-    assert_eq!(p.in_frame(0, "log.splice(0).filter((x, i, a) => a.indexOf(x) == i).join()"), "30,20,focus");
-    assert_eq!(p.eval("log.splice(0).join()"), "mouseover iframe,mousemove iframe,blur");
+    assert_eq!(
+        p.in_frame(
+            0,
+            "log.splice(0).filter((x, i, a) => a.indexOf(x) == i).join()"
+        ),
+        "30,20,focus"
+    );
+    assert_eq!(
+        p.eval("log.splice(0).join()"),
+        "mouseover iframe,mousemove iframe,blur"
+    );
     p.app.key(Key::Char("h".into()), Mods::default());
     p.app.key(Key::Char("ü".into()), Mods::default());
     p.settle();
@@ -301,13 +346,22 @@ fn the_mouse_and_the_keyboard_reach_it() {
     p.app.key(Key::Char("o".into()), Mods::default());
     p.settle();
     assert_eq!(p.eval("o.value + ' ' + log.splice(0).join()"), "o mouseover input,mousemove input,mousedown input,focus,click input,mousemove input,keydown input");
-    assert_eq!(p.in_frame(0, "log.splice(0).join() + ' ' + i.value"), "left,blur hü");
+    assert_eq!(
+        p.in_frame(0, "log.splice(0).join() + ' ' + i.value"),
+        "left,blur hü"
+    );
     // Select all and copy act where the keyboard is.
     p.click(30.0, 60.0);
     let primary = if cfg!(target_os = "macos") {
-        Mods { meta: true, ..Mods::default() }
+        Mods {
+            meta: true,
+            ..Mods::default()
+        }
     } else {
-        Mods { ctrl: true, ..Mods::default() }
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        }
     };
     p.app.key(Key::Char("a".into()), primary);
     p.app.key(Key::Char("x".into()), primary);
@@ -320,25 +374,44 @@ fn the_mouse_and_the_keyboard_reach_it() {
 
 #[test]
 fn links_go_where_they_say() {
-    let link = |t: &str, u: &str| format!("<a style='display:block;height:20px' target='{t}' href='{u}'>{t}</a>");
-    let inner = format!("<style>body{{margin:0}}</style>{}{}{}{}", link("", "/two"), link("other", "/two?o"), link("_top", "/two?t"), link("_blank", "/two?b"));
+    let link = |t: &str, u: &str| {
+        format!("<a style='display:block;height:20px' target='{t}' href='{u}'>{t}</a>")
+    };
+    let inner = format!(
+        "<style>body{{margin:0}}</style>{}{}{}{}",
+        link("", "/two"),
+        link("other", "/two?o"),
+        link("_top", "/two?t"),
+        link("_blank", "/two?b")
+    );
     let mut p = open(&[
         ("/", &format!("{PLACE}<iframe src=/in height=100></iframe><iframe name=other height=100></iframe>")),
         ("/in", &inner),
         ("/two", "<title>two</title>second"),
     ]);
     let port = p.server.port;
-    let at = |p: &mut Page, i| p.app.in_frame(i, |a| a.eval_script("location.href")).unwrap().replace(&port.to_string(), "");
+    let at = |p: &mut Page, i| {
+        p.app
+            .in_frame(i, |a| a.eval_script("location.href"))
+            .unwrap()
+            .replace(&port.to_string(), "")
+    };
     p.pixel(0, 0);
     p.click(10.0, 30.0);
-    assert_eq!((at(&mut p, 0).as_str(), at(&mut p, 1).as_str()), ("http://127.0.0.1:/in", "http://127.0.0.1:/two?o"));
+    assert_eq!(
+        (at(&mut p, 0).as_str(), at(&mut p, 1).as_str()),
+        ("http://127.0.0.1:/in", "http://127.0.0.1:/two?o")
+    );
     p.click(10.0, 10.0);
     assert_eq!(at(&mut p, 0), "http://127.0.0.1:/two");
     assert_eq!(p.eval("location.pathname"), "/");
     // Back: first in the frame that went on last.
     p.app.press(cognet_shell::app::Button::Back);
     p.settle();
-    assert_eq!((at(&mut p, 0).as_str(), at(&mut p, 1).as_str()), ("http://127.0.0.1:/in", "http://127.0.0.1:/two?o"));
+    assert_eq!(
+        (at(&mut p, 0).as_str(), at(&mut p, 1).as_str()),
+        ("http://127.0.0.1:/in", "http://127.0.0.1:/two?o")
+    );
     p.pixel(0, 0);
     p.click(10.0, 70.0);
     assert_eq!((p.app.tab_count(), p.app.active_tab()), (2, 1));
@@ -358,7 +431,16 @@ fn a_site_can_refuse_to_be_framed() {
         ("/same", "!X-Frame-Options: sameorigin\n\nsecret"),
         ("/csp", "!X-Frame-Options: DENY\nContent-Security-Policy: default-src *; frame-ancestors http://127.0.0.1:PORT\n\nsecret"),
     ]);
-    let shown = |p: &mut Page| (0..4).map(|i| p.app.in_frame(i, |a| a.eval_script("document.body.textContent")).unwrap().contains("secret")).collect::<Vec<_>>();
+    let shown = |p: &mut Page| {
+        (0..4)
+            .map(|i| {
+                p.app
+                    .in_frame(i, |a| a.eval_script("document.body.textContent"))
+                    .unwrap()
+                    .contains("secret")
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(shown(&mut p), [false, true, false, true]);
 }
 
@@ -372,20 +454,31 @@ fn cookies_stay_at_home() {
     p.settle();
     let of = |p: &Page, path: &str| {
         let all = p.server.asked.lock().unwrap();
-        let mut v: Vec<String> = all.iter().filter(|a| a.0 == path).map(|a| a.1.clone()).collect();
+        let mut v: Vec<String> = all
+            .iter()
+            .filter(|a| a.0 == path)
+            .map(|a| a.1.clone())
+            .collect();
         v.sort();
         v
     };
     assert_eq!(of(&p, "/in"), ["", "who=page"]);
     assert_eq!(of(&p, "/data"), ["", "who=page; in=1; js=1"]);
-    assert_eq!(p.in_frame(1, "document.cookie + '|' + localStorage.x"), "|v");
+    assert_eq!(
+        p.in_frame(1, "document.cookie + '|' + localStorage.x"),
+        "|v"
+    );
     assert_eq!(p.eval("localStorage.x"), "v");
     // The other site in a tab of its own has not heard of any of this.
     let url = format!("{}/", p.other());
     p.app.navigate_to(url.parse().unwrap());
     p.settle();
     assert_eq!(of(&p, "/").last().map(String::as_str), Some(""));
-    assert_eq!(p.eval("localStorage.x"), "vv", "its own frames wrote it now");
+    assert_eq!(
+        p.eval("localStorage.x"),
+        "vv",
+        "its own frames wrote it now"
+    );
     assert_eq!(p.eval("localStorage.length"), "1");
 }
 
@@ -398,13 +491,27 @@ fn a_sandbox_holds() {
         ("/two", "two"),
     ]);
     let port = p.server.port;
-    p.until("got.sort().join()", &format!("http://127.0.0.1:{port} http://127.0.0.1:{port} ,null null "));
+    p.until(
+        "got.sort().join()",
+        &format!("http://127.0.0.1:{port} http://127.0.0.1:{port} ,null null "),
+    );
     p.pixel(0, 0);
-    let two = |p: &Page| p.server.asked.lock().unwrap().iter().any(|a| a.0.starts_with("/two"));
+    let two = |p: &Page| {
+        p.server
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.0.starts_with("/two"))
+    };
     p.click(20.0, 175.0);
     assert!(!two(&p), "no form is sent from the second");
     p.click(20.0, 230.0);
-    assert_eq!(p.eval("location.pathname"), "/", "and it can't send the page away");
+    assert_eq!(
+        p.eval("location.pathname"),
+        "/",
+        "and it can't send the page away"
+    );
     p.click(20.0, 325.0);
     assert!(two(&p));
 }
@@ -415,7 +522,10 @@ fn scripts_open_tabs_only_after_a_click() {
         ("/", "<body style='margin:0'><button id=b style='display:block;height:40px;width:90px'>x</button><script>var w = 'none', got; b.onclick = () => { w = window.open('/two', 'mine'); }; onmessage = (e) => { got = e.data + (e.source === w); }; var early = window.open('/two');</script>"),
         ("/two", "<script>opener.postMessage('hello from ' + name, '*'); var o = opener</script>"),
     ]);
-    assert_eq!((p.app.tab_count(), p.eval("String(early)").as_str()), (1, "null"));
+    assert_eq!(
+        (p.app.tab_count(), p.eval("String(early)").as_str()),
+        (1, "null")
+    );
     p.click(10.0, 10.0);
     assert_eq!((p.app.tab_count(), p.app.active_tab()), (2, 1));
     assert_eq!(p.eval("(o === opener) + name"), "truemine");
@@ -431,7 +541,9 @@ fn scripts_open_tabs_only_after_a_click() {
 fn it_does_not_go_on_for_ever() {
     let mut p = open(&[("/", "<iframe src=/></iframe><iframe src='/?2'></iframe>")]);
     fn count(a: &mut BrowserApp) -> usize {
-        (0..a.frame_count()).map(|i| 1 + a.in_frame(i, count).unwrap()).sum()
+        (0..a.frame_count())
+            .map(|i| 1 + a.in_frame(i, count).unwrap())
+            .sum()
     }
     let n = count(&mut p.app);
     assert!((2..600).contains(&n), "{n}");
@@ -470,11 +582,23 @@ fn pages_of_one_site_use_each_other() {
     }
     p.pixel(0, 0);
     assert_eq!(p.in_frame(0, "innerHeight"), "77");
-    assert_eq!(p.eval("fromChild() + document.querySelector('h1').textContent"), "innerchanged");
-    assert_eq!(p.in_frame(1, "try { parent.mine } catch (e) { e.name }"), "SecurityError");
+    assert_eq!(
+        p.eval("fromChild() + document.querySelector('h1').textContent"),
+        "innerchanged"
+    );
+    assert_eq!(
+        p.in_frame(1, "try { parent.mine } catch (e) { e.name }"),
+        "SecurityError"
+    );
     // One frame by way of the page around.
     p.eval("var g = document.createElement('iframe'); g.src = '/in'; document.body.append(g)");
-    assert_eq!(p.in_frame(0, "var o = parent.g.contentWindow; o.mine = 'x'; o.document.title + parent.length"), "inner4");
+    assert_eq!(
+        p.in_frame(
+            0,
+            "var o = parent.g.contentWindow; o.mine = 'x'; o.document.title + parent.length"
+        ),
+        "inner4"
+    );
     assert_eq!(p.in_frame(3, "mine"), "x");
     // An element that moves from page to page stays what it is.
     assert_eq!(p.eval("var d = document.createElement('div'); d.id = 'moved'; d.innerHTML = '<i>1</i>2'; var i = d.firstChild, hits = 0; d.addEventListener('click', () => hits++); f.contentDocument.body.append(d); f.contentDocument.getElementById('moved').click(); [hits, d.isConnected, d.ownerDocument === f.contentDocument, d.firstChild === i, d.outerHTML].join()"),
@@ -482,7 +606,10 @@ fn pages_of_one_site_use_each_other() {
     // A page that goes takes its things out of reach, but not the memory.
     p.eval("var keep = w.add, arr = w.eval('[1,2]'); f.src = '/in?2'");
     p.until("w.location.search", "?2");
-    assert_eq!(p.eval("keep(1, 1) + ' ' + arr.map((x) => x * 2) + ' ' + w.log.length + ' ' + w.mine"), "2 2,4 0 inner");
+    assert_eq!(
+        p.eval("keep(1, 1) + ' ' + arr.map((x) => x * 2) + ' ' + w.log.length + ' ' + w.mine"),
+        "2 2,4 0 inner"
+    );
 }
 
 #[test]
@@ -502,18 +629,31 @@ fn scripts_write_the_page_of_a_frame() {
     assert_eq!(p.eval("i.contentWindow.seen + ' ' + i.contentDocument.title + ' ' + i.contentDocument.querySelectorAll('p').length + i.contentDocument.compatMode"), "onetrue w 2CSS1Compat");
     assert_eq!(p.pixel(5, 100), 0x00ff00);
     assert_eq!(p.in_frame(1, "document.body.innerHTML"), "<b>direct</b>");
-    assert_eq!(p.eval("var a = new A(1, 2); a.push(3); a.join() + (a instanceof Array)"), "1,2,3false");
+    assert_eq!(
+        p.eval("var a = new A(1, 2); a.push(3); a.join() + (a instanceof Array)"),
+        "1,2,3false"
+    );
 }
 
 #[test]
 fn a_family_ends_together() {
     let mut p = open(&[
-        ("/", &format!("{PLACE}<iframe id=f src=/in></iframe><script>var x = 1</script>")),
-        ("/in", "<script>var y = 2; function endless() { for (;;); }</script>"),
-        ("/after", "<iframe src=/in></iframe><script>var z = 3</script>"),
+        (
+            "/",
+            &format!("{PLACE}<iframe id=f src=/in></iframe><script>var x = 1</script>"),
+        ),
+        (
+            "/in",
+            "<script>var y = 2; function endless() { for (;;); }</script>",
+        ),
+        (
+            "/after",
+            "<iframe src=/in></iframe><script>var z = 3</script>",
+        ),
     ]);
     assert_eq!(p.eval("f.contentWindow.y"), "2");
-    p.app.in_frame(0, |a| a.set_script_patience(Duration::from_millis(200)));
+    p.app
+        .in_frame(0, |a| a.set_script_patience(Duration::from_millis(200)));
     p.in_frame(0, "endless()");
     assert_eq!(p.eval("x"), "");
     p.go("/after");

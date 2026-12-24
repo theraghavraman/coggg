@@ -3,8 +3,8 @@
 
 use crate::{arg_str, array, host, s, type_err, Does, Host, Wrong};
 use cognet_canvas::{
-    fits, from_straight, straighten, Align, Along, Area, Baseline, Canvas, Gradient, Letters, Matrix, Pattern, Picture, Shape,
-    Style, With,
+    fits, from_straight, straighten, Align, Along, Area, Baseline, Canvas, Gradient, Letters,
+    Matrix, Pattern, Picture, Shape, Style, With,
 };
 use cognet_engine::css::values::{parse_color, Color};
 use cognet_engine::dom::NodeId;
@@ -615,7 +615,9 @@ fn ink(vm: &mut Vm, a: Args) -> Res<Value> {
                 use Baseline::*;
                 let side = [Align::Left, Align::Center, Align::Right][(side as usize).min(2)];
                 let lines = [Top, Hanging, Middle, Alphabetic, Ideographic, Bottom];
-                h.store.canvas(id)?.set_align(side, lines[(line as usize).min(5)]);
+                h.store
+                    .canvas(id)?
+                    .set_align(side, lines[(line as usize).min(5)]);
                 Ok(Value::Undefined)
             })
         }
