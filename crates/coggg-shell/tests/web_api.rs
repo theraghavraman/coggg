@@ -10,6 +10,11 @@ use std::net::{TcpListener, TcpStream};
 
 type Reply = (&'static str, Vec<u8>);
 
+/// For the pages' scripts: wait until something is so, for three seconds at
+/// most. How long the program takes counts on a page's clock as well, so after
+/// a fixed time a busy computer may not have got there yet.
+const UNTIL: &str = "const until = async (is) => { for (let i = 0; i < 300 && !is(); i++) await new Promise(r => setTimeout(r, 10)); };";
+
 /// What the server has. `/echo` says what it was sent, and `/slow` sends
 /// its answer in three pieces.
 fn file(path: &str) -> Reply {
@@ -118,7 +123,7 @@ impl Tab {
     #[track_caller]
     fn is(&mut self, body: &str, want: &str) {
         let code = format!(
-            "globalThis.answer = 'nothing yet'; (async () => {{ {body} }})().then(v => answer = JSON.stringify(v), e => answer = 'threw ' + e.name); 0"
+            "globalThis.answer = 'nothing yet'; (async () => {{ {UNTIL} {body} }})().then(v => answer = JSON.stringify(v), e => answer = 'threw ' + e.name); 0"
         );
         self.app.eval_script(&code);
         for _ in 0..20 {
@@ -307,18 +312,18 @@ fn watching_sizes_and_places() {
     let mut t = open("/");
     t.is(
         "const p = document.getElementById('p'), l = []; p.style.width = '200px';
-         new ResizeObserver(e => l.push(e[0].contentRect.width)).observe(p); await new Promise(r => setTimeout(r, 60));
-         p.style.width = '300px'; await new Promise(r => setTimeout(r, 60)); p.style.color = 'red'; await new Promise(r => setTimeout(r, 60)); return l",
+         new ResizeObserver(e => l.push(e[0].contentRect.width)).observe(p); await until(() => l.length);
+         p.style.width = '300px'; await until(() => l.length > 1); p.style.color = 'red'; await new Promise(r => setTimeout(r, 60)); return l",
         "[200,300]",
     );
     t.is(
         "document.body.insertAdjacentHTML('beforeend', '<div style=\"height:3000px\"></div><b id=far>far</b>'); const l = [];
-         new IntersectionObserver(e => l.push(e[0].isIntersecting)).observe(far); await new Promise(r => setTimeout(r, 60));
-         far.scrollIntoView(); await new Promise(r => setTimeout(r, 100)); return l",
+         new IntersectionObserver(e => l.push(e[0].isIntersecting)).observe(far); await until(() => l.length);
+         far.scrollIntoView(); await until(() => l.length > 1); return l",
         "[false,true]",
     );
     t.is(
-        "const a = document.getElementById('p').animate([{ opacity: 0 }, { opacity: 1 }], 50), l = [a.playState]; a.onfinish = () => l.push('end'); await a.finished; await new Promise(r => setTimeout(r, 20)); return l.concat(a.playState)",
+        "const a = document.getElementById('p').animate([{ opacity: 0 }, { opacity: 1 }], 50), l = [a.playState]; a.onfinish = () => l.push('end'); await a.finished; await until(() => l.length > 1); return l.concat(a.playState)",
         r#"["running","end","finished"]"#,
     );
     t.is(
