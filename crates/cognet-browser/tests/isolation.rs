@@ -119,6 +119,7 @@ fn request(url: String, headers: &[(&str, &str)], include: bool) -> ScriptReques
             .collect(),
         body: Some("{}".into()),
         include_credentials: include,
+        how: Default::default(),
     }
 }
 

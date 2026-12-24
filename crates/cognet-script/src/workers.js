@@ -275,18 +275,19 @@ globalThis.__c_workers = function (nat, page) {
   handlersOf(SharedWorker, ["error"]);
 
   // Turns this whole place into the inside of a worker.
-  function become(shared, name) {
+  function become(kind, name) {
+    const shared = kind === "sharedworker", service = kind === "service";
     const keep = new Set(("self globalThis location navigator performance crypto console caches indexedDB fetch Headers Request Response Blob File FileReader FormData ProgressEvent XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload EventSource WebSocket " +
       "URL URLSearchParams AbortController AbortSignal TextEncoder TextDecoder TextEncoderStream TextDecoderStream ReadableStream ReadableStreamDefaultReader ReadableStreamDefaultController ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableByteStreamController WritableStream WritableStreamDefaultWriter WritableStreamDefaultController TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy CompressionStream DecompressionStream " +
       "Event EventTarget CustomEvent MessageEvent ErrorEvent CloseEvent PromiseRejectionEvent StorageEvent MessageChannel MessagePort BroadcastChannel Worker setTimeout setInterval clearTimeout clearInterval queueMicrotask structuredClone atob btoa reportError isSecureContext origin crossOriginIsolated " +
       "DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMPointReadOnly DOMRect DOMRectReadOnly DOMQuad DOMStringList ImageData ImageBitmap ImageBitmapRenderingContext OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics createImageBitmap " +
       "Crypto CryptoKey SubtleCrypto Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver scheduler Scheduler TaskController TaskSignal Intl WebAssembly " +
-      "IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRequest IDBTransaction IDBVersionChangeEvent " + (shared ? "" : "requestAnimationFrame cancelAnimationFrame")).split(" "));
+      "IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRequest IDBTransaction IDBVersionChangeEvent Cache CacheStorage " + (shared || service ? "" : "requestAnimationFrame cancelAnimationFrame")).split(" "));
     const { addEventListener, removeEventListener, dispatchEvent: tell } = G;
     const mine = page.usual;
     for (const k of Object.getOwnPropertyNames(G)) if (!keep.has(k) && !mine.has(k) && !k.startsWith("__cognet_")) delete G[k];
     const none = (name, base) => ({ [name]: class extends base { constructor() { throw new TypeError("Illegal constructor"); } get [Symbol.toStringTag]() { return name; } } })[name];
-    const WorkerGlobalScope = none("WorkerGlobalScope", EventTarget), Scope = none(shared ? "SharedWorkerGlobalScope" : "DedicatedWorkerGlobalScope", WorkerGlobalScope);
+    const WorkerGlobalScope = none("WorkerGlobalScope", EventTarget), own = { sharedworker: "SharedWorkerGlobalScope", service: "ServiceWorkerGlobalScope" }[kind] || "DedicatedWorkerGlobalScope", Scope = none(own, WorkerGlobalScope);
     const define = (o) => { for (const [k, value] of Object.entries(o)) Object.defineProperty(G, k, { value, writable: true, configurable: true }); };
     delete G[Symbol.toStringTag];
     Object.setPrototypeOf(G, Scope.prototype);
@@ -298,7 +299,7 @@ globalThis.__c_workers = function (nat, page) {
     const WorkerNavigator = { WorkerNavigator: class {} }.WorkerNavigator, nav = Object.create(WorkerNavigator.prototype), old = G.navigator;
     for (const k of ["userAgent", "appName", "appVersion", "appCodeName", "platform", "product", "language", "languages", "onLine", "hardwareConcurrency", "locks", "storage", "permissions"]) if (k in old) nav[k] = old[k];
     define({
-      WorkerGlobalScope, [shared ? "SharedWorkerGlobalScope" : "DedicatedWorkerGlobalScope"]: Scope, WorkerLocation, WorkerNavigator, navigator: nav, location: here, self: G,
+      WorkerGlobalScope, [own]: Scope, WorkerLocation, WorkerNavigator, navigator: nav, location: here, self: G,
       name, addEventListener, removeEventListener, dispatchEvent: tell,
       close: () => nat.ask("close", 0),
       importScripts: (...urls) => {
@@ -309,7 +310,7 @@ globalThis.__c_workers = function (nat, page) {
         }
       },
     });
-    if (!shared) {
+    if (service) page.service().become(G, define, page.listens); else if (!shared) {
       define({ postMessage: (data, o) => nat.ask("parent", 0, "message", ...pack(data, sent(o))) });
       background.set(0, told(G));
       page.handler(["message", "messageerror"]);

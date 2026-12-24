@@ -71,6 +71,7 @@ pub fn load_font(
     let opts = FetchOptions {
         first_party: Some(page.clone()),
         reload,
+        destination: "font",
         ..Default::default()
     };
     let f = fetcher

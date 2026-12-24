@@ -682,7 +682,7 @@ impl Shell {
         }
         // Network requests from page scripts, each on its own thread.
         while let Some(job) = self.app.take_script_fetch() {
-            let fetcher = self.fetcher.framed(job.framed.clone());
+            let fetcher = self.fetcher.on_behalf(&job.behalf);
             let proxy = self.proxy.clone();
             let live = self.live.clone();
             std::thread::spawn(move || {
@@ -718,7 +718,7 @@ impl Shell {
         // Images are fetched and decoded on worker threads, several at a
         // time, and each result is sent back as it finishes.
         while let Some(batch) = self.app.take_image_batch() {
-            let fetcher = self.fetcher.framed(batch.framed.clone());
+            let fetcher = self.fetcher.on_behalf(&batch.behalf);
             let proxy = self.proxy.clone();
             let live = self.live.clone();
             let generation = batch.generation;

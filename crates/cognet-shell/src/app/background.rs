@@ -28,7 +28,8 @@ impl BrowserApp {
             mail: self.mail.clone(),
             page: cognet_script::unique(),
         };
-        let crew = Crew::new(home, self.fetcher.clone(), url, self.window.0);
+        let fetcher = self.fetcher.on_behalf(&self.behalf());
+        let crew = Crew::new(home, fetcher, url, self.window.0);
         self.crew = Some(Rc::new(RefCell::new(crew)));
     }
 

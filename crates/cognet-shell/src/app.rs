@@ -17,6 +17,7 @@ use crate::clipboard::{Clipboard, SharedClipboard};
 use crate::mail::Seat;
 use crate::panel::{self, PLine, Row};
 use crate::textfield::TextField;
+use cognet_browser::clients::Behalf;
 use cognet_browser::framed::Framed;
 use cognet_browser::{
     bundled::DEMO_URL, profile, Fetcher, FontRequest, ImageRequest, NavRequest, Navigation, Page,
@@ -267,7 +268,7 @@ pub struct ImageBatch {
     pub page_url: Url,
     pub reload: bool,
     pub jobs: Vec<ImageRequest>,
-    pub framed: Option<Arc<Framed>>,
+    pub behalf: Behalf,
 }
 
 /// A font to fetch for a page.
@@ -276,12 +277,12 @@ pub struct FontJob {
     pub generation: u64,
     pub page_url: Url,
     pub request: FontRequest,
-    pub framed: Option<Arc<Framed>>,
+    pub behalf: Behalf,
 }
 
 impl FontJob {
     pub fn load(&self, fetcher: &Fetcher) -> Result<Arc<FontData>, String> {
-        let fetcher = &fetcher.framed(self.framed.clone());
+        let fetcher = &fetcher.on_behalf(&self.behalf);
         cognet_browser::load_font(fetcher, &self.page_url, &self.request.url, false)
     }
 }
@@ -702,6 +703,7 @@ impl BrowserApp {
     /// A browser whose history, bookmarks, cookies and cache live in
     /// `fetcher` (use [`Fetcher::with_profile`] to keep them on disk).
     pub fn with_fetcher(fetcher: Fetcher) -> BrowserApp {
+        crate::service::Services::attach(&fetcher);
         let no_js_forced = std::env::var_os("COGNET_NO_JS").is_some();
         let settings = fetcher.settings();
         let javascript = settings.javascript && !no_js_forced;
@@ -1197,6 +1199,14 @@ impl BrowserApp {
         self.within.as_ref().map(|w| w.framed.clone())
     }
 
+    /// Whose requests the page's are.
+    pub(crate) fn behalf(&self) -> Behalf {
+        Behalf {
+            framed: self.framed(),
+            client: self.page.as_ref().and_then(|p| p.client.clone()),
+        }
+    }
+
     /// The next piece of work of any page: this one, those in its frames,
     /// and those in the other tabs.
     fn take_from<T>(
@@ -1227,7 +1237,7 @@ impl BrowserApp {
 
     /// Ask for the fonts the page's text needs and doesn't have.
     pub(crate) fn plan_fonts(&mut self) {
-        let framed = self.framed();
+        let behalf = self.behalf();
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -1236,7 +1246,7 @@ impl BrowserApp {
                 generation: self.page_generation,
                 page_url: page.url.clone(),
                 request,
-                framed: framed.clone(),
+                behalf: behalf.clone(),
             });
         }
     }
@@ -1266,13 +1276,14 @@ impl BrowserApp {
     /// The next page's images to load, from any tab.
     pub fn take_image_batch(&mut self) -> Option<ImageBatch> {
         let batch = |p: &Option<Page>, all: (u64, Vec<ImageRequest>, bool), framed| {
+            let client = p.as_ref().and_then(|p| p.client.clone());
             let (generation, jobs, reload) = all;
             Some(ImageBatch {
                 generation,
                 page_url: p.as_ref()?.url.clone(),
                 reload,
                 jobs,
-                framed,
+                behalf: Behalf { framed, client },
             })
         };
         self.take_from(

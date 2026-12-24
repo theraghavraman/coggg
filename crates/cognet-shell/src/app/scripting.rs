@@ -47,8 +47,7 @@ pub struct ScriptFetchJob {
     pub id: u64,
     pub page_url: Url,
     pub request: cognet_browser::scriptnet::ScriptRequest,
-    /// Set for a page in a frame.
-    pub framed: Option<Arc<Framed>>,
+    pub behalf: Behalf,
     /// Set when the page no longer wants the answer.
     pub stop: Arc<AtomicBool>,
 }
@@ -64,8 +63,7 @@ pub struct ScriptJob {
     pub page_url: Url,
     /// The page's encoding, for a script that doesn't name its own.
     pub encoding: Option<&'static cognet_browser::charset::Encoding>,
-    /// Set for a page in a frame.
-    pub framed: Option<Arc<Framed>>,
+    pub behalf: Behalf,
 }
 
 /// The address a page goes by.
@@ -628,7 +626,7 @@ impl BrowserApp {
 
     /// Fetch what a [`ScriptJob`] asks for.
     pub fn fetch_script_job(fetcher: &cognet_browser::Fetcher, job: &ScriptJob) -> ScriptFile {
-        let fetcher = &fetcher.framed(job.framed.clone());
+        let fetcher = &fetcher.on_behalf(&job.behalf);
         let opts = cognet_browser::FetchOptions {
             first_party: Some(job.page_url.clone()),
             encoding: job.encoding,
@@ -678,20 +676,9 @@ impl BrowserApp {
         if self.script.is_none() || self.page.is_none() || job.stop.load(Ordering::Relaxed) {
             return;
         }
-        let part = |p| match p {
-            ScriptPart::Head(r) => Some(FetchPart::Head(cognet_script::FetchReply {
-                status: r.status,
-                status_text: r.status_text,
-                url: r.url,
-                content_type: r.content_type,
-                headers: r.headers,
-            })),
-            ScriptPart::Body(b) if b.is_empty() => None,
-            ScriptPart::Body(b) => Some(FetchPart::Body(b)),
-            ScriptPart::End => Some(FetchPart::End),
-            ScriptPart::Failed(e) => Some(FetchPart::Failed(e)),
-        };
-        let parts: Vec<FetchPart> = parts.into_iter().filter_map(part).collect();
+        let empty = |p: &ScriptPart| matches!(p, ScriptPart::Body(b) if b.is_empty());
+        let parts = parts.into_iter().filter(|p| !empty(p));
+        let parts: Vec<FetchPart> = parts.map(crate::crew::part_of).collect();
         if matches!(parts.last(), Some(FetchPart::End | FetchPart::Failed(_))) {
             self.script_running.retain(|(id, _)| *id != job.id);
         }
@@ -821,7 +808,7 @@ impl BrowserApp {
 
     pub(crate) fn apply_script_outcome(&mut self, out: Outcome) {
         let stopped = self.script.as_ref().is_some_and(|s| s.stopped());
-        let framed = self.framed();
+        let behalf = self.behalf();
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -929,14 +916,8 @@ impl BrowserApp {
                 generation: self.page_generation,
                 id: f.id,
                 page_url: page_url.clone(),
-                request: cognet_browser::scriptnet::ScriptRequest {
-                    url: f.url.clone(),
-                    method: f.method.clone(),
-                    headers: f.headers.clone(),
-                    body: f.body.clone(),
-                    include_credentials: f.include_credentials,
-                },
-                framed: framed.clone(),
+                request: crate::crew::request_of(f.clone()),
+                behalf: behalf.clone(),
             });
         }
         if stopped {
@@ -971,7 +952,7 @@ impl BrowserApp {
                         url: u,
                         page_url: page_url.clone(),
                         encoding,
-                        framed: framed.clone(),
+                        behalf: behalf.clone(),
                     });
                 }
             }

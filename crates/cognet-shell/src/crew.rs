@@ -3,15 +3,18 @@
 //! and so has each worker.
 
 use crate::mail::{office, Address, Letter, Mailbox, What};
+use crate::service::{Services, Version, IDLE};
+use cognet_browser::caches::{headers_from, Entry, Loosely, SiteCaches};
+use cognet_browser::clients::new_id;
 use cognet_browser::databases::{Site, Tell, Word};
-use cognet_browser::scriptnet::{ScriptPart, ScriptRequest};
+use cognet_browser::scriptnet::{How, ScriptPart, ScriptRequest};
 use cognet_browser::socket::{SocketCall, SocketOrder, SocketPart};
 use cognet_browser::Fetcher;
 use cognet_engine::image::{ImageStatus, RgbaImage};
 use cognet_engine::{FontSet, FontSpec, NodeId};
 use cognet_script::{
-    Answer, Ask, Datum, Db, Env, FetchPart, FetchReply, Load, LooksOf, ModuleSource, Now, Outcome,
-    PageModules, PageScript, ScriptSource,
+    Answer, Ask, Datum, Db, Env, FetchCall, FetchPart, FetchReply, Load, LooksOf, ModuleSource,
+    Now, Outcome, PageModules, PageScript, ScriptSource,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -36,9 +39,21 @@ enum Beside {
 }
 
 /// Ends its worker when it is dropped.
-struct WorkerHold {
+pub struct WorkerHold {
     mail: Arc<Mailbox>,
     cancel: Arc<AtomicBool>,
+}
+
+impl WorkerHold {
+    pub fn put(&self, l: Letter) {
+        self.mail.put(l);
+    }
+    pub fn has_mail(&self) -> bool {
+        !self.mail.is_empty()
+    }
+    pub fn has_box(&self, mail: &Arc<Mailbox>) -> bool {
+        Arc::ptr_eq(&self.mail, mail)
+    }
 }
 
 impl Drop for WorkerHold {
@@ -63,12 +78,22 @@ pub struct Crew {
     known: bool,
     /// The site's databases, once asked for, and how they answer.
     databases: Option<(Arc<Site>, Tell)>,
+    /// The service workers there are, and what the site keeps with `caches`.
+    services: Option<Arc<Services>>,
+    caches: Option<Arc<SiteCaches>>,
+    /// Set for a service worker itself.
+    version: Option<Arc<Version>>,
+    /// Service workers may have something to say to the page.
+    serves: bool,
 }
 
 impl Drop for Crew {
     fn drop(&mut self) {
         if self.known || self.window != 0 {
             office().forget(&self.home);
+        }
+        if let Some(s) = &self.services {
+            s.moved_out(&self.home);
         }
         if let Some((site, mine)) = self.databases.take() {
             site.gone(&|t| Arc::ptr_eq(t, &mine));
@@ -115,7 +140,15 @@ impl Crew {
             let origin = page.origin().ascii_serialization();
             office().move_in(window, &home, &origin);
         }
+        let services = Services::of(&fetcher);
+        if let (Some(s), Some(c)) = (&services, fetcher.client()) {
+            s.moved_in(c, &home);
+        }
         Crew {
+            services,
+            caches: None,
+            version: None,
+            serves: false,
             window,
             home,
             fetcher,
@@ -131,6 +164,7 @@ impl Crew {
     pub fn is_idle(&self) -> bool {
         self.beside.is_empty()
             && self.shared.is_empty()
+            && !self.serves
             && !(self.known && office().knows(&self.home))
     }
 
@@ -143,6 +177,12 @@ impl Crew {
     pub fn database(&mut self, kind: &str, values: Vec<Datum>) -> Answer {
         if let Some(what) = kind.strip_prefix("window-") {
             return Ok(self.about_windows(what, &values));
+        }
+        if let Some(what) = kind.strip_prefix("cache-") {
+            return self.about_caches(what, values);
+        }
+        if let Some(what) = kind.strip_prefix("service-") {
+            return Ok(self.about_services(what, &values));
         }
         if self.databases.is_none() {
             let Some(site) = self.fetcher.site_key(&self.page) else {
@@ -193,6 +233,14 @@ impl Crew {
     /// Do what the scripts asked for; what isn't for the crew comes back.
     pub fn take(&mut self, a: Ask) -> Option<Ask> {
         let mut a = a;
+        if let Some(v) = &self.version {
+            a = v.heard(a)?;
+        }
+        if let Some(what) = a.kind.strip_prefix("service-") {
+            let what = what.to_string();
+            self.serve(&what, a);
+            return None;
+        }
         {
             let home = self.home.clone();
             if a.kind.starts_with("port") || a.kind.starts_with("channel") {
@@ -252,6 +300,163 @@ impl Crew {
             }
         }
         None
+    }
+
+    /// What a page or worker asks of the service workers.
+    fn serve(&mut self, what: &str, a: Ask) {
+        let home = self.home.clone();
+        let refuse = |why: &str| {
+            let v = vec!["SecurityError".into(), why.into()];
+            home.tell(a.id, "refused", v)
+        };
+        let key = self.fetcher.site_key(&self.page);
+        let (Some(s), Some(key)) = (&self.services, key) else {
+            return refuse("this page can't have service workers");
+        };
+        let client = self.fetcher.client().map(|c| &**c);
+        let work = || home.mail.work();
+        match what {
+            "register" => s.register(
+                &self.fetcher,
+                &key,
+                text(&a, 0),
+                text(&a, 1),
+                text(&a, 2) == "module",
+                text(&a, 3),
+                home.clone(),
+                a.id,
+                work(),
+            ),
+            "update" => s.update(&key, number(&a, 0), home.clone(), a.id, work()),
+            "unregister" => {
+                let gone = s.unregister(&key, number(&a, 0));
+                home.tell(a.id, "done", vec![Datum::Flag(gone)]);
+            }
+            "listen" => {
+                self.serves = true;
+                s.listen(&key, client, &home, a.id);
+            }
+            "post" => s.post(&key, a.id, client, a.values),
+            "claim" => {
+                if let Some(v) = &self.version {
+                    s.claim(v);
+                }
+            }
+            "tell" => {
+                let mut values = a.values;
+                let rest = values.split_off(1.min(values.len()));
+                if let (Some(v), Some(to)) = (&self.version, values.first()) {
+                    s.say(v, to.text(), rest);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_services(&self, what: &str, values: &[Datum]) -> Vec<Datum> {
+        let text = |i: usize| values.get(i).map_or("", |v| v.text());
+        let key = self.fetcher.site_key(&self.page);
+        let (Some(s), Some(key)) = (&self.services, key) else {
+            return Vec::new();
+        };
+        match (what, &self.version) {
+            ("match", _) => {
+                let url = Url::parse(text(0)).ok();
+                let r = url.and_then(|u| s.matching(&key, &u));
+                r.map_or(Vec::new(), |r| r.listed())
+            }
+            ("all", _) => {
+                let all = s.registrations(&key);
+                all.iter().flat_map(|r| r.listed()).collect()
+            }
+            ("controller", _) => {
+                let by = self.fetcher.client().and_then(|c| c.controller());
+                by.map_or(Vec::new(), |v| s.listed_version(&key, v.number()))
+            }
+            ("own", Some(v)) => s.own(v),
+            ("clients", Some(v)) => {
+                s.clients(v, text(0), values.get(1) == Some(&Datum::Flag(true)))
+            }
+            ("client", Some(v)) => s.client(v, text(0)),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What `caches` keeps. A request is `method, url, headers`, and how
+    /// loosely to look three flags after it.
+    fn about_caches(&mut self, what: &str, values: Vec<Datum>) -> Answer {
+        if self.caches.is_none() {
+            let Some(site) = self.fetcher.site_key(&self.page) else {
+                let why = "pages without a site keep nothing";
+                return Err(("SecurityError".into(), why.into()));
+            };
+            self.caches = Some(self.fetcher.caches().of(&site));
+        }
+        let Some(all) = &self.caches else {
+            return Ok(Vec::new());
+        };
+        let full = |why: String| ("QuotaExceededError".to_string(), why);
+        let text = |i: usize| values.get(i).map_or("", |v| v.text());
+        let on = |i: usize| values.get(i) == Some(&Datum::Flag(true));
+        let cache = values.first().map(|v| v.number() as u64);
+        let how = Loosely {
+            search: on(4),
+            method: on(5),
+            vary: on(6),
+        };
+        let asked = headers_from(text(3));
+        let request = (text(1), text(2), asked.as_slice());
+        Ok(match what {
+            "open" => vec![Datum::Number(all.cache(text(0)).map_err(full)? as f64)],
+            "names" => {
+                let names = all.names().into_iter();
+                names
+                    .flat_map(|(id, n)| [Datum::Number(id as f64), n.into()])
+                    .collect()
+            }
+            "drop" => vec![Datum::Flag(all.delete_cache(text(0)))],
+            // The requests and replies that fit, all of them without one.
+            "find" => {
+                let most = values.get(7).map_or(1.0, |v| v.number()) as usize;
+                let cache = cache.filter(|c| *c != 0);
+                let request = (!request.1.is_empty()).then_some(request);
+                let found = all.find(cache, request, how, most.max(1));
+                let one = |(id, e): (u64, Entry)| {
+                    let lines = e.asked.iter().map(|(k, v)| format!("{k}:{v}\n"));
+                    let lines: String = lines.collect();
+                    let id = Datum::Number(id as f64);
+                    [
+                        id,
+                        e.method.into(),
+                        e.url.into(),
+                        lines.into(),
+                        e.reply.into(),
+                    ]
+                };
+                found.into_iter().flat_map(one).collect()
+            }
+            "body" => match all.body(cache.unwrap_or(0)) {
+                Some(b) => vec![Datum::Bytes(b)],
+                None => Vec::new(),
+            },
+            "delete" => vec![Datum::Flag(all.delete(cache.unwrap_or(0), request, how))],
+            "put" => {
+                let entry = Entry {
+                    method: text(1).into(),
+                    url: text(2).into(),
+                    asked,
+                    reply: text(4).into(),
+                    vary: text(5).into(),
+                };
+                let body = match values.into_iter().nth(6) {
+                    Some(Datum::Bytes(b)) => b,
+                    _ => Vec::new(),
+                };
+                all.put(cache.unwrap_or(0), entry, body).map_err(full)?;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        })
     }
 
     /// Who may hear each other on a channel: pages of one site; and in
@@ -384,11 +589,11 @@ impl Crew {
             url: text(&a, 0).to_string(),
             module: text(&a, 1) == "module",
             name: text(&a, 2).to_string(),
-            shared: false,
+            role: Role::Own,
             page: self.page.clone(),
             fetcher: self.fetcher.clone(),
         };
-        match Plan::start(plan, self.home.clone(), a.id, many) {
+        match plan.start(Some(self.home.clone()), a.id, many) {
             Some(w) => drop(self.beside.insert(a.id, Beside::Worker(w))),
             None => self
                 .home
@@ -412,11 +617,11 @@ impl Crew {
                     url: text(&a, 0).to_string(),
                     module: text(&a, 1) == "module",
                     name: text(&a, 2).to_string(),
-                    shared: true,
+                    role: Role::Shared,
                     page: self.page.clone(),
                     fetcher: self.fetcher.clone(),
                 };
-                let Some(w) = Plan::start(plan, self.home.clone(), a.id, false) else {
+                let Some(w) = plan.start(Some(self.home.clone()), a.id, false) else {
                     let why = vec!["too many workers".into()];
                     return self.home.tell(a.id, "failed", why);
                 };
@@ -434,21 +639,43 @@ impl Crew {
     }
 }
 
+/// What a worker is there for.
+#[derive(Clone)]
+pub enum Role {
+    /// The page or worker that made it.
+    Own,
+    /// All pages of the site.
+    Shared,
+    /// The site's requests.
+    Service(Arc<Version>),
+}
+
+impl Role {
+    fn service(&self) -> Option<&Arc<Version>> {
+        match self {
+            Role::Service(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
 /// A worker to be.
-struct Plan {
-    url: String,
-    module: bool,
-    name: String,
-    shared: bool,
-    page: Url,
-    fetcher: Fetcher,
+pub struct Plan {
+    pub url: String,
+    pub module: bool,
+    pub name: String,
+    pub role: Role,
+    pub page: Url,
+    pub fetcher: Fetcher,
 }
 
 /// Room for a worker's thread besides its scripts, which have their own.
 const STACK: usize = 8 << 20;
 
 impl Plan {
-    fn start(plan: Plan, maker: Address, id: u64, many: bool) -> Option<WorkerHold> {
+    /// `maker` hears of it under the number `id`, if somebody made it.
+    pub fn start(self, maker: Option<Address>, id: u64, many: bool) -> Option<WorkerHold> {
+        let plan = self;
         if many || WORKERS.load(Ordering::Relaxed) >= MOST_WORKERS {
             return None;
         }
@@ -458,7 +685,7 @@ impl Plan {
         };
         let (mail, cancel) = (hold.mail.clone(), hold.cancel.clone());
         // Its maker waits for it while it works.
-        let work = maker.mail.work();
+        let work = maker.as_ref().map(|m| m.mail.work());
         WORKERS.fetch_add(1, Ordering::Relaxed);
         let thread = std::thread::Builder::new()
             .name("worker".into())
@@ -466,11 +693,16 @@ impl Plan {
         let spawned = thread.spawn(move || {
             let page = plan.page.clone();
             let to = maker.clone();
+            let version = plan.role.service().cloned();
+            let own = mail.clone();
             let r = cognet_browser::crash::guard("running a worker", Some(&page), || {
                 Worker::run(plan, maker, id, mail, cancel, work);
             });
-            if let Err(c) = r {
+            if let (Err(c), Some(to)) = (r, to) {
                 to.tell(id, "failed", vec![c.detail.into()]);
+            }
+            if let Some(v) = version {
+                v.ended(&own);
             }
             WORKERS.fetch_sub(1, Ordering::Relaxed);
         });
@@ -514,7 +746,9 @@ struct Worker {
     crew: Rc<RefCell<Crew>>,
     home: Address,
     fetcher: Fetcher,
-    maker: Address,
+    /// Who made it, unless it is a service worker.
+    maker: Option<Address>,
+    role: Role,
     id: u64,
     page: Url,
     cancel: Arc<AtomicBool>,
@@ -528,28 +762,35 @@ struct Worker {
 impl Worker {
     fn run(
         plan: Plan,
-        maker: Address,
+        maker: Option<Address>,
         id: u64,
         mail: Arc<Mailbox>,
         cancel: Arc<AtomicBool>,
-        work: crate::mail::Work,
+        work: Option<crate::mail::Work>,
     ) {
         let Plan {
             url,
             module,
             name,
-            shared,
+            role,
             page,
             fetcher,
         } = plan;
+        let service = role.service().cloned();
         let fail = |why: String| {
             let why = format!("the worker {} could not begin: {why}", short(&url));
-            maker.tell(id, "failed", vec![why.into()]);
+            if let Some(m) = &maker {
+                m.tell(id, "failed", vec![why.into()]);
+            }
         };
         // A script made by the page itself counts as the page's; its address
         // stays out of sight, as it is all of its text.
         let own = url.starts_with("data:");
-        let found = read(&fetcher, &page, &url);
+        let known = service.as_ref().and_then(|v| v.file(&url));
+        let found = match (known, Url::parse(&url)) {
+            (Some(text), Ok(u)) => Ok((u, text)),
+            _ => read(&fetcher, &page, &url),
+        };
         let (at, code) = match found {
             Ok(v) => v,
             Err(e) => return fail(e),
@@ -564,9 +805,23 @@ impl Worker {
             at.to_string()
         };
         let site = if own { page.clone() } else { at.clone() };
+        // To service workers it is somebody of its own, whose requests they
+        // see; one made by the page itself is whose the page is.
+        let fetcher = match (&role, own, fetcher.client()) {
+            (Role::Service(_), ..) => fetcher,
+            (_, true, Some(c)) => {
+                let new = fetcher.new_client(new_id(), &c.url, kind_of(&role));
+                if let Some(n) = &new {
+                    n.set_controller(c.controller());
+                }
+                fetcher.of_client(new)
+            }
+            _ => fetcher.of_client(fetcher.new_client(new_id(), &at, kind_of(&role))),
+        };
         let loads = (fetcher.clone(), page.clone());
         let home = Address { mail, page: 0 };
-        let crew = Crew::new(home.clone(), fetcher.clone(), site, 0);
+        let mut crew = Crew::new(home.clone(), fetcher.clone(), site, 0);
+        crew.version = service.clone();
         let crew = Rc::new(RefCell::new(crew));
         let (hands, up) = (crew.clone(), maker.clone());
         let ask = move |a: Ask| {
@@ -579,7 +834,9 @@ impl Worker {
                 Some(k) if k.text() == "error" => "error",
                 _ => "message",
             };
-            up.tell(id, kind, values.collect());
+            if let Some(up) = &up {
+                up.tell(id, kind, values.collect());
+            }
             None
         };
         let keeper = crew.clone();
@@ -591,8 +848,9 @@ impl Worker {
             url: here.clone(),
             base: own.then(|| page.to_string()),
             looks: Some(LooksOf(Rc::new(Plain(Rc::new(FontSet::new()))))),
-            load: Some(Load(Rc::new(move |u| {
-                read_any(&loads.0, &loads.1, u).map(|r| r.1)
+            load: Some(Load(Rc::new({
+                let service = service.clone();
+                move |u| read_for(service.as_deref(), &loads.0, &loads.1, u).map(|r| r.1)
             }))),
             ratio: 1.0,
             ..Default::default()
@@ -606,6 +864,7 @@ impl Worker {
             home,
             fetcher,
             maker,
+            role: role.clone(),
             id,
             page,
             cancel: cancel.clone(),
@@ -613,7 +872,8 @@ impl Worker {
             first: module.then(|| (here.clone(), code.clone())),
             closing: false,
         };
-        let out = w.script.become_worker(w.env.clone(), shared, &name, cancel);
+        let kind = kind_of(&role);
+        let out = w.script.become_worker(w.env.clone(), kind, &name, cancel);
         w.apply(out);
         let env = w.now();
         let out = if module {
@@ -635,7 +895,11 @@ impl Worker {
             };
             w.script.run_more(&mut w.doc, env, &[source])
         };
+        let broken = !out.errors.is_empty();
         w.apply(out);
+        if service.is_some() && broken {
+            return;
+        }
         w.go_on(work);
     }
 
@@ -647,8 +911,8 @@ impl Worker {
     }
 
     /// Until nobody wants it any more.
-    fn go_on(&mut self, work: crate::mail::Work) {
-        let mut work = Some(work);
+    fn go_on(&mut self, mut work: Option<crate::mail::Work>) {
+        let mut quiet = Instant::now();
         loop {
             if self.closing || self.script.stopped() || self.cancel.load(Ordering::Relaxed) {
                 return;
@@ -661,8 +925,11 @@ impl Worker {
                 self.apply(out);
             }
             if let Some(l) = self.home.mail.take_one() {
-                work.get_or_insert_with(|| self.maker.mail.work());
+                if let (None, Some(m)) = (&work, &self.maker) {
+                    work = Some(m.mail.work());
+                }
                 self.read(l);
+                quiet = Instant::now();
                 continue;
             }
             let due = self.script.next_timer();
@@ -673,7 +940,16 @@ impl Worker {
                     work = None;
                 }
                 // Not all of a millisecond is lost to rounding.
-                let left = Duration::from_micros((left * 1000.0) as u64 + 1);
+                let mut left = Duration::from_micros((left * 1000.0) as u64 + 1);
+                if let Role::Service(v) = &self.role {
+                    if quiet.elapsed() >= IDLE && self.fetches.is_empty() {
+                        if v.may_end() {
+                            return;
+                        }
+                        quiet = Instant::now();
+                    }
+                    left = left.min(IDLE);
+                }
                 self.home.mail.wait(left);
             }
         }
@@ -700,7 +976,9 @@ impl Worker {
                 self.script.fetch_parts(&mut self.doc, env, l.id, &part)
             }
             What::Painted => {
-                self.maker.send(self.id, What::Painted);
+                if let Some(m) = &self.maker {
+                    m.send(self.id, What::Painted);
+                }
                 return;
             }
         };
@@ -708,16 +986,17 @@ impl Worker {
     }
 
     fn apply(&mut self, out: Outcome) {
-        for line in out.console {
-            self.maker
-                .tell(self.id, "said", vec!["log".into(), line.into()]);
+        let lines = out.console.into_iter().map(|l| ("log", l));
+        for (kind, line) in lines.chain(out.errors.into_iter().map(|e| ("error", e))) {
+            if let Some(m) = &self.maker {
+                m.tell(self.id, "said", vec![kind.into(), line.into()]);
+            } else if let Role::Service(v) = &self.role {
+                let all = self.crew.borrow().services.clone();
+                all.into_iter().for_each(|s| s.said(v, kind, line.clone()));
+            }
         }
-        for e in out.errors {
-            self.maker
-                .tell(self.id, "said", vec!["error".into(), e.into()]);
-        }
-        if out.painted {
-            self.maker.send(self.id, What::Painted);
+        if let Some(m) = self.maker.as_ref().filter(|_| out.painted) {
+            m.send(self.id, What::Painted);
         }
         for id in out.aborted {
             if let Some(stop) = self.fetches.remove(&id) {
@@ -727,17 +1006,11 @@ impl Worker {
         for f in out.fetches {
             let stop = Arc::new(AtomicBool::new(false));
             self.fetches.insert(f.id, stop.clone());
-            let request = ScriptRequest {
-                url: f.url,
-                method: f.method,
-                headers: f.headers,
-                body: f.body,
-                include_credentials: f.include_credentials,
-            };
+            let id = f.id;
+            let request = request_of(f);
             let (fetcher, page, home) =
                 (self.fetcher.clone(), self.page.clone(), self.home.clone());
             let cancel = self.cancel.clone();
-            let id = f.id;
             let run = move || {
                 fetcher.script_stream(&page, &request, &mut |part| {
                     if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
@@ -756,12 +1029,35 @@ impl Worker {
         for m in out.load_modules {
             let file = match self.first.take_if(|f| f.0 == m) {
                 Some(f) => Ok(f),
-                None => read_any(&self.fetcher, &self.page, &m).map(|(u, t)| (u.to_string(), t)),
+                None => {
+                    let service = self.role.service().map(|v| &**v);
+                    read_for(service, &self.fetcher, &self.page, &m)
+                        .map(|(u, t)| (u.to_string(), t))
+                }
             };
             let env = self.now();
             let out = self.script.module_arrived(&mut self.doc, env, &m, file);
             self.apply(out);
         }
+    }
+}
+
+/// A script's request the way the network takes it.
+pub fn request_of(f: FetchCall) -> ScriptRequest {
+    let [mode, redirect, credentials, cache] = f.how;
+    ScriptRequest {
+        url: f.url,
+        method: f.method,
+        headers: f.headers,
+        body: f.body,
+        include_credentials: f.include_credentials,
+        how: How {
+            mode,
+            redirect,
+            credentials,
+            cache,
+            destination: String::new(),
+        },
     }
 }
 
@@ -774,6 +1070,8 @@ pub fn part_of(p: ScriptPart) -> FetchPart {
             url: r.url,
             content_type: r.content_type,
             headers: r.headers,
+            kind: r.kind,
+            redirected: r.redirected,
         }),
         ScriptPart::Body(b) => FetchPart::Body(b),
         ScriptPart::End => FetchPart::End,
@@ -794,6 +1092,36 @@ fn read(fetcher: &Fetcher, page: &Url, url: &str) -> Result<(Url, String), Strin
     if at.scheme() != "data" && at.origin() != page.origin() && at.scheme() != "file" {
         return Err("it belongs to another site".into());
     }
+    Ok((at, text))
+}
+
+fn kind_of(r: &Role) -> &'static str {
+    match r {
+        Role::Own => "worker",
+        Role::Shared => "sharedworker",
+        Role::Service(_) => "service",
+    }
+}
+
+/// The same for a service worker, which has the files it began with for as
+/// long as it lives.
+fn read_for(
+    v: Option<&Version>,
+    fetcher: &Fetcher,
+    page: &Url,
+    url: &str,
+) -> Result<(Url, String), String> {
+    let Some(v) = v else {
+        return read_any(fetcher, page, url);
+    };
+    if let (Some(text), Ok(u)) = (v.file(url), Url::parse(url)) {
+        return Ok((u, text));
+    }
+    if !v.still_growing() {
+        return Err("it wasn't asked for when the service worker was installed".into());
+    }
+    let (at, text) = read_any(fetcher, page, url)?;
+    v.add_file(url, &text);
     Ok((at, text))
 }
 

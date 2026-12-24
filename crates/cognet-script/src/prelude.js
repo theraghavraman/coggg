@@ -20,8 +20,8 @@
   const { then } = Promise.prototype, { apply } = Reflect;
   const settled = Object.defineProperty(Promise.resolve(), "constructor", { value: undefined });
   const microtask = (f) => { apply(then, settled, [() => { try { f(); } catch (e) { reportError(e); } }]); };
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb", "windows"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb", "windows", "service"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null;
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
@@ -2070,9 +2070,12 @@
   let uncaught = null;
   const crew = makeWorkers(nat, { ID, EventTarget, Event, MessageEvent, ErrorEvent, DOMException, Blob, File, bytesOf: net.bytesOf, handlersOf: net.handlersOf, dispatchEvent, addTimer, background, begin, resolve, out, reportError, copyOf: (v, o) => copyOf(v, o),
     art: () => art, isOfPage: (v) => v instanceof Node || v instanceof EventTarget || v instanceof Event, usual,
-    handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); }, onError: (f) => { uncaught = f; } });
+    handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); }, onError: (f) => { uncaught = f; }, service: () => service,
+    listens: (type) => { const entry = listeners.get(keyOf(G)); return !!(entry && entry[type] && entry[type].length) || typeof G["on" + type] === "function"; } });
   const { MessagePort } = crew;
   const windows = makeWindows(nat, { ID, MessageEvent, DOMException, dispatchEvent, background, resolve, pack: crew.pack, unpack: crew.unpack, copyOf: (v, o) => copyOf(v, o), MessagePort, addTimer, IFrame: plainClasses.HTMLIFrameElement, goTo: (url, replace) => { if (replace) location.replace(url); else location.assign(url); }, out });
+  const service = makeService(nat, { ID, EventTarget, Event, MessageEvent, DOMException, dispatchEvent, background, begin, resolve, out, net, pack: crew.pack, unpack: crew.unpack, handlersOf: net.handlersOf, addTimer,
+    handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); } });
   // Other pages of the site hear when `localStorage` changes.
   const STORED = "\0storage";
   let hears = 0;
@@ -2371,7 +2374,7 @@
       storage: { estimate: async () => ({ usage: 0, quota: 5242880 }), persisted: async () => false, persist: async () => false }, getGamepads: () => [],
       maxTouchPoints: 0, doNotTrack: "1", webdriver: false, javaEnabled: () => false, sendBeacon: () => false,
       clipboard: { writeText: notSupported("clipboard access"), readText: notSupported("clipboard access") },
-      locks: more.lockManager, serviceWorker: undefined, userAgentData: undefined,
+      locks: more.lockManager, get serviceWorker() { return service.container(); },
     },
     screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 },
     visualViewport: Object.assign(new EventTarget(), { offsetLeft: 0, offsetTop: 0, pageLeft: 0, scale: 1 }),
@@ -2382,7 +2385,7 @@
     SVGElement, ...svgClasses, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentType, DocumentFragment, ShadowRoot: class ShadowRoot extends DocumentFragment {}, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, HashChangeEvent, PopStateEvent, MessageEvent, StorageEvent,
     ErrorEvent, CloseEvent, PromiseRejectionEvent, ...more.api,
-    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...art.api, ...idb.api, TreeWalker, NodeIterator, NodeFilter,
+    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...art.api, ...idb.api, ...service.api, caches: service.caches, TreeWalker, NodeIterator, NodeFilter,
     CSS: { escape: cssIdent, supports: (p, v) => v === undefined ? nat.supports("", String(p)) : nat.supports(String(p), String(v)) },
     DOMTokenList, Storage, URL, URLSearchParams, AbortController, AbortSignal, ...streams.api, ...net.api, ...xpath, WebSocket,
     MutationObserver, WebKitMutationObserver: MutationObserver, PerformanceObserver: Observer,
@@ -2423,7 +2426,9 @@
   for (const k of ["scrollY", "pageYOffset"]) Object.defineProperty(G, k, { get: () => nat.env("scrollY"), configurable: true });
   for (const k of ["scrollX", "pageXOffset"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
   Object.defineProperty(G, "devicePixelRatio", { get: () => nat.env("ratio"), configurable: true });
-  Object.defineProperty(G, "isSecureContext", { get: () => /^https:|^cognet:/.test(nat.env("url")), configurable: true });
+  // Nobody on the way to the server can change what it says.
+  const secure = () => /^(https|cognet|file):|^http:\/\/(localhost|[^/:]+\.localhost|127(\.\d+){3}|\[::1\])(:\d+)?\//i.test(nat.env("url"));
+  Object.defineProperty(G, "isSecureContext", { get: secure, configurable: true });
   Object.defineProperty(G, "origin", { get: () => nat.env("origin") || location.origin, configurable: true });
   Object.defineProperty(G, "event", { get: () => told, set(v) { Object.defineProperty(G, "event", { value: v, writable: true, configurable: true }); }, configurable: true });
   for (const k of ["screenX", "screenY", "screenLeft", "screenTop"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
@@ -2626,6 +2631,13 @@
   telling("__cognet_fetchPart", net.arrived);
   hidden("__cognet_uncaught", (e) => tellError(e, false));
   hidden("__cognet_unhandled", (promise, reason) => !dispatchEvent(G, new PromiseRejectionEvent("unhandledrejection", { cancelable: true, promise, reason })));
-  hidden("__cognet_worker", (shared, name) => { crew.become(shared, name); });
+  // Only pages that can be trusted, and that have a site, have these.
+  hidden("__cognet_here", () => {
+    if (secure() && /^http/.test(nat.env("origin"))) return;
+    delete G.navigator.serviceWorker;
+    if (!secure()) delete G.caches;
+    for (const k of Object.keys(service.api)) if (/^Service/.test(k)) delete G[k];
+  });
+  hidden("__cognet_worker", (kind, name) => { crew.become(kind, name); });
   telling("__cognet_news", (id, kind, ...values) => { const f = background.get(id); if (f) f(kind, ...values); });
 })();

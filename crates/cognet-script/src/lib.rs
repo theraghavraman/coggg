@@ -55,7 +55,7 @@ pub use geometry::{Geometry, Measure};
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 9] = [
+const PARTS: [&str; 10] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
@@ -65,6 +65,7 @@ const PARTS: [&str; 9] = [
     include_str!("workers.js"),
     include_str!("idb.js"),
     include_str!("windows.js"),
+    include_str!("service.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -309,16 +310,21 @@ pub struct FetchCall {
     pub body: Option<Vec<u8>>,
     /// `credentials: "include"` or `withCredentials`.
     pub include_credentials: bool,
+    /// Its `mode`, `redirect`, `credentials` and `cache`.
+    pub how: [String; 4],
 }
 
 /// The answer to a [`FetchCall`], but for its body.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FetchReply {
     pub status: u16,
     pub status_text: String,
     pub url: String,
     pub content_type: String,
     pub headers: Vec<(String, String)>,
+    /// The reply's `type`.
+    pub kind: String,
+    pub redirected: bool,
 }
 
 /// What comes back for a [`FetchCall`]: the head, any number of pieces of
@@ -1628,6 +1634,12 @@ fn register_natives(vm: &mut Vm) {
             v => Some(vm.source_bytes(&v).unwrap_or_default()),
         };
         let include_credentials = vm.arg(a, 5).truthy();
+        let mut how = [const { String::new() }; 4];
+        for (i, h) in how.iter_mut().enumerate() {
+            if !vm.arg(a, 6 + i).is_nullish() {
+                *h = arg_str(vm, a, 6 + i)?;
+            }
+        }
         host(vm, |h| {
             if h.out.fetches.len() >= MAX_FETCHES {
                 return Err(type_err("too many requests at once"));
@@ -1639,6 +1651,7 @@ fn register_natives(vm: &mut Vm) {
                 headers,
                 body,
                 include_credentials,
+                how,
             });
             Ok(Value::Undefined)
         })
@@ -1822,6 +1835,8 @@ pub struct PageScript {
     load_limit: Duration,
     event_limit: Duration,
     stopped: bool,
+    /// Its scripts have run before.
+    begun: bool,
     modules: Rc<Modules>,
     /// The page's modules still to run, in order, and those that scripts
     /// inserted, which run as they come: address and element.
@@ -1918,6 +1933,7 @@ impl PageScript {
             load_limit: patience().unwrap_or(LOAD_TIME_LIMIT),
             event_limit: patience().unwrap_or(EVENT_TIME_LIMIT),
             stopped: false,
+            begun: false,
             modules,
             queue: VecDeque::new(),
             loose: Vec::new(),
@@ -1994,7 +2010,15 @@ impl PageScript {
         vm.limits.memory = Some((allocated, allocated() + SCRIPT_MEMORY));
         let host = self.at_work(std::mem::take(doc), env);
         agent::begin(Some(&agent), self.realm, host);
-        let (value, mut errors) = vm.in_realm(self.realm, |vm| run_to_the_end(vm, f));
+        let first = !std::mem::replace(&mut self.begun, true);
+        let (value, mut errors) = vm.in_realm(self.realm, |vm| {
+            run_to_the_end(vm, |vm| {
+                if first {
+                    call_global(vm, "__cognet_here", &[])?;
+                }
+                f(vm)
+            })
+        });
         vm.temps.clear();
         vm.limits.until = None;
         vm.limits.memory = None;
@@ -2449,6 +2473,8 @@ impl PageScript {
                             s(&r.url),
                             s(&r.content_type),
                             headers,
+                            s(&r.kind),
+                            Value::from(r.redirected),
                         ]
                     }
                     FetchPart::Body(b) => {
@@ -2471,14 +2497,14 @@ impl PageScript {
     pub fn become_worker(
         &mut self,
         env: Env,
-        shared: bool,
+        kind: &str,
         name: &str,
         cancel: Arc<AtomicBool>,
     ) -> Outcome {
         const LONG: Duration = Duration::from_secs(1 << 30);
         self.set_time_limits(LONG, LONG);
         self.with_vm(|_, vm| vm.limits.cancel = Some(cancel));
-        let args = [Value::from(shared), s(name)];
+        let args = [s(kind), s(name)];
         let mut doc = Document::new();
         self.enter(&mut doc, env, |vm| {
             call_global(vm, "__cognet_worker", &args)

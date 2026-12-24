@@ -281,7 +281,10 @@ globalThis.__c_net = function (nat, streams, page) {
   const twin = Body.twin;
   delete Body.twin;
 
-  let replyOf, shown;
+  let replyOf, shown, seen;
+  // Those that scripts may only hand on show nothing of what is in them.
+  const HIDDEN = /^opaque(redirect)?$/;
+  const madeOf = (s, body) => (HIDDEN.test(s.type) ? replyOf({ status: 0, statusText: "", headers: new Headers(), url: s.type === "opaqueredirect" ? s.url : "", type: s.type, redirected: false, inside: { s, r: replyOf(s, body) } }, null) : replyOf(s, body));
   class Response extends Body {
     #s;
     constructor(body, init) {
@@ -294,7 +297,7 @@ globalThis.__c_net = function (nat, streams, page) {
       this.#s = { status, statusText: init.statusText === undefined ? "" : String(init.statusText), headers: new Headers(init.headers), url: "", type: "default", redirected: false };
       if (from.type && !this.#s.headers.has("content-type")) this.#s.headers.set("content-type", from.type);
     }
-    static { replyOf = (s, body) => { const r = new Response(); r.#s = s; holder.set(r, body); return r; }; }
+    static { replyOf = (s, body) => { const r = new Response(); r.#s = s; holder.set(r, body); return r; }; seen = (r) => r.#s; }
     get status() { return this.#s.status; }
     get statusText() { return this.#s.statusText; }
     get ok() { return this.#s.status >= 200 && this.#s.status < 300; }
@@ -302,7 +305,11 @@ globalThis.__c_net = function (nat, streams, page) {
     get url() { return this.#s.url; }
     get type() { return this.#s.type; }
     get redirected() { return this.#s.redirected; }
-    clone() { return replyOf({ ...this.#s, headers: new Headers(this.#s.headers) }, twin(this)); }
+    clone() {
+      const s = this.#s;
+      if (s.inside) return replyOf({ ...s, headers: new Headers(), inside: { s: s.inside.s, r: s.inside.r.clone() } }, null);
+      return replyOf({ ...s, headers: new Headers(s.headers) }, twin(this));
+    }
     static json(d, init) {
       const s = JSON.stringify(d);
       if (s === undefined) throw new TypeError("The value can't be written as JSON");
@@ -319,9 +326,10 @@ globalThis.__c_net = function (nat, streams, page) {
     }
     get [Symbol.toStringTag]() { return "Response"; }
   }
+  let askedFor;
   class Request extends Body {
     #s;
-    static { shown = (r) => r.#s; }
+    static { shown = (r) => r.#s; askedFor = (s, body) => { const r = new Request("about:blank"); r.#s = s; holder.set(r, body); return r; }; }
     constructor(input, init) {
       init = init || {};
       const from = input instanceof Request ? input : null;
@@ -338,19 +346,21 @@ globalThis.__c_net = function (nat, streams, page) {
       const url = from ? from.url : resolve(input);
       if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) throw new TypeError("Invalid URL: " + input);
       const pick = (k, usual) => (init[k] !== undefined ? String(init[k]) : from ? from[k] : usual);
+      let mode = pick("mode", "cors");
+      if (init.mode !== undefined && mode === "navigate") throw new TypeError("Only the browser makes requests for pages");
+      if (from && mode === "navigate" && Object.keys(init).length) mode = "same-origin";
       this.#s = {
         method, url, headers: new Headers(init.headers !== undefined ? init.headers : from ? from.headers : undefined),
-        signal: signal || new AbortController().signal, credentials: pick("credentials", "same-origin"), mode: pick("mode", "cors"), cache: pick("cache", "default"),
+        signal: signal || new AbortController().signal, credentials: pick("credentials", "same-origin"), mode, destination: from ? from.destination : "", cache: pick("cache", "default"),
         redirect: pick("redirect", "follow"), referrer: pick("referrer", "about:client"), referrerPolicy: pick("referrerPolicy", ""), integrity: pick("integrity", ""), keepalive: !!init.keepalive,
       };
       if (made.type && !this.#s.headers.has("content-type")) this.#s.headers.set("content-type", made.type);
     }
     clone() { return new Request(this); }
-    get destination() { return ""; }
     get duplex() { return "half"; }
     get [Symbol.toStringTag]() { return "Request"; }
   }
-  for (const k of ["method", "url", "headers", "signal", "credentials", "mode", "cache", "redirect", "referrer", "referrerPolicy", "integrity", "keepalive"]) {
+  for (const k of ["method", "url", "headers", "signal", "destination", "credentials", "mode", "cache", "redirect", "referrer", "referrerPolicy", "integrity", "keepalive"]) {
     // Read through one accessor each; the record itself stays private.
     Object.defineProperty(Request.prototype, k, { get() { return shown(this)[k]; }, enumerable: true, configurable: true });
   }
@@ -360,11 +370,11 @@ globalThis.__c_net = function (nat, streams, page) {
   const pending = new Map(); // id -> what to do with its parts
   // Send a request. `on.head(info, net)` comes first, then `on.part(bytes)`
   // for each piece, and `on.end()` or `on.failed(error)` last.
-  function send(url, method, headers, bytes, include, on) {
+  function send(url, method, headers, bytes, include, on, how = []) {
     const id = seq++, flat = [];
     for (const [k, v] of sorted(headers)) flat.push(k, v);
     pending.set(id, on);
-    nat.fetch(id, url, method, flat, bytes, include);
+    nat.fetch(id, url, method, flat, bytes, include, ...how);
     return id;
   }
   const arrived = (id, what, ...a) => {
@@ -372,10 +382,10 @@ globalThis.__c_net = function (nat, streams, page) {
     if (!on) return;
     if (what === "end" || what === "failed") pending.delete(id);
     if (what === "head") {
-      const [status, statusText, url, type, flat] = a, headers = new Headers();
+      const [status, statusText, url, type, flat, kind, redirected] = a, headers = new Headers();
       for (let i = 0; i + 1 < flat.length; i += 2) { try { headers.append(flat[i], flat[i + 1]); } catch (e) {} }
       if (type && !headers.has("content-type")) headers.set("content-type", type);
-      on.head({ status, statusText, url, headers });
+      on.head({ status, statusText, url, headers, type: kind || "basic", redirected });
     } else if (what === "body") on.part(a[0]);
     else if (what === "end") on.end();
     else on.failed(new TypeError("Failed to fetch: " + a[0]));
@@ -390,6 +400,7 @@ globalThis.__c_net = function (nat, streams, page) {
     if (signal.aborted) throw signal.reason;
     if (/^blob:/i.test(req.url)) throw new TypeError("Failed to fetch");
     const net = arriving(), asked = req.url;
+    const how = [req.mode, req.redirect, req.credentials, req.cache];
     return new Promise((ok, no) => {
       const onAbort = () => {
         if (net.ended || net.error) return;
@@ -400,17 +411,38 @@ globalThis.__c_net = function (nat, streams, page) {
       const over = () => signal.removeEventListener("abort", onAbort);
       net.id = send(asked, req.method, req.headers, bytes, req.credentials === "include", {
         head(h) {
-          const away = bare(h.url) !== bare(asked);
-          if (away && req.redirect === "error") { nat.abort(net.id); pending.delete(net.id); over(); no(new TypeError("Failed to fetch: the server redirected")); return; }
-          ok(replyOf({ ...h, type: "basic", redirected: away }, [204, 205, 304].includes(h.status) || req.method === "HEAD" ? null : { net }));
+          if (h.redirected && req.redirect === "error") { nat.abort(net.id); pending.delete(net.id); over(); no(new TypeError("Failed to fetch: the server redirected")); return; }
+          ok(madeOf(h, [204, 205, 304].includes(h.status) || req.method === "HEAD" ? null : { net }));
         },
         part(b) { net.parts.push(b); wake(net); },
         end() { net.ended = true; over(); wake(net); },
         failed(e) { net.error = { e }; over(); wake(net); no(e); },
-      });
+      }, how);
       signal.addEventListener("abort", onAbort);
     });
   }
+
+  // For service workers and caches: a reply as it really is, its body, and
+  // replies and requests made from such records.
+  const real = (r) => (seen(r).inside ? seen(r).inside.r : r);
+  const forService = {
+    recordOf: (r) => seen(real(r)),
+    // Its bytes, or null if it has no body.
+    bodyBytes: async (r) => (holder.get(real(r)) ? await real(r).bytes() : (r.bodyUsed, null)),
+    async pour(r, each) {
+      const x = real(r), b = holder.get(x);
+      if (!b) return;
+      const reader = x.body.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        if (!(value instanceof Uint8Array)) throw new TypeError("The stream gave something other than bytes");
+        each(value);
+      }
+    },
+    replyFrom: (s, bytes) => madeOf(s, bytes ? { bytes } : null),
+    requestFrom: (s, bytes) => askedFor({ signal: new AbortController().signal, credentials: "same-origin", mode: "cors", cache: "default", redirect: "follow", referrer: "about:client", referrerPolicy: "", integrity: "", keepalive: false, destination: "", ...s }, bytes ? { bytes } : null),
+  };
 
   const EVENTS = ["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"];
   class XMLHttpRequestEventTarget extends EventTarget {}
@@ -553,6 +585,6 @@ globalThis.__c_net = function (nat, streams, page) {
 
   return {
     api: { Headers, Blob, File, FileReader, ProgressEvent, FormData, Response, Request, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, EventSource, fetch: (input, init) => fetch(input, init) },
-    arrived, dataURL, bytesOf, handlersOf,
+    arrived, dataURL, bytesOf, handlersOf, ...forService,
   };
 };

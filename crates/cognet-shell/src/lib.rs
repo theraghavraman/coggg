@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod crew;
 pub mod mail;
 pub mod panel;
+pub mod service;
 pub mod textfield;
 
 pub mod headless {
@@ -62,7 +63,7 @@ pub mod headless {
                 continue;
             }
             if let Some(job) = app.take_script_fetch() {
-                let fetcher = fetcher.framed(job.framed.clone());
+                let fetcher = fetcher.on_behalf(&job.behalf);
                 let reply = fetcher.script_request(&job.page_url, &job.request);
                 app.finish_script_fetch(&job, reply);
                 continue;
@@ -101,7 +102,7 @@ pub mod headless {
                 continue;
             }
             if let Some(batch) = app.take_image_batch() {
-                let own = fetcher.framed(batch.framed.clone());
+                let own = fetcher.on_behalf(&batch.behalf);
                 let mut loader = ImageLoader::new(own, ImageLimits::default())
                     .for_page(&batch.page_url, batch.reload);
                 let urls: Vec<_> = batch.jobs.into_iter().map(|j| j.url).collect();

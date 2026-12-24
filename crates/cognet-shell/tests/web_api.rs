@@ -218,6 +218,7 @@ fn a_slow_reply_comes_in_parts() {
         headers: Vec::new(),
         body: None,
         include_credentials: false,
+        how: Default::default(),
     };
     let begun = std::time::Instant::now();
     let mut came = Vec::new();

@@ -76,7 +76,7 @@ pub fn is_internal(url: &str) -> bool {
 }
 
 /// Create a folder only its owner can look into.
-pub(crate) fn create_private_dir(dir: &Path) {
+pub fn create_private_dir(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
     #[cfg(unix)]
     {
@@ -591,7 +591,7 @@ pub(crate) fn append_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Replace a file in one step, readable only by its owner.
-pub(crate) fn write_private(path: &Path, text: &str) {
+pub fn write_private(path: &Path, text: &str) {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let written = (|| {
         let mut o = std::fs::OpenOptions::new();

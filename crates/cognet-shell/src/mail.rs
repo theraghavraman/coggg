@@ -29,6 +29,16 @@ pub enum What {
     Painted,
 }
 
+impl Letter {
+    pub fn news(id: u64, kind: &'static str, values: Vec<Datum>) -> Letter {
+        Letter {
+            page: 0,
+            id,
+            what: What::News(kind, values),
+        }
+    }
+}
+
 type Wake = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
@@ -133,7 +143,7 @@ impl Address {
         });
     }
 
-    fn is(&self, other: &Address) -> bool {
+    pub fn is(&self, other: &Address) -> bool {
         self.page == other.page && Arc::ptr_eq(&self.mail, &other.mail)
     }
 }

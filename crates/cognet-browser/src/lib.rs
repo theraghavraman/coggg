@@ -8,7 +8,9 @@
 
 pub mod bundled;
 pub mod cache;
+pub mod caches;
 pub mod charset;
+pub mod clients;
 pub mod cookies;
 pub mod crash;
 pub mod databases;
@@ -80,6 +82,8 @@ pub struct Page {
     /// Set when the page is shown without style sheets or scripts that
     /// were still loading after [`SUBRESOURCE_WAIT`] (2.0.1).
     pub pending_note: Option<String>,
+    /// What the page is to service workers (3.3).
+    pub client: Option<std::sync::Arc<clients::Client>>,
 }
 
 /// How long a page waits for its style sheets and scripts before it is
@@ -596,6 +600,7 @@ fn page_from_text(
         import_map: None,
         timing: LoadTiming::default(),
         pending_note: None,
+        client: None,
     };
     // Temporarily hold the doc to resolve <base>.
     base_page.styled.doc = doc;
@@ -827,6 +832,7 @@ fn page_from_text(
         import_map,
         timing,
         pending_note,
+        client: None,
         ..base_page
     };
     let (images, requests) = images::plan_images(&page);
@@ -917,6 +923,21 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
         page.alias = Some("about:srcdoc");
         return page;
     }
+    let own_opts;
+    let opts = if fetcher.guide().is_some() {
+        own_opts = FetchOptions {
+            new_client: clients::new_id(),
+            destination: if opts.framed.is_some() {
+                "iframe"
+            } else {
+                "document"
+            },
+            ..opts.clone()
+        };
+        &own_opts
+    } else {
+        opts
+    };
     let fetched = match fetcher.fetch_with(url, opts) {
         Ok(f) => f,
         Err(e) => {
@@ -986,14 +1007,22 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
         p.redirects = fetched.redirects;
         return p;
     }
+    let behalf = clients::Behalf {
+        framed: opts.framed.clone(),
+        client: match opts.new_client.as_str() {
+            "" => None,
+            id => fetcher.new_client(id.to_string(), &fetched.final_url, "window"),
+        },
+    };
     let mut page = page_from_text(
         &fetched.final_url,
         None,
         &html_text,
         fetched.encoding,
-        Some(fetcher),
+        Some(&fetcher.on_behalf(&behalf)),
         opts.reload,
     );
+    page.client = behalf.client;
     page.timing.document = Some(document_time);
     page.timing.redirects = fetched.redirects.len();
     page.timing.document_bytes = html_text.len();

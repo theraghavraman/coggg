@@ -19,6 +19,7 @@
 //! A reply is handed over as it arrives ([`Fetcher::script_stream`]), so a
 //! page can show an answer while the server is still writing it.
 
+use crate::clients::{Said, Wanted};
 use crate::cookies::same_site;
 use crate::net::{Fetcher, NavError, USER_AGENT};
 use std::io::Read;
@@ -39,10 +40,25 @@ pub struct ScriptRequest {
     pub body: Option<Vec<u8>>,
     /// `credentials: "include"` or `withCredentials`.
     pub include_credentials: bool,
+    pub how: How,
+}
+
+/// The finer points of a [`ScriptRequest`]; without a word on them it is what
+/// `fetch(url)` asks for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct How {
+    /// `no-cors`, `same-origin`, `navigate`; else `cors`.
+    pub mode: String,
+    /// `manual`; whoever asked sees to `error`.
+    pub redirect: String,
+    /// `omit`: no cookies, not even to the page's own site.
+    pub credentials: String,
+    pub cache: String,
+    pub destination: String,
 }
 
 /// What the page gets back.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScriptResponse {
     pub status: u16,
     pub status_text: String,
@@ -51,6 +67,10 @@ pub struct ScriptResponse {
     pub body: Vec<u8>,
     /// Headers the page may read (CORS-safelisted ones for other origins).
     pub headers: Vec<(String, String)>,
+    /// `basic`, `cors`, `default`, `error`; `opaque` and `opaqueredirect` are
+    /// not for scripts to look into, only to be handed on.
+    pub kind: String,
+    pub redirected: bool,
 }
 
 /// `localhost`, loopback, private and link-local addresses, and names that
@@ -248,6 +268,9 @@ impl Fetcher {
         req: &ScriptRequest,
         on: &mut dyn FnMut(ScriptPart) -> bool,
     ) {
+        if self.by_service_worker_stream(page, req, on) {
+            return;
+        }
         let (head, mut body) = match self.script_open(page, req) {
             Ok(v) => v,
             Err(e) => {
@@ -279,6 +302,46 @@ impl Fetcher {
         }
     }
 
+    /// Whether the site's service worker answered.
+    fn by_service_worker_stream(
+        &self,
+        page: &Url,
+        req: &ScriptRequest,
+        on: &mut dyn FnMut(ScriptPart) -> bool,
+    ) -> bool {
+        let Some((client, by)) = self.client().and_then(|c| Some((c, c.controller()?))) else {
+            return false;
+        };
+        let Some(url) = page.join(req.url.trim()).ok() else {
+            return false;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let or = |s: &str, usual: &str| if s.is_empty() { usual } else { s }.to_string();
+        let include = if req.include_credentials {
+            "include"
+        } else {
+            "same-origin"
+        };
+        let wanted = Wanted {
+            url: url.to_string(),
+            method: req.method.trim().to_ascii_uppercase(),
+            headers: req.headers.clone(),
+            body: req.body.clone(),
+            how: How {
+                mode: or(&req.how.mode, "cors"),
+                redirect: or(&req.how.redirect, "follow"),
+                credentials: or(&req.how.credentials, include),
+                cache: or(&req.how.cache, "default"),
+                destination: req.how.destination.clone(),
+            },
+            client: client.id.clone(),
+            ..Default::default()
+        };
+        by.answer(wanted, on) == Said::Something
+    }
+
     /// Send the request and read the head of the reply.
     fn script_open(
         &self,
@@ -306,8 +369,8 @@ impl Fetcher {
                 status_text: "OK".into(),
                 url: url.to_string(),
                 content_type: f.content_type,
-                body: Vec::new(),
-                headers: Vec::new(),
+                kind: "basic".into(),
+                ..Default::default()
             };
             return Ok((head, Box::new(std::io::Cursor::new(f.bytes))));
         }
@@ -328,11 +391,24 @@ impl Fetcher {
             );
         }
         let same_origin = url.origin() == page.origin();
+        let (no_cors, own_only) = match req.how.mode.as_str() {
+            "no-cors" | "navigate" => (true, false),
+            m => (false, m == "same-origin"),
+        };
+        if own_only && !same_origin {
+            return Err("Blocked: the page asked only for files of its own site".into());
+        }
+        if no_cors && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+            return Err(format!(
+                "Blocked: {method} needs the other site's permission"
+            ));
+        }
         // Headers the page may set, and those a plain form couldn't send.
         let mut sent_headers: Vec<(String, String)> = req
             .headers
             .iter()
             .filter(|(k, _)| !forbidden_header(k))
+            .filter(|(k, v)| !no_cors || same_origin || safelisted_header(k, v))
             .cloned()
             .collect();
         let unsafe_headers: Vec<String> = sent_headers
@@ -340,8 +416,8 @@ impl Fetcher {
             .filter(|(k, v)| !safelisted_header(k, v))
             .map(|(k, _)| k.to_ascii_lowercase())
             .collect();
-        let needs_preflight =
-            !matches!(method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty();
+        let needs_preflight = !no_cors
+            && (!matches!(method.as_str(), "GET" | "HEAD" | "POST") || !unsafe_headers.is_empty());
         let page_origin = page.origin().ascii_serialization();
         if !same_origin && needs_preflight {
             preflight(
@@ -371,7 +447,8 @@ impl Fetcher {
                 r = r.set(k, v);
             }
             let to_own_origin = current.origin() == page.origin();
-            let send_cookies = self.cookies_with(&current)
+            let send_cookies = req.how.credentials != "omit"
+                && self.cookies_with(&current)
                 && (to_own_origin || (req.include_credentials && same_site(page, &current)));
             if !to_own_origin || !matches!(method.as_str(), "GET" | "HEAD") {
                 r = r.set("Origin", &page_origin);
@@ -410,6 +487,16 @@ impl Fetcher {
             let st = resp.status();
             if (300..400).contains(&st) && st != 304 {
                 if let Some(loc) = resp.header("location") {
+                    if req.how.redirect == "manual" {
+                        let head = ScriptResponse {
+                            status: st,
+                            url: current.to_string(),
+                            headers: vec![("location".into(), loc.to_string())],
+                            kind: "opaqueredirect".into(),
+                            ..Default::default()
+                        };
+                        return Ok((head, Box::new(std::io::empty())));
+                    }
                     hops += 1;
                     if hops > 10 {
                         return Err("Too many redirects".into());
@@ -419,6 +506,9 @@ impl Fetcher {
                         .map_err(|_| "The server sent a broken redirect".to_string())?;
                     if !matches!(next.scheme(), "http" | "https") {
                         return Err("Blocked: a redirect to a non-web address".into());
+                    }
+                    if own_only && next.origin() != page.origin() {
+                        return Err("Blocked: a redirect to another site".into());
                     }
                     // Each hop is checked: no redirect into your own network.
                     if is_private_host(&next) && !page_private {
@@ -453,7 +543,8 @@ impl Fetcher {
         let status = resp.status();
         let status_text = resp.status_text().to_string();
         let same_origin = final_url.origin() == page.origin();
-        if !same_origin {
+        let opaque = no_cors && !same_origin;
+        if !same_origin && !opaque {
             let allow = resp
                 .header("access-control-allow-origin")
                 .map(str::trim)
@@ -491,17 +582,24 @@ impl Fetcher {
         };
         let headers: Vec<(String, String)> = names
             .iter()
-            .filter(|n| same_origin || safelisted(n))
+            .filter(|n| same_origin || opaque || safelisted(n))
             .filter(|n| n.as_str() != "set-cookie")
             .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
             .collect();
+        let kind = match (opaque, same_origin) {
+            (true, _) => "opaque",
+            (_, true) => "basic",
+            _ => "cors",
+        };
         let head = ScriptResponse {
             status,
             status_text,
+            redirected: hops > 0,
             url: final_url.to_string(),
             content_type,
             body: Vec::new(),
             headers,
+            kind: kind.into(),
         };
         Ok((head, resp.into_reader()))
     }
@@ -567,6 +665,7 @@ mod tests {
             headers: vec![],
             body: None,
             include_credentials: false,
+            how: Default::default(),
         };
         let e = f.script_request(&page, &req).unwrap_err();
         assert!(e.contains("your own network") || e.contains("mixed"), "{e}");

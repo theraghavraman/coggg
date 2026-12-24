@@ -5,17 +5,20 @@
 
 use crate::bundled;
 use crate::cache::{self, CachedResponse, HttpCache};
+use crate::caches::Caches;
 use crate::charset;
+use crate::clients::{Client, Guide, Wanted};
 use crate::cookies::{same_site, CookieJar, SentBy};
 use crate::databases::Databases;
 use crate::framed::{FrameRules, Framed};
 use crate::profile::{self, ProfileData};
+use crate::scriptnet::How;
 use crate::settings::Settings;
 use crate::sitedata::SiteStorage;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use url::Url;
 
@@ -270,6 +273,10 @@ pub struct FetchOptions {
     pub text: Option<Arc<str>>,
     /// What its links go by then.
     pub base: Option<Url>,
+    /// What it is for, as service workers are told: `document`, `style` …
+    pub destination: &'static str,
+    /// How service workers call the page that is loaded.
+    pub new_client: String,
 }
 
 /// The body of a POST request.
@@ -297,6 +304,8 @@ pub struct NetState {
     settings: Mutex<Settings>,
     storage: Mutex<SiteStorage>,
     databases: Databases,
+    caches: Caches,
+    guide: OnceLock<Arc<dyn Guide>>,
     /// Whether page scripts run, so loading a page fetches them (2.0.1:
     /// with scripts off they aren't downloaded at all).
     scripts: std::sync::atomic::AtomicBool,
@@ -314,6 +323,23 @@ pub struct Fetcher {
     idle: Duration,
     /// Set for the pages in frames; see [`crate::framed`].
     pub(crate) framed: Option<Arc<Framed>>,
+    /// The page or worker whose requests these are, if a service worker may
+    /// have a say in them; see [`crate::clients`].
+    pub(crate) client: Option<Arc<Client>>,
+}
+
+/// What a [`Fetcher`] can be made from again, as long as somebody else has
+/// one: for those that the profile itself holds on to.
+#[derive(Clone)]
+pub struct Seed {
+    state: std::sync::Weak<NetState>,
+    idle: Duration,
+}
+
+impl Seed {
+    pub fn grow(&self) -> Option<Fetcher> {
+        Some(Fetcher::build(self.state.upgrade()?, self.idle))
+    }
 }
 
 impl Default for Fetcher {
@@ -337,6 +363,8 @@ impl Fetcher {
             settings: Mutex::new(Settings::default()),
             storage: Default::default(),
             databases: Default::default(),
+            caches: Default::default(),
+            guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -362,6 +390,8 @@ impl Fetcher {
             settings: Mutex::new(Settings::load(dir)),
             storage: Mutex::new(SiteStorage::in_dir(dir.join("storage"))),
             databases: Databases::new(Some(dir.join("databases"))),
+            caches: Caches::new(Some(dir.join("replies"))),
+            guide: OnceLock::new(),
             scripts: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -387,7 +417,24 @@ impl Fetcher {
             state,
             idle,
             framed: None,
+            client: None,
         }
+    }
+
+    pub(crate) fn guide_cell(&self) -> &OnceLock<Arc<dyn Guide>> {
+        &self.state.guide
+    }
+
+    pub fn seed(&self) -> Seed {
+        Seed {
+            state: Arc::downgrade(&self.state),
+            idle: self.idle,
+        }
+    }
+
+    /// The profile's folder, if it has one.
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.state.profile_dir.as_deref()
     }
 
     /// The same fetcher (sharing cookies, cache and profile) with another
@@ -507,7 +554,7 @@ impl Fetcher {
         url: &Url,
         opts: &FetchOptions,
     ) -> Result<(Url, String), NavError> {
-        let f = self.fetch_limited(url, MAX_SCRIPT_BYTES, "*/*", opts)?;
+        let f = self.fetch_limited(url, MAX_SCRIPT_BYTES, ("script", "*/*"), opts)?;
         if f.status >= 400 {
             return Err(NavError::Http(f.status));
         }
@@ -543,6 +590,11 @@ impl Fetcher {
         &self.state.databases
     }
 
+    /// What sites keep with the Cache interface.
+    pub fn caches(&self) -> &Caches {
+        &self.state.caches
+    }
+
     /// Forget history, cookies and the cache (bookmarks are kept).
     pub fn clear_browsing_data(&self) {
         self.profile().clear_history();
@@ -550,6 +602,10 @@ impl Fetcher {
         self.cache().clear();
         self.storage().clear();
         self.databases().clear();
+        self.caches().clear();
+        if let Some(g) = self.guide() {
+            g.clear();
+        }
         self.save_cookies();
         self.clear_download_list();
         if let Some(dir) = &self.state.profile_dir {
@@ -742,7 +798,7 @@ impl Fetcher {
         let f = self.fetch_limited(
             url,
             MAX_PAGE_BYTES,
-            "text/html,text/plain;q=0.9,*/*;q=0.1",
+            ("document", "text/html,text/plain;q=0.9,*/*;q=0.1"),
             opts,
         )?;
         let (body, encoding) = charset::decode_page(&f.bytes, &f.content_type);
@@ -770,7 +826,7 @@ impl Fetcher {
         url: &Url,
         opts: &FetchOptions,
     ) -> Result<String, NavError> {
-        let f = self.fetch_limited(url, MAX_SHEET_BYTES, "text/css,*/*;q=0.1", opts)?;
+        let f = self.fetch_limited(url, MAX_SHEET_BYTES, ("style", "text/css,*/*;q=0.1"), opts)?;
         if f.status >= 400 {
             return Err(NavError::Http(f.status));
         }
@@ -797,7 +853,10 @@ impl Fetcher {
         self.fetch_limited(
             url,
             limit,
-            "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,image/*;q=0.8,*/*;q=0.1",
+            (
+                "image",
+                "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,image/*;q=0.8,*/*;q=0.1",
+            ),
             opts,
         )
     }
@@ -806,9 +865,16 @@ impl Fetcher {
         &self,
         url: &Url,
         limit: u64,
-        accept: &str,
+        (destination, accept): (&'static str, &str),
         opts: &FetchOptions,
     ) -> Result<FetchedBytes, NavError> {
+        let opts = &FetchOptions {
+            destination: match opts.destination {
+                "" => destination,
+                d => d,
+            },
+            ..opts.clone()
+        };
         let requested = url.clone();
         let mut current = url.clone();
         let mut redirects = Vec::new();
@@ -847,34 +913,41 @@ impl Fetcher {
             } else {
                 opts
             };
-            let step = match current.scheme() {
-                "cognet" => match current.host_str() {
-                    Some("update") => {
-                        // Checks only when asked (`?check=1`), never by itself.
-                        let asked = current.query_pairs().any(|(k, v)| k == "check" && v == "1");
-                        let result = if asked {
-                            match Url::parse(&crate::updates::api_url()) {
-                                Ok(api) => crate::updates::check(self.agent_for(&api)),
-                                Err(_) => crate::updates::Check::Failed(
-                                    "The update address is not valid.".into(),
-                                ),
+            let answered = self.by_service_worker(&current, limit, accept, opts, redirects.len());
+            let step = match answered {
+                Some(s) => s,
+                None => match current.scheme() {
+                    "cognet" => match current.host_str() {
+                        Some("update") => {
+                            // Checks only when asked (`?check=1`), never by itself.
+                            let asked =
+                                current.query_pairs().any(|(k, v)| k == "check" && v == "1");
+                            let result = if asked {
+                                match Url::parse(&crate::updates::api_url()) {
+                                    Ok(api) => crate::updates::check(self.agent_for(&api)),
+                                    Err(_) => crate::updates::Check::Failed(
+                                        "The update address is not valid.".into(),
+                                    ),
+                                }
+                            } else {
+                                crate::updates::Check::NotChecked
+                            };
+                            let html = crate::updates::page_html(&result);
+                            Ok(Step::ok("text/html", html.as_bytes()))
+                        }
+                        host => {
+                            match host.and_then(|h| self.own_page(h, &current, post.as_ref())) {
+                                Some(step) => Ok(step),
+                                None => bundled::get(&current, post.as_ref()),
                             }
-                        } else {
-                            crate::updates::Check::NotChecked
-                        };
-                        let html = crate::updates::page_html(&result);
-                        Ok(Step::ok("text/html", html.as_bytes()))
-                    }
-                    host => match host.and_then(|h| self.own_page(h, &current, post.as_ref())) {
-                        Some(step) => Ok(step),
-                        None => bundled::get(&current, post.as_ref()),
+                        }
                     },
+                    "file" => fetch_file(&current, limit),
+                    "data" => fetch_data(&current, limit),
+                    "about" if current.path() == "blank" => Ok(Step::ok("text/html", b"")),
+                    "http" | "https" => self.fetch_http(&current, limit, accept, opts, &origin),
+                    s => Err(NavError::UnsupportedScheme(s.to_string())),
                 },
-                "file" => fetch_file(&current, limit),
-                "data" => fetch_data(&current, limit),
-                "about" if current.path() == "blank" => Ok(Step::ok("text/html", b"")),
-                "http" | "https" => self.fetch_http(&current, limit, accept, opts, &origin),
-                s => Err(NavError::UnsupportedScheme(s.to_string())),
             }?;
             match step {
                 Step::Redirect(location, status) => {
@@ -935,6 +1008,79 @@ impl Fetcher {
                 }
             }
         }
+    }
+
+    /// Ask the site's service worker, if there is one that has a say.
+    fn by_service_worker(
+        &self,
+        url: &Url,
+        limit: u64,
+        accept: &str,
+        opts: &FetchOptions,
+        hops: usize,
+    ) -> Option<Result<Step, NavError>> {
+        let page = !opts.new_client.is_empty();
+        let by = if page {
+            self.controller_of(url)
+        } else if hops == 0 && matches!(url.scheme(), "http" | "https") {
+            self.client.as_ref().and_then(|c| c.controller())
+        } else {
+            None
+        }?;
+        let mut headers = vec![("accept".to_string(), accept.to_string())];
+        if let Some(p) = &opts.post {
+            headers.push(("content-type".into(), p.content_type.clone()));
+        }
+        let (mode, credentials) = match opts.destination {
+            "document" | "iframe" => ("navigate", "include"),
+            "font" => ("cors", "same-origin"),
+            _ => ("no-cors", "include"),
+        };
+        let wanted = Wanted {
+            url: url.to_string(),
+            method: if opts.post.is_some() { "POST" } else { "GET" }.into(),
+            headers,
+            body: opts.post.as_ref().map(|p| p.body.clone()),
+            how: How {
+                mode: mode.into(),
+                redirect: if page { "manual" } else { "follow" }.into(),
+                credentials: credentials.into(),
+                cache: if opts.reload { "no-cache" } else { "default" }.into(),
+                destination: opts.destination.into(),
+            },
+            client: self.client.as_ref().map_or("", |c| &c.id).to_string(),
+            resulting: opts.new_client.clone(),
+            reload: opts.reload,
+        };
+        let r = match self.whole_answer(&*by, wanted, limit)? {
+            Ok(r) => r,
+            Err(e) => {
+                let why = format!("The site's service worker gave no page: {e}");
+                return Some(Err(NavError::Other(why)));
+            }
+        };
+        let header = |n: &str| {
+            let one = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n));
+            one.map(|(_, v)| v.as_str())
+        };
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(to) = header("location") {
+                return Some(Ok(Step::Redirect(to.trim().to_string(), r.status)));
+            }
+        }
+        let content_type = match r.content_type.as_str() {
+            "" => header("content-type").unwrap_or("text/html"),
+            t => t,
+        };
+        Some(Ok(Step::Done {
+            status: r.status,
+            content_type: content_type.to_ascii_lowercase(),
+            frame_rules: FrameRules::from_headers(
+                header("x-frame-options"),
+                header("content-security-policy"),
+            ),
+            body: r.body,
+        }))
     }
 
     fn fetch_http(
