@@ -251,7 +251,18 @@ pub fn parse_length(input: &str) -> Option<Length> {
     if s.is_empty() {
         return None;
     }
-    // What style::vars leaves of a function that needs layout.
+    // What style::vars leaves of a function that needs layout. A percentage
+    // plus pixels stays both, even if one of them is 0.
+    if let Some(inner) = s.strip_prefix("calc(").and_then(|r| r.strip_suffix("px)")) {
+        let line = match (inner.split_once("% + "), inner.split_once("% - ")) {
+            (Some((p, n)), _) => p.parse().ok().zip(n.parse().ok()),
+            (_, Some((p, n))) => p.parse().ok().zip(n.parse::<f32>().ok().map(|n| -n)),
+            _ => None,
+        };
+        if let Some((p, n)) = line {
+            return Some(Length::Calc(p, n));
+        }
+    }
     if s.ends_with(')') {
         return crate::style::vars::parse_math(&s).map(Length::from);
     }
