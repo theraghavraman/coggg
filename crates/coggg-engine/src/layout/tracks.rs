@@ -115,7 +115,8 @@ fn length(t: &str, u: &Units) -> Option<Option<f32>> {
         Length::Em(e) => Some(e * u.em),
         Length::Rem(e) => Some(e * u.rem),
         Length::Percent(p) => u.size.map(|s| p / 100.0 * s),
-        Length::Calc(p, n) => u.size.map(|s| p / 100.0 * s + n),
+        Length::Calc(p, n) => u.size.map(|s| (p / 100.0 * s + n).max(0.0)),
+        Length::Math(m) => u.size.map(|s| m.resolve(s).max(0.0)),
     })
 }
 

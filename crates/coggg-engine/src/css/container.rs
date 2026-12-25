@@ -113,7 +113,7 @@ impl Test {
                     Length::Rem(e) => e * of.rem,
                     Length::Percent(_) => return None,
                     Length::Calc(p, n) if *p == 0.0 => *n,
-                    Length::Calc(..) => return None,
+                    Length::Calc(..) | Length::Math(_) => return None,
                 };
                 Some(match than {
                     Than::Less => v < to,

@@ -203,7 +203,7 @@ fn flex_shorthands() {
     let (s, _) = render(css, THREE, 300.0);
     let st = &s.styles;
     let c = st.get(id(&s, "c")).unwrap();
-    assert_eq!((c.row_gap, c.column_gap), (4.0, 8.0));
+    assert_eq!(c.gaps(0.0, None), (4.0, 8.0));
     let a = st.get(id(&s, "a")).unwrap();
     assert_eq!(a.flex_grow, 2.0);
     assert_eq!(a.flex_basis, coggg_engine::style::Size::Percent(0.0));

@@ -4,6 +4,7 @@
 //! text in [`super::ComputedStyle::drawn_text`] and read here once.
 
 use super::{format_px, Property, Size};
+use crate::css::math::Math;
 use crate::css::values::{parse_color, parse_length, split_components, Color};
 
 /// Properties that hardly any element sets. They cost nothing where they
@@ -250,13 +251,14 @@ pub fn number(v: f32) -> String {
     }
 }
 
-pub fn size_css(s: Size) -> String {
+pub fn size_css(s: &Size) -> String {
     match s {
         Size::Auto => "auto".into(),
-        Size::Px(v) => format_px(v),
-        Size::Percent(p) => format!("{}%", number(p)),
-        Size::Calc(p, n) if n < 0.0 => format!("calc({}% - {})", number(p), format_px(-n)),
-        Size::Calc(p, n) => format!("calc({}% + {})", number(p), format_px(n)),
+        Size::Px(v) => format_px(*v),
+        Size::Percent(p) => format!("{}%", number(*p)),
+        Size::Calc(p, n) if *n < 0.0 => format!("calc({}% - {})", number(*p), format_px(-n)),
+        Size::Calc(p, n) => format!("calc({}% + {})", number(*p), format_px(*n)),
+        Size::Math(m) => m.to_string(),
     }
 }
 
@@ -269,9 +271,10 @@ pub fn size(t: &str, em: Em) -> Option<Size> {
     let l = parse_length(t)?;
     let s = super::resolve_len(l, em.own, em.root);
     let ok = |v: f32| v.is_finite();
-    match s {
-        Size::Px(v) | Size::Percent(v) => ok(v),
-        Size::Calc(a, b) => ok(a) && ok(b),
+    match &s {
+        Size::Px(v) | Size::Percent(v) => ok(*v),
+        Size::Calc(a, b) => ok(*a) && ok(*b),
+        Size::Math(_) => true,
         Size::Auto => false,
     }
     .then_some(s)
@@ -321,7 +324,7 @@ fn share(t: &str) -> Option<f32> {
 
 // --------------------------------------------------------------- transforms
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Move {
     Translate(Size, Size, f32),
     Scale(f32, f32, f32),
@@ -443,7 +446,7 @@ impl Move {
     /// For a box of this size.
     pub fn matrix(&self, w: f32, h: f32) -> Matrix {
         match *self {
-            Move::Translate(x, y, z) => {
+            Move::Translate(ref x, ref y, z) => {
                 Matrix::shift(x.resolve(w).unwrap_or(0.0), y.resolve(h).unwrap_or(0.0), z)
             }
             Move::Scale(x, y, z) => Matrix::sized(x, y, z),
@@ -460,11 +463,13 @@ impl Move {
     pub fn css(&self) -> String {
         let deg = |a: f32| format!("{}deg", number(a));
         match *self {
-            Move::Translate(x, y, z) if z != 0.0 => {
+            Move::Translate(ref x, ref y, z) if z != 0.0 => {
                 let l = [size_css(x), size_css(y), format_px(z)];
                 format!("translate3d({})", l.join(", "))
             }
-            Move::Translate(x, y, _) => format!("translate({}, {})", size_css(x), size_css(y)),
+            Move::Translate(ref x, ref y, _) => {
+                format!("translate({}, {})", size_css(x), size_css(y))
+            }
             Move::Scale(x, y, z) if z != 1.0 => {
                 format!("scale3d({}, {}, {})", number(x), number(y), number(z))
             }
@@ -748,7 +753,7 @@ impl Outline {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
     Closest,
     Farthest,
@@ -783,6 +788,11 @@ pub struct ClipPath {
 
 const HALF: Size = Size::Percent(50.0);
 
+/// `100% - s`.
+fn less_than_whole(s: &Size) -> Size {
+    Size::from_math(Math::Line(100.0, 0.0).plus(s.to_math().times(-1.0)))
+}
+
 /// `center`, `10px 20%`, `right 10px bottom 5px` …
 pub fn parse_position(text: &str, em: Em) -> Option<(Size, Size)> {
     let words = split_components(text);
@@ -799,6 +809,7 @@ pub fn parse_position(text: &str, em: Em) -> Option<(Size, Size)> {
         Size::Px(v) => Size::Calc(100.0, -v),
         Size::Percent(p) => Size::Percent(100.0 - p),
         Size::Calc(p, v) => Size::Calc(100.0 - p, -v),
+        Size::Math(_) => less_than_whole(&s),
         Size::Auto => Size::Auto,
     };
     match words[..] {
@@ -841,14 +852,15 @@ fn radii(text: &str, em: Em) -> Option<[Size; 4]> {
     four(&l)
 }
 
-fn four<T: Copy>(l: &[T]) -> Option<[T; 4]> {
-    Some(match *l {
-        [a] => [a; 4],
-        [a, b] => [a, b, a, b],
-        [a, b, c] => [a, b, c, b],
-        [a, b, c, d] => [a, b, c, d],
+fn four<T: Clone>(l: &[T]) -> Option<[T; 4]> {
+    let which = match l.len() {
+        1 => [0; 4],
+        2 => [0, 1, 0, 1],
+        3 => [0, 1, 2, 1],
+        4 => [0, 1, 2, 3],
         _ => return None,
-    })
+    };
+    Some(which.map(|i| l[i].clone()))
 }
 
 pub fn parse_clip_path(text: &str, em: Em) -> Option<ClipPath> {
@@ -923,17 +935,12 @@ pub fn parse_clip_path(text: &str, em: Em) -> Option<ClipPath> {
                     Size::Px(v) => Size::Calc(100.0, -v),
                     Size::Percent(p) => Size::Percent(100.0 - p),
                     Size::Calc(p, v) => Size::Calc(100.0 - p, -v),
+                    Size::Math(_) => less_than_whole(&s),
                     Size::Auto => ZERO,
                 };
-                let sum = |a: Size, b: Size| {
-                    let part = |s: Size| match s {
-                        Size::Px(v) => (0.0, v),
-                        Size::Percent(p) => (p, 0.0),
-                        Size::Calc(p, v) => (p, v),
-                        Size::Auto => (0.0, 0.0),
-                    };
-                    let (a, b) = (part(a), part(b));
-                    Size::Calc(a.0 + b.0, a.1 + b.1)
+                let sum = |a: &Size, b: &Size| match a.to_math().plus(b.to_math()) {
+                    Math::Line(p, v) => Size::Calc(p, v),
+                    m => Size::from_math(m),
                 };
                 let sides = if name == "rect" {
                     let or = |t: &str, end: bool| match t {
@@ -944,7 +951,7 @@ pub fn parse_clip_path(text: &str, em: Em) -> Option<ClipPath> {
                 } else {
                     let (x, y) = (size(a, em)?, size(b, em)?);
                     let (w, h) = (size(c, em)?, size(d, em)?);
-                    [y, full(sum(x, w)), full(sum(y, h)), x]
+                    [y.clone(), full(sum(&x, &w)), full(sum(&y, &h)), x]
                 };
                 Shape::Inset(sides, round)
             }
@@ -996,11 +1003,11 @@ pub fn parse_clip_path(text: &str, em: Em) -> Option<ClipPath> {
 
 impl ClipPath {
     pub fn css(&self) -> String {
-        let at = |p: &(Size, Size)| format!("at {} {}", size_css(p.0), size_css(p.1));
+        let at = |p: &(Size, Size)| format!("at {} {}", size_css(&p.0), size_css(&p.1));
         let reach = |r: &Reach| match r {
             Reach::Closest => "closest-side".to_string(),
             Reach::Farthest => "farthest-side".into(),
-            Reach::Len(s) => size_css(*s),
+            Reach::Len(s) => size_css(s),
         };
         let shortest = |l: &[Size; 4]| {
             let n = if l[1] != l[3] {
@@ -1012,11 +1019,7 @@ impl ClipPath {
             } else {
                 1
             };
-            l[..n]
-                .iter()
-                .map(|s| size_css(*s))
-                .collect::<Vec<_>>()
-                .join(" ")
+            l[..n].iter().map(size_css).collect::<Vec<_>>().join(" ")
         };
         let shape = match &self.shape {
             Shape::Inset(s, r) if *r == [ZERO; 4] => format!("inset({})", shortest(s)),
@@ -1028,7 +1031,7 @@ impl ClipPath {
             Shape::Polygon(holes, l) => {
                 let l: Vec<String> = l
                     .iter()
-                    .map(|(x, y)| format!("{} {}", size_css(*x), size_css(*y)))
+                    .map(|(x, y)| format!("{} {}", size_css(x), size_css(y)))
                     .collect();
                 let rule = if *holes { "evenodd, " } else { "" };
                 format!("polygon({rule}{})", l.join(", "))
@@ -1049,44 +1052,44 @@ impl ClipPath {
 
     /// The outline for a reference box at (`x`, `y`) of `w` × `h`.
     pub fn outline(&self, x: f32, y: f32, w: f32, h: f32) -> Outline {
-        let of = |s: Size, all: f32| s.resolve(all).unwrap_or(0.0);
+        let of = |s: &Size, all: f32| s.resolve(all).unwrap_or(0.0);
         let mut segs = Vec::new();
         let mut holes = false;
         match &self.shape {
             Shape::Whole => rounded(&mut segs, (x, y, w, h), [0.0; 4]),
             Shape::Inset(s, r) => {
-                let (t, b) = (of(s[0], h), of(s[2], h));
-                let (rt, l) = (of(s[1], w), of(s[3], w));
+                let (t, b) = (of(&s[0], h), of(&s[2], h));
+                let (rt, l) = (of(&s[1], w), of(&s[3], w));
                 let (nw, nh) = ((w - l - rt).max(0.0), (h - t - b).max(0.0));
                 rounded(
                     &mut segs,
                     (x + l, y + t, nw, nh),
-                    r.map(|r| of(r, w).max(0.0)),
+                    r.each_ref().map(|r| of(r, w).max(0.0)),
                 );
             }
             Shape::Circle(r, p) => {
-                let (cx, cy) = (of(p.0, w), of(p.1, h));
+                let (cx, cy) = (of(&p.0, w), of(&p.1, h));
                 let sides = [cx.abs(), (w - cx).abs(), cy.abs(), (h - cy).abs()];
                 let r = match r {
                     Reach::Closest => sides.into_iter().fold(f32::MAX, f32::min),
                     Reach::Farthest => sides.into_iter().fold(0.0, f32::max),
-                    Reach::Len(s) => of(*s, (w * w + h * h).sqrt() / std::f32::consts::SQRT_2),
+                    Reach::Len(s) => of(s, (w * w + h * h).sqrt() / std::f32::consts::SQRT_2),
                 };
                 oval(&mut segs, x + cx, y + cy, r, r);
             }
             Shape::Ellipse(a, b, p) => {
-                let (cx, cy) = (of(p.0, w), of(p.1, h));
+                let (cx, cy) = (of(&p.0, w), of(&p.1, h));
                 let one = |r: &Reach, c: f32, all: f32| match r {
                     Reach::Closest => c.abs().min((all - c).abs()),
                     Reach::Farthest => c.abs().max((all - c).abs()),
-                    Reach::Len(s) => of(*s, all),
+                    Reach::Len(s) => of(s, all),
                 };
                 oval(&mut segs, x + cx, y + cy, one(a, cx, w), one(b, cy, h));
             }
             Shape::Polygon(even, l) => {
                 holes = *even;
                 for (i, p) in l.iter().enumerate() {
-                    let (px, py) = (x + of(p.0, w), y + of(p.1, h));
+                    let (px, py) = (x + of(&p.0, w), y + of(&p.1, h));
                     segs.push(if i == 0 {
                         Seg::To(px, py)
                     } else {
@@ -1632,7 +1635,7 @@ impl Visual {
 
     /// What becomes of a box of this size, with its top left corner at 0.
     pub fn matrix(&self, w: f32, h: f32) -> Matrix {
-        let (ox, oy, oz) = self.origin.unwrap_or((HALF, HALF, 0.0));
+        let (ox, oy, oz) = self.origin.clone().unwrap_or((HALF, HALF, 0.0));
         let (ox, oy) = (ox.resolve(w).unwrap_or(0.0), oy.resolve(h).unwrap_or(0.0));
         let mut m = Matrix::shift(ox, oy, oz);
         for t in self.before.iter().chain(&self.transform) {
@@ -1769,11 +1772,14 @@ pub fn canonical(p: Property, v: &str, raw: &str, em: Em) -> Option<String> {
                 return Some(v.into());
             }
             match single_move("translate", v, em)? {
-                Move::Translate(x, y, z) if z != 0.0 => {
-                    Some(format!("{} {} {}", size_css(x), size_css(y), format_px(z)))
-                }
-                Move::Translate(x, y, _) if y == ZERO => Some(size_css(x)),
-                Move::Translate(x, y, _) => Some(format!("{} {}", size_css(x), size_css(y))),
+                Move::Translate(x, y, z) if z != 0.0 => Some(format!(
+                    "{} {} {}",
+                    size_css(&x),
+                    size_css(&y),
+                    format_px(z)
+                )),
+                Move::Translate(x, y, _) if y == ZERO => Some(size_css(&x)),
+                Move::Translate(x, y, _) => Some(format!("{} {}", size_css(&x), size_css(&y))),
                 _ => None,
             }
         }
@@ -1809,7 +1815,7 @@ pub fn canonical(p: Property, v: &str, raw: &str, em: Em) -> Option<String> {
         }
         P::TransformOrigin => {
             let (x, y, z) = origin(v, em)?;
-            let two = format!("{} {}", size_css(x), size_css(y));
+            let two = format!("{} {}", size_css(&x), size_css(&y));
             Some(if z == 0.0 {
                 two
             } else {
@@ -1818,7 +1824,7 @@ pub fn canonical(p: Property, v: &str, raw: &str, em: Em) -> Option<String> {
         }
         P::PerspectiveOrigin => {
             let (x, y) = parse_position(v, em)?;
-            Some(format!("{} {}", size_css(x), size_css(y)))
+            Some(format!("{} {}", size_css(&x), size_css(&y)))
         }
         P::Perspective => match v {
             "none" => Some(v.into()),

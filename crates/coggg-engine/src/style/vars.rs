@@ -7,9 +7,11 @@
 //! them for free: `var(--gap)` becomes the custom property's value, `50vw`
 //! becomes pixels, and `calc(2em + 4px)` becomes `36px`. A `calc()` that
 //! mixes a percentage with lengths can't be finished before layout, so it
-//! is left as `calc(P% + Npx)`, which the length parser turns into a size
-//! that layout resolves against the containing block.
+//! is left as `calc(P% + Npx)`, and `min()`, `max()` and `clamp()` with their
+//! arguments worked out as far as possible. The length parser turns both into
+//! a size that layout resolves against the containing block.
 
+use crate::css::math::Math;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -207,16 +209,75 @@ enum Is {
     Time,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Val {
     pct: f64,
     v: f64,
     is: Is,
+    /// A length that isn't known before layout, such as `min(600px, 50%)`.
+    /// It stands in for the two numbers, which are 0 then.
+    later: Option<Math>,
 }
 
 impl Val {
     fn of(v: f64, is: Is) -> Val {
-        Val { pct: 0.0, v, is }
+        Val {
+            pct: 0.0,
+            v,
+            is,
+            later: None,
+        }
+    }
+
+    fn percent(pct: f64) -> Val {
+        Val {
+            pct,
+            ..Val::of(0.0, Is::Length)
+        }
+    }
+
+    /// A length, for a function that layout works out.
+    fn math(self) -> Option<Math> {
+        let line = || Math::Line(self.pct as f32, self.v as f32);
+        (self.is == Is::Length).then(|| self.later.clone().unwrap_or_else(line))
+    }
+
+    fn times(self, k: f64) -> Val {
+        Val {
+            pct: if self.pct == 0.0 { 0.0 } else { self.pct * k },
+            v: self.v * k,
+            is: self.is,
+            later: self.later.map(|m| m.times(k as f32)),
+        }
+    }
+
+    fn plus(self, r: Val) -> Option<Val> {
+        if self.is != r.is {
+            return None;
+        }
+        if self.later.is_some() || r.later.is_some() {
+            return Some(self.math()?.plus(r.math()?).into());
+        }
+        Some(Val {
+            pct: self.pct + r.pct,
+            v: self.v + r.v,
+            ..self
+        })
+    }
+}
+
+impl From<Math> for Val {
+    fn from(m: Math) -> Val {
+        match m {
+            Math::Line(p, n) => Val {
+                pct: p.into(),
+                ..Val::of(n.into(), Is::Length)
+            },
+            m => Val {
+                later: Some(m),
+                ..Val::of(0.0, Is::Length)
+            },
+        }
     }
 }
 
@@ -260,11 +321,7 @@ fn parse_term(t: &str, u: &UnitCtx) -> Option<Val> {
     let cq = (of(u.cq.0), of(u.cq.1));
     match unit.as_str() {
         "" => Some(Val::of(n, Is::Number)),
-        "%" => Some(Val {
-            pct: n,
-            v: 0.0,
-            is: Is::Length,
-        }),
+        "%" => Some(Val::percent(n)),
         "px" => px(n),
         "em" => px(n * of(u.em)),
         "rem" => px(n * of(u.rem)),
@@ -379,15 +436,7 @@ fn eval_sum(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
         let op = *op;
         *p += 1;
         let r = eval_product(t, p, u)?;
-        if acc.is != r.is {
-            return None;
-        }
-        let s = if op == '+' { 1.0 } else { -1.0 };
-        acc = Val {
-            pct: acc.pct + s * r.pct,
-            v: acc.v + s * r.v,
-            is: acc.is,
-        };
+        acc = acc.plus(if op == '+' { r } else { r.times(-1.0) })?;
     }
     Some(acc)
 }
@@ -398,15 +447,11 @@ fn eval_product(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
         let op = *op;
         *p += 1;
         let r = eval_atom(t, p, u)?;
-        let times = |v: Val, k: f64| Val {
-            pct: if v.pct == 0.0 { 0.0 } else { v.pct * k },
-            v: v.v * k,
-            is: v.is,
-        };
         acc = match (op, acc.is, r.is) {
-            ('*', Is::Number, _) => times(r, acc.v),
-            ('*', _, Is::Number) => times(acc, r.v),
-            ('/', _, Is::Number) => times(acc, 1.0 / r.v),
+            ('*', Is::Number, _) => r.times(acc.v),
+            ('*', _, Is::Number) => acc.times(r.v),
+            ('/', _, Is::Number) => acc.times(1.0 / r.v),
+            _ if acc.later.is_some() || r.later.is_some() => return None,
             // How many times one goes into the other.
             ('/', a, b) if a == b && acc.pct == 0.0 && r.pct == 0.0 => {
                 Val::of(acc.v / r.v, Is::Number)
@@ -497,14 +542,15 @@ fn eval_func(f: &str, u: &UnitCtx) -> Option<Val> {
             false => eval(a, u).map(Some),
         })
         .collect::<Option<_>>()?;
-    let known: Vec<Val> = vals.iter().flatten().copied().collect();
+    let known: Vec<&Val> = vals.iter().flatten().collect();
     let is = known.first()?.is;
     let same = known.iter().all(|v| v.is == is);
     // Comparing a percentage with a length needs the containing block,
     // which isn't known yet; percentages alone can be compared.
-    let all_pct = known.iter().all(|v| v.v == 0.0) && known.iter().any(|v| v.pct != 0.0);
-    if !all_pct && known.iter().any(|v| v.pct != 0.0) {
-        return None;
+    let later = known.iter().any(|v| v.later.is_some());
+    let all_pct = !later && known.iter().all(|v| v.v == 0.0) && known.iter().any(|v| v.pct != 0.0);
+    if later || (!all_pct && known.iter().any(|v| v.pct != 0.0)) {
+        return same.then(|| wait(&name, vals))?;
     }
     let x: Vec<f64> = known
         .iter()
@@ -512,7 +558,7 @@ fn eval_func(f: &str, u: &UnitCtx) -> Option<Val> {
         .collect();
     let like = |v: f64| {
         Some(match all_pct {
-            true => Val { pct: v, v: 0.0, is },
+            true => Val::percent(v),
             false => Val::of(v, is),
         })
     };
@@ -535,7 +581,7 @@ fn eval_func(f: &str, u: &UnitCtx) -> Option<Val> {
                 None => none,
             };
             let mid = end(1, 0.0);
-            vals[1]?;
+            vals[1].as_ref()?;
             like(
                 mid.min(end(2, f64::INFINITY))
                     .max(end(0, f64::NEG_INFINITY)),
@@ -586,6 +632,49 @@ fn eval_func(f: &str, u: &UnitCtx) -> Option<Val> {
     }
 }
 
+/// `min()`, `max()` or `clamp()` of lengths that only layout can compare.
+/// `None` in `args` is an end of `clamp()` that is open.
+fn wait(name: &str, args: Vec<Option<Val>>) -> Option<Val> {
+    let mut m: Vec<Option<Math>> = Vec::new();
+    for a in args {
+        m.push(match a {
+            Some(v) => Some(v.math()?),
+            None => None,
+        });
+    }
+    let (name, m) = match (name, m.as_slice()) {
+        ("clamp", [None, Some(_), None]) => ("min", m),
+        ("clamp", [None, Some(_), Some(_)]) => ("min", m),
+        ("clamp", [Some(_), Some(_), None]) => ("max", m),
+        ("clamp", [_, None, _]) => return None,
+        ("min" | "max" | "clamp", _) => (name, m),
+        _ => return None,
+    };
+    Math::function(name, m.into_iter().flatten().collect()).map(Val::from)
+}
+
+/// Read back what [`resolve_units`] left of a math function: one with
+/// nothing but pixels and percentages in it.
+pub fn parse_math(f: &str) -> Option<Math> {
+    let open = f.find('(')?;
+    let known = |w: &str| ["calc", "-webkit-calc", "min", "max", "clamp"].contains(&w);
+    if !known(&f[..open])
+        || crate::css::nested_too_deeply(f)
+        || closing(f, open + 1)? != f.len() - 1
+    {
+        return None;
+    }
+    // Other units need more than is known here.
+    let words = f.split(|c: char| !(c.is_ascii_alphabetic() || c == '-'));
+    let mut words = words
+        .map(|w| w.trim_start_matches('-'))
+        .filter(|w| !w.is_empty());
+    if !words.all(|w| w == "px" || w == "webkit-calc" || known(w)) {
+        return None;
+    }
+    eval_func(f, &UnitCtx::default())?.math()
+}
+
 /// `sin(180deg)` is 0, not nearly 0.
 fn exact(v: f64) -> f64 {
     let r = (v * 1e12).round() / 1e12;
@@ -612,13 +701,19 @@ fn fmt_num(v: f64) -> String {
 }
 
 fn render(v: Val) -> String {
+    if let Some(m) = v.later {
+        return m.to_string();
+    }
     match v.is {
         Is::Number => fmt_num(v.v),
         Is::Angle => format!("{}deg", fmt_num(v.v)),
         Is::Time => format!("{}s", fmt_num(v.v)),
         Is::Length if v.pct == 0.0 => format!("{}px", fmt_num(v.v)),
         Is::Length if v.v == 0.0 => format!("{}%", fmt_num(v.pct)),
-        Is::Length => format!("calc({}% + {}px)", fmt_num(v.pct), fmt_num(v.v)),
+        Is::Length => {
+            let sign = if v.v < 0.0 { '-' } else { '+' };
+            format!("calc({}% {sign} {}px)", fmt_num(v.pct), fmt_num(v.v.abs()))
+        }
     }
 }
 
@@ -685,7 +780,9 @@ pub fn absolute(value: &str) -> Option<String> {
         }
     }
     let nothing = UnitCtx::default();
-    eval_func(value, &nothing).map(render)
+    let v = eval_func(value, &nothing)?;
+    // What waits for layout stays as it was written.
+    v.later.is_none().then(|| render(v))
 }
 
 /// Replace math functions and viewport units in `value` with plain
@@ -795,7 +892,7 @@ mod tests {
         assert_eq!(resolve_units("calc(2em + 4px)", &u()), "36px");
         assert_eq!(
             resolve_units("calc(100% - 40px)", &u()),
-            "calc(100% + -40px)"
+            "calc(100% - 40px)"
         );
         assert_eq!(resolve_units("50vw", &u()), "500px");
         assert_eq!(resolve_units("0 10vh", &u()), "0 80px");
@@ -807,7 +904,7 @@ mod tests {
         );
         assert_eq!(
             resolve_units("calc((100% - 20px) / 2)", &u()),
-            "calc(50% + -10px)"
+            "calc(50% - 10px)"
         );
         assert_eq!(resolve_units("red", &u()), "red");
         assert_eq!(resolve_units("calc(3 * 1.5)", &u()), "4.5");
@@ -823,6 +920,12 @@ mod tests {
             ("hypot(3em, 4em)", "80px"),
             ("progress(30px, 20px, 40px)", "0.5"),
             ("clamp(none, 5px, 3px)", "3px"),
+            // What only layout can compare stays, with its ends that are open
+            // left out and all other functions worked out.
+            ("clamp(none, 50%, 3em)", "min(50%, 48px)"),
+            ("clamp(10px, 50%, none)", "max(10px, 50%)"),
+            ("min(abs(-20px), 50% - 1rem)", "min(20px, 50% - 10px)"),
+            ("abs(min(20px, 50%))", "abs(min(20px, 50%))"),
             ("calc(1s + 500ms)", "1.5s"),
             ("max(10%, 20%)", "20%"),
             ("grayscale(calc(10% * 2))", "grayscale(20%)"),

@@ -1696,7 +1696,7 @@ fn register_natives(vm: &mut Vm) {
             if let Some(r) = rect {
                 let wide = name == "width";
                 let border = style.used_border();
-                let pad = |i: usize| style.padding[i].resolve(r[2]).unwrap_or(0.0);
+                let pad = |i: usize| style.padding[i].resolve_size(r[2]).unwrap_or(0.0);
                 let (a, b) = if wide { (1, 3) } else { (0, 2) };
                 let all = if wide { r[2] } else { r[3] };
                 let edges = border[a] + border[b] + pad(a) + pad(b);

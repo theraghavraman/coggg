@@ -579,7 +579,7 @@ impl Painter<'_> {
         }
         if let Some(img) = self.backgrounds.get(&node) {
             let how = (
-                st.background_size,
+                &st.background_size,
                 st.background_position,
                 st.background_repeat,
             );
@@ -1175,7 +1175,7 @@ impl Painter<'_> {
             };
             if !masked {
                 let how = (
-                    st.background_size,
+                    &st.background_size,
                     st.background_position,
                     st.background_repeat,
                 );
@@ -1183,7 +1183,7 @@ impl Painter<'_> {
             } else if !st.background_color.is_transparent() {
                 // Until the mask arrives nothing is painted, as in other
                 // browsers.
-                let how = (st.mask_size, st.mask_position, st.mask_repeat);
+                let how = (&st.mask_size, st.mask_position, st.mask_repeat);
                 let tinted = Arc::new(img.tinted(st.background_color));
                 paint_background_image(node, how, b, &tinted, clip, out);
             }
@@ -1276,8 +1276,8 @@ impl Painter<'_> {
                 }
                 if let Some(st) = self.styles.get(ib.node) {
                     let bw = st.used_border();
-                    let pt = st.padding[0].resolve(0.0).unwrap_or(0.0) + bw[0];
-                    let pb = st.padding[2].resolve(0.0).unwrap_or(0.0) + bw[2];
+                    let pt = st.padding[0].resolve_size(0.0).unwrap_or(0.0) + bw[0];
+                    let pb = st.padding[2].resolve_size(0.0).unwrap_or(0.0) + bw[2];
                     let decorated = bw.iter().any(|w| *w > 0.0)
                         || pt > 0.0
                         || pb > 0.0
@@ -1398,7 +1398,7 @@ const MAX_TILES: usize = 4000;
 /// `background-position`.
 fn paint_background_image(
     node: NodeId,
-    (size, position, repeat): (BgSize, (BgPos, BgPos), BgRepeat),
+    (size, position, repeat): (&BgSize, (BgPos, BgPos), BgRepeat),
     (area, paint_area): (Rect, Rect),
     img: &Arc<RgbaImage>,
     clip: Option<Clip>,
@@ -1419,8 +1419,8 @@ fn paint_background_image(
             (iw * s, ih * s)
         }
         BgSize::Explicit(sw, sh) => {
-            let w = sw.and_then(|s| s.resolve(area.width));
-            let h = sh.and_then(|s| s.resolve(area.height));
+            let w = sw.as_ref().and_then(|s| s.resolve_size(area.width));
+            let h = sh.as_ref().and_then(|s| s.resolve_size(area.height));
             match (w, h) {
                 (Some(w), Some(h)) => (w, h),
                 (Some(w), None) => (w, w * ih / iw),

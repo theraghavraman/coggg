@@ -7,6 +7,7 @@
 
 pub mod color;
 pub mod container;
+pub mod math;
 pub mod selector;
 pub mod values;
 pub mod written;

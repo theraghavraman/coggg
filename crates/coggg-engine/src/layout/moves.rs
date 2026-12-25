@@ -76,6 +76,7 @@ impl Mover<'_> {
             use crate::style::Size::Percent;
             let (x, y) = v
                 .perspective_origin
+                .clone()
                 .unwrap_or((Percent(50.0), Percent(50.0)));
             let x = rect.x + x.resolve(rect.width).unwrap_or(0.0);
             let y = rect.y + y.resolve(rect.height).unwrap_or(0.0);

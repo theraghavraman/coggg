@@ -36,9 +36,20 @@ HTTP/2, and frames of other sites in processes of their own.
   whose tab is in a room, and Tab goes through links as well as fields.
 - Sizes and addresses that scripts ask for (`link.href` and many others) are as
   the standards say.
-- The JavaScript engine is no longer copied into this repository. It comes
+- **The JavaScript engine is 0.4.0** and turns WebAssembly and regular
+  expressions into machine code, too; programs in WebAssembly run five to
+  sixteen times as fast. It is no longer copied into this repository but comes
   from [its own](https://github.com/theraghavraman/coggg-js), at a fixed
-  version, 0.3.2: the same code as in 3.4.0.
+  version.
+- **`min()`, `max()` and `clamp()` with percentages** work, sums and nested
+  functions included: `width: min(1180px, 100% - 40px)`, which many sites
+  use for their main column, was ignored, so the page lost its side margins.
+  The same goes for the other lengths that take percentages (`max-width`,
+  margins, padding, `flex-basis`, grid tracks), and the inspector says what
+  the percentage is of.
+- `gap`, `row-gap` and `column-gap` take percentages.
+- A width or padding that comes out below zero, as `calc(50% - 600px)` does
+  in a small window, is zero.
 
 ## 3.4.0
 

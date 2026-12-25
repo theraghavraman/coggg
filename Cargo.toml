@@ -11,7 +11,7 @@ rust-version = "1.91"
 # The JavaScript engine has a repository of its own. A tag, so that a build
 # always gets the same one; Cargo.lock has the commit.
 [workspace.dependencies]
-coggg-js = { git = "https://github.com/theraghavraman/coggg-js", tag = "v0.3.2" }
+coggg-js = { git = "https://github.com/theraghavraman/coggg-js", tag = "v0.4.0" }
 
 [profile.dev.package."*"]
 opt-level = 2

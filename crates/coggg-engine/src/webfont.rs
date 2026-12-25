@@ -121,6 +121,16 @@ impl OutlineBuilder for Segs {
     }
 }
 
+/// A letter as `face` draws it, `scale` pixels for each of its units.
+pub(crate) fn draw(face: &Face, glyph: u16, scale: f32) -> Option<Glyph> {
+    let mut lines = Lines {
+        scale,
+        ..Default::default()
+    };
+    face.outline_glyph(GlyphId(glyph), &mut lines)?;
+    lines.fill()
+}
+
 /// The shape of a letter in `face`.
 pub(crate) fn outline(face: &Face, glyph: u16) -> Vec<Seg> {
     let mut segs = Segs {
@@ -190,13 +200,7 @@ impl Cut {
     /// Draw a letter at `px` pixels.
     pub fn draw(&self, glyph: u16, px: f32) -> Glyph {
         self.with(|f| {
-            let g = GlyphId(glyph);
-            let mut lines = Lines {
-                scale: px / self.data.upem,
-                ..Default::default()
-            };
-            f.outline_glyph(g, &mut lines)?;
-            let mut glyph = lines.fill()?;
+            let mut glyph = draw(f, glyph, px / self.data.upem)?;
             if self.embolden {
                 embolden(&mut glyph, px / 24.0);
             }

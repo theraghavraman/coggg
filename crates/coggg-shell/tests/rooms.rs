@@ -924,6 +924,14 @@ fn a_frame_moves_between_sites_and_back() {
     assert!(wait(&mut app, &f, gone), "{:?}", app.remote_page());
 }
 
+/// A third site on this computer, beside 127.0.0.1 and localhost. macOS
+/// answers to one address only of those that begin with 127.
+const THIRD: &str = if cfg!(target_os = "macos") {
+    "[::1]"
+} else {
+    "127.0.0.2"
+};
+
 #[test]
 fn frames_in_frames_and_a_crash_in_one() {
     // A has a frame of B, which has one of A and one of C.
@@ -934,7 +942,7 @@ fn frames_in_frames_and_a_crash_in_one() {
         html(&format!(
             "<body style='margin:0;background:#0000ff'>\
              <iframe src='http://127.0.0.1:{a}/leaf' style='position:absolute;left:0;top:100px;width:50px;height:50px;border:0'></iframe>\
-             <iframe src='http://127.0.0.2:{c}/' style='position:absolute;left:100px;top:100px;width:50px;height:50px;border:0'></iframe>\
+             <iframe src='http://{THIRD}:{c}/' style='position:absolute;left:100px;top:100px;width:50px;height:50px;border:0'></iframe>\
              <script>onmessage=e=>top.postMessage('B heard '+e.data,'*')</script>"
         ))
     });
@@ -946,7 +954,7 @@ fn frames_in_frames_and_a_crash_in_one() {
         _ => html(&around(b_port, "")),
     });
     let c_port = {
-        let l = TcpListener::bind("127.0.0.2:0").unwrap();
+        let l = TcpListener::bind(format!("{THIRD}:0")).unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for s in l.incoming() {
@@ -985,7 +993,7 @@ fn frames_in_frames_and_a_crash_in_one() {
         processes(&app),
         [
             ("http://127.0.0.1".into(), 2),
-            ("http://127.0.0.2".into(), 1),
+            (format!("http://{THIRD}"), 1),
             ("http://localhost".into(), 1)
         ]
     );

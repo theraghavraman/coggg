@@ -10,7 +10,7 @@
 use super::Ctx;
 use crate::dom::NodeId;
 use crate::image::{ImageStatus, RgbaImage};
-use crate::style::{format_px as px, Property, Size, Source};
+use crate::style::{fmt_size, format_px as px, Property, Size, Source};
 use std::sync::Arc;
 
 /// `viewBox="x y w h"` of an `<svg>`: its width and height.
@@ -74,13 +74,8 @@ pub fn parse_dimension_attr(value: &str) -> Option<Size> {
     }
 }
 
-fn describe_size(s: Size) -> String {
-    match s {
-        Size::Px(v) => px(v),
-        Size::Percent(p) => format!("{p}%"),
-        Size::Calc(p, n) => format!("calc({p}% + {})", px(n)),
-        Size::Auto => "auto".into(),
-    }
+fn describe_size(s: &Size) -> String {
+    fmt_size(s, "auto")
 }
 
 fn kb(bytes: usize) -> String {
@@ -256,16 +251,19 @@ pub(crate) fn size_image(
         match st.width {
             Size::Px(v) => (Some(v), format!("CSS width ({})", px(v))),
             Size::Percent(p) => resolve_pct(p, "CSS width"),
-            Size::Calc(p, n) => match cb_width {
-                Some(cb) => (
-                    Some(p / 100.0 * cb + n),
-                    format!("CSS width calc({p}% + {}) of {}", px(n), px(cb)),
-                ),
-                None => (
-                    None,
-                    "calc() counts as auto while measuring content size".into(),
-                ),
-            },
+            Size::Calc(..) | Size::Math(_) => {
+                let css = describe_size(&st.width);
+                match cb_width {
+                    Some(cb) => (
+                        st.width.resolve_size(cb),
+                        format!("CSS width {css} of {}", px(cb)),
+                    ),
+                    None => (
+                        None,
+                        format!("{css} counts as auto while measuring content size"),
+                    ),
+                }
+            }
             Size::Auto if css_w => (None, String::new()),
             Size::Auto => match attr_w {
                 Some(Size::Px(v)) => (Some(v), format!("HTML width attribute ({})", px(v))),
@@ -282,21 +280,21 @@ pub(crate) fn size_image(
             if st.width == Size::Auto {
                 "auto".to_string()
             } else {
-                describe_size(st.width)
+                describe_size(&st.width)
             }
         ));
     }
 
     // Height input. Percentage heights need a containing block whose height
     // doesn't depend on its content; otherwise they count as auto.
-    let (h_given, h_src_given): (Option<f32>, String) = match st.height {
-        Size::Px(v) => (Some(v), format!("CSS height ({})", px(v))),
+    let (h_given, h_src_given): (Option<f32>, String) = match &st.height {
+        Size::Px(v) => (Some(*v), format!("CSS height ({})", px(*v))),
         s if ctx.known_height(s).is_some() => (
             ctx.known_height(s),
             format!("CSS height ({})", describe_size(s)),
         ),
-        Size::Percent(_) | Size::Calc(..) => {
-            let p = describe_size(st.height);
+        Size::Percent(_) | Size::Calc(..) | Size::Math(_) => {
+            let p = describe_size(&st.height);
             steps.push(format!(
                 "CSS height {p} is ignored: the containing block's height is auto"
             ));
@@ -317,7 +315,7 @@ pub(crate) fn size_image(
             if st.height == Size::Auto {
                 "auto".to_string()
             } else {
-                describe_size(st.height)
+                describe_size(&st.height)
             }
         ));
     }
@@ -401,7 +399,10 @@ pub(crate) fn size_image(
     }
 
     // max-width clamps the width; an auto height follows the ratio.
-    if let (Some(wv), Some(mx)) = (w, st.max_width.resolve(cb_width.unwrap_or(f32::INFINITY))) {
+    if let (Some(wv), Some(mx)) = (
+        w,
+        st.max_width.resolve_size(cb_width.unwrap_or(f32::INFINITY)),
+    ) {
         if mx.is_finite() && wv > mx {
             let why = match st.max_width {
                 Size::Percent(p) => format!("max-width {p}% ({})", px(mx)),
@@ -430,11 +431,11 @@ pub(crate) fn size_image(
     // max-height, then min-width and min-height; a side that is auto follows
     // the ratio, within its own limits.
     let around = cb_width.unwrap_or(f32::INFINITY);
-    let finite = |s: Size| s.resolve(around).filter(|v| v.is_finite());
-    let (min_w, max_w) = (finite(st.min_width), finite(st.max_width));
+    let finite = |s: &Size| s.resolve_size(around).filter(|v| v.is_finite());
+    let (min_w, max_w) = (finite(&st.min_width), finite(&st.max_width));
     let (min_h, max_h) = (
-        ctx.known_height(st.min_height),
-        ctx.known_height(st.max_height),
+        ctx.known_height(&st.min_height),
+        ctx.known_height(&st.max_height),
     );
     if let (Some(wv), Some(hv)) = (w, h) {
         let (mut nw, mut nh) = (wv, hv);

@@ -1,6 +1,8 @@
 //! CSS value parsing: colors and lengths.
 
+use super::math::Math;
 use std::fmt;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color {
@@ -220,7 +222,7 @@ pub(super) fn named_color(s: &str) -> Option<Color> {
 
 /// A specified length, before resolution against a font size or a
 /// containing block.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Length {
     Px(f32),
     Em(f32),
@@ -228,6 +230,19 @@ pub enum Length {
     Percent(f32),
     /// `calc(P% + Npx)`: a percentage of the containing block plus pixels.
     Calc(f32, f32),
+    /// `min()`, `max()` or `clamp()` with a percentage in it.
+    Math(Arc<Math>),
+}
+
+impl From<Math> for Length {
+    fn from(m: Math) -> Length {
+        match m {
+            Math::Line(0.0, n) => Length::Px(n),
+            Math::Line(p, 0.0) => Length::Percent(p),
+            Math::Line(p, n) => Length::Calc(p, n),
+            m => Length::Math(Arc::new(m)),
+        }
+    }
 }
 
 /// Parse a length. Unitless numbers other than zero are rejected, as in CSS.
@@ -236,15 +251,9 @@ pub fn parse_length(input: &str) -> Option<Length> {
     if s.is_empty() {
         return None;
     }
-    // The form style::vars leaves for a calc() it can't finish.
-    if let Some(inner) = s.strip_prefix("calc(").and_then(|r| r.strip_suffix("px)")) {
-        let (p, n, sign) = match (inner.split_once("% + "), inner.split_once("% - ")) {
-            (Some((p, n)), _) => (p, n, 1.0),
-            (_, Some((p, n))) => (p, n, -1.0),
-            _ => return None,
-        };
-        let n: f32 = n.trim().parse().ok()?;
-        return Some(Length::Calc(p.trim().parse().ok()?, sign * n));
+    // What style::vars leaves of a function that needs layout.
+    if s.ends_with(')') {
+        return crate::style::vars::parse_math(&s).map(Length::from);
     }
     let split = s
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))

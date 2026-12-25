@@ -15,6 +15,7 @@
   <url type="bugtracker">https://github.com/theraghavraman/coggg/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="3.5.0" date="2026-12-25"/>
     <release version="3.4.0" date="2026-12-24"/>
     <release version="3.1.0" date="2026-12-23"/>
     <release version="3.0.0" date="2026-12-23"/>

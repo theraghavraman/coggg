@@ -735,6 +735,15 @@ impl FontSet {
             return cut.map(|k| k.draw(glyph, px)).unwrap_or_default();
         }
         let (m, coverage) = self.face_by_id(face).rasterize_indexed(glyph, px);
+        // `fontdue` reads only the letters that stand for a character and
+        // those in `GSUB`. Fonts of macOS have joined ones in `morx`.
+        if coverage.is_empty() && glyph != 0 && face >= BUNDLED_FACES {
+            let drawn = self.file_of(face).and_then(|(file, index)| {
+                let f = ttf_parser::Face::parse(&file, index).ok()?;
+                webfont::draw(&f, glyph, px / f.units_per_em() as f32)
+            });
+            return drawn.unwrap_or_default();
+        }
         Glyph {
             x: m.xmin,
             y: m.ymin,

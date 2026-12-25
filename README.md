@@ -47,7 +47,7 @@ It isn't a replacement for your main browser yet. These don't work:
   processor
 - long calculations at Chrome's speed: since 3.1 CoGgg turns busy scripts into
   machine code, but in the Octane tests it is still 3 to 20 times slower than
-  Chrome's engine; WebAssembly isn't turned into machine code yet
+  Chrome's engine
 - uploading files, printing
 - sync between computers
 - screen readers: CoGgg doesn't describe its window to them yet

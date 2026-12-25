@@ -287,7 +287,7 @@ pub(super) fn layout_columns(
     let gap = if st.normal_gap {
         st.font_size
     } else {
-        st.column_gap
+        st.gaps(at.width, None).1
     };
     let (n, w) = shape(c, gap, at.width);
     let mut out = Out {
@@ -301,7 +301,7 @@ pub(super) fn layout_columns(
             px(gap)
         )],
     };
-    let most = ctx.known_height(st.max_height);
+    let most = ctx.known_height(&st.max_height);
     let limit = match (definite_h, most) {
         (Some(h), Some(m)) => Some(h.min(m)),
         (h, m) => h.or(m),

@@ -145,7 +145,7 @@ fn checked_and_placeholder_selectors_follow_live_state() {
     );
     let c = s.doc.get_element_by_id("c").unwrap();
     let t = s.doc.get_element_by_id("t").unwrap();
-    let ml = |s: &StyledDocument, n| s.styles.get(n).unwrap().margin[3];
+    let ml = |s: &StyledDocument, n| s.styles.get(n).unwrap().margin[3].clone();
     assert_eq!(format!("{:?}", ml(&s, t)), "Px(50.0)");
     forms::set_checked(&mut s.doc, c, true);
     forms::set_value(&mut s.doc, t, "typed");

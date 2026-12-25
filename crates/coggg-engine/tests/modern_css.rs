@@ -1,6 +1,7 @@
 //! CSS that real sites lean on (CoGgg 1.0): custom properties and var(),
 //! calc() and friends, viewport units, box-sizing.
 
+use coggg_engine::layout::Dimensions;
 use coggg_engine::style::{computed_text, Property, Size};
 use coggg_engine::{FixedMeasurer, StyledDocument};
 
@@ -64,6 +65,139 @@ fn calc_min_max_clamp_and_viewport_units() {
         .find(s.doc.get_element_by_id("a").unwrap())
         .unwrap();
     assert_eq!(a.dims.content.width, 800.0 - 16.0 - 40.0);
+}
+
+/// The boxes of the elements with these IDs, on a page `width` wide.
+fn boxes<const N: usize>(html: &str, width: f32, ids: [&str; N]) -> [Dimensions; N] {
+    let s = doc(html);
+    let r = s.render(width, &FixedMeasurer);
+    ids.map(|id| {
+        let n = s.doc.get_element_by_id(id).unwrap();
+        r.layout.find(n).unwrap().dims
+    })
+}
+
+#[test]
+fn min_max_and_clamp_compare_percentages_with_lengths() {
+    let html = r#"<body style="margin: 0">
+        <div id=a style="width: min(600px,100% - 40px)"></div>
+        <div id=b style="width: min(600px, calc(100% - 40px))"></div>
+        <div id=c style="width: min(600px, 50%)"></div>
+        <div id=d style="width: max(200px, min(700px, 100% - 2 * clamp(20px, 5%, 60px)))"></div>
+        <div id=e style="max-width: min(600px, 100% - 40px)"></div>
+        <div id=f style="width: 10px; min-width: max(300px, 50%)"></div>
+        <div id=g style="width: min(1180px, 100% - 40px); margin: 0 auto"></div>"#;
+    let ids = ["a", "b", "c", "d", "e", "f", "g"];
+    let widths = |page| boxes(html, page, ids).map(|d| d.content.width);
+    assert_eq!(
+        widths(1000.0),
+        [600.0, 600.0, 500.0, 700.0, 600.0, 500.0, 960.0]
+    );
+    assert_eq!(
+        widths(200.0),
+        [160.0, 160.0, 100.0, 200.0, 160.0, 300.0, 160.0]
+    );
+    // The usual column of a page: the same room on both sides.
+    assert_eq!(boxes(html, 1440.0, ["g"])[0].content.x, 130.0);
+    assert_eq!(boxes(html, 1000.0, ["g"])[0].content.x, 20.0);
+}
+
+#[test]
+fn margins_and_padding_take_min_max_and_clamp() {
+    let html = r#"<body style="margin: 0">
+        <div id=m style="margin: 0 max(20px, (100% - 800px) / 2)"></div>
+        <div id=p style="padding: 0 clamp(10px, 5%, 30px)"></div>
+        <div id=b style="box-sizing: border-box; width: min(600px, 100% - 40px);
+            padding: 0 max(20px, 3%)"></div>"#;
+    for (page, margin, padding, border_box, inside) in [
+        (1000.0, 100.0, 30.0, 600.0, 540.0),
+        (200.0, 20.0, 10.0, 160.0, 120.0),
+    ] {
+        let [m, p, b] = boxes(html, page, ["m", "p", "b"]);
+        assert_eq!((m.margin.left, m.margin.right), (margin, margin));
+        assert_eq!(m.content.width, page - 2.0 * margin);
+        assert_eq!((p.padding.left, p.padding.right), (padding, padding));
+        assert_eq!(p.content.width, page - 2.0 * padding);
+        assert_eq!(b.border_box().width, border_box);
+        assert_eq!(b.content.width, inside);
+    }
+}
+
+#[test]
+fn gaps_flex_bases_and_tracks_take_percentages_and_functions() {
+    let html = r#"<body style="margin: 0">
+        <div style="display: flex; gap: min(40px, 3%)">
+          <i id=a style="flex: 0 0 min(300px, 50%)"></i><i id=b style="flex: 1"></i></div>
+        <div style="display: grid; gap: 2%;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr))">
+          <i id=c></i><i id=d></i></div>
+        <div style="display: flex; flex-direction: column; height: 400px; gap: max(10px, 5%)">
+          <i style="height: 50px"></i><i id=e></i></div>
+        <div id=top style="display: flex; flex-direction: column; gap: max(10px, 5%)">
+          <i style="height: 50px"></i><i id=f></i></div>"#;
+    let [a, b, c, d, e, f, top] = boxes(html, 1000.0, ["a", "b", "c", "d", "e", "f", "top"]);
+    assert_eq!((a.content.width, b.content.x), (300.0, 330.0));
+    assert_eq!((c.content.width, d.content.x), (490.0, 510.0));
+    // A row gap's percentage is of the height, if that is known.
+    let start = e.content.y - (top.content.y - 400.0);
+    assert_eq!(start, 70.0);
+    assert_eq!(f.content.y - top.content.y, 60.0);
+    let [a, b, c, d] = boxes(html, 200.0, ["a", "b", "c", "d"]);
+    assert_eq!((a.content.width, b.content.x), (100.0, 106.0));
+    assert_eq!((c.content.width, d.content.x), (200.0, 0.0));
+}
+
+#[test]
+fn widths_and_padding_stop_at_nothing() {
+    let html = r#"<body style="margin: 0">
+        <div id=a style="width: min(600px, 100% - 1100px)"></div>
+        <div id=b style="width: calc(10% - 500px)"></div>
+        <div id=c style="max-width: calc(100% - 1100px)"></div>
+        <div id=d style="padding: 0 calc(50% - 600px)"></div>
+        <div id=e style="margin: 0 min(10px, 50% - 600px)"></div>"#;
+    let [a, b, c, d, e] = boxes(html, 1000.0, ["a", "b", "c", "d", "e"]);
+    assert_eq!([a, b, c].map(|d| d.content.width), [0.0; 3]);
+    assert_eq!((d.padding.left, d.content.width), (0.0, 1000.0));
+    // Margins may be negative.
+    assert_eq!((e.margin.left, e.content.width), (-100.0, 1200.0));
+}
+
+#[test]
+fn the_inspector_explains_functions_with_percentages() {
+    let s = doc(r#"<body style="margin: 0">
+        <div id=a style="width: min(600px,100% - 40px)"></div>
+        <div id=b style="box-sizing: border-box; padding: 0 20px; width: min(600px, 50%)"></div>
+        <div id=c style="max-width: min(37.5em, 100%)"></div>
+        <div id=d style="box-sizing: border-box; padding: 0 max(20px, 3%);
+            width: min(600px, 100% - 40px)"></div>"#);
+    let r = s.render(1000.0, &FixedMeasurer);
+    let explained = |id| {
+        let e = s.explain(&r, s.doc.get_element_by_id(id).unwrap()).unwrap();
+        [e.layout_notes, e.style_notes].concat().join("\n")
+    };
+    let has = |id, note: &str| {
+        let all = explained(id);
+        assert!(all.contains(note), "{note} is not in:\n{all}");
+    };
+    has(
+        "a",
+        "Width 600px: width is min(600px, 100% - 40px), where 100% is the containing block's 1000px",
+    );
+    has(
+        "b",
+        "width min(600px, 50%) includes padding and border, so the content box is calc(min(600px, 50%) - 40px)",
+    );
+    has(
+        "b",
+        "Width 460px: width is calc(min(600px, 50%) - 40px), where 100% is the containing block's 1000px",
+    );
+    has("c", "max-width clamps the width from 1000px to 600px");
+    has(
+        "d",
+        "Width 540px: width is calc(min(600px, 100% - 40px) - 2 * max(20px, 3%)), where",
+    );
+    assert_eq!(text(&s, "a", Property::Width), "min(600px, 100% - 40px)");
+    assert_eq!(text(&s, "c", Property::MaxWidth), "min(600px, 100%)");
 }
 
 #[test]

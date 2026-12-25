@@ -59,6 +59,19 @@ fn arabic_letters_join() {
     assert!(word.iter().all(|g| *g != alone[0]));
 }
 
+/// Fonts say in different tables which letter a joined one is: whatever the
+/// computer's font is, all of them can be seen.
+#[test]
+fn joined_letters_are_drawn() {
+    let fonts = FontSet::new();
+    for text in ["العربية", "فارسی", "हिन्दी", "ภาษาไทย"] {
+        for l in fonts.letters(text, &F) {
+            let drawn = fonts.draw(l.face, l.glyph, 32.0);
+            assert!(drawn.coverage.iter().any(|c| *c > 100), "{text}: {l:?}");
+        }
+    }
+}
+
 #[test]
 fn arabic_runs_from_right_to_left() {
     let fonts = FontSet::new();

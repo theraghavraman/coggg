@@ -1231,7 +1231,7 @@ fn mix_one(a: &str, b: &str, t: f64) -> Option<String> {
     }
     let len = |s: &str| visual::size(s, EM);
     if let (Some(x), Some(y)) = (len(a), len(b)) {
-        return Some(size_css(mix_size(x, y, t)));
+        return Some(size_css(&mix_size(&x, &y, t)));
     }
     if let (Some(x), Some(y)) = (visual::angle(a), visual::angle(b)) {
         return Some(format!("{}deg", number(blend(x, y, t))));
@@ -1251,14 +1251,22 @@ fn mix_one(a: &str, b: &str, t: f64) -> Option<String> {
     }
 }
 
-pub fn mix_size(a: Size, b: Size, t: f64) -> Size {
-    let part = |s: Size| match s {
-        Size::Px(v) => (0.0, v),
-        Size::Percent(p) => (p, 0.0),
-        Size::Calc(p, v) => (p, v),
-        Size::Auto => (0.0, 0.0),
+/// The percentage and the pixels of a size; `None` for one with functions.
+fn parts(s: &Size) -> Option<(f32, f32)> {
+    match s {
+        Size::Px(v) => Some((0.0, *v)),
+        Size::Percent(p) => Some((*p, 0.0)),
+        Size::Calc(p, v) => Some((*p, *v)),
+        Size::Auto => Some((0.0, 0.0)),
+        Size::Math(_) => None,
+    }
+}
+
+pub fn mix_size(a: &Size, b: &Size, t: f64) -> Size {
+    let (Some(x), Some(y)) = (parts(a), parts(b)) else {
+        let (a, b) = (a.to_math(), b.to_math());
+        return Size::from_math(a.times(1.0 - t as f32).plus(b.times(t as f32)));
     };
-    let (x, y) = (part(a), part(b));
     let (p, v) = (blend(x.0, y.0, t), blend(x.1, y.1, t));
     match (a, b) {
         (Size::Px(_), Size::Px(_)) => Size::Px(v),
@@ -1306,7 +1314,7 @@ pub fn color_css(c: Color) -> String {
 fn nothing(m: &Move) -> Move {
     let zero = Size::Px(0.0);
     match m {
-        Move::Translate(..) => Move::Translate(zero, zero, 0.0),
+        Move::Translate(..) => Move::Translate(zero.clone(), zero, 0.0),
         Move::Scale(..) => Move::Scale(1.0, 1.0, 1.0),
         Move::Rotate(axis, _) => Move::Rotate(*axis, 0.0),
         Move::Skew(..) => Move::Skew(0.0, 0.0),
@@ -1318,7 +1326,7 @@ fn nothing(m: &Move) -> Move {
 fn mix_move(a: &Move, b: &Move, t: f64) -> Option<Move> {
     Some(match (a, b) {
         (Move::Translate(x, y, z), Move::Translate(p, q, r)) => {
-            Move::Translate(mix_size(*x, *p, t), mix_size(*y, *q, t), blend(*z, *r, t))
+            Move::Translate(mix_size(x, p, t), mix_size(y, q, t), blend(*z, *r, t))
         }
         (Move::Scale(x, y, z), Move::Scale(p, q, r)) => {
             Move::Scale(blend(*x, *p, t), blend(*y, *q, t), blend(*z, *r, t))
@@ -1610,7 +1618,7 @@ fn mix_single(property: &str, a: &str, b: &str, t: f64) -> Option<String> {
         _ => visual::single_move(property, v, EM).map(Some),
     };
     let (x, y) = (read(a)?, read(b)?);
-    let x1 = x.or_else(|| y.as_ref().map(nothing))?;
+    let x1 = x.clone().or_else(|| y.as_ref().map(nothing))?;
     let y1 = y.or_else(|| x.as_ref().map(nothing))?;
     single_text(property, &mix_move(&x1, &y1, t)?)
 }
@@ -1618,11 +1626,12 @@ fn mix_single(property: &str, a: &str, b: &str, t: f64) -> Option<String> {
 /// `translate`, `scale` or `rotate` as text.
 fn single_text(property: &str, m: &Move) -> Option<String> {
     let p = Property::from_name(property)?;
-    let text = match *m {
-        Move::Translate(x, y, z) => format!("{} {} {}px", size_css(x), size_css(y), number(z)),
-        Move::Scale(x, y, z) => format!("{} {} {}", number(x), number(y), number(z)),
+    let text = match m {
+        Move::Translate(x, y, z) => format!("{} {} {}px", size_css(x), size_css(y), number(*z)),
+        Move::Scale(x, y, z) => format!("{} {} {}", number(*x), number(*y), number(*z)),
         Move::Rotate([x, y, z], a) => {
-            format!("{} {} {} {}deg", number(x), number(y), number(z), number(a))
+            let (x, y, z) = (number(*x), number(*y), number(*z));
+            format!("{x} {y} {z} {}deg", number(*a))
         }
         _ => return None,
     };
@@ -1756,14 +1765,10 @@ fn shadows_css(all: &[Shadow], text: bool) -> String {
     all.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
-fn add_size(a: Size, b: Size) -> Size {
-    let part = |s: Size| match s {
-        Size::Px(v) => (0.0, v),
-        Size::Percent(p) => (p, 0.0),
-        Size::Calc(p, v) => (p, v),
-        Size::Auto => (0.0, 0.0),
+fn add_size(a: &Size, b: &Size) -> Size {
+    let (Some(x), Some(y)) = (parts(a), parts(b)) else {
+        return Size::from_math(a.to_math().plus(b.to_math()));
     };
-    let (x, y) = (part(a), part(b));
     match (x.0 + y.0, x.1 + y.1) {
         (0.0, v) => Size::Px(v),
         (p, 0.0) => Size::Percent(p),
@@ -1791,7 +1796,7 @@ fn add_text(a: &str, b: &str) -> Option<String> {
             return Some(color_css(add_colors(p, q)));
         }
         let (p, q) = (visual::size(x, EM)?, visual::size(y, EM)?);
-        Some(size_css(add_size(p, q)))
+        Some(size_css(&add_size(&p, &q)))
     };
     let (la, lb) = (split_components(a), split_components(b));
     if la.len() != lb.len() {
@@ -1809,7 +1814,7 @@ fn add_text(a: &str, b: &str) -> Option<String> {
 fn add_moves(a: &Move, b: &Move) -> Option<Move> {
     Some(match (a, b) {
         (Move::Translate(a0, a1, a2), Move::Translate(b0, b1, b2)) => {
-            Move::Translate(add_size(*a0, *b0), add_size(*a1, *b1), a2 + b2)
+            Move::Translate(add_size(a0, b0), add_size(a1, b1), a2 + b2)
         }
         (Move::Scale(a0, a1, a2), Move::Scale(b0, b1, b2)) => {
             Move::Scale(a0 + b0 - 1.0, a1 + b1 - 1.0, a2 + b2 - 1.0)
@@ -1944,7 +1949,7 @@ fn join(property: &str, under: &str, v: &str, how: Composite) -> String {
                             break;
                         }
                     },
-                    (Some(a), None) | (None, Some(a)) => out.push(*a),
+                    (Some(a), None) | (None, Some(a)) => out.push(a.clone()),
                     (None, None) => break,
                 }
             }
@@ -1988,6 +1993,21 @@ fn join(property: &str, under: &str, v: &str, how: Composite) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_that_wait_for_layout_move_too() {
+        let half = mix_one("10px", "min(100px, 50%)", 0.5).unwrap();
+        assert_eq!(half, "calc(0.5 * min(100px, 50%) + 5px)");
+        let s = visual::size(&half, EM).unwrap();
+        assert_eq!(
+            (s.resolve(400.0), s.resolve(100.0)),
+            (Some(55.0), Some(30.0))
+        );
+        assert_eq!(
+            add_text("10px", "min(100px, 50%)").unwrap(),
+            "calc(min(100px, 50%) + 10px)"
+        );
+    }
 
     #[test]
     fn easing() {

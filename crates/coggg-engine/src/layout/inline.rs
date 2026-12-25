@@ -54,7 +54,7 @@ fn edge_width(ctx: &Ctx, it: &InlineItem, base: f32) -> f32 {
     let st = ctx.style(it.owner);
     let side = if start { 3 } else { 1 };
     if pad {
-        st.padding[side].resolve(base).unwrap_or(0.0) + st.used_border()[side]
+        st.padding[side].resolve_size(base).unwrap_or(0.0) + st.used_border()[side]
     } else {
         st.margin[side].resolve(base).unwrap_or(0.0)
     }
@@ -437,8 +437,8 @@ fn measure_min_content(ctx: &Ctx, items: &[InlineItem]) -> f32 {
                 }
                 let info = ctx.size_image(it.owner, None, None);
                 let b = st.used_border();
-                let extra = st.padding[1].resolve(0.0).unwrap_or(0.0)
-                    + st.padding[3].resolve(0.0).unwrap_or(0.0)
+                let extra = st.padding[1].resolve_size(0.0).unwrap_or(0.0)
+                    + st.padding[3].resolve_size(0.0).unwrap_or(0.0)
                     + b[1]
                     + b[3]
                     + st.margin[1].resolve(0.0).unwrap_or(0.0)
@@ -660,7 +660,7 @@ pub(crate) fn layout_lines(
             let avail = width;
             let forced = if ctx.is_image(b.node)
                 || st.display == crate::style::Display::Table
-                || st.width.resolve(avail).is_some()
+                || st.width.resolve_size(avail).is_some()
             {
                 None
             } else {
@@ -730,7 +730,7 @@ pub(crate) fn layout_lines(
             let info = ctx.size_image(it.owner, around, None);
             let st = ctx.style(it.owner);
             let pad: [f32; 4] =
-                std::array::from_fn(|i| st.padding[i].resolve(width).unwrap_or(0.0));
+                std::array::from_fn(|i| st.padding[i].resolve_size(width).unwrap_or(0.0));
             let b = st.used_border();
             let margin: [f32; 4] =
                 std::array::from_fn(|i| st.margin[i].resolve(width).unwrap_or(0.0));
