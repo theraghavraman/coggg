@@ -3,7 +3,8 @@
 
 use super::{Ctx, Fragment, InlineBox, InlineItem, ItemKind, LineBox, LineEnd, Rect};
 use crate::dom::NodeId;
-use crate::style::{TextAlign, TextDecoration};
+use crate::shape;
+use crate::style::{Bidi, Cutting, TextAlign, TextDecoration};
 use crate::text::FontSpec;
 use std::collections::HashMap;
 
@@ -23,6 +24,11 @@ enum Tok {
         text: String,
     },
     Break,
+    /// The line may end here, within a word, with a hyphen or without.
+    Chance {
+        item: usize,
+        hyphen: bool,
+    },
     /// An inline image: one atomic box, with break opportunities around it.
     Replaced {
         item: usize,
@@ -78,6 +84,230 @@ struct ReplacedBox {
 struct Piece {
     item: usize,
     text: String,
+    /// How deep it is in text of the other direction: odd from right to left.
+    level: u8,
+    /// Its place in the order the line is read in.
+    order: u32,
+}
+
+/// Cut words where a line may end within them.
+fn with_chances(ctx: &Ctx, items: &[InlineItem], toks: Vec<Tok>) -> Vec<Tok> {
+    let quick = |t: &Tok| match t {
+        Tok::Word { text, .. } => text
+            .bytes()
+            .all(|b| b.is_ascii() && !matches!(b, b'-' | b'?')),
+        _ => true,
+    };
+    let plain = |it: &InlineItem| ctx.style(it.owner).cutting == Cutting::Normal;
+    if toks.iter().all(quick) && items.iter().all(plain) {
+        return toks;
+    }
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    for t in toks {
+        let Tok::Word { item, text } = t else {
+            out.push(t);
+            continue;
+        };
+        let st = ctx.style(items[item].owner);
+        let (all, keep) = (st.cutting == Cutting::All, st.cutting == Cutting::Keep);
+        let soft = |t: &str| t.replace('\u{ad}', "");
+        if !st.white_space.wraps() {
+            let text = soft(&text);
+            out.push(Tok::Word { item, text });
+            continue;
+        }
+        // Between two elements, too.
+        if let Some(Tok::Word { text: before, .. }) = out.last() {
+            let (a, b) = (before.chars().next_back(), text.chars().next());
+            if let (Some(a), Some(b)) = (a, b) {
+                let pair = format!("{a}{b}");
+                let cut = shape::breaks_in(&pair, all, keep);
+                if (all || !pair.is_ascii()) && cut.iter().any(|c| c.0 == a.len_utf8()) {
+                    out.push(Tok::Chance {
+                        item,
+                        hyphen: false,
+                    });
+                }
+            }
+        }
+        let mut from = 0;
+        for (at, hyphen) in shape::breaks_in(&text, all, keep) {
+            let part = soft(&text[from..at]);
+            if part.is_empty() {
+                continue;
+            }
+            out.push(Tok::Word { item, text: part });
+            out.push(Tok::Chance { item, hyphen });
+            from = at;
+        }
+        let rest = soft(&text[from..]);
+        if rest.is_empty() {
+            if matches!(out.last(), Some(Tok::Chance { .. })) {
+                out.pop();
+            }
+        } else {
+            out.push(Tok::Word { item, text: rest });
+        }
+    }
+    out
+}
+
+/// `unicode-bidi`: what goes around the text of an element, for the rules
+/// about direction.
+fn bidi_marks(ctx: &Ctx, n: NodeId) -> (&'static str, &'static str) {
+    let st = ctx.style(n);
+    match (st.bidi, st.rtl) {
+        (Bidi::Normal, _) => ("", ""),
+        (Bidi::Isolate, false) => ("\u{2066}", "\u{2069}"),
+        (Bidi::Isolate, true) => ("\u{2067}", "\u{2069}"),
+        (Bidi::Plaintext, _) => ("\u{2068}", "\u{2069}"),
+        (Bidi::Embed, false) => ("\u{202a}", "\u{202c}"),
+        (Bidi::Embed, true) => ("\u{202b}", "\u{202c}"),
+        (Bidi::Override, false) => ("\u{202d}", "\u{202c}"),
+        (Bidi::Override, true) => ("\u{202e}", "\u{202c}"),
+        (Bidi::IsolateOverride, false) => ("\u{2066}\u{202d}", "\u{202c}\u{2069}"),
+        (Bidi::IsolateOverride, true) => ("\u{2067}\u{202e}", "\u{202c}\u{2069}"),
+    }
+}
+
+/// Put the pieces of each line in the order they stand in from left to
+/// right (UAX #9). `rtl` is the direction of the block; returns that of each
+/// line, which `plaintext` leaves to its first letter.
+fn put_in_order(
+    ctx: &Ctx,
+    items: &[InlineItem],
+    lines: &mut [Vec<Piece>],
+    ends: &[LineEnd],
+    rtl: bool,
+    plaintext: bool,
+) -> Vec<bool> {
+    for l in lines.iter_mut() {
+        for (i, p) in l.iter_mut().enumerate() {
+            p.order = i as u32;
+        }
+    }
+    let turns = |it: &InlineItem| {
+        it.path.iter().any(|n| {
+            let st = ctx.style(*n);
+            st.rtl || matches!(st.bidi, Bidi::Override | Bidi::IsolateOverride)
+        })
+    };
+    let other = lines
+        .iter()
+        .flatten()
+        .any(|p| p.text.chars().any(shape::is_rtl));
+    let mut sides = vec![rtl; lines.len()];
+    if !rtl && !other && !items.iter().any(turns) {
+        return sides;
+    }
+    let mut first = 0;
+    while first < lines.len() {
+        // A paragraph: up to a line that a line break ends.
+        let last = (first..lines.len())
+            .find(|i| ends[*i] == LineEnd::Hard)
+            .unwrap_or(lines.len() - 1);
+        let mut text = String::new();
+        let mut open: Vec<(NodeId, &str)> = Vec::new();
+        let mut places: Vec<Vec<std::ops::Range<usize>>> = Vec::new();
+        for l in &lines[first..=last] {
+            let mut own = Vec::with_capacity(l.len());
+            for p in l {
+                let path = &items[p.item].path;
+                let same = open
+                    .iter()
+                    .zip(path)
+                    .take_while(|(a, b)| a.0 == **b)
+                    .count();
+                while open.len() > same {
+                    text.push_str(open.pop().map_or("", |o| o.1));
+                }
+                for n in &path[same..] {
+                    let (a, b) = bidi_marks(ctx, *n);
+                    text.push_str(a);
+                    open.push((*n, b));
+                }
+                let from = text.len();
+                if p.text != EDGE {
+                    text.push_str(&p.text);
+                }
+                own.push(from..text.len());
+            }
+            places.push(own);
+        }
+        let base = match plaintext {
+            true => None,
+            false if rtl => Some(unicode_bidi::Level::rtl()),
+            false => Some(unicode_bidi::Level::ltr()),
+        };
+        let info = unicode_bidi::BidiInfo::new(&text, base);
+        let level = info.paragraphs.first().map(|p| p.level);
+        let level = level.unwrap_or(match rtl {
+            true => unicode_bidi::Level::rtl(),
+            false => unicode_bidi::Level::ltr(),
+        });
+        for (l, own) in lines[first..=last].iter_mut().zip(&places) {
+            let range = own.first().map_or(0, |r| r.start)..own.last().map_or(0, |r| r.end);
+            let levels = match info.paragraphs.first() {
+                Some(p) if info.paragraphs.len() == 1 && !range.is_empty() => {
+                    info.reordered_levels(p, range.clone())
+                }
+                _ => info.levels.clone(),
+            };
+            let at = |i: usize| levels.get(i).map_or(level.number(), |l| l.number());
+            let mut out: Vec<Piece> = Vec::with_capacity(l.len());
+            for (p, r) in std::mem::take(l).into_iter().zip(own) {
+                if r.is_empty() {
+                    // An element's edge goes with what is beside it.
+                    let start = matches!(items[p.item].kind, ItemKind::Edge { start: true, .. });
+                    let i = if start || r.start == range.start {
+                        r.start
+                    } else {
+                        r.start - 1
+                    };
+                    let near = if range.contains(&i) {
+                        at(i)
+                    } else {
+                        level.number()
+                    };
+                    out.push(Piece { level: near, ..p });
+                    continue;
+                }
+                let mut from = 0;
+                for (i, _) in p.text.char_indices().skip(1) {
+                    if at(r.start + i) != at(r.start + from) {
+                        out.push(Piece {
+                            text: p.text[from..i].to_string(),
+                            level: at(r.start + from),
+                            ..p
+                        });
+                        from = i;
+                    }
+                }
+                out.push(Piece {
+                    text: p.text[from..].to_string(),
+                    level: at(r.start + from),
+                    ..p
+                });
+            }
+            for (i, p) in out.iter_mut().enumerate() {
+                p.order = i as u32;
+            }
+            // From the deepest level on, turn round what is at least as deep.
+            let most = out.iter().map(|p| p.level).max().unwrap_or(0);
+            for deep in (1..=most).rev() {
+                let mut i = 0;
+                while i < out.len() {
+                    let n = out[i..].iter().take_while(|p| p.level >= deep).count();
+                    out[i..i + n].reverse();
+                    i += n.max(1);
+                }
+            }
+            *l = out;
+        }
+        sides[first..=last].fill(level.is_rtl());
+        first = last + 1;
+    }
+    sides
 }
 
 fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
@@ -127,7 +357,7 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
             }
         }
     }
-    toks
+    with_chances(ctx, items, toks)
 }
 
 /// Min-content width of a run of inline content: the widest piece that
@@ -158,6 +388,13 @@ fn measure_min_content(ctx: &Ctx, items: &[InlineItem]) -> f32 {
         }
         match t {
             Tok::Word { item, text } => run += ctx.measurer.width(text, &fonts[*item]),
+            Tok::Chance { item, hyphen } => {
+                if *hyphen {
+                    best = best.max(run + ctx.measurer.width("-", &fonts[*item]));
+                }
+                best = best.max(run);
+                run = 0.0;
+            }
             Tok::Space { item } => {
                 if wraps(*item) {
                     best = best.max(run);
@@ -349,6 +586,8 @@ impl Breaker<'_, '_> {
             _ => self.cur.push(Piece {
                 item,
                 text: text.to_string(),
+                level: 0,
+                order: 0,
             }),
         }
     }
@@ -364,7 +603,7 @@ impl Breaker<'_, '_> {
     }
 
     /// Place an unbreakable cluster of words, splitting it by characters only
-    /// when it cannot fit on an empty line.
+    /// when it cannot fit on an empty line and the style allows that.
     fn place_cluster(&mut self, cluster: &[(usize, String)], wraps: bool) {
         let total = self.cluster_width(None, cluster);
         if !wraps || self.cur_w + total <= self.width + 0.01 {
@@ -375,13 +614,16 @@ impl Breaker<'_, '_> {
         }
         // Emergency break: character by character.
         for (i, t) in cluster {
-            for c in t.chars() {
-                let s = c.to_string();
-                let w = self.added(self.last_char(), *i, &s);
+            if t == EDGE || !self.ctx.style(self.items[*i].owner).cuts_long {
+                self.push_piece(*i, t);
+                continue;
+            }
+            for s in unicode_segmentation::UnicodeSegmentation::graphemes(t.as_str(), true) {
+                let w = self.added(self.last_char(), *i, s);
                 if !self.cur.is_empty() && self.cur_w + w > self.width + 0.01 {
                     self.finish_line(LineEnd::MidWord);
                 }
-                self.push_piece(*i, &s);
+                self.push_piece(*i, s);
             }
         }
     }
@@ -537,7 +779,8 @@ pub(crate) fn layout_lines(
     if first_of_block && bst.text_indent != crate::style::Size::Px(0.0) {
         let around = if measuring { 0.0 } else { width };
         let indent = bst.text_indent.resolve(around).unwrap_or(0.0);
-        first = (first.0 + indent, first.1 - indent);
+        let from = if bst.rtl { 0.0 } else { indent };
+        first = (first.0 + from, first.1 - indent);
     }
     let mut br = Breaker {
         ctx,
@@ -566,6 +809,8 @@ pub(crate) fn layout_lines(
             .is_some_and(|t| matches!(t, Tok::Word { .. }))
     };
     let mut pending_space: Option<usize> = None;
+    // The line may end here though there is no space.
+    let mut chance: Option<(usize, bool)> = None;
     // Start edges waiting for the content they open.
     let mut prefix: Vec<usize> = Vec::new();
     let mut i = 0;
@@ -601,6 +846,10 @@ pub(crate) fn layout_lines(
                 }
                 br.finish_line(LineEnd::Hard);
                 pending_space = None;
+                i += 1;
+            }
+            Tok::Chance { item, hyphen } => {
+                chance = Some((*item, *hyphen));
                 i += 1;
             }
             Tok::Space { item } => {
@@ -679,9 +928,19 @@ pub(crate) fn layout_lines(
                     }
                     br.place_cluster(&cluster, wraps);
                 } else {
-                    br.finish_line(LineEnd::Wrap);
+                    let end = match chance {
+                        Some((item, hyphen)) => {
+                            if hyphen {
+                                br.push_piece(item, "-");
+                            }
+                            LineEnd::MidWord
+                        }
+                        None => LineEnd::Wrap,
+                    };
+                    br.finish_line(end);
                     br.place_cluster(&cluster, wraps);
                 }
+                chance = None;
                 pending_space = None;
             }
         }
@@ -692,21 +951,14 @@ pub(crate) fn layout_lines(
     if !br.cur.is_empty() {
         br.finish_line(LineEnd::Last);
     }
-    let lines = std::mem::take(&mut br.lines);
+    let mut lines = std::mem::take(&mut br.lines);
     let ends = std::mem::take(&mut br.ends);
     let bands = std::mem::take(&mut br.bands);
     let fonts = br.fonts;
     let replaced = br.replaced;
     let br_edges = br.edges;
 
-    let quirks = ctx.quirks;
-    let mut deco_cache: HashMap<NodeId, TextDecoration> = HashMap::new();
-    let mut out = Vec::new();
-    let mut top = y;
-    for (li, (mut pieces, end)) in lines.into_iter().zip(ends).enumerate() {
-        let (band_off, band_w) = bands.get(li).copied().unwrap_or((0.0, width));
-        let edge = x;
-        let (x, width) = (x + band_off, band_w);
+    for pieces in &mut lines {
         // Trim trailing collapsible space (before any closing edges).
         if let Some(last) = pieces.iter_mut().rev().find(|p| p.text != EDGE) {
             let ws = ctx.style(items[last.item].owner).white_space;
@@ -716,6 +968,49 @@ pub(crate) fn layout_lines(
             }
         }
         pieces.retain(|p| !p.text.is_empty());
+    }
+    let plain = bst.bidi == Bidi::Plaintext;
+    let sides = put_in_order(ctx, items, &mut lines, &ends, bst.rtl, plain);
+
+    let quirks = ctx.quirks;
+    let mut deco_cache: HashMap<NodeId, TextDecoration> = HashMap::new();
+    let mut out = Vec::new();
+    let mut top = y;
+    for (li, (pieces, end)) in lines.into_iter().zip(ends).enumerate() {
+        let rtl = sides[li];
+        let (band_off, band_w) = bands.get(li).copied().unwrap_or((0.0, width));
+        let edge = x;
+        let (x, width) = (x + band_off, band_w);
+        // Justified lines: what is left over goes into the spaces.
+        let more = if bst.text_align == TextAlign::Justify && end == LineEnd::Wrap && !measuring {
+            let is_text = |p: &&Piece| p.text != EDGE && p.text != OBJ;
+            let texts = || pieces.iter().filter(is_text);
+            let spaces: usize = texts()
+                .map(|p| p.text.matches([' ', '\u{a0}']).count())
+                .sum();
+            let boxes = pieces.iter().filter(|p| !is_text(p));
+            let boxes = boxes.map(|p| match &replaced[p.item] {
+                Some(r) if p.text == OBJ => r.outer_w,
+                _ => br_edges[p.item],
+            });
+            let used: f32 = texts()
+                .map(|p| ctx.measurer.width(&p.text, &fonts[p.item]))
+                .chain(boxes)
+                .sum();
+            if spaces > 0 {
+                ((width - used) / spaces as f32).max(0.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let font_of = |p: &Piece| {
+            let mut f = fonts[p.item];
+            f.rtl = p.level % 2 == 1;
+            f.word += more;
+            f
+        };
 
         let mut max_a = strut_a;
         let mut max_d = strut_d;
@@ -725,7 +1020,7 @@ pub(crate) fn layout_lines(
         // Heights of the pieces aligned to the line's top or bottom.
         let (mut top_h, mut bottom_h) = (0.0f32, 0.0f32);
         for p in &pieces {
-            let font = fonts[p.item];
+            let font = font_of(p);
             let st = ctx.style(items[p.item].owner);
             let is_box = p.text == OBJ && replaced[p.item].is_some();
             let (w, vm, a, d) = if p.text == EDGE {
@@ -733,7 +1028,19 @@ pub(crate) fn layout_lines(
                     ascent: 0.0,
                     descent: 0.0,
                 };
-                (br_edges[p.item], none, 0.0, 0.0)
+                // From right to left, an element begins at its right edge.
+                let w = match &items[p.item].kind {
+                    ItemKind::Edge { start, pad } if p.level % 2 == 1 => {
+                        let (start, pad) = (!start, *pad);
+                        let it = InlineItem {
+                            kind: ItemKind::Edge { start, pad },
+                            ..items[p.item].clone()
+                        };
+                        edge_width(ctx, &it, if measuring { 0.0 } else { width })
+                    }
+                    _ => br_edges[p.item],
+                };
+                (w, none, 0.0, 0.0)
             } else if let (Some(r), true) = (&replaced[p.item], is_box) {
                 // The image's bottom margin edge sits on the baseline (a
                 // control's text baseline does).
@@ -775,9 +1082,14 @@ pub(crate) fn layout_lines(
             // At the far end of a line millions of pixels wide, positions are
             // rounded to whole pixels and the width measured is wrong.
             _ if measuring => 0.0,
-            TextAlign::Left | TextAlign::Justify => 0.0,
+            // What is too long goes over the edge that lines end at.
+            TextAlign::Start | TextAlign::Justify | TextAlign::Right if rtl => width - line_w,
+            TextAlign::End if rtl => 0.0f32.min(width - line_w),
+            TextAlign::Left if rtl => 0.0f32.min(width - line_w),
+            TextAlign::Center if rtl && line_w > width => width - line_w,
+            TextAlign::Start | TextAlign::Left | TextAlign::Justify => 0.0,
             TextAlign::Center => ((width - line_w) / 2.0).max(0.0),
-            TextAlign::Right => (width - line_w).max(0.0),
+            TextAlign::Right | TextAlign::End => (width - line_w).max(0.0),
         };
         let mut pen = x + offset;
         let mark = |p: &Piece| matches!(items[p.item].kind, ItemKind::Mark { .. });
@@ -817,6 +1129,7 @@ pub(crate) fn layout_lines(
                     font: fonts[p.item],
                     color: ctx.style(owner).color,
                     decoration: TextDecoration::default(),
+                    order: p.order,
                     image_content: None,
                 });
                 pen += w;
@@ -852,6 +1165,7 @@ pub(crate) fn layout_lines(
                     font: fonts[p.item],
                     color: ctx.style(owner).color,
                     decoration: TextDecoration::default(),
+                    order: p.order,
                     // An inline-block paints itself (its box is a child of
                     // the block holding the line).
                     image_content: (!is_block).then_some(content),
@@ -860,9 +1174,7 @@ pub(crate) fn layout_lines(
                 continue;
             }
             let decoration = *deco_cache.entry(owner).or_insert_with(|| {
-                ctx.doc
-                    .element_path(owner)
-                    .into_iter()
+                std::iter::successors(Some(owner), |n| ctx.doc.flat_parent(*n))
                     .filter_map(|n| ctx.styles.get(n))
                     .fold(TextDecoration::default(), |acc, s| {
                         acc.union(s.text_decoration)
@@ -875,9 +1187,10 @@ pub(crate) fn layout_lines(
                 rect: Rect::new(pen, baseline - vm.ascent, w, vm.ascent + vm.descent),
                 baseline,
                 text: p.text.clone(),
-                font: fonts[p.item],
+                font: font_of(p),
                 color: ctx.style(owner).color,
                 decoration,
+                order: p.order,
                 image_content: None,
             });
             pen += w;
@@ -886,7 +1199,11 @@ pub(crate) fn layout_lines(
             continue;
         }
         if bst.ellipsis && bst.overflow != crate::style::Overflow::Visible && line_w > width + 0.5 {
-            cut_with_ellipsis(ctx, &mut fragments, x + width);
+            if rtl {
+                cut_at_left(ctx, &mut fragments, x);
+            } else {
+                cut_with_ellipsis(ctx, &mut fragments, x + width);
+            }
         }
         // Inline boxes: union of fragment rects per inline element.
         let mut inline_boxes: Vec<InlineBox> = Vec::new();
@@ -945,6 +1262,44 @@ fn cut_with_ellipsis(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32) {
             f.rect.width = w;
             f.text = text;
             fragments.truncate(i + 1);
+            return;
+        }
+    }
+}
+
+/// The same for a line that is read from right to left.
+fn cut_at_left(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32) {
+    let Some(i) = fragments.iter().rposition(|f| f.rect.x < edge) else {
+        return;
+    };
+    for i in i..fragments.len() {
+        let f = &fragments[i];
+        if f.image_content.is_some() || (f.text.is_empty() && i + 1 < fragments.len()) {
+            continue;
+        }
+        let right = f.rect.right();
+        let font = FontSpec {
+            rtl: true,
+            ..f.font
+        };
+        let with_dots = |n: usize| match f.font.rtl {
+            true => format!("{}…", f.text[..n].trim_end()),
+            // Of a word from the other direction, the end is cut.
+            false => format!("…{}", f.text[f.text.len() - n..].trim_start()),
+        };
+        let ends = f.text.char_indices().map(|(n, _)| n).chain([f.text.len()]);
+        let ends = ends.filter(|n| f.font.rtl || f.text.is_char_boundary(f.text.len() - n));
+        let ends: Vec<usize> = ends.collect();
+        let fits = |n: usize| ctx.measurer.width(&with_dots(n), &font) <= right - edge;
+        let kept = ends.partition_point(|n| fits(*n)).checked_sub(1);
+        if let Some(k) = kept.or((i + 1 == fragments.len()).then_some(0)) {
+            let text = with_dots(ends.get(k).copied().unwrap_or(0));
+            let font = f.font;
+            let w = ctx.measurer.width(&text, &font);
+            let f = &mut fragments[i];
+            f.rect = Rect::new(right - w, f.rect.y, w, f.rect.height);
+            f.text = text;
+            fragments.drain(..i);
             return;
         }
     }

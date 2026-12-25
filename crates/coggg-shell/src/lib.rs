@@ -6,6 +6,7 @@
 pub mod app;
 pub mod canvas;
 pub mod clipboard;
+pub mod compose;
 pub mod crew;
 pub mod extensions;
 pub mod mail;
@@ -13,6 +14,7 @@ pub mod panel;
 pub mod room;
 pub mod service;
 pub mod textfield;
+pub mod webtests;
 
 pub mod headless {
     use crate::app::{BrowserApp, Key, Mods};
@@ -21,6 +23,8 @@ pub mod headless {
     use std::time::{Duration, Instant};
 
     const MAX_STEPS: usize = 1000;
+    /// How many requests of scripts at the same time.
+    const AT_ONCE: usize = 24;
     /// Most timers one wait runs one by one.
     const MAX_WAITS: usize = 5000;
     /// Rounds of timers that are due at once: some pages never stop.
@@ -75,10 +79,27 @@ pub mod headless {
                 app.finish_load(job.generation, page);
                 continue;
             }
-            if let Some(job) = app.take_script_fetch() {
-                let fetcher = fetcher.on_behalf(&job.behalf);
-                let reply = fetcher.script_request(&job.page_url, &job.request);
-                app.finish_script_fetch(&job, reply);
+            // All that the scripts have asked for, at once.
+            let next = std::iter::from_fn(|| app.take_script_fetch());
+            let jobs: Vec<_> = next.take(AT_ONCE).collect();
+            if !jobs.is_empty() {
+                let ask = |job: &crate::app::ScriptFetchJob| {
+                    let fetcher = fetcher.on_behalf(&job.behalf);
+                    fetcher.script_request(&job.page_url, &job.request)
+                };
+                let replies: Vec<_> = match &jobs[..] {
+                    [one] => vec![ask(one)],
+                    all => std::thread::scope(|s| {
+                        let asked: Vec<_> = all.iter().map(|j| s.spawn(|| ask(j))).collect();
+                        let lost = |_| Err("the request broke off".to_string());
+                        let done = asked.into_iter().map(|a| a.join().unwrap_or_else(lost));
+                        done.collect()
+                    }),
+                };
+                steps += jobs.len();
+                for (job, reply) in jobs.iter().zip(replies) {
+                    app.finish_script_fetch(job, reply);
+                }
                 continue;
             }
             if let Some(job) = app.take_script_job() {
@@ -117,7 +138,8 @@ pub mod headless {
             if let Some(batch) = app.take_image_batch() {
                 let own = fetcher.on_behalf(&batch.behalf);
                 let mut loader = ImageLoader::new(own, ImageLimits::default())
-                    .for_page(&batch.page_url, batch.reload);
+                    .for_page(&batch.page_url, batch.reload)
+                    .with_policies(&batch.jobs);
                 let urls: Vec<_> = batch.jobs.into_iter().map(|j| j.url).collect();
                 loader.load_all(&urls, &|| true, &mut |url, status| {
                     app.finish_image(batch.generation, url, status)

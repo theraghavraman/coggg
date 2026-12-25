@@ -12,7 +12,7 @@ use crate::textfield::TextField;
 use coggg_engine::dom::NodeId;
 use coggg_engine::forms::{self, ControlType, Method, SelectOption};
 use coggg_engine::validity;
-use coggg_engine::{Rect, Rendering, TextMeasurer};
+use coggg_engine::{Rect, Rendering};
 
 /// The control with keyboard focus.
 pub(crate) struct ControlFocus {
@@ -127,6 +127,9 @@ impl BrowserApp {
 
     /// A text field or text area has the keyboard.
     pub(crate) fn control_has_text_focus(&self) -> bool {
+        if let Some(g) = &self.guest {
+            return g.typing;
+        }
         self.control_focus
             .as_ref()
             .is_some_and(|f| f.kind.is_text_entry())
@@ -186,6 +189,9 @@ impl BrowserApp {
     }
 
     fn focus_event(&mut self, node: NodeId, own: &str, bubbling: &str) {
+        if self.focus_told {
+            return;
+        }
         self.script_event(node, own, Default::default());
         self.script_event(node, bubbling, Default::default());
     }
@@ -203,12 +209,8 @@ impl BrowserApp {
         }
     }
 
-    /// `element.focus()`. The address bar and the find field keep the
-    /// keyboard while the user types there.
-    pub(crate) fn focus_from_script(&mut self, node: NodeId) {
-        if self.focused_field().is_some() || self.focused_control() == Some(node) {
-            return;
-        }
+    /// Give the keyboard to an element of any kind.
+    pub(crate) fn focus_any(&mut self, node: NodeId) {
         let Some(page) = &self.page else { return };
         if forms::control_type(&page.styled.doc, node).is_some() {
             self.focus_control(node);
@@ -216,7 +218,40 @@ impl BrowserApp {
             self.blur_control();
             self.script_focus = Some(node);
             self.focus_event(node, "focus", "focusin");
+            if self.by_keys {
+                self.scroll_control_into_view(node);
+            }
         }
+    }
+
+    /// A click without the mouse.
+    fn click_node(&mut self, node: NodeId) {
+        if !self.script_event(node, "click", Default::default()) && self.doc_ok() {
+            self.activate_from_script(node);
+        }
+    }
+
+    /// What was pressed gets the keyboard, or what it is in.
+    pub(crate) fn focus_pressed(&mut self, node: Option<NodeId>) {
+        let Some(page) = &self.page else { return };
+        let doc = &page.styled.doc;
+        let mut at = node;
+        while let Some(n) = at {
+            if forms::is_focusable(doc, n) {
+                return self.focus_any(n);
+            }
+            at = doc.flat_parent(n);
+        }
+        self.blur_control();
+    }
+
+    /// `element.focus()`. The address bar and the find field keep the
+    /// keyboard while the user types there.
+    pub(crate) fn focus_from_script(&mut self, node: NodeId) {
+        if self.focused_field().is_some() || self.focused_control() == Some(node) {
+            return;
+        }
+        self.focus_any(node);
     }
 
     /// What is selected in the field with the keyboard, in UTF-16 units.
@@ -279,7 +314,13 @@ impl BrowserApp {
     }
 
     fn scroll_control_into_view(&mut self, node: NodeId) {
-        let Some((bb, _)) = self.control_boxes(node) else {
+        let known = self.control_boxes(node).map(|b| b.0);
+        let bb = known.or_else(|| {
+            let r = self.rendering()?;
+            let laid = r.layout.find(node).map(|b| b.dims.border_box());
+            laid.or_else(|| r.layout.inline_rects(node).first().copied())
+        });
+        let Some(bb) = bb else {
             return;
         };
         let h = self.view_rect().height;
@@ -334,7 +375,7 @@ impl BrowserApp {
             match found {
                 Some(f) => f,
                 None => {
-                    self.blur_control();
+                    self.focus_pressed(Some(node));
                     return false;
                 }
             }
@@ -541,41 +582,13 @@ impl BrowserApp {
             .and_then(|r| r.layout.images.get(&node))
             .and_then(|i| i.control.clone());
         let Some(c) = paint else { return text.len() };
-        let font = c.font;
-        let (line_start, line): (usize, &str) = if kind == ControlType::TextArea {
-            let row = ((y - content.y) / c.line_height).max(0.0) as usize;
-            let mut start = 0;
-            let mut chosen = (0, text.as_str());
-            for (i, l) in text.split('\n').enumerate() {
-                chosen = (start, l);
-                if i == row {
-                    break;
-                }
-                start += l.len() + 1;
-            }
-            chosen
-        } else {
-            (0, text.as_str())
-        };
-        let shown = |s: &str| {
-            if kind == ControlType::Password {
-                "•".repeat(s.chars().count())
-            } else {
-                s.to_string()
-            }
-        };
-        let rel = x - content.x + c.scroll_x;
-        let mut best = line.len();
-        let mut prev_w = 0.0;
-        for (i, ch) in line.char_indices() {
-            let w = self.fonts.width(&shown(&line[..i + ch.len_utf8()]), &font);
-            if rel < (prev_w + w) / 2.0 {
-                best = i;
-                break;
-            }
-            prev_w = w;
+        let line = ((y - content.y) / c.line_height).max(0.0) as usize;
+        let at = c.byte_at(&*self.fonts, content.width, line, x - content.x);
+        if kind == ControlType::Password {
+            let hidden = at / "•".len();
+            return text.char_indices().nth(hidden).map_or(text.len(), |c| c.0);
         }
-        line_start + best
+        at.min(text.len())
     }
 
     fn choose(&mut self, select: NodeId, index: usize) {
@@ -704,12 +717,30 @@ impl BrowserApp {
     /// Move focus to the next (or previous) control, as Tab does.
     pub(crate) fn tab_focus(&mut self, backward: bool) {
         let Some(page) = &self.page else { return };
-        let list = forms::focusable_controls(&page.styled.doc);
+        let doc = &page.styled.doc;
+        let seen = |n: &NodeId| {
+            let mut at = Some(*n);
+            let mut top = true;
+            while let Some(e) = at {
+                let Some(s) = page.styled.styles.get(e) else {
+                    return false;
+                };
+                if s.display == coggg_engine::style::Display::None || (top && s.invisible) {
+                    return false;
+                }
+                top = false;
+                at = doc.flat_parent(e);
+            }
+            true
+        };
+        let mut list = forms::tab_stops(doc);
+        list.retain(seen);
         if list.is_empty() {
             return;
         }
         let pos = self
             .focused_control()
+            .or(self.script_focus)
             .and_then(|f| list.iter().position(|&n| n == f));
         let next = match (pos, backward) {
             (None, false) => 0,
@@ -717,7 +748,7 @@ impl BrowserApp {
             (Some(i), false) => (i + 1) % list.len(),
             (Some(i), true) => (i + list.len() - 1) % list.len(),
         };
-        self.focus_control(list[next]);
+        self.focus_any(list[next]);
         if let Some(f) = self.control_focus.as_mut() {
             if f.kind.is_text_entry() {
                 f.field.select_all();
@@ -761,7 +792,21 @@ impl BrowserApp {
             }
         }
         let Some(f) = &self.control_focus else {
-            return false;
+            let Some(node) = self.script_focus else {
+                return false;
+            };
+            // Enter goes where a link leads, and opens what a summary has.
+            let doc = self.page.as_ref().map(|p| &p.styled.doc);
+            let tag = doc.and_then(|d| d.tag(node)).unwrap_or("");
+            let works = match key {
+                Key::Enter => matches!(tag, "a" | "area" | "summary"),
+                Key::Space => tag == "summary",
+                _ => false,
+            };
+            if works && !mods.primary() {
+                self.click_node(node);
+            }
+            return works;
         };
         let (node, kind) = (f.node, f.kind);
         if kind.is_text_entry() {
@@ -999,11 +1044,11 @@ impl BrowserApp {
             Method::Get => {
                 let query = coggg_browser::submit::query(&sub, encoding);
                 url.set_query(Some(&query).filter(|q| !q.is_empty()).map(String::as_str));
-                self.go(url, None, &sub.target);
+                self.go_from(form, url, None, &sub.target);
             }
             Method::Post => {
                 let post = coggg_browser::submit::body(&sub, encoding);
-                self.go(url, Some(post), &sub.target);
+                self.go_from(form, url, Some(post), &sub.target);
             }
         }
     }
@@ -1127,50 +1172,24 @@ impl BrowserApp {
             None => return,
         };
         let text = &f.field.text;
-        let shown = |s: &str| {
-            if f.kind == ControlType::Password {
-                "•".repeat(s.chars().count())
-            } else {
-                s.to_string()
-            }
+        // A byte of the text as it is shown.
+        let shown = |byte: usize| match f.kind {
+            ControlType::Password => text[..byte].chars().count() * "•".len(),
+            _ => byte,
         };
-        // Position of a byte offset: (x, line top) in window coordinates.
-        let pos = |byte: usize| -> (f32, f32) {
-            if f.kind == ControlType::TextArea {
-                let before = &text[..byte];
-                let row = before.matches('\n').count();
-                let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-                let w = self.fonts.width(&before[line_start..], &c.font);
-                (content.x + w, content.y + row as f32 * c.line_height)
-            } else {
-                let w = self.fonts.width(&shown(&text[..byte]), &c.font);
-                let top = content.y + ((content.height - c.line_height) / 2.0).max(0.0);
-                (content.x + w - c.scroll_x, top)
-            }
+        let top = |line: usize| match f.kind {
+            ControlType::TextArea => content.y + line as f32 * c.line_height,
+            _ => content.y + ((content.height - c.line_height) / 2.0).max(0.0),
         };
         if let Some((a, b)) = f.field.selection() {
-            let (ax, ay) = pos(a);
-            let (bx, by) = pos(b);
-            if (ay - by).abs() < 0.5 {
-                canvas.fill_rect(
-                    Rect::new(ax, ay, bx - ax, c.line_height),
-                    rgba(0x2563eb, 70),
-                    clip,
-                );
-            } else {
-                canvas.fill_rect(
-                    Rect::new(ax, ay, content.right() - ax, c.line_height),
-                    rgba(0x2563eb, 70),
-                    clip,
-                );
-                canvas.fill_rect(
-                    Rect::new(content.x, by, bx - content.x, c.line_height),
-                    rgba(0x2563eb, 70),
-                    clip,
-                );
+            for (line, from, to) in c.marks(&*self.fonts, content.width, shown(a), shown(b)) {
+                let mark = Rect::new(content.x + from, top(line), to - from, c.line_height);
+                canvas.fill_rect(mark, rgba(0x2563eb, 70), clip);
             }
         }
-        let (x, top) = pos(f.field.cursor.min(text.len()));
+        let cursor = shown(f.field.cursor.min(text.len()));
+        let (x, line) = c.caret(&*self.fonts, content.width, cursor);
+        let (x, top) = (content.x + x, top(line));
         canvas.fill_rect(
             Rect::new(x, top + 1.0, 1.5, c.line_height - 2.0),
             rgb(0x111827),

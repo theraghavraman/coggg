@@ -43,9 +43,6 @@ what is listed below, and anyone learning or debugging CSS.
 It isn't a replacement for your main browser yet. These don't work:
 
 - video, audio and calls
-- components with styles of their own (shadow trees), moving styles (CSS
-  animations) and turned or scaled boxes; so many of the largest web apps
-  (maps, office suites) work only in part
 - 3D graphics at the speed of a graphics card: CoGgg draws WebGL with the
   processor
 - long calculations at Chrome's speed: since 3.1 CoGgg turns busy scripts into

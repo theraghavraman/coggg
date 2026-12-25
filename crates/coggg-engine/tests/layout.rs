@@ -55,15 +55,22 @@ fn whitespace_collapses_and_is_trimmed() {
 }
 
 #[test]
-fn long_word_breaks_only_when_it_cannot_fit() {
-    let (s, r) = render(&format!("{RESET}<p id=p>ab abcdefghijklmnop</p>"), 80.0);
-    let p = boxed(&r, &s, "p");
-    let lines: Vec<String> = p
-        .lines
-        .iter()
-        .map(|l| l.fragments[0].text.clone())
-        .collect();
-    assert_eq!(lines, ["ab", "abcdefghij", "klmnop"]);
+fn a_long_word_is_cut_only_where_the_style_says_so() {
+    let lines = |style: &str| -> Vec<String> {
+        let html = format!("{RESET}<p id=p style='{style}'>ab abcdefghijklmnop</p>");
+        let (s, r) = render(&html, 80.0);
+        let p = boxed(&r, &s, "p");
+        let first = p.lines.iter().map(|l| l.fragments[0].text.clone());
+        first.collect()
+    };
+    // Otherwise it goes over the edge, as in other browsers.
+    assert_eq!(lines(""), ["ab", "abcdefghijklmnop"]);
+    let cut = ["ab", "abcdefghij", "klmnop"];
+    assert_eq!(lines("overflow-wrap: break-word"), cut);
+    assert_eq!(lines("word-wrap: break-word"), cut);
+    assert_eq!(lines("overflow-wrap: anywhere"), cut);
+    // Even though it would fit on a line of its own.
+    assert_eq!(lines("word-break: break-all"), ["ab abcdefg", "hijklmnop"]);
 }
 
 #[test]
@@ -246,7 +253,7 @@ fn real_fonts_measure_consistently() {
     use coggg_engine::TextMeasurer;
     let w = fonts.width("Hello, world", &f);
     assert!(w > 80.0 && w < 110.0, "{w}");
-    let last = fonts.positions("Hello, world", &f).last().unwrap().1;
+    let last = fonts.letters("Hello, world", &f).last().unwrap().x;
     assert!(last < w);
     let bold = coggg_engine::FontSpec { bold: true, ..f };
     assert!(fonts.width("Hello, world", &bold) > w);

@@ -876,7 +876,7 @@ impl BrowserApp {
         let around = Rect::new(r.x - 1.0, r.y - 1.0, r.width + 2.0, r.height + 2.0);
         canvas.fill_rect(around, rgb(0x94a3b8), around);
         canvas.fill_rect(r, rgb(0xffffff), r);
-        self.draw_frame(POPUP, canvas);
+        self.draw_frame(POPUP, canvas, None);
     }
 
     /// How large the page of a button wants to be.

@@ -159,7 +159,7 @@ fn nums<const N: usize>(vm: &Vm, a: Args, from: usize) -> [f64; N] {
 }
 
 /// The numbers in an array.
-fn list(vm: &mut Vm, v: &Value) -> Res<Vec<f64>> {
+pub(crate) fn list(vm: &mut Vm, v: &Value) -> Res<Vec<f64>> {
     let Value::Obj(o) = v else {
         return Ok(Vec::new());
     };

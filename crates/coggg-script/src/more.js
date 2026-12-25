@@ -1,5 +1,5 @@
 // More of what pages find in a browser: observers of sizes and places,
-// media queries, animations' timing, rectangles, and the names of
+// media queries, rectangles, and the names of
 // interfaces that libraries look for. prelude.js calls this once.
 globalThis.__c_more = function (nat, page) {
   "use strict";
@@ -116,87 +116,6 @@ globalThis.__c_more = function (nat, page) {
   const moved = (type) => { soon(0); if (type === "resize") for (const l of queries) check(l); };
   const listens = (type) => watching.size > 0 || (type === "resize" && queries.size > 0);
 
-  // ---------------------------------------------------------- animations
-  // CoGgg goes to the end of an animation at once; its times and events
-  // are kept, as pages wait for them.
-  class AnimationPlaybackEvent extends Event { constructor(t, i) { super(t, i); this.currentTime = i && i.currentTime !== undefined ? i.currentTime : null; this.timelineTime = i && i.timelineTime !== undefined ? i.timelineTime : null; } }
-  const running = new Set();
-  class KeyframeEffect {
-    #frames; #timing;
-    constructor(target, frames, o) {
-      this.target = target || null; this.composite = (o && o.composite) || "replace"; this.pseudoElement = (o && o.pseudoElement) || null;
-      this.setKeyframes(frames); this.updateTiming(typeof o === "number" ? { duration: o } : o || {});
-    }
-    getKeyframes() { return this.#frames.map((f, i, l) => ({ offset: null, easing: "linear", composite: "auto", ...f, computedOffset: f.offset ?? (l.length > 1 ? i / (l.length - 1) : 1) })); }
-    setKeyframes(f) {
-      if (!f) this.#frames = [];
-      else if (typeof f[Symbol.iterator] === "function") this.#frames = [...f].map((x) => ({ ...x }));
-      else { const n = Math.max(0, ...Object.values(f).map((v) => (Array.isArray(v) ? v.length : 1))); this.#frames = Array.from({ length: n }, (_, i) => Object.fromEntries(Object.entries(f).map(([k, v]) => [k, Array.isArray(v) ? v[i] : i === n - 1 ? v : undefined]).filter((e) => e[1] !== undefined))); }
-    }
-    getTiming() { return { ...this.#timing }; }
-    updateTiming(o) { this.#timing = { delay: 0, endDelay: 0, duration: "auto", iterations: 1, iterationStart: 0, direction: "normal", easing: "linear", fill: "auto", ...this.#timing, ...o }; if (this.#timing.iterations < 0 || this.#timing.duration < 0) throw new TypeError("A time can't be negative"); }
-    getComputedTiming() { const t = this.getTiming(), d = Number(t.duration) || 0, active = d * t.iterations || 0; return { ...t, duration: d, fill: t.fill === "auto" ? "none" : t.fill, activeDuration: active, endTime: Math.max(0, t.delay + active + t.endDelay), localTime: null, progress: null, currentIteration: null }; }
-  }
-  const lastFrame = (e) => { const t = e.getTiming(), back = t.direction === "reverse" || (t.direction === "alternate" && t.iterations % 2 === 0) || (t.direction === "alternate-reverse" && t.iterations % 2 === 1), f = e.getKeyframes(); return (back ? f[0] : f[f.length - 1]) || {}; };
-  class Animation extends EventTarget {
-    #from = null; #held = 0; #rate = 1; #timer = 0; #done = null; #ready; #state = "idle";
-    constructor(effect, timeline) { super(); this.effect = effect || null; this.timeline = timeline === undefined ? docTimeline : timeline; this.id = ""; this.#new(); this.#ready = Promise.resolve(this); }
-    #new() { const d = Promise.withResolvers(); d.promise.catch(() => {}); d.open = true; this.#done = d; }
-    get #end() { return this.effect ? this.effect.getComputedTiming().endTime : 0; }
-    get playState() { return this.#state; }
-    get pending() { return false; }
-    get replaceState() { return "active"; }
-    get finished() { return this.#done.promise; }
-    get ready() { return this.#ready; }
-    get startTime() { return this.#from; }
-    set startTime(v) { this.#from = v; this.#plan(); }
-    get playbackRate() { return this.#rate; }
-    set playbackRate(v) { const t = this.currentTime; this.#rate = Number(v); if (t !== null) this.currentTime = t; }
-    get currentTime() { if (this.#state === "idle") return null; if (this.#from === null) return this.#held; const t = (now() - this.#from) * this.#rate; return this.#rate > 0 ? Math.min(t, this.#end) : Math.max(t, 0); }
-    set currentTime(v) { if (v === null) return; this.#held = Number(v); if (this.#state === "idle") this.#state = "paused"; if (this.#state !== "paused") { this.#from = this.#rate ? now() - this.#held / this.#rate : now(); this.#state = "running"; this.#plan(); } }
-    #plan() {
-      clearTimer(this.#timer);
-      if (this.#state !== "running" || !this.#rate) return;
-      const end = this.#end, t = this.currentTime, left = (this.#rate > 0 ? end - t : t) / Math.abs(this.#rate);
-      if (left !== Infinity) this.#timer = addTimer(() => this.#finish(), Math.max(0, left), [], false);
-    }
-    #finish() {
-      this.#held = this.#rate > 0 ? this.#end : 0; this.#from = null; this.#state = "finished"; running.delete(this);
-      if (this.effect && /^(forwards|both)$/.test(this.effect.getTiming().fill)) this.#put();
-      if (this.#done.open) { this.#done.open = false; this.#done.resolve(this); }
-      const at = this.#held;
-      dispatchEvent(this, new AnimationPlaybackEvent("finish", { currentTime: at, timelineTime: now() }));
-    }
-    #put() { const el = this.effect.target; if (el) for (const [k, v] of Object.entries(lastFrame(this.effect))) if (!/^(offset|computedOffset|easing|composite)$/.test(k) && v !== undefined && v !== null) setStyle(el, k, v); }
-    play() {
-      if (!this.#done.open) this.#new();
-      if (this.#state === "idle" || this.#state === "finished") this.#held = this.#rate >= 0 ? 0 : this.#end; else if (this.#state === "running") return;
-      this.#state = "running"; running.add(this); this.#from = this.#rate ? now() - this.#held / this.#rate : now(); this.#plan();
-    }
-    pause() { const t = this.currentTime; clearTimer(this.#timer); this.#held = t === null ? 0 : t; this.#from = null; this.#state = "paused"; running.add(this); }
-    finish() { if (!this.#rate || (this.#rate > 0 && this.#end === Infinity)) throw new DOMException("The animation has no end", "InvalidStateError"); clearTimer(this.#timer); this.#finish(); }
-    cancel() {
-      if (this.#state === "idle") return;
-      clearTimer(this.#timer); this.#state = "idle"; this.#from = null; running.delete(this);
-      if (this.#done.open) { this.#done.reject(new DOMException("The animation was cancelled", "AbortError")); }
-      this.#new();
-      addTimer(() => dispatchEvent(this, new AnimationPlaybackEvent("cancel")), 0, [], false);
-    }
-    reverse() { this.#rate = -this.#rate; this.#state = this.#state === "running" ? "paused" : this.#state; if (this.#state === "finished") { this.#held = this.#rate < 0 ? this.#end : 0; this.#state = "paused"; } this.play(); }
-    updatePlaybackRate(v) { this.playbackRate = v; }
-    persist() {}
-    commitStyles() { if (this.effect) this.#put(); }
-  }
-  handlersOf(Animation, ["finish", "cancel", "remove"]);
-  class AnimationTimeline { get currentTime() { return now(); } }
-  class DocumentTimeline extends AnimationTimeline {}
-  const docTimeline = new DocumentTimeline();
-  const put = (o, k, value) => Object.defineProperty(o, k, { value, writable: true, configurable: true });
-  put(Element.prototype, "animate", { animate(frames, o) { const a = new Animation(new KeyframeEffect(this, frames, o)); if (o && o.id) a.id = String(o.id); a.play(); return a; } }.animate);
-  put(Element.prototype, "getAnimations", { getAnimations(o) { return [...running].filter((a) => a.effect && a.effect.target && (a.effect.target === this || (o && o.subtree && this.contains(a.effect.target)))); } }.getAnimations);
-  put(page.Document.prototype, "getAnimations", { getAnimations() { return [...running]; } }.getAnimations);
-  Object.defineProperty(page.Document.prototype, "timeline", { get() { return docTimeline; }, configurable: true });
-
   // ------------------------------------------------------------- events
   const kind = (name, base, fields) => ({ [name]: class extends base { constructor(t, i) { super(t, i); i = i || {}; for (const [k, v] of Object.entries(fields)) this[k] = i[k] === undefined ? v : i[k]; } } })[name];
   const { UIEvent, MouseEvent } = page;
@@ -263,7 +182,7 @@ globalThis.__c_more = function (nat, page) {
   return {
     api: {
       DOMPointReadOnly, DOMPoint, DOMRectReadOnly, DOMRect, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry, MediaQueryList, MediaQueryListEvent,
-      Animation, AnimationEffect: KeyframeEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent, ...events, DataTransfer, ImageData, MutationRecord, TaskSignal, scheduler, ...names,
+      ...events, DataTransfer, ImageData, MutationRecord, TaskSignal, scheduler, ...names,
     },
     matchMedia: (q) => new MediaQueryList(q), rect, moved, listens, lockManager,
   };

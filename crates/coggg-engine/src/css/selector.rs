@@ -61,8 +61,9 @@ pub enum PseudoClass {
     LastChild,
     OnlyChild,
     /// `:nth-child(an+b)`: (a, b)
-    NthChild(i32, i32),
-    NthLastChild(i32, i32),
+    /// `:nth-child(2n+1 of .a)`: with what is counted, if not everything.
+    NthChild(i32, i32, Vec<Selector>),
+    NthLastChild(i32, i32, Vec<Selector>),
     FirstOfType,
     LastOfType,
     OnlyOfType,
@@ -100,6 +101,12 @@ pub enum PseudoClass {
     Dir(String),
     /// `:scope`: where a script is looking, else the root.
     Scope,
+    /// `:state(x)`: what a component says of itself.
+    State(String),
+    /// `:host`, `:host(.a)`: the element whose shadow tree the rule is in.
+    Host(Option<Box<Selector>>),
+    /// `:host-context(.a)`: that, inside of something.
+    HostContext(Box<Selector>),
     /// `:defined`: not an element still waiting for its script.
     Defined,
     /// `:invalid`, `:popover-open` and other states of single elements.
@@ -111,6 +118,8 @@ pub enum PseudoClass {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Compound {
+    /// It has a `*`.
+    pub any: bool,
     pub tag: Option<String>,
     pub id: Option<String>,
     pub classes: Vec<String>,
@@ -118,6 +127,10 @@ pub struct Compound {
     pub pseudos: Vec<PseudoClass>,
     /// `::before`, `::placeholder`, … (the selector then matches nothing).
     pub pseudo_element: Option<String>,
+    /// `::slotted(.a)`: what is put into a slot of the shadow tree.
+    pub slotted: Option<Box<Selector>>,
+    /// `::part(a b)`: what a component lets be styled from outside.
+    pub parts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +209,11 @@ impl Selector {
             if c.tag.is_some() {
                 s.types += 1;
             }
-            if c.pseudo_element.is_some() {
+            if c.pseudo_element.is_some() || !c.parts.is_empty() {
+                s.types += 1;
+            }
+            if let Some(l) = &c.slotted {
+                s = add(s, l.specificity());
                 s.types += 1;
             }
             for p in &c.pseudos {
@@ -207,6 +224,14 @@ impl Selector {
                         s = add(s, most.unwrap_or_default());
                     }
                     PseudoClass::Where(_) => {}
+                    PseudoClass::NthChild(_, _, l) | PseudoClass::NthLastChild(_, _, l) => {
+                        s.classes += 1;
+                        s = add(s, max_of(l));
+                    }
+                    PseudoClass::Host(Some(l)) | PseudoClass::HostContext(l) => {
+                        s = add(s, l.specificity());
+                        s.classes += 1;
+                    }
                     _ => s.classes += 1,
                 }
             }
@@ -215,26 +240,57 @@ impl Selector {
     }
 
     pub fn matches(&self, doc: &Document, node: NodeId) -> bool {
-        if self.compounds.is_empty() {
+        self.matches_in(doc, node, None)
+    }
+
+    /// [`Selector::matches`] for a rule in the shadow tree under `scope`.
+    pub fn matches_in(&self, doc: &Document, node: NodeId, scope: Option<NodeId>) -> bool {
+        let Some(end) = self.compounds.last() else {
             return false;
-        }
+        };
         let last = self.compounds.len() - 1;
         // A generated ::before/::after element is matched by selectors that
         // end in that pseudo-element and otherwise match its host.
-        if let Some(pe) = doc.generated_pseudo(node) {
-            if !self.compounds[last]
-                .pseudo_element
-                .as_deref()
-                .is_some_and(|p| p == pe)
-            {
+        let made = doc.generated_pseudo(node);
+        if made != end.pseudo_element.as_deref() {
+            return false;
+        }
+        let Some(node) = (match made {
+            Some(_) => doc.parent_element(node),
+            None => Some(node),
+        }) else {
+            return false;
+        };
+        let host = made.is_some();
+        if let Some(what) = &end.slotted {
+            // Any slot on the way that is in this tree.
+            if !what.matches(doc, node) {
                 return false;
             }
-            let Some(host) = doc.parent_element(node) else {
+            let mut slot = doc.slot_of(node);
+            while let Some(s) = slot {
+                if doc.scope_of(s) == scope {
+                    return self.match_at(doc, s, last, host, None, scope);
+                }
+                slot = doc.slot_of(s);
+            }
+            return false;
+        }
+        if !end.parts.is_empty() {
+            let Some(outer) = part_host(doc, node, &end.parts, scope) else {
                 return false;
             };
-            return self.match_at(doc, host, last, true, None);
+            return self.match_at(doc, outer, last, host, None, scope);
         }
-        self.match_from(doc, node, last)
+        self.match_at(doc, node, last, host, None, scope)
+    }
+
+    /// Whether it is about something outside of its own tree: the host, what
+    /// is in slots, or parts of components.
+    pub fn reaches_out(&self) -> bool {
+        self.compounds.last().is_some_and(|c| {
+            c.slotted.is_some() || !c.parts.is_empty() || c.pseudos.iter().any(PseudoClass::is_host)
+        })
     }
 
     /// `"before"`/`"after"` when the selector targets that pseudo-element.
@@ -255,15 +311,16 @@ impl Selector {
                 | PseudoClass::FocusVisible
                 | PseudoClass::FocusWithin
                 | PseudoClass::Target => true,
-                PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l) => dyn_list(l),
+                PseudoClass::Not(l)
+                | PseudoClass::Is(l)
+                | PseudoClass::Where(l)
+                | PseudoClass::NthChild(_, _, l)
+                | PseudoClass::NthLastChild(_, _, l) => dyn_list(l),
+                PseudoClass::Host(Some(s)) | PseudoClass::HostContext(s) => s.is_dynamic(),
                 PseudoClass::Has(l) => l.iter().any(|(_, s)| s.is_dynamic()),
                 _ => false,
-            })
+            }) || c.slotted.as_ref().is_some_and(|s| s.is_dynamic())
         })
-    }
-
-    fn match_from(&self, doc: &Document, node: NodeId, idx: usize) -> bool {
-        self.match_at(doc, node, idx, false, None)
     }
 
     /// `anchor`: the element the selector must start from, and how, inside
@@ -275,26 +332,28 @@ impl Selector {
         idx: usize,
         host: bool,
         anchor: Option<(Combinator, NodeId)>,
+        scope: Option<NodeId>,
     ) -> bool {
-        if !compound_matches_ex(&self.compounds[idx], doc, node, host) {
+        if !compound_matches_ex(&self.compounds[idx], doc, node, host, scope) {
             return false;
         }
         if idx == 0 {
             return anchor.is_none_or(|(how, from)| related(doc, from, how, node));
         }
-        let next = |n: NodeId| self.match_at(doc, n, idx - 1, false, anchor);
+        let next = |n: NodeId| self.match_at(doc, n, idx - 1, false, anchor, scope);
+        let up = |n: NodeId| above(doc, n, scope);
         match self.combinators[idx - 1] {
-            Combinator::Child => match doc.parent_element(node) {
+            Combinator::Child => match up(node) {
                 Some(p) => next(p),
                 None => false,
             },
             Combinator::Descendant => {
-                let mut cur = doc.parent_element(node);
+                let mut cur = up(node);
                 while let Some(p) = cur {
                     if next(p) {
                         return true;
                     }
-                    cur = doc.parent_element(p);
+                    cur = up(p);
                 }
                 false
             }
@@ -316,11 +375,65 @@ impl Selector {
     }
 }
 
+/// The element above `node` as a rule in the shadow tree `scope` sees it: at
+/// the top of the tree, its host.
+fn above(doc: &Document, node: NodeId, scope: Option<NodeId>) -> Option<NodeId> {
+    match scope {
+        Some(root) if doc.parent(node) == Some(root) => doc.host_of(root),
+        Some(root) if doc.host_of(root) == Some(node) => None,
+        _ => doc.parent_element(node),
+    }
+}
+
+/// The component in the tree `scope` that has `node` as one of these parts,
+/// itself or passed on (`exportparts`).
+fn part_host(
+    doc: &Document,
+    node: NodeId,
+    parts: &[String],
+    scope: Option<NodeId>,
+) -> Option<NodeId> {
+    let own = doc.element(node)?.attr("part")?;
+    let mut names: Vec<String> = own.split_ascii_whitespace().map(str::to_string).collect();
+    let mut root = doc.scope_of(node)?;
+    for _ in 0..50 {
+        let host = doc.host_of(root)?;
+        if doc.scope_of(host) == scope {
+            return parts.iter().all(|p| names.contains(p)).then_some(host);
+        }
+        let passed = doc.element(host)?.attr("exportparts")?;
+        names = passed
+            .split(',')
+            .filter_map(|p| {
+                let (a, b) = p.split_once(':').unwrap_or((p, p));
+                let known = names.iter().any(|n| n == a.trim());
+                known.then(|| b.trim().to_string())
+            })
+            .collect();
+        root = doc.scope_of(host)?;
+    }
+    None
+}
+
+impl PseudoClass {
+    fn is_host(&self) -> bool {
+        match self {
+            PseudoClass::Host(_) | PseudoClass::HostContext(_) => true,
+            PseudoClass::Is(l) | PseudoClass::Where(l) | PseudoClass::Not(l) => l.iter().any(|s| {
+                s.compounds
+                    .last()
+                    .is_some_and(|c| c.pseudos.iter().any(PseudoClass::is_host))
+            }),
+            _ => false,
+        }
+    }
+}
+
 /// Whether `node` is where `how` leads to from `from`.
 fn related(doc: &Document, from: NodeId, how: Combinator, node: NodeId) -> bool {
     match how {
         Combinator::Child => doc.parent_element(node) == Some(from),
-        Combinator::Descendant => node != from && is_self_or_ancestor(doc, from, Some(node)),
+        Combinator::Descendant => node != from && doc.contains(from, node),
         Combinator::NextSibling => prev_element_sibling(doc, node) == Some(from),
         Combinator::SubsequentSibling => {
             let (all, at) = element_siblings(doc, node);
@@ -332,8 +445,9 @@ fn related(doc: &Document, from: NodeId, how: Combinator, node: NodeId) -> bool 
 /// `:has()`: whether an element that `s` matches is related to `node` so.
 fn has(doc: &Document, node: NodeId, how: Combinator, s: &Selector) -> bool {
     let last = s.compounds.len() - 1;
-    let fits =
-        |n: NodeId| doc.element(n).is_some() && s.match_at(doc, n, last, false, Some((how, node)));
+    let fits = |n: NodeId| {
+        doc.element(n).is_some() && s.match_at(doc, n, last, false, Some((how, node)), None)
+    };
     let below = |top: NodeId| doc.descendants(top).into_iter().skip(1).any(fits);
     match how {
         Combinator::Child if last == 0 => doc.node(node).children.iter().copied().any(fits),
@@ -427,7 +541,7 @@ fn disabled(doc: &Document, node: NodeId) -> bool {
     false
 }
 
-fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
+fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId, scope: Option<NodeId>) -> bool {
     let el = doc.element(node).expect("element");
     let tag = el.tag.as_str();
     let same_type = |sibs: &[NodeId]| -> Vec<NodeId> {
@@ -443,10 +557,15 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
             i + 1 == s.len()
         }
         PseudoClass::OnlyChild => element_siblings(doc, node).0.len() == 1,
-        PseudoClass::NthChild(a, b) => nth(*a, *b, element_siblings(doc, node).1 as i32 + 1),
-        PseudoClass::NthLastChild(a, b) => {
-            let (s, i) = element_siblings(doc, node);
-            nth(*a, *b, (s.len() - i) as i32)
+        PseudoClass::NthChild(a, b, of) | PseudoClass::NthLastChild(a, b, of) => {
+            let last = matches!(p, PseudoClass::NthLastChild(..));
+            let (mut s, _) = element_siblings(doc, node);
+            if !of.is_empty() {
+                s.retain(|n| of.iter().any(|x| x.matches_in(doc, *n, scope)));
+            }
+            s.iter()
+                .position(|n| *n == node)
+                .is_some_and(|i| nth(*a, *b, if last { s.len() - i } else { i + 1 } as i32))
         }
         PseudoClass::FirstOfType | PseudoClass::LastOfType | PseudoClass::OnlyOfType => {
             let (s, _) = element_siblings(doc, node);
@@ -478,9 +597,27 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
                 NodeData::Text(t) => t.is_empty(),
                 _ => doc.is_generated(c),
             }),
-        PseudoClass::Not(list) => !list.iter().any(|s| s.matches(doc, node)),
+        PseudoClass::Not(list) => !list.iter().any(|s| s.matches_in(doc, node, scope)),
         PseudoClass::Is(list) | PseudoClass::Where(list) => {
-            list.iter().any(|s| s.matches(doc, node))
+            list.iter().any(|s| s.matches_in(doc, node, scope))
+        }
+        PseudoClass::State(name) => {
+            let of = doc.shadows.states.get(&node);
+            of.is_some_and(|all| all.contains(name))
+        }
+        PseudoClass::Host(what) => {
+            scope.is_some_and(|r| doc.host_of(r) == Some(node))
+                && what.as_ref().is_none_or(|s| s.matches(doc, node))
+        }
+        PseudoClass::HostContext(what) => {
+            let mut cur = Some(node).filter(|n| scope.is_some_and(|r| doc.host_of(r) == Some(*n)));
+            while let Some(n) = cur {
+                if what.matches(doc, n) {
+                    return true;
+                }
+                cur = doc.flat_parent(n);
+            }
+            false
         }
         PseudoClass::Link => matches!(tag, "a" | "area") && el.attr("href").is_some(),
         PseudoClass::Checked => match tag {
@@ -523,8 +660,8 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId) -> bool {
         }
         PseudoClass::Hover => is_self_or_ancestor(doc, node, doc.state.hover),
         PseudoClass::Active => is_self_or_ancestor(doc, node, doc.state.active),
-        PseudoClass::Focus => doc.state.focus == Some(node),
-        PseudoClass::FocusVisible => doc.state.focus == Some(node) && doc.state.focus_visible,
+        PseudoClass::Focus => focused(doc, node),
+        PseudoClass::FocusVisible => doc.state.focus_visible && focused(doc, node),
         PseudoClass::FocusWithin => is_self_or_ancestor(doc, node, doc.state.focus),
         PseudoClass::Target => doc
             .state
@@ -621,6 +758,18 @@ fn live(doc: &Document, node: NodeId, state: Live) -> bool {
     }
 }
 
+/// Whether `node` has the focus, or something in its shadow tree has.
+fn focused(doc: &Document, node: NodeId) -> bool {
+    let mut at = doc.state.focus;
+    while let Some(n) = at {
+        if n == node {
+            return true;
+        }
+        at = doc.scope_of(n).and_then(|r| doc.host_of(r));
+    }
+    false
+}
+
 /// Whether `node` is `target` or one of its ancestors.
 fn is_self_or_ancestor(doc: &Document, node: NodeId, target: Option<NodeId>) -> bool {
     let mut cur = target;
@@ -628,14 +777,20 @@ fn is_self_or_ancestor(doc: &Document, node: NodeId, target: Option<NodeId>) -> 
         if n == node {
             return true;
         }
-        cur = doc.parent_element(n);
+        cur = doc.flat_parent(n);
     }
     false
 }
 
 /// `host`: the compound is being tested against a generated element's host,
 /// so its pseudo-element part is already accounted for.
-fn compound_matches_ex(c: &Compound, doc: &Document, node: NodeId, host: bool) -> bool {
+fn compound_matches_ex(
+    c: &Compound,
+    doc: &Document,
+    node: NodeId,
+    host: bool,
+    scope: Option<NodeId>,
+) -> bool {
     let Some(el) = doc.element(node) else {
         return false;
     };
@@ -644,6 +799,18 @@ fn compound_matches_ex(c: &Compound, doc: &Document, node: NodeId, host: bool) -
     }
     if doc.is_generated(node) {
         return false;
+    }
+    // From inside its shadow tree, an element is nothing but the host.
+    if scope.is_some_and(|r| doc.host_of(r) == Some(node)) {
+        return c.tag.is_none()
+            && c.id.is_none()
+            && c.classes.is_empty()
+            && c.attrs.is_empty()
+            && !c.any
+            && c.pseudos.iter().any(PseudoClass::is_host)
+            && c.pseudos
+                .iter()
+                .all(|p| pseudo_matches(p, doc, node, scope));
     }
     if let Some(t) = &c.tag {
         if *t != el.tag {
@@ -657,7 +824,9 @@ fn compound_matches_ex(c: &Compound, doc: &Document, node: NodeId, host: bool) -
     }
     c.classes.iter().all(|cl| el.has_class(cl))
         && c.attrs.iter().all(|a| attr_matches(a, el.attr(&a.name)))
-        && c.pseudos.iter().all(|p| pseudo_matches(p, doc, node))
+        && c.pseudos
+            .iter()
+            .all(|p| pseudo_matches(p, doc, node, scope))
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -814,9 +983,23 @@ impl Parser<'_> {
         if self.peek() == Some(':') {
             self.i += 1;
             let name = self.ident()?.to_ascii_lowercase();
+            let mut arg = None;
             if self.peek() == Some('(') {
                 self.i += 1;
-                self.paren_arg()?;
+                arg = Some(self.paren_arg()?);
+            }
+            match (name.as_str(), arg) {
+                ("slotted", Some(a)) => {
+                    let mut l = parse_selector_list(&a)?;
+                    let one = l.pop().filter(|s| l.is_empty() && s.compounds.len() == 1)?;
+                    comp.slotted = Some(Box::new(one));
+                    return Some(());
+                }
+                ("part", Some(a)) => {
+                    comp.parts = a.split_whitespace().map(str::to_string).collect();
+                    return (!comp.parts.is_empty()).then_some(());
+                }
+                _ => {}
             }
             comp.pseudo_element = Some(name);
             return Some(());
@@ -832,12 +1015,17 @@ impl Parser<'_> {
                 }
                 "where" => PseudoClass::Where(parse_forgiving(&arg)),
                 "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
-                    // `an+b of S` is read as plain `an+b`.
-                    let ab = arg.split(" of ").next().unwrap_or("");
+                    let low = arg.to_ascii_lowercase();
+                    let at = low.find(" of ").filter(|_| name.ends_with("child"));
+                    let ab = at.map_or(&arg[..], |i| &arg[..i]);
+                    let of = match at {
+                        Some(i) => parse_selector_list(&arg[i + 4..])?,
+                        None => Vec::new(),
+                    };
                     let (a, b) = parse_nth(ab)?;
                     match name.as_str() {
-                        "nth-child" => PseudoClass::NthChild(a, b),
-                        "nth-last-child" => PseudoClass::NthLastChild(a, b),
+                        "nth-child" => PseudoClass::NthChild(a, b, of),
+                        "nth-last-child" => PseudoClass::NthLastChild(a, b, of),
                         "nth-of-type" => PseudoClass::NthOfType(a, b),
                         _ => PseudoClass::NthLastOfType(a, b),
                     }
@@ -850,9 +1038,16 @@ impl Parser<'_> {
                         .collect(),
                 ),
                 "dir" => PseudoClass::Dir(arg.trim().to_ascii_lowercase()),
-                "host" | "host-context" | "state" | "active-view-transition-type" => {
-                    PseudoClass::Dynamic(name)
+                "host" | "host-context" => {
+                    let mut l = parse_selector_list(&arg)?;
+                    let one = l.pop().filter(|s| l.is_empty() && s.compounds.len() == 1)?;
+                    match name.as_str() {
+                        "host" => PseudoClass::Host(Some(Box::new(one))),
+                        _ => PseudoClass::HostContext(Box::new(one)),
+                    }
                 }
+                "state" => PseudoClass::State(arg.trim().to_string()),
+                "active-view-transition-type" => PseudoClass::Dynamic(name),
                 _ => return None,
             };
             comp.pseudos.push(p);
@@ -898,9 +1093,9 @@ impl Parser<'_> {
             "modal" => PseudoClass::Live(Live::Modal),
             "popover-open" => PseudoClass::Live(Live::PopoverOpen),
             "open" => PseudoClass::Live(Live::Open),
-            // What CoGgg has none of: shadow trees, films playing and so on.
-            "host"
-            | "visited"
+            "host" => PseudoClass::Host(None),
+            // What CoGgg has none of: films playing and so on.
+            "visited"
             | "target-within"
             | "user-invalid"
             | "user-valid"
@@ -934,6 +1129,7 @@ impl Parser<'_> {
             match c {
                 '*' if !any => {
                     self.i += 1;
+                    comp.any = true;
                 }
                 '#' | '.' => {
                     self.i += 1;

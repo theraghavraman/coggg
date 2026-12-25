@@ -10,3 +10,10 @@ rust-version.workspace = true
 coggg-js = { workspace = true }
 fontdue = "0.9"
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
+# What fonts make of Arabic, Hindi and the like, and where such text goes.
+rustybuzz = "0.20"
+self_cell = "1"
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+unicode-script = "0.5"
+unicode-segmentation = "1"

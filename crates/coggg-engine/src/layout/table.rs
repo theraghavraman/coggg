@@ -1157,6 +1157,10 @@ fn layout_table_boxes(
     let content_x = outer_x + border[3] + pad[3];
     let content_y = table_top + border[0] + pad[0];
 
+    let rtl = match &src {
+        TableSrc::Element(b) => ctx.style(b.node).rtl,
+        TableSrc::Anonymous { parent, .. } => ctx.style(*parent).rtl,
+    };
     // --- cell content layout at final widths -------------------------------
     struct Laid {
         lb: LayoutBox,
@@ -1172,7 +1176,11 @@ fn layout_table_boxes(
     let mut laid: Vec<Laid> = Vec::with_capacity(grid.cells.len());
     for (ci, c) in grid.cells.iter().enumerate() {
         let w = cell_w(c);
-        let x = content_x + col_x.get(c.col).copied().unwrap_or(0.0);
+        let left = col_x.get(c.col).copied().unwrap_or(0.0);
+        let x = match rtl {
+            true => content_x + grid_w - left - w,
+            false => content_x + left,
+        };
         let b = cell_borders[ci];
         let lb = match c.src {
             CellSrc::Element(bb) => {
@@ -1240,6 +1248,9 @@ fn layout_table_boxes(
                     border_colors: None,
                     layer: Layer::Normal,
                     stuck: 0.0,
+                    moved: (0.0, 0.0),
+                    cut: (false, false),
+                    rules: Vec::new(),
                     order: 0,
                     area: None,
                     fit: Default::default(),
@@ -1271,6 +1282,9 @@ fn layout_table_boxes(
                     border_colors: None,
                     layer: Layer::Normal,
                     stuck: 0.0,
+                    moved: (0.0, 0.0),
+                    cut: (false, false),
+                    rules: Vec::new(),
                     order: 0,
                     area: None,
                     fit: Default::default(),
@@ -1504,6 +1518,9 @@ fn layout_table_boxes(
             border_colors: None,
             layer: Layer::Normal,
             stuck: 0.0,
+            moved: (0.0, 0.0),
+            cut: (false, false),
+            rules: Vec::new(),
             order: 0,
             area: None,
             fit: Default::default(),
@@ -1543,6 +1560,9 @@ fn layout_table_boxes(
                     border_colors: None,
                     layer: Layer::Normal,
                     stuck: 0.0,
+                    moved: (0.0, 0.0),
+                    cut: (false, false),
+                    rules: Vec::new(),
                     order: 0,
                     area: None,
                     fit: Default::default(),
@@ -1592,6 +1612,9 @@ fn layout_table_boxes(
         },
         layer: Layer::Normal,
         stuck: 0.0,
+        moved: (0.0, 0.0),
+        cut: (false, false),
+        rules: Vec::new(),
         order: 0,
         area: None,
         fit: Default::default(),
@@ -1642,6 +1665,9 @@ fn layout_table_boxes(
         border_colors: None,
         layer: Layer::Normal,
         stuck: 0.0,
+        moved: (0.0, 0.0),
+        cut: (false, false),
+        rules: Vec::new(),
         order: 0,
         area: None,
         fit: Default::default(),

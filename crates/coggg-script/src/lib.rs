@@ -27,7 +27,9 @@ mod canvas;
 mod geometry;
 mod keys;
 mod modules;
+mod motion;
 mod rendered;
+mod shadows;
 mod webgl;
 mod worlds;
 
@@ -59,12 +61,15 @@ pub use worlds::is_world;
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 12] = [
+const PARTS: [&str; 15] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
     include_str!("more.js"),
     include_str!("dom.js"),
+    include_str!("standards.js"),
+    include_str!("shadow.js"),
+    include_str!("motion.js"),
     include_str!("canvas.js"),
     include_str!("workers.js"),
     include_str!("idb.js"),
@@ -225,6 +230,8 @@ pub struct Env {
     pub db: Option<Db>,
     /// `document.cookie` as the page may read it.
     pub cookie: String,
+    /// `document.referrer`
+    pub referrer: String,
     /// Milliseconds since the page's scripts started.
     pub now_ms: f64,
     /// The element with focus, if any.
@@ -317,7 +324,7 @@ pub struct FetchCall {
     /// `credentials: "include"` or `withCredentials`.
     pub include_credentials: bool,
     /// Its `mode`, `redirect`, `credentials` and `cache`.
-    pub how: [String; 4],
+    pub how: [String; 6],
 }
 
 /// The answer to a [`FetchCall`], but for its body.
@@ -435,6 +442,8 @@ pub struct Outcome {
     pub stored: bool,
     /// Something was drawn on a canvas: show the page again.
     pub painted: bool,
+    /// Animations have changed.
+    pub moved: bool,
     /// `<img>` elements whose `src` was set: load them, and tell them when
     /// they are here, even if the picture already was.
     pub images: Vec<NodeId>,
@@ -479,6 +488,7 @@ impl Outcome {
         self.mutated |= o.mutated;
         self.new_rules |= o.new_rules;
         self.painted |= o.painted;
+        self.moved |= o.moved;
         self.stored |= o.stored;
         self.images.extend(o.images);
         self.fetches.extend(o.fetches);
@@ -567,6 +577,8 @@ struct Host {
     new_rules: bool,
     /// `env.styles` are of before the page changed.
     stale: bool,
+    /// Another number after every change.
+    version: u64,
     /// Works out styles once the page has changed.
     probe: Option<Probe>,
     storage: [StorageArea; 2],
@@ -581,6 +593,7 @@ impl Host {
     fn changed(&mut self) {
         self.out.mutated = true;
         self.stale = true;
+        self.version = unique();
         self.env.laid_out = false;
     }
 
@@ -588,7 +601,7 @@ impl Host {
     fn sheets_under(&mut self, id: NodeId) {
         if !self.new_rules {
             let is_sheet = |n: NodeId| matches!(self.doc.tag(n), Some("style" | "link"));
-            self.new_rules = is_sheet(id) || self.doc.descendants(id).into_iter().any(is_sheet);
+            self.new_rules = self.doc.whole(id).into_iter().any(is_sheet);
         }
     }
 
@@ -741,7 +754,7 @@ fn matching(doc: &mut Document, root: NodeId, sels: &[Selector], first: bool) ->
 
 /// Whether `id` is in the document (not detached).
 fn connected(doc: &Document, id: NodeId) -> bool {
-    doc.contains(doc.root(), id)
+    doc.is_attached(id)
 }
 
 /// Inserting a `<script>` runs it (inline now, `src` once loaded).
@@ -749,7 +762,7 @@ fn note_inserted_scripts(h: &mut Host, id: NodeId) {
     if !connected(&h.doc, id) {
         return;
     }
-    for n in h.doc.descendants(id) {
+    for n in h.doc.whole(id) {
         match h.doc.tag(n) {
             Some("script") => {}
             Some("style" | "link") => {
@@ -883,6 +896,16 @@ fn register_natives(vm: &mut Vm) {
             })
         })
     });
+    native!(vm, "__c_doctype", 1, |vm, a| {
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            Ok(match &h.doc.node(id).data {
+                NodeData::Doctype(d) => s(d),
+                _ => Value::Null,
+            })
+        })
+    });
     native!(vm, "__c_innerText", 1, |vm, a| {
         let n = numbers(vm, a);
         host(vm, |h| {
@@ -896,7 +919,8 @@ fn register_natives(vm: &mut Vm) {
                         return Some(style.into());
                     }
                     let probe = h.probe.get_or_insert_with(|| Probe::new(&styles));
-                    probe.style(doc, id).as_ref().map(rendered::Look::from)
+                    let node = probe.node(doc, id, h.version);
+                    node.map(|n| rendered::Look::from(&n.computed))
                 })
             });
             Ok(s(&shown.unwrap_or_else(|| h.doc.text_content(id))))
@@ -989,7 +1013,12 @@ fn register_natives(vm: &mut Vm) {
         Ok(strings_array(vm, &names))
     });
     native!(vm, "__c_create", 1, |vm, a| {
-        let tag = arg_str(vm, a, 0)?.to_ascii_lowercase();
+        let tag = arg_str(vm, a, 0)?;
+        if let Some(d) = tag.strip_prefix("!doctype ") {
+            let data = NodeData::Doctype(d.to_string());
+            return host(vm, |h| Ok(Value::from(h.doc.create(data).0 as f64)));
+        }
+        let tag = tag.to_ascii_lowercase();
         if tag.is_empty() || tag.starts_with(':') || tag.contains(char::is_whitespace) {
             return vm.throw(P::Error, &format!("'{tag}' is not a valid tag name"));
         }
@@ -1332,14 +1361,42 @@ fn register_natives(vm: &mut Vm) {
                 true => (0.0, sy),
                 false => (sy, 0.0),
             };
+            // Then where it was laid out, on the page.
+            let laid = g.laid.get(&id).or(g.rects.get(&id)).copied();
             Ok(g.rects
                 .get(&id)
-                .map(|r| [r[0], r[1] - up, r[2], r[3], r[1] + down]))
+                .zip(laid)
+                .map(|(r, l)| [r[0], r[1] - up, r[2], r[3], l[1] + down, l[0], l[2], l[3]]))
         })?;
         Ok(match r {
             Some(r) => array(vm, r.into_iter().map(|v| Value::from(v as f64)).collect()),
             None => Value::Null,
         })
+    });
+    native!(vm, "__c_rects", 1, |vm, a| {
+        // Each part of an element in lines of text: x, y, width, height.
+        let n = numbers(vm, a);
+        let r = host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let sy = h.env.scroll_y;
+            let Some(g) = h.geometry() else {
+                return Ok(Vec::new());
+            };
+            let up = if g.fixed.contains(&id) { 0.0 } else { sy };
+            let layout = g.layout.clone();
+            let mut all = Vec::new();
+            if layout.find(id).is_none() {
+                for r in layout.inline_rects(id) {
+                    let r = layout.seen(&h.doc, id, r);
+                    all.extend([r.x, r.y - up, r.width, r.height]);
+                }
+            }
+            Ok(all)
+        })?;
+        Ok(array(
+            vm,
+            r.into_iter().map(|v| Value::from(v as f64)).collect(),
+        ))
     });
     native!(vm, "__c_at", 2, |vm, a| {
         // The element at a point of the window.
@@ -1503,8 +1560,14 @@ fn register_natives(vm: &mut Vm) {
                 "ratio" => Value::from(if h.env.ratio > 0.0 { h.env.ratio } else { 1.0 }),
                 "scrollY" => Value::from(h.env.scroll_y as f64),
                 "cookie" => s(&h.env.cookie),
+                "referrer" => s(&h.env.referrer),
+                "quirks" => Value::from(h.doc.quirks_mode()),
+                "xhtml" => Value::from(h.doc.xhtml),
+                // The time of the last frame, which animations go by.
+                "frame" => Value::from(h.doc.motion.lock().now),
                 "now" => Value::from(h.env.now_ms + h.begun.elapsed().as_secs_f64() * 1e3),
                 "pageHeight" => Value::from(h.geometry().map_or(0.0, |g| g.height as f64)),
+                "laidOut" => Value::from(h.geometry().is_some()),
                 "focus" => Value::from(h.env.focus.map_or(-1.0, |n| n.0 as f64)),
                 "caretStart" => Value::from(h.env.caret.0 as f64),
                 "caretEnd" => Value::from(h.env.caret.1 as f64),
@@ -1540,6 +1603,34 @@ fn register_natives(vm: &mut Vm) {
             }
         }))
     });
+    native!(vm, "__c_style", 2, |vm, a| {
+        // style(what, declarations, name, value, important): declarations as
+        // `element.style` has them.
+        use coggg_engine::css::written::Block;
+        let what = arg_str(vm, a, 0)?;
+        let text = arg_str(vm, a, 1)?;
+        let mut b = Block::parse(&text);
+        Ok(match what.as_str() {
+            "text" => s(&b.text()),
+            "names" => strings_array(vm, &b.names()),
+            "get" => {
+                let name = arg_str(vm, a, 2)?;
+                s(&b.get(&name))
+            }
+            "important" => {
+                let name = arg_str(vm, a, 2)?;
+                Value::from(b.important(&name))
+            }
+            _ => {
+                let (name, value) = (arg_str(vm, a, 2)?, arg_str(vm, a, 3)?);
+                let important = vm.arg(a, 4).truthy();
+                match b.set(&name, &value, important) {
+                    true => s(&b.text()),
+                    false => Value::Null,
+                }
+            }
+        })
+    });
     native!(vm, "__c_computed", 2, |vm, a| {
         let n = numbers(vm, a);
         let name = arg_str(vm, a, 1)?;
@@ -1547,32 +1638,61 @@ fn register_natives(vm: &mut Vm) {
             let id = arg_id(h, n, 0)?;
             // The size in pixels, for what is on the page.
             let rect = match name.as_str() {
-                "width" | "height" => h.geometry().and_then(|g| g.rects.get(&id).copied()),
+                "width" | "height" | "transform" | "transform-origin" | "perspective-origin" => h
+                    .geometry()
+                    .and_then(|g| g.laid.get(&id).or(g.rects.get(&id)).copied()),
                 _ if h.new_rules => {
                     h.geometry();
                     None
                 }
                 _ => None,
             };
+            // A grid's tracks as they came out.
+            let grid = match name.starts_with("grid-template-") {
+                true => h.geometry().and_then(|g| g.layout.tracks.get(&id).cloned()),
+                false => None,
+            };
             let Some(styles) = h.env.styles.clone() else {
                 return Ok(Value::Null);
             };
             let old = styles.get(id).filter(|_| !h.stale);
-            if let (Some(vars), true) = (styles.node(id), name.starts_with("--")) {
-                return Ok(s(vars.custom.get(&name).map_or("", |v| v.trim())));
+            if name.starts_with("--") {
+                let node = match h.stale {
+                    false => styles.node(id).map(|n| n.custom.clone()),
+                    true => {
+                        let probe = h.probe.get_or_insert_with(|| Probe::new(&styles));
+                        let node = probe.node(&h.doc, id, h.version);
+                        node.map(|n| n.custom.clone())
+                    }
+                };
+                let v = node.and_then(|c| c.get(&name).cloned());
+                return Ok(s(v.unwrap_or_default().trim()));
             }
             let fresh;
             let style = match old {
                 Some(style) => style,
                 None => {
                     let probe = h.probe.get_or_insert_with(|| Probe::new(&styles));
-                    fresh = probe.style(&h.doc, id);
+                    fresh = probe.node(&h.doc, id, h.version);
                     match &fresh {
-                        Some(style) => style,
+                        Some(node) => &node.computed,
                         None => return Ok(Value::Null),
                     }
                 }
             };
+            if let "grid-template-columns" | "grid-template-rows" = name.as_str() {
+                let used = grid.map(|(c, r)| if name.ends_with("columns") { c } else { r });
+                if let Some(t) = used {
+                    return Ok(s(&t));
+                }
+            }
+            if matches!(
+                name.as_str(),
+                "transform" | "transform-origin" | "perspective-origin"
+            ) {
+                let size = rect.map(|r| (r[2], r[3]));
+                return Ok(s(&coggg_engine::style::used_transform(&name, style, size)));
+            }
             if let Some(r) = rect {
                 let wide = name == "width";
                 let border = style.used_border();
@@ -1649,7 +1769,7 @@ fn register_natives(vm: &mut Vm) {
             v => Some(vm.source_bytes(&v).unwrap_or_default()),
         };
         let include_credentials = vm.arg(a, 5).truthy();
-        let mut how = [const { String::new() }; 4];
+        let mut how = [const { String::new() }; 6];
         for (i, h) in how.iter_mut().enumerate() {
             if !vm.arg(a, 6 + i).is_nullish() {
                 *h = arg_str(vm, a, 6 + i)?;
@@ -1745,6 +1865,8 @@ fn register_natives(vm: &mut Vm) {
     });
     bytes::install(vm);
     canvas::install(vm);
+    motion::install(vm);
+    shadows::install(vm);
     webgl::install(vm);
     worlds::install(vm);
     keys::install(vm);
@@ -1813,6 +1935,10 @@ fn register_natives(vm: &mut Vm) {
                     let node = num.filter(|n| *n >= 0.0).map(|n| NodeId(n as usize));
                     h.out.focus = Some(node);
                     h.env.focus = node;
+                    if h.doc.state.focus != node {
+                        h.doc.state.focus = node;
+                        h.changed();
+                    }
                 }
                 "caret" => {
                     let mut n = v.split(' ').filter_map(|n| n.parse::<usize>().ok());
@@ -2080,6 +2206,7 @@ impl PageScript {
             pending_modules: Vec::new(),
             new_rules,
             stale,
+            version: unique(),
             probe: None,
             storage: self.storage.borrow().clone(),
             store: std::mem::take(&mut self.store),
@@ -2352,7 +2479,14 @@ impl PageScript {
             current(vm, sc.node)?;
             // What it imports counts from its own address.
             let r = vm.run_script(&sc.text, sc.url.as_deref().unwrap_or(""));
-            call_global(vm, "__coggg_scriptDone", &[])?;
+            // Nobody but us has the value, or the error, by now.
+            let (Ok(v) | Err(Halt::Throw(v))) = &r else {
+                return r;
+            };
+            let held = vm.hold(v.clone());
+            let done = call_global(vm, "__coggg_scriptDone", &[]);
+            vm.release(held);
+            done?;
             current(vm, None)?;
             r
         };
@@ -2467,6 +2601,29 @@ impl PageScript {
         let now = Value::from(env.now_ms);
         self.enter(doc, env, |vm| call_global(vm, "__coggg_runTimers", &[now]))
             .1
+    }
+
+    /// Whether the page's scripts want to know when it is drawn next.
+    pub fn wants_frame(&mut self) -> bool {
+        !self.stopped()
+            && self
+                .ask("__coggg_wantsFrame", &[])
+                .is_ok_and(|v| v.truthy())
+    }
+
+    /// The page is about to be drawn: animations go on, and
+    /// `requestAnimationFrame` has its turn. `doc.motion` has the time.
+    pub fn frame(&mut self, doc: &mut Document, env: Env) -> Outcome {
+        let (now, notes) = {
+            let mut m = doc.motion.lock();
+            (m.now, m.take_notices())
+        };
+        self.enter(doc, env, |vm| {
+            let notes = motion::notes(vm, &notes);
+            vm.keep(&notes);
+            call_global(vm, "__coggg_frame", &[Value::from(now), notes])
+        })
+        .1
     }
 
     /// Hand a page what arrived for one of its network requests.
@@ -2735,15 +2892,17 @@ fn run_to_the_end(
         if all.is_empty() {
             break;
         }
-        for (p, v) in &all {
-            vm.guard(*p);
-            vm.keep(v);
-        }
+        let held: Vec<_> = (all.iter())
+            .flat_map(|(p, v)| [vm.hold(Value::Obj(*p)), vm.hold(v.clone())])
+            .collect();
         for (p, v) in all {
             let text = describe(&Halt::Throw(v.clone()), vm);
             if !tell(vm, "__coggg_unhandled", &[Value::Obj(p), v]) {
                 errors.push(text);
             }
+        }
+        for h in held {
+            vm.release(h);
         }
         let _ = vm.run_jobs();
     }

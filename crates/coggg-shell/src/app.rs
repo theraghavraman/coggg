@@ -7,8 +7,10 @@ mod extensions;
 mod family;
 mod forms;
 mod frames;
+pub(crate) mod guests;
 pub mod menu;
 pub mod omnibox;
+mod paint;
 mod remote;
 mod room_extensions;
 pub mod room_mode;
@@ -24,6 +26,7 @@ use crate::panel::{self, PLine, Row};
 use crate::textfield::TextField;
 use coggg_browser::clients::Behalf;
 use coggg_browser::framed::Framed;
+use coggg_browser::referrer::Asker;
 use coggg_browser::{
     bundled::DEMO_URL, profile, Fetcher, FontRequest, ImageRequest, NavRequest, Navigation, Page,
     PostData,
@@ -228,6 +231,8 @@ struct Loading {
     generation: u64,
     request: NavRequest,
     url: Url,
+    /// Who asked for it.
+    from: Option<Asker>,
 }
 
 /// A page load the host should run: its generation, address, whether it is
@@ -241,7 +246,7 @@ pub struct FetchJob {
     pub post: Option<PostData>,
     /// The page whose link, form or script asked for it; `None` when the
     /// user did.
-    pub initiator: Option<Url>,
+    pub initiator: Option<Asker>,
     /// Set for a page in a frame.
     pub framed: Option<Arc<Framed>>,
     /// The page's text, when the page around it wrote it (`srcdoc`), and
@@ -337,6 +342,8 @@ struct TabState {
     script_running: Vec<(u64, Arc<AtomicBool>)>,
     script_clock: Instant,
     script_clock_offset: f64,
+    /// When the page's animations last went on, on that clock.
+    last_frame: f64,
     /// Pictures the page's scripts have been told about, by `src`; and
     /// whether there may be more to tell.
     told_images: HashMap<NodeId, String>,
@@ -391,6 +398,7 @@ impl TabState {
             script_running: Vec::new(),
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
+            last_frame: 0.0,
             told_images: HashMap::new(),
             images_news: false,
             crew: None,
@@ -466,6 +474,17 @@ pub struct BrowserApp {
     extensions_seen: u64,
     pictures: std::cell::RefCell<HashMap<String, Option<Rc<coggg_engine::image::RgbaImage>>>>,
     within: Option<frames::Within>,
+    /// In a frame: its page is in another room.
+    guest: Option<Box<guests::Guest>>,
+    /// It is the page of a frame in another room itself, and has this number
+    /// (3.8).
+    is_guest: bool,
+    host_tab: u64,
+    /// In a room, for the window.
+    link: Option<Rc<guests::Link>>,
+    /// In the window: the pages in frames that are in another room than the
+    /// page around them.
+    hosted: Vec<guests::Hosted>,
     frames_placed: Option<PlaceKey>,
     /// Which of them has the keyboard, is under the mouse, and holds it.
     frame_focus: Option<NodeId>,
@@ -565,8 +584,13 @@ pub struct BrowserApp {
     next_frame_ms: Option<u64>,
     /// The form control with keyboard focus.
     control_focus: Option<forms::ControlFocus>,
-    /// An element of another kind that a page script gave the focus.
+    /// An element of another kind that has the focus: a link, or what a
+    /// `tabindex` or a script says.
     script_focus: Option<NodeId>,
+    /// The scripts have told of a change of focus themselves.
+    focus_told: bool,
+    /// The last thing pressed was a key, so who has the focus is shown.
+    by_keys: bool,
     /// How many events are being told to scripts, one because of another.
     telling: u32,
     script: Option<coggg_script::PageScript>,
@@ -576,6 +600,8 @@ pub struct BrowserApp {
     script_running: Vec<(u64, Arc<AtomicBool>)>,
     script_clock: Instant,
     script_clock_offset: f64,
+    /// When the page's animations last went on, on that clock.
+    last_frame: f64,
     /// Pictures the page's scripts have been told about, by `src`; and
     /// whether there may be more to tell.
     told_images: HashMap<NodeId, String>,
@@ -585,6 +611,8 @@ pub struct BrowserApp {
     script_navigations: u32,
     refresh: Option<(Instant, Url)>,
     shown_at: Instant,
+    /// While a link is followed: what it says of the referrer.
+    link_policy: Option<coggg_browser::referrer::Policy>,
     quick_moves: u32,
     /// Scroll position and view size the page's scripts last heard of.
     told: (f32, f32, f32),
@@ -784,6 +812,11 @@ impl BrowserApp {
             pictures: Default::default(),
             frames: Vec::new(),
             within: None,
+            guest: None,
+            is_guest: false,
+            host_tab: 0,
+            link: None,
+            hosted: Vec::new(),
             frames_placed: None,
             frame_focus: None,
             frame_hover: None,
@@ -851,6 +884,8 @@ impl BrowserApp {
             next_frame_ms: None,
             control_focus: None,
             script_focus: None,
+            focus_told: false,
+            by_keys: false,
             telling: 0,
             script: None,
             script_jobs: Vec::new(),
@@ -858,6 +893,7 @@ impl BrowserApp {
             script_running: Vec::new(),
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
+            last_frame: 0.0,
             told_images: HashMap::new(),
             images_news: false,
             crew: None,
@@ -865,6 +901,7 @@ impl BrowserApp {
             refresh: None,
             shown_at: Instant::now(),
             quick_moves: 0,
+            link_policy: None,
             told: (0.0, 0.0, 0.0),
             javascript,
             dropdown: None,
@@ -917,6 +954,11 @@ impl BrowserApp {
         self.height = h.max(240.0);
         self.clamp_scroll();
         self.relayout_panel();
+    }
+
+    /// The window's size in logical pixels.
+    pub fn size(&self) -> (f32, f32) {
+        (self.width, self.height)
     }
 
     fn panel_width(&self) -> f32 {
@@ -1035,8 +1077,10 @@ impl BrowserApp {
             _ => true,
         };
         if stale {
+            self.sync_clock();
             let page = self.page.as_mut()?;
             page.styled.viewport_height = h;
+            page.styled.begin();
             let url = page.url.clone();
             let fonts = &*self.fonts;
             // A bug in the engine on this page shows CoGgg's crash page in
@@ -1137,8 +1181,11 @@ impl BrowserApp {
 
     /// Start a navigation; `post` sends a form's body as a POST and
     /// `initiator` is the page that asked, if one did.
-    fn request_with(&mut self, req: NavRequest, post: Option<PostData>, initiator: Option<Url>) {
+    fn request_with(&mut self, req: NavRequest, post: Option<PostData>, initiator: Option<Asker>) {
         let target = self.nav.target(&req);
+        if self.guest_navigation(&req, target.as_ref(), &post, &initiator) {
+            return;
+        }
         if self.room_navigation(&req, target.as_ref(), &post, &initiator) {
             return;
         }
@@ -1160,6 +1207,7 @@ impl BrowserApp {
             generation: self.generation,
             request: req,
             url: url.clone(),
+            from: initiator.clone(),
         });
         self.pending_fetch = Some(FetchJob {
             generation: self.generation,
@@ -1260,11 +1308,28 @@ impl BrowserApp {
     /// The page shown, when it is a website or a file: requests it starts
     /// are not the user's own. CoGgg's own pages (bookmarks, history) only
     /// list what the user chose.
-    fn initiator(&self) -> Option<Url> {
-        self.page
-            .as_ref()
-            .map(|p| p.url.clone())
-            .filter(|u| u.scheme() != "coggg")
+    fn initiator(&self) -> Option<Asker> {
+        let page = self.page.as_ref().filter(|p| p.url.scheme() != "coggg")?;
+        Some(Asker {
+            url: page.url.clone(),
+            policy: self.link_policy.unwrap_or_else(|| page.referrer_policy()),
+        })
+    }
+
+    /// Follow a link or send a form of the page: `node` may have a word to
+    /// say on what the server is told of the page.
+    pub(crate) fn go_from(&mut self, node: NodeId, url: Url, post: Option<PostData>, to: &str) {
+        self.link_policy = self.page.as_ref().and_then(|p| {
+            let doc = &p.styled.doc;
+            let mut at = Some(node);
+            while let Some(n) = at.filter(|n| !matches!(doc.tag(*n), Some("a" | "area" | "form"))) {
+                at = doc.parent(n);
+            }
+            let e = doc.element(at?)?;
+            Some(coggg_browser::referrer::of_element(e, p.referrer_policy()))
+        });
+        self.go(url, post, to);
+        self.link_policy = None;
     }
 
     /// Image loads the host should run off the event thread for the page
@@ -1290,6 +1355,11 @@ impl BrowserApp {
         Behalf {
             framed: self.framed(),
             client: self.page.as_ref().and_then(|p| p.client.clone()),
+            policy: self
+                .page
+                .as_ref()
+                .map(Page::referrer_policy)
+                .unwrap_or_default(),
         }
     }
 
@@ -1363,13 +1433,18 @@ impl BrowserApp {
     pub fn take_image_batch(&mut self) -> Option<ImageBatch> {
         let batch = |p: &Option<Page>, all: (u64, Vec<ImageRequest>, bool), framed| {
             let client = p.as_ref().and_then(|p| p.client.clone());
+            let policy = p.as_ref().map(Page::referrer_policy).unwrap_or_default();
             let (generation, jobs, reload) = all;
             Some(ImageBatch {
                 generation,
                 page_url: p.as_ref()?.url.clone(),
                 reload,
                 jobs,
-                behalf: Behalf { framed, client },
+                behalf: Behalf {
+                    framed,
+                    client,
+                    policy,
+                },
             })
         };
         self.take_from(
@@ -1437,6 +1512,9 @@ impl BrowserApp {
     }
 
     pub fn stop(&mut self) {
+        if self.guest_command(crate::room::command::STOP) {
+            return;
+        }
         if self.loading.is_none() && self.images_pending() > 0 {
             self.stop_images();
             return;
@@ -1446,6 +1524,7 @@ impl BrowserApp {
         for f in self.frames.iter_mut() {
             f.app.loading = None;
             f.app.pending_fetch = None;
+            f.app.guest_command(crate::room::command::STOP);
         }
         for d in self.fetcher.active_downloads() {
             d.cancel();
@@ -1580,7 +1659,15 @@ impl BrowserApp {
             .map(|p| p.url.clone())
             .or_else(|| self.nav.history.current().cloned())
             .unwrap_or_else(|| Url::parse("coggg://newtab/").expect("static url"));
+        self.clear_page();
         self.page = Some(coggg_browser::crash::crash_page(&url, crash));
+        self.status_message = Some("CoGgg stopped this page after an engine error".into());
+        self.relayout_panel();
+    }
+
+    /// The page shown goes, with its scripts and all that was about it.
+    pub(crate) fn clear_page(&mut self) {
+        self.page = None;
         self.drop_frames();
         self.script = None;
         self.worlds.clear();
@@ -1602,8 +1689,6 @@ impl BrowserApp {
         self.control_focus = None;
         self.dropdown = None;
         self.scroll_y = 0.0;
-        self.status_message = Some("CoGgg stopped this page after an engine error".into());
-        self.relayout_panel();
     }
 
     /// A link to a `#fragment` of the page already shown (or Back/Forward
@@ -1683,7 +1768,7 @@ impl BrowserApp {
         let Some(page) = &self.page else { return };
         let doc = &page.styled.doc;
         let target = doc.get_element_by_id(&frag).or_else(|| {
-            doc.find_all("a")
+            doc.find_shown("a")
                 .into_iter()
                 .find(|&a| doc.element(a).and_then(|e| e.attr("name")) == Some(frag.as_str()))
         });
@@ -1839,6 +1924,7 @@ impl BrowserApp {
             script_running: std::mem::take(&mut self.script_running),
             script_clock: self.script_clock,
             script_clock_offset: self.script_clock_offset,
+            last_frame: self.last_frame,
             told_images: std::mem::take(&mut self.told_images),
             images_news: self.images_news,
             crew: self.crew.take(),
@@ -1898,6 +1984,7 @@ impl BrowserApp {
         self.script_running = t.script_running;
         self.script_clock = t.script_clock;
         self.script_clock_offset = t.script_clock_offset;
+        self.last_frame = t.last_frame;
         self.told_images = t.told_images;
         self.images_news = t.images_news;
         self.crew = t.crew;
@@ -2026,7 +2113,7 @@ impl BrowserApp {
         self.open_behind(url, None, from);
     }
 
-    fn open_behind(&mut self, url: Url, post: Option<PostData>, from: Option<Url>) {
+    fn open_behind(&mut self, url: Url, post: Option<PostData>, from: Option<Asker>) {
         self.open_for_page(frames::Opening {
             url,
             post,
@@ -2080,6 +2167,7 @@ impl BrowserApp {
                 )
             };
             if let Some(r) = r {
+                self.end_hosted_of(&rooms, r.room, id);
                 rooms.remove_tab(r.room, id);
             }
         }
@@ -2134,7 +2222,9 @@ impl BrowserApp {
             Some(TabHit::NewTab) => return self.open_new_tab(),
             None => {}
         }
-        if self.remote_mouse(crate::room::mouse::MIDDLE, x, y) {
+        if self.remote_mouse(crate::room::mouse::MIDDLE, x, y)
+            || self.guest_mouse(crate::room::mouse::MIDDLE, x, y)
+        {
             return;
         }
         if self.inspect {
@@ -2346,10 +2436,8 @@ impl BrowserApp {
 
     fn button_enabled(&self, b: Button) -> bool {
         match b {
-            Button::Back => self.nav.history.can_go_back() || self.frame_to_go(true).is_some(),
-            Button::Forward => {
-                self.nav.history.can_go_forward() || self.frame_to_go(false).is_some()
-            }
+            Button::Back => self.nav.history.can_go_back() || self.frame_goes(true),
+            Button::Forward => self.nav.history.can_go_forward() || self.frame_goes(false),
             Button::Reload => {
                 self.page.is_some() || self.loading.is_some() || self.remote.is_some()
             }
@@ -2371,6 +2459,14 @@ impl BrowserApp {
         match b {
             Button::Back | Button::Forward => {
                 let back = b == Button::Back;
+                if self.remote.is_some() && self.frame_goes(back) {
+                    let what = match back {
+                        true => crate::room::command::BACK,
+                        false => crate::room::command::FORWARD,
+                    };
+                    self.remote_command(what, "");
+                    return;
+                }
                 if let Some(n) = self.frame_to_go(back) {
                     // What a frame showed before comes first.
                     if let Some(f) = self.frames.iter_mut().find(|f| f.node == n) {
@@ -2458,6 +2554,9 @@ impl BrowserApp {
     /// The mouse moved over the page.
     pub(crate) fn page_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.guest_mouse(crate::room::mouse::MOVE, x, y) {
+            return;
+        }
         if let Some(n) = self.frame_press {
             // It has the mouse until the button is let go.
             self.with_frame(n, |app| app.page_move(x, y));
@@ -2589,6 +2688,13 @@ impl BrowserApp {
     }
 
     pub fn cursor(&self) -> CursorKind {
+        if let Some(g) = &self.guest {
+            return match g.cursor {
+                1 => CursorKind::Pointer,
+                2 => CursorKind::Text,
+                _ => CursorKind::Default,
+            };
+        }
         if let Some(r) = &self.remote {
             if self.menu.is_none() && self.over_room(self.mouse.0, self.mouse.1) {
                 return match r.cursor {
@@ -2681,10 +2787,7 @@ impl BrowserApp {
             self.press(b);
             return;
         }
-        let double = self.last_click.is_some_and(|(t, (px, py))| {
-            t.elapsed() < DOUBLE_CLICK && (px - x).abs() < 4.0 && (py - y).abs() < 4.0
-        });
-        self.last_click = Some((Instant::now(), (x, y)));
+        let double = self.is_double((x, y));
         let ar = self.address_rect();
         if ar.contains(x, y) {
             if let Some(b) = self.find.as_mut() {
@@ -2733,10 +2836,22 @@ impl BrowserApp {
         self.page_down(x, y, double);
     }
 
+    /// Whether a press here is the second one of a double click.
+    pub(crate) fn is_double(&mut self, at: (f32, f32)) -> bool {
+        let was = self.last_click.replace((Instant::now(), at));
+        was.is_some_and(|(t, (x, y))| {
+            t.elapsed() < DOUBLE_CLICK && (x - at.0).abs() < 4.0 && (y - at.1).abs() < 4.0
+        })
+    }
+
     /// A press on the page, the second in a row if `double`.
     pub(crate) fn page_down(&mut self, x: f32, y: f32, double: bool) {
+        self.by_keys = false;
         self.mouse = (x, y);
         self.touched_at = Some(Instant::now());
+        if self.guest_mouse(crate::room::mouse::DOWN, x, y) {
+            return;
+        }
         if self.within.is_some()
             && self.dropdown.is_some()
             && self.dropdown_press(x / self.zoom, y / self.zoom)
@@ -2883,7 +2998,9 @@ impl BrowserApp {
     /// click, which follows a link if the press started on one.
     pub fn mouse_up(&mut self) {
         let (x, y) = self.mouse;
-        if self.remote_mouse(crate::room::mouse::UP, x, y) {
+        if self.remote_mouse(crate::room::mouse::UP, x, y)
+            || self.guest_mouse(crate::room::mouse::UP, x, y)
+        {
             return;
         }
         self.drag = None;
@@ -2947,7 +3064,10 @@ impl BrowserApp {
             Some(Ok(url)) if press.new_tab => self.open_in_background(url),
             Some(Ok(url)) => {
                 let target = press.node.map(|n| self.link_goes(n));
-                self.go(url, None, &target.unwrap_or_default());
+                match press.node {
+                    Some(n) => self.go_from(n, url, None, &target.unwrap_or_default()),
+                    None => self.go(url, None, ""),
+                }
             }
             Some(Err(msg)) => self.status_message = Some(msg),
             None => {
@@ -3062,6 +3182,9 @@ impl BrowserApp {
 
     /// The wheel turned: whether it did anything.
     fn wheel_page(&mut self, dy: f32) -> bool {
+        if let Some(took) = self.guest_wheel(dy) {
+            return took;
+        }
         let page_dy = dy / self.zoom;
         if self.primary_held && self.within.is_none() {
             self.zoom_step(if dy < 0.0 { 1 } else { -1 });
@@ -3189,6 +3312,9 @@ impl BrowserApp {
 
     /// Handle a key press.
     pub fn key(&mut self, key: Key, mods: Mods) {
+        if self.guest_key(&key, mods, false) {
+            return;
+        }
         if self.menu_key(&key) {
             return;
         }
@@ -3204,7 +3330,7 @@ impl BrowserApp {
         if self.within.is_some() {
             // The page around has seen to the shortcuts.
             match in_frame {
-                Some(n) => drop(self.with_frame(n, |app| app.key(key, mods))),
+                Some(n) => self.frame_key(n, key, mods),
                 None => self.page_key(key, mods, editing),
             }
             return;
@@ -3294,13 +3420,22 @@ impl BrowserApp {
             return;
         }
         match in_frame {
-            Some(n) => drop(self.with_frame(n, |app| app.key(key, mods))),
+            Some(n) => self.frame_key(n, key, mods),
             None => self.page_key(key, mods, editing),
         }
     }
 
+    fn frame_key(&mut self, n: NodeId, key: Key, mods: Mods) {
+        let place = self.key_place.clone();
+        self.with_frame(n, |app| {
+            app.key_place = place;
+            app.key(key, mods)
+        });
+    }
+
     /// A key for the page, or for the field that has the keyboard.
     fn page_key(&mut self, key: Key, mods: Mods, editing: Option<Field>) {
+        self.by_keys = true;
         // With the page focused, Copy and Select All act on the page text;
         // in a field they edit the field (below).
         if let (Key::Char(c), true) = (&key, mods.primary()) {
@@ -3353,7 +3488,7 @@ impl BrowserApp {
 
     /// A key was let go. Only for hosts that set [`BrowserApp::keys_released`].
     pub fn key_up(&mut self, key: Key, mods: Mods) {
-        if self.remote_key(&key, mods, true) {
+        if self.remote_key(&key, mods, true) || self.guest_key(&key, mods, true) {
             return;
         }
         if let Some(n) = self.frame_focus.filter(|_| self.focused_field().is_none()) {
@@ -3386,6 +3521,9 @@ impl BrowserApp {
     pub fn window_focus(&mut self, on: bool) {
         if let Some(n) = self.frame_focus {
             self.with_frame(n, |app| app.window_focus(on));
+            return;
+        }
+        if self.guest_input(crate::room::ToRoom::Focus { on }) {
             return;
         }
         let kind = if on { "focus" } else { "blur" };
@@ -3624,7 +3762,9 @@ impl BrowserApp {
     pub fn sync_dynamic_state(&mut self) {
         let hover_el = if self.inspect { None } else { self.hover_node };
         let held = self.page_press.is_some() || self.control_press.is_some();
-        let focus = self.control_focus.as_ref().map(|f| f.node);
+        let control = self.control_focus.as_ref().map(|f| f.node);
+        let focus = control.or(self.script_focus);
+        let shown = control.is_some() || self.by_keys;
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -3634,8 +3774,15 @@ impl BrowserApp {
             hover,
             active: if held { hover } else { None },
             focus,
-            focus_visible: focus.is_some(),
+            focus_visible: focus.is_some() && shown,
             target: page.url.fragment().map(str::to_string),
+        };
+        if page.styled.doc.state == state {
+            return;
+        }
+        self.sync_clock();
+        let Some(page) = self.page.as_mut() else {
+            return;
         };
         if page.styled.set_dynamic_state(state) {
             self.rendering = None;
@@ -3812,194 +3959,21 @@ impl BrowserApp {
         }
         let ox = pr.x;
         let oy = pr.y - scroll;
-        let visible = Rect::new(0.0, scroll, pr.width, pr.height);
-        let elapsed_ms = self
-            .anim_clock
-            .map_or(0, |c| c.elapsed().as_millis() as u64);
-        let mut next_frame: Option<u64> = None;
+        let mut brush = paint::Brush {
+            ox,
+            oy,
+            window,
+            elapsed_ms: self
+                .anim_clock
+                .map_or(0, |c| c.elapsed().as_millis() as u64),
+            next_frame: None,
+            stretch: None,
+        };
+        self.draw_items(canvas, dl, &dl.items, &mut brush);
         // Fixed boxes (2.0) are painted last and don't scroll.
-        let fixed_visible = Rect::new(0.0, 0.0, pr.width, pr.height);
-        let page_oy = oy;
-        // Boxes with round corners that are being drawn into.
-        let mut open: Vec<((u32, bool), crate::canvas::Corners)> = Vec::new();
-        for (item, is_fixed) in dl
-            .items
-            .iter()
-            .map(|i| (i, false))
-            .chain(dl.fixed.iter().map(|i| (i, true)))
-        {
-            let oy = if is_fixed { pr.y } else { page_oy };
-            let visible = if is_fixed { fixed_visible } else { visible };
-            if !item.bounds().intersects(&visible) {
-                continue;
-            }
-            // Clip from `overflow` (document coordinates) within the page.
-            let pr = window;
-            let pr = match item.clip {
-                Some(c) => {
-                    let c = Rect::new(c.x + ox, c.y + oy, c.width, c.height);
-                    match c.intersection(&pr) {
-                        Some(c) => c,
-                        None => continue,
-                    }
-                }
-                None => pr,
-            };
-            let rounds = dl.rounds_of(item.clip);
-            let same = rounds.iter().zip(&open);
-            let same = same.take_while(|(r, o)| o.0 == (**r, is_fixed)).count();
-            while open.len() > same {
-                open.pop().into_iter().for_each(|o| canvas.round_off(o.1));
-            }
-            for n in &rounds[same..] {
-                let r = &dl.rounds[*n as usize - 1];
-                let at = Rect::new(r.rect.x + ox, r.rect.y + oy, r.rect.width, r.rect.height);
-                open.push(((*n, is_fixed), canvas.corners(at, r.radii)));
-            }
-            match &item.paint {
-                Paint::Rect { rect, color } => {
-                    canvas.fill_rect(
-                        Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
-                        *color,
-                        pr,
-                    );
-                }
-                Paint::RoundedRect { rect, radii, color } => canvas.fill_rounded(
-                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
-                    *radii,
-                    *color,
-                    pr,
-                ),
-                Paint::Polyline {
-                    points,
-                    width,
-                    color,
-                } => {
-                    let pts: Vec<(f32, f32)> =
-                        points.iter().map(|(x, y)| (x + ox, y + oy)).collect();
-                    canvas.stroke_polyline(&pts, *width, *color, pr)
-                }
-                Paint::RoundedBorder {
-                    rect,
-                    radii,
-                    widths,
-                    color,
-                    part,
-                } => {
-                    let part: Vec<(f32, f32)> =
-                        part.iter().map(|(x, y)| (x + ox, y + oy)).collect();
-                    canvas.fill_rounded_ring(
-                        Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
-                        *radii,
-                        *widths,
-                        *color,
-                        &part,
-                        pr,
-                    )
-                }
-                Paint::Polygon { points, color } => {
-                    let pts: Vec<(f32, f32)> =
-                        points.iter().map(|(x, y)| (x + ox, y + oy)).collect();
-                    canvas.fill_polygon(&pts, *color, pr)
-                }
-                Paint::Text {
-                    x,
-                    baseline,
-                    text,
-                    font,
-                    color,
-                } => canvas.draw_text(&self.fonts, text, x + ox, baseline + oy, *font, *color, pr),
-                Paint::Frame { .. } => {
-                    if let Some(n) = item.node {
-                        self.draw_frame(n, canvas);
-                    }
-                }
-                Paint::Image { rect, image } => {
-                    let dst = Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height);
-                    let (pixels, next) = image.frame_at(elapsed_ms);
-                    if let Some(n) = next.filter(|_| self.anim_clock.is_some()) {
-                        if dst.intersection(&pr).is_some() {
-                            next_frame = Some(next_frame.map_or(n, |m: u64| m.min(n)));
-                        }
-                    }
-                    canvas.draw_image_pixels(image, pixels, dst, pr)
-                }
-                Paint::Gradient {
-                    rect,
-                    radii,
-                    geometry,
-                    stops,
-                    repeating,
-                } => {
-                    use coggg_engine::display::GradientGeometry as G;
-                    let g = match *geometry {
-                        G::Linear { x0, y0, x1, y1 } => G::Linear {
-                            x0: x0 + ox,
-                            y0: y0 + oy,
-                            x1: x1 + ox,
-                            y1: y1 + oy,
-                        },
-                        G::Radial { cx, cy, rx, ry } => G::Radial {
-                            cx: cx + ox,
-                            cy: cy + oy,
-                            rx,
-                            ry,
-                        },
-                    };
-                    canvas.fill_gradient(
-                        Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
-                        *radii,
-                        g,
-                        stops,
-                        *repeating,
-                        pr,
-                    )
-                }
-                Paint::Shadow {
-                    rect,
-                    radii,
-                    blur,
-                    color,
-                    inset,
-                    cutout,
-                    cutout_radii,
-                } => canvas.draw_shadow(
-                    Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height),
-                    *radii,
-                    *blur,
-                    *color,
-                    *inset,
-                    Rect::new(cutout.x + ox, cutout.y + oy, cutout.width, cutout.height),
-                    *cutout_radii,
-                    pr,
-                ),
-                Paint::ClippedText {
-                    clip,
-                    x,
-                    baseline,
-                    text,
-                    font,
-                    color,
-                } => {
-                    let c = Rect::new(clip.x + ox, clip.y + oy, clip.width, clip.height);
-                    if let Some(c) = c.intersection(&pr) {
-                        canvas.draw_text(
-                            &self.fonts,
-                            text,
-                            x + ox,
-                            baseline + oy,
-                            *font,
-                            *color,
-                            c,
-                        );
-                    }
-                }
-            }
-        }
-
-        while let Some(o) = open.pop() {
-            canvas.round_off(o.1);
-        }
+        brush.oy = pr.y;
+        self.draw_items(canvas, dl, &dl.fixed, &mut brush);
+        let next_frame = brush.next_frame;
 
         let pr = window;
         // Page text selection.

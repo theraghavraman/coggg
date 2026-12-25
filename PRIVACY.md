@@ -31,9 +31,10 @@ Your network and the sites you visit can still see your visits.
   asked for from their own servers (Google's, for the many sites that use
   Google Fonts), which see your internet address as with any
   browser. CoGgg names itself and its version, says it prefers English, and
-  sends no `Referer`. (When a page's script asks another site for data, or its
-  form is sent to one, that site is told the first site's name, as the web's
-  rules require.) Cookies are sent only to the site of the page you are on;
+  tells a server which page a request comes from (`Referer`), as other browsers
+  do: another site learns only the name of the site you were on, not the page,
+  unless that page asks for more or for less. An address you type or a bookmark
+  tells nothing. Cookies are sent only to the site of the page you are on;
   third-party cookies are blocked. A page inside a page (`<iframe>`) of another
   site gets none, and what it keeps on your computer is apart from what the same
   site keeps when you open it yourself, so it can't recognise you by it.

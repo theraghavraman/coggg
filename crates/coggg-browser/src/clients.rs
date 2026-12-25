@@ -5,6 +5,7 @@
 
 use crate::framed::Framed;
 use crate::net::Fetcher;
+use crate::referrer::Policy;
 use crate::scriptnet::{is_private_host, How, ScriptPart, ScriptResponse};
 use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -109,6 +110,8 @@ impl std::fmt::Debug for dyn Guide {
 pub struct Behalf {
     pub framed: Option<Arc<Framed>>,
     pub client: Option<Arc<Client>>,
+    /// What servers may know of the page.
+    pub policy: Policy,
 }
 
 /// Sites that nobody on the way can put words into the mouth of. Only they
@@ -152,6 +155,7 @@ impl Fetcher {
     pub fn on_behalf(&self, b: &Behalf) -> Fetcher {
         let mut f = self.framed(b.framed.clone());
         f.client = b.client.clone();
+        f.policy = b.policy;
         f
     }
 

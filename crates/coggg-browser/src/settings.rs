@@ -488,7 +488,7 @@ pub(crate) fn processes_html(rows: &Option<Vec<ProcessRow>>) -> String {
         );
     };
     let mut body = format!(
-        "<p>Each site's pages run in a process of their own, a room, which asks the window for everything outside it. The window is process {}.</p><table><tr><th>Site</th><th>Process</th><th>Tabs</th><th>Sandbox</th></tr>",
+        "<p>Each site's pages run in a process of their own, a room, which asks the window for everything outside it. The window is process {}.</p><table><tr><th>Site</th><th>Process</th><th>Pages</th><th>Sandbox</th></tr>",
         std::process::id()
     );
     for r in rows {

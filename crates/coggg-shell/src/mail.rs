@@ -82,6 +82,23 @@ impl Mailbox {
         self.lock().pop_front()
     }
 
+    /// What was said at a port and nobody has read yet.
+    fn take_back(&self, page: u64, port: u64) -> Vec<Vec<Datum>> {
+        let mut all = self.lock();
+        let mut back = Vec::new();
+        for l in std::mem::take(&mut *all) {
+            match l.what {
+                What::News("message", v) if l.id == port && l.page == page => back.push(v),
+                _ => all.push_back(l),
+            }
+        }
+        back
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lock().is_empty()
     }
@@ -201,6 +218,72 @@ pub struct FarWord {
 
 static FAR: Mutex<Vec<FarWord>> = Mutex::new(Vec::new());
 
+/// Word for the other end of a port, which is in another process: by the
+/// number the port has here. Nothing in it: the port was closed.
+pub type PortWord = (u64, Vec<Datum>);
+
+static FAR_PORTS: Mutex<Vec<PortWord>> = Mutex::new(Vec::new());
+
+pub fn take_port_words() -> Vec<PortWord> {
+    std::mem::take(&mut *FAR_PORTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn say_far(port: u64, values: Vec<Datum>) {
+    let mut all = FAR_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() < MOST {
+        all.push((port, values));
+    }
+    // A worker may say it while the page has nothing to do.
+    if let Some(f) = FAR_WAKE.get().filter(|_| all.len() == 1) {
+        f();
+    }
+}
+
+static FAR_WAKE: OnceLock<Wake> = OnceLock::new();
+
+/// What to do when there is a first word for a port in another process.
+pub fn set_far_wake(f: Wake) {
+    let _ = FAR_WAKE.set(f);
+}
+
+/// Look at each port that goes with a message, and give it the number `f`
+/// says. In the text of the message a port is `["P",number]`; nothing a page
+/// can write looks like that outside of a string.
+pub fn each_port(values: &mut [Datum], mut f: impl FnMut(u64) -> u64) {
+    let Some(Datum::Text(t)) = values.first_mut() else {
+        return;
+    };
+    const MARK: &str = "[\"P\",";
+    if !t.contains(MARK) {
+        return;
+    }
+    let mut out = String::with_capacity(t.len());
+    let mut from = 0;
+    let (mut inside, mut at) = (false, 0);
+    let b = t.as_bytes();
+    while at < b.len() {
+        if !inside && b[at..].starts_with(MARK.as_bytes()) {
+            let start = at + MARK.len();
+            let digits = b[start..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if let (Ok(n), Some(b']')) = (t[start..start + digits].parse(), b.get(start + digits)) {
+                out.push_str(&t[from..start]);
+                out.push_str(&f(n).to_string());
+                from = start + digits;
+                at = from;
+                continue;
+            }
+        }
+        match b[at] {
+            b'\\' if inside => at += 1,
+            b'"' => inside = !inside,
+            _ => {}
+        }
+        at += 1;
+    }
+    out.push_str(&t[from..]);
+    *t = out;
+}
+
 /// Word that pages left for windows in other processes.
 pub fn take_far_words() -> Vec<FarWord> {
     std::mem::take(&mut *FAR.lock().unwrap_or_else(|e| e.into_inner()))
@@ -213,6 +296,9 @@ struct Port {
     /// Who holds it; nobody while it is on its way.
     home: Option<Address>,
     waiting: Vec<Vec<Datum>>,
+    /// Somebody in another process holds it, or the other end.
+    away: bool,
+    other_away: bool,
 }
 
 struct Channel {
@@ -249,6 +335,8 @@ impl Office {
                     other,
                     home,
                     waiting: Vec::new(),
+                    away: false,
+                    other_away: false,
                 });
             }
         }
@@ -265,13 +353,19 @@ impl Office {
 
     pub fn release(&mut self, number: u64) {
         if let Some(p) = self.port(number) {
-            p.home = None;
+            if let Some(h) = p.home.take() {
+                // Whoever gets it next reads them.
+                p.waiting = h.mail.take_back(h.page, number);
+            }
         }
     }
 
     /// For whoever holds this port.
     pub fn put(&mut self, number: u64, values: Vec<Datum>) {
         if let Some(p) = self.port(number) {
+            if p.away {
+                return self.say_to_port(number, values);
+            }
             match &p.home {
                 Some(h) => h.tell(number, "message", values),
                 None if p.waiting.len() < MOST => p.waiting.push(values),
@@ -282,12 +376,73 @@ impl Office {
 
     /// Said at this port, so for the other end.
     pub fn post(&mut self, number: u64, values: Vec<Datum>) {
-        if let Some(other) = self.port(number).map(|p| p.other) {
-            self.put(other, values);
+        match self.port(number).map(|p| (p.other, p.other_away)) {
+            Some((_, true)) => self.say_to_port(number, values),
+            Some((other, _)) => self.put(other, values),
+            None => {}
         }
     }
 
+    fn say_to_port(&mut self, number: u64, mut values: Vec<Datum>) {
+        self.send_ports(&mut values);
+        say_far(number, values);
+    }
+
+    /// The ports that go with a message to another process are there from now
+    /// on.
+    pub fn send_ports(&mut self, values: &mut [Datum]) {
+        each_port(values, |n| {
+            let mut early = Vec::new();
+            if let Some(p) = self.port(n) {
+                early = std::mem::take(&mut p.waiting);
+                p.home = None;
+                p.away = true;
+                if p.other_away {
+                    // Neither end is here any more.
+                    self.ports.retain(|p| p.number != n);
+                }
+            }
+            for mut v in early {
+                self.send_ports(&mut v);
+                say_far(n, v);
+            }
+            n
+        });
+    }
+
+    /// The ports that came with a message from another process.
+    pub fn take_ports(&mut self, values: &mut [Datum]) {
+        each_port(values, |n| {
+            if self.port(n).is_none() && self.ports.len() < MOST {
+                self.ports.push(Port {
+                    number: n,
+                    other: 0,
+                    home: None,
+                    waiting: Vec::new(),
+                    away: false,
+                    other_away: true,
+                });
+            }
+            n
+        });
+    }
+
+    /// Word from another process for the port that is known there by this
+    /// number of ours.
+    pub fn port_heard(&mut self, number: u64, mut values: Vec<Datum>) {
+        let Some((other, away)) = self.port(number).map(|p| (p.other, p.away)) else {
+            return;
+        };
+        self.take_ports(&mut values);
+        self.put(if away { other } else { number }, values);
+    }
+
     pub fn close(&mut self, number: u64) {
+        if let Some(p) = self.port(number) {
+            if p.other_away {
+                say_far(number, Vec::new());
+            }
+        }
         self.ports.retain(|p| p.number != number);
     }
 
@@ -412,17 +567,29 @@ impl Office {
         }
     }
 
+    /// The page that was in the window is gone, and none is there now.
+    pub fn leave_window(&mut self, number: u64) {
+        if let Some(w) = self.window_mut(number) {
+            w.home = None;
+            w.origin = "null".into();
+        }
+    }
+
     pub fn close_window(&mut self, number: u64) {
         self.windows.retain(|w| w.number != number);
     }
 
     /// Word from the page in one window for the page in another, if that is
     /// of the origin it is meant for (`*` for any).
-    pub fn say(&self, to: u64, meant: &str, from: u64, values: Vec<Datum>) {
-        let origin = self.window(from).map_or("null", |w| w.origin.as_str());
+    pub fn say(&mut self, to: u64, meant: &str, from: u64, mut values: Vec<Datum>) {
+        let origin = self
+            .window(from)
+            .map_or("null".into(), |w| w.origin.clone());
+        let origin = origin.as_str();
         let Some(w) = self.window(to) else { return };
         let meant = if meant == "/" { origin } else { meant };
         if let Some(far) = w.far {
+            self.send_ports(&mut values);
             // The process with that window looks at the origin.
             let mut all = FAR.lock().unwrap_or_else(|e| e.into_inner());
             if all.len() < MOST {
@@ -478,5 +645,24 @@ impl Seat {
 impl Drop for Seat {
     fn drop(&mut self) {
         office().close_window(self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_are_found_in_messages() {
+        let text = r#"[[0],[["O_","a","[\"P\",7]","p",[1]],["P",41]],[[1]]]"#;
+        let mut v = vec![Datum::Text(text.into())];
+        let mut seen = Vec::new();
+        each_port(&mut v, |n| {
+            seen.push(n);
+            n * 100
+        });
+        assert_eq!(seen, [41]);
+        let want = r#"[[0],[["O_","a","[\"P\",7]","p",[1]],["P",4100]],[[1]]]"#;
+        assert_eq!(v, [Datum::Text(want.into())]);
     }
 }

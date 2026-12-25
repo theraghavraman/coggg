@@ -38,6 +38,12 @@ Only the newest release gets fixes.
   redirects and forms to another site move the tab to that site's room.
   Pages on this computer share one room; a `data:` page gets one to itself.
   CoGgg's own pages and extensions' pages stay in the window.
+- **A frame of another site is in that site's process too** (since 3.5), not in
+  that of the page around it. The page around gets its picture, and passes on
+  the mouse and the keyboard; what the two say to each other
+  (`postMessage`, ports) goes through the window, which checks who says it.
+  A room never gets another site's cookies, storage or files, also not by
+  saying that it shows a frame of that site.
 - **Each room in a sandbox** (since 3.4), set up before the room reads any
   page:
   - Linux: no new privileges, Landlock (no file may be opened, no connection
@@ -67,11 +73,15 @@ Only the newest release gets fixes.
 
 Know these before you rely on it:
 
-- **Frames of another site stay in the page's room.** Chrome puts each such
-  frame in its site's process; CoGgg keeps it in the process of the page
-  around it, so a room can hold another site's frame. Its cookies and data
-  stay apart as before, but a room that a bug took over could read that
-  frame's page.
+- **A frame's picture goes through the page around it.** The room of the page
+  around draws the frame's picture into its own, so a room that a bug took over
+  could see what a frame of another site shows, and press keys in it. It
+  can't read the frame's page, cookies or data. Chrome puts the pictures
+  together in a process of its own.
+- **Pages of one site in frames of different pages** share that site's
+  process, as its tabs do.
+- **A page of an extension** (what its button opens, a panel) is in the
+  window's process, and so are the frames in it.
 - **The window itself has no sandbox.** It holds the profile and talks to the
   network for the rooms, so a bug in the window, in how it checks the rooms'
   requests or in an extension's background script runs with your user

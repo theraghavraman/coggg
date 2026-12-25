@@ -6,6 +6,7 @@
 use crate::cookies::{same_site, site_of};
 use crate::net::Fetcher;
 use crate::place::Place;
+use crate::referrer::Policy;
 use std::sync::Arc;
 use url::Url;
 
@@ -36,9 +37,16 @@ pub struct FrameRules {
     pub options: Vec<String>,
     /// The `frame-ancestors` of each `Content-Security-Policy`.
     pub ancestors: Vec<String>,
+    /// `Referrer-Policy`: what servers may know of the page.
+    pub policy: Option<Policy>,
 }
 
 impl FrameRules {
+    pub fn with_policy(mut self, policy: Option<Policy>) -> FrameRules {
+        self.policy = policy;
+        self
+    }
+
     pub fn from_headers<'a>(
         options: impl IntoIterator<Item = &'a str>,
         policies: impl IntoIterator<Item = &'a str>,
@@ -66,21 +74,28 @@ impl FrameRules {
         FrameRules {
             options: options.map(|o| o.to_ascii_lowercase()).collect(),
             ancestors,
+            policy: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.options.is_empty() && self.ancestors.is_empty()
+        self.options.is_empty() && self.ancestors.is_empty() && self.policy.is_none()
     }
 
     /// One line, for the cache; and back.
     pub fn to_line(&self) -> String {
         let one = |v: &[String]| v.join(", ").replace(['\n', '\r', '|'], " ");
-        format!("{} | {}", one(&self.options), one(&self.ancestors))
+        let policy = self.policy.map_or("", Policy::name);
+        format!(
+            "{} | {} | {policy}",
+            one(&self.options),
+            one(&self.ancestors)
+        )
     }
 
     pub fn from_line(line: &str) -> FrameRules {
         let (o, a) = line.split_once('|').unwrap_or((line, ""));
+        let (a, p) = a.split_once('|').unwrap_or((a, ""));
         let list = |t: &str| {
             let parts = t.split(',').map(|v| v.trim().to_string());
             parts.filter(|v| !v.is_empty()).collect::<Vec<_>>()
@@ -88,6 +103,7 @@ impl FrameRules {
         FrameRules {
             options: list(o),
             ancestors: list(a),
+            policy: Policy::named(p),
         }
     }
 

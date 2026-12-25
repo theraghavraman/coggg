@@ -36,6 +36,10 @@ pub enum Command {
     Answer(bool),
     /// An entry of a room's menu: the room, the menu, the entry.
     Room(u64, u64, u32),
+    /// The same, and the entry is Paste: the room may read the clipboard.
+    RoomPaste(u64, u64, u32),
+    /// For the page of a frame, by its window.
+    InFrame(u64, Box<Command>),
     Quit,
 }
 
@@ -150,6 +154,10 @@ impl BrowserApp {
     /// lines its right edge up with `at` (the toolbar's menu).
     fn show_menu(&mut self, items: Vec<MenuItem>, at: (f32, f32), right: bool) {
         if self.room_menu(&items, at) {
+            return;
+        }
+        if let Some(w) = self.within.as_mut() {
+            w.up.push(super::frames::Up::Menu(items, at));
             return;
         }
         self.suggestions = None;
@@ -337,6 +345,9 @@ impl BrowserApp {
         if self.tab_hit((x, y)).is_none() && self.remote_mouse(crate::room::mouse::RIGHT, x, y) {
             return;
         }
+        if self.guest_mouse(crate::room::mouse::RIGHT, x, y) {
+            return;
+        }
         if let Some(TabHit::Tab(i) | TabHit::Close(i)) = self.tab_hit((x, y)) {
             let items = vec![
                 item("New tab", &key("T"), true, Command::NewTab),
@@ -366,6 +377,11 @@ impl BrowserApp {
             return;
         }
         self.blur_address();
+        if let Some(n) = self.frame_at((x, y)) {
+            self.focus_frame(Some(n));
+            self.with_frame(n, |app| app.context_menu(x, y));
+            return;
+        }
         let node = self.hit((x, y));
         if let Some(n) = node.filter(|_| !self.inspect) {
             if self.other_button(n, 2, "contextmenu") || self.page.is_none() {
@@ -443,7 +459,7 @@ impl BrowserApp {
             items.extend(more);
             items.push(line());
         }
-        if let Some(n) = node {
+        if let Some(n) = node.filter(|_| self.within.is_none()) {
             items.push(item("Inspect element", "", true, Command::InspectNode(n)));
         }
         while items.last().is_some_and(|i| i.command.is_none()) {
@@ -473,6 +489,15 @@ impl BrowserApp {
                 if let Some(rooms) = &self.rooms {
                     rooms.send(room, &crate::room::ToRoom::Picked { menu, item });
                 }
+            }
+            Command::RoomPaste(room, menu, item) => {
+                if let Some(rooms) = &self.rooms {
+                    rooms.paste_allowed(room);
+                    rooms.send(room, &crate::room::ToRoom::Picked { menu, item });
+                }
+            }
+            Command::InFrame(window, c) => {
+                self.in_window(window, |app| app.run_command(*c));
             }
             Command::NewTab => self.open_new_tab(),
             Command::NewPrivateWindow => {

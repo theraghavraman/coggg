@@ -686,3 +686,358 @@ fn hostile_pages_leave_the_window_free() {
         "{worst_of_all:?}"
     );
 }
+
+// ------------------------------------------- frames of other sites (3.8)
+
+/// Which processes there are: the site and how many pages each has.
+fn processes(app: &BrowserApp) -> Vec<(String, usize)> {
+    let list = app.rooms.as_ref().unwrap().list();
+    let mut v: Vec<_> = list.into_iter().map(|r| (r.1, r.4)).collect();
+    v.sort();
+    v
+}
+
+/// The page around, with a frame of another site at (50, 40), 300 by 200.
+fn around(b_port: u16, more: &str) -> String {
+    format!(
+        "<title>A</title><body style='margin:0;background:#00ff00;height:3000px'>\
+         <iframe id=f name=its src='http://localhost:{b_port}/b' \
+         style='position:absolute;left:50px;top:40px;width:300px;height:200px;border:0'></iframe>\
+         <script>var heard=[];onmessage=e=>{{heard.push(e.data+'|'+e.origin+'|'+(e.source===f.contentWindow));\
+         document.title=heard.join(' ; ')}};{more}</script>"
+    )
+}
+
+#[test]
+fn a_frame_of_another_site_runs_in_that_sites_process() {
+    let (b_port, seen) = serve(|p| {
+        match p {
+        "/b" => html(
+            "<body style='margin:0;background:#0000ff'><script>\
+             let sees;try{sees=parent.document?'sees it':'nothing'}catch(e){sees=e.name}\
+             localStorage.k='1';document.cookie='c=1';\
+             parent.postMessage('hello '+sees+' '+(top===parent)+' '+(window!==parent)+' '+name+' '+innerWidth+'x'+innerHeight\
+              +' '+document.referrer+' '+Object.keys(localStorage),'*');\
+             onmessage=e=>parent.postMessage('got '+e.data+' from '+e.origin+' '+(e.source===parent)+' '+(document.cookie||'no cookie'),e.origin)\
+             </script>",
+        ),
+        _ => html(""),
+    }
+    });
+    let (a_port, _) = serve(move |_| {
+        html(&around(
+            b_port,
+            "f.onload=()=>{let c;try{c=''+f.contentWindow.document}catch(e){c=e.name}\
+             f.contentWindow.postMessage('hi '+c+' '+f.contentDocument,'http://localhost:'+f.src.split(':')[2].split('/')[0])}",
+        ))
+    });
+    let (mut app, f) = window();
+    let a = format!("http://127.0.0.1:{a_port}");
+    app.navigate_to(Url::parse(&a).unwrap());
+    let want = format!(
+        "hello SecurityError true true its 300x200 {a}/ k|http://localhost:{b_port}|true ; \
+         got hi SecurityError null from {a} true no cookie|http://localhost:{b_port}|true"
+    );
+    assert!(
+        wait(&mut app, &f, |app| title_is(&want)(app)
+            && pixel(app, 60, 50) == Some([0, 0, 255])),
+        "what the two pages said: {:?}, pixel {:?}\n want {want}",
+        app.remote_page().map(|p| p.1),
+        pixel(&app, 60, 50)
+    );
+    // Around the frame is the page, in the frame what the other process drew.
+    assert_eq!(pixel(&app, 40, 50), Some([0, 255, 0]));
+    assert_eq!(pixel(&app, 349, 239), Some([0, 0, 255]));
+    assert_eq!(pixel(&app, 351, 239), Some([0, 255, 0]));
+    assert_eq!(
+        processes(&app),
+        [
+            ("http://127.0.0.1".into(), 1),
+            ("http://localhost".into(), 1)
+        ]
+    );
+    let heads = seen.lock().unwrap().clone();
+    let head = heads.iter().find(|h| h.starts_with("GET /b")).unwrap();
+    assert!(head.contains(&format!("Referer: {a}/")), "{head}");
+    // The page goes: so does the other process.
+    app.navigate_to(Url::parse(&format!("{a}/empty")).unwrap());
+    app.eval_remote("document.querySelector('iframe').remove()");
+    assert!(
+        wait(&mut app, &f, |a| processes(a).len() == 1),
+        "{:?}",
+        processes(&app)
+    );
+}
+
+#[test]
+fn mouse_wheel_and_keys_reach_a_frame_of_another_site() {
+    let (b_port, _) = serve(|_| {
+        html(
+            "<body style='margin:0;height:900px;background:#fff'><input id=i style='width:100px;height:30px'>\
+             <script>const say=t=>parent.postMessage(t,'*');\
+             onclick=e=>say('click '+e.clientX+','+e.clientY+' '+e.target.tagName);\
+             i.oninput=()=>say('typed '+i.value);\
+             onscroll=()=>say('scrolled '+scrollY);\
+             onfocus=()=>say('focus');onblur=()=>say('blur');\
+             oncontextmenu=e=>{say('menu');e.preventDefault()}</script>",
+        )
+    });
+    let (a_port, _) = serve(move |_| html(&around(b_port, "")));
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}")).unwrap());
+    let has = |t: &str| {
+        let t = t.to_string();
+        move |a: &BrowserApp| a.remote_page().is_some_and(|p| p.1.contains(&t))
+    };
+    assert!(wait(&mut app, &f, |a| pixel(a, 200, 200) == Some([255; 3])
+        && pixel(a, 40, 50) == Some([0, 255, 0])));
+    let top = app.chrome_height();
+    click(&mut app, 50.0 + 20.0, 40.0 + 10.0);
+    assert!(
+        wait(&mut app, &f, has("click 20,10 INPUT")),
+        "{:?}",
+        app.remote_page()
+    );
+    assert!(has("focus")(&app));
+    for k in ["h", "i"] {
+        app.key(coggg_shell::app::Key::Char(k.into()), Default::default());
+    }
+    assert!(
+        wait(&mut app, &f, has("typed hi")),
+        "{:?}",
+        app.remote_page()
+    );
+    // The wheel scrolls the frame first, then the page around it.
+    app.mouse_move(200.0, top + 150.0);
+    app.wheel(120.0);
+    assert!(
+        wait(&mut app, &f, has("scrolled 120")),
+        "{:?}",
+        app.remote_page()
+    );
+    assert_eq!(pixel(&app, 40, 50), Some([0, 255, 0]));
+    app.wheel(2000.0);
+    assert!(
+        wait(&mut app, &f, has("scrolled 700")),
+        "{:?}",
+        app.remote_page()
+    );
+    app.wheel(100.0);
+    app.eval_remote("scrollY");
+    let scrolled = |a: &BrowserApp| {
+        pixel(a, 200, 130) == Some([255; 3]) && pixel(a, 200, 150) == Some([0, 255, 0])
+    };
+    assert!(
+        wait(&mut app, &f, scrolled),
+        "the page around scrolled: {:?} {:?}",
+        pixel(&app, 200, 130),
+        pixel(&app, 200, 150)
+    );
+    // Its own menu, and the keyboard goes back to the page around.
+    app.context_menu(200.0, top + 60.0);
+    assert!(wait(&mut app, &f, has("menu")), "{:?}", app.remote_page());
+    click(&mut app, 500.0, 300.0);
+    assert!(wait(&mut app, &f, has("blur")), "{:?}", app.remote_page());
+}
+
+#[test]
+fn a_frame_moves_between_sites_and_back() {
+    let (b_port, _) = serve(|p| {
+        html(&format!(
+            "<body style='margin:0;background:#0000ff'>\
+             <script>parent.postMessage('B {p} '+history.length,'*');onmessage=e=>{{try{{eval(e.data)}}catch(x){{parent.postMessage(''+x,'*')}}}}</script>"
+        ))
+    });
+    let (a_port, _) = serve(move |p| match p {
+        "/in" => html(
+            "<body style='margin:0;background:#ff0000'><script>\
+             parent.postMessage('A in '+(parent.document.title.length>0),'*')</script>",
+        ),
+        "/away" => (
+            format!("redirect:http://localhost:{b_port}/landed"),
+            String::new(),
+        ),
+        _ => html(&around(b_port, "")),
+    });
+    let (mut app, f) = window();
+    let a = format!("http://127.0.0.1:{a_port}");
+    app.navigate_to(Url::parse(&a).unwrap());
+    let last = |t: &str| {
+        let t = t.to_string();
+        move |a: &BrowserApp| {
+            a.remote_page()
+                .is_some_and(|p| p.1.split(" ; ").last().is_some_and(|l| l.starts_with(&t)))
+        }
+    };
+    let blue = |a: &BrowserApp| pixel(a, 60, 50) == Some([0, 0, 255]);
+    let red = |a: &BrowserApp| pixel(a, 60, 50) == Some([255, 0, 0]);
+    assert!(
+        wait(&mut app, &f, |a| last("B /b")(a) && blue(a)),
+        "{:?}",
+        app.remote_page()
+    );
+    // Its page sends the frame to a page of the site around: that is with
+    // the page around again, which it can touch.
+    app.eval_remote(&format!(
+        "f.contentWindow.postMessage(\"location='{a}/in'\",'*')"
+    ));
+    assert!(
+        wait(&mut app, &f, |a| last("A in true")(a) && red(a)),
+        "{:?}",
+        app.remote_page()
+    );
+    assert!(wait(&mut app, &f, |a| processes(a).len() == 1));
+    // Back: the other site's.
+    app.press(coggg_shell::app::Button::Back);
+    assert!(
+        wait(&mut app, &f, |a| last("B /b")(a) && blue(a)),
+        "{:?}",
+        app.remote_page()
+    );
+    // A page of the site around that is redirected to the other one.
+    app.eval_remote(&format!("f.src='{a}/away'"));
+    assert!(
+        wait(&mut app, &f, |a| last("B /landed")(a) && blue(a)),
+        "{:?}",
+        app.remote_page()
+    );
+    // The frame's page may send the whole tab away only once the user has
+    // done something in it.
+    app.eval_remote(&format!(
+        "f.contentWindow.postMessage(\"top.location='http://localhost:{b_port}/top'\",'*')"
+    ));
+    let gone = |a: &BrowserApp| {
+        a.remote_page()
+            .is_some_and(|p| p.0.is_some_and(|u| u.path() == "/top"))
+    };
+    let until = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < until {
+        app.room_news();
+        headless::settle(&mut app, &f);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!gone(&app));
+    click(&mut app, 60.0, 50.0);
+    app.eval_remote(&format!(
+        "f.contentWindow.postMessage(\"top.location='http://localhost:{b_port}/top'\",'*')"
+    ));
+    assert!(wait(&mut app, &f, gone), "{:?}", app.remote_page());
+}
+
+#[test]
+fn frames_in_frames_and_a_crash_in_one() {
+    // A has a frame of B, which has one of A and one of C.
+    let ports = Arc::new(Mutex::new((0u16, 0u16)));
+    let known = ports.clone();
+    let (b_port, _) = serve(move |_| {
+        let (a, c) = *known.lock().unwrap();
+        html(&format!(
+            "<body style='margin:0;background:#0000ff'>\
+             <iframe src='http://127.0.0.1:{a}/leaf' style='position:absolute;left:0;top:100px;width:50px;height:50px;border:0'></iframe>\
+             <iframe src='http://127.0.0.2:{c}/' style='position:absolute;left:100px;top:100px;width:50px;height:50px;border:0'></iframe>\
+             <script>onmessage=e=>top.postMessage('B heard '+e.data,'*')</script>"
+        ))
+    });
+    let (a_port, _) = serve(move |p| match p {
+        "/leaf" => html(
+            "<body style='margin:0;background:#ff0000'><script>\
+             parent.postMessage('leaf','*');top.postMessage('leaf to top','*')</script>",
+        ),
+        _ => html(&around(b_port, "")),
+    });
+    let c_port = {
+        let l = TcpListener::bind("127.0.0.2:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                    head.push(b[0]);
+                }
+                let body = "<body style='margin:0;background:#ffff00'>";
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        port
+    };
+    *ports.lock().unwrap() = (a_port, c_port);
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}")).unwrap());
+    let all = |a: &BrowserApp| {
+        pixel(a, 60, 50) == Some([0, 0, 255])
+            && pixel(a, 60, 160) == Some([255, 0, 0])
+            && pixel(a, 160, 160) == Some([255, 255, 0])
+            && a.remote_page().is_some_and(|p| {
+                p.1.contains("B heard leaf|") && p.1.contains("leaf to top|http://127.0.0.1")
+            })
+    };
+    assert!(
+        wait(&mut app, &f, all),
+        "{:?} {:?} {:?} {:?}",
+        app.remote_page(),
+        pixel(&app, 60, 50),
+        pixel(&app, 60, 160),
+        pixel(&app, 160, 160)
+    );
+    assert_eq!(
+        processes(&app),
+        [
+            ("http://127.0.0.1".into(), 2),
+            ("http://127.0.0.2".into(), 1),
+            ("http://localhost".into(), 1)
+        ]
+    );
+    // B's process ends: its frame says so, the page around goes on.
+    let b = app.rooms.as_ref().unwrap().list();
+    let b = b.iter().find(|r| r.1 == "http://localhost").unwrap().2;
+    let _ = std::process::Command::new(if cfg!(windows) { "taskkill" } else { "kill" })
+        .args(if cfg!(windows) {
+            vec!["/F".into(), "/PID".into(), b.to_string()]
+        } else {
+            vec!["-9".into(), b.to_string()]
+        })
+        .status();
+    assert!(
+        wait(&mut app, &f, |a| pixel(a, 60, 230)
+            == Some([0xf1, 0xf5, 0xf9])
+            && processes(a) == [("http://127.0.0.1".into(), 1)]),
+        "{:?} {:?}",
+        pixel(&app, 60, 230),
+        processes(&app)
+    );
+    app.eval_remote("document.title='still here'");
+    assert!(wait(&mut app, &f, title_is("still here")));
+}
+
+#[test]
+fn ports_lead_from_one_room_to_another() {
+    let (b_port, _) = serve(|p| {
+        match p {
+        "/w.js" => (
+            "text/javascript".into(),
+            "onmessage=e=>e.ports[0].onmessage=m=>e.ports[0].postMessage('worker of B: '+m.data.n)".into(),
+        ),
+        _ => html(
+            "<script>const w=new Worker('/w.js');onmessage=e=>{const p=e.ports[0];\
+             p.onmessage=m=>{if(m.ports.length)w.postMessage('',m.ports);else p.postMessage(m.data*2)};\
+             p.postMessage('B has it')}</script>",
+        ),
+    }
+    });
+    let (a_port, _) = serve(move |_| {
+        html(&around(
+            b_port,
+            "const l=[],say=t=>{l.push(t);document.title=l.join()};\
+             f.onload=()=>{const c=new MessageChannel();c.port1.onmessage=e=>say(e.data);\
+             f.contentWindow.postMessage('here',f.src,[c.port2]);c.port1.postMessage(4);\
+             const d=new MessageChannel();c.port1.postMessage(0,[d.port1]);\
+             d.port2.onmessage=e=>{say(e.data)};d.port2.postMessage({n:7})}",
+        ))
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{a_port}")).unwrap());
+    let want = title_is("B has it,8,worker of B: 7");
+    assert!(wait(&mut app, &f, want), "{:?}", app.remote_page());
+}

@@ -91,6 +91,8 @@ pub struct Document {
     pub scroll: std::collections::HashMap<NodeId, f32>,
     /// The page's scripts run, so `<noscript>` isn't shown.
     pub scripting: bool,
+    /// It came as XHTML: names count as written, and there are no quirks.
+    pub xhtml: bool,
     /// `<script>` elements that have run, or never will.
     pub scripts_run: std::collections::HashSet<NodeId>,
     /// Names of elements that scripts have defined.
@@ -100,6 +102,10 @@ pub struct Document {
     /// What is in each `<template>`: a stock of content for scripts, in a
     /// tree of its own under a [`FRAGMENT_TAG`] element.
     pub contents: std::collections::HashMap<NodeId, NodeId>,
+    /// The fragments those are in.
+    pub stocks: std::collections::HashSet<NodeId>,
+    /// The shadow trees of components.
+    pub shadows: crate::shadow::Shadows,
     /// Open popovers and modal dialogs, the one on top last.
     pub top: Vec<crate::top::Shown>,
     /// What a script says is wrong with a form field.
@@ -115,6 +121,8 @@ pub struct Document {
     pub canvases: std::collections::HashMap<NodeId, crate::image::Live>,
     /// Whether there ever was an `<iframe>`.
     pub framed: bool,
+    /// Everything that moves: animations and transitions.
+    pub motion: crate::animate::Motion,
     /// `<img>` elements outside the page whose picture a script asked for.
     pub loose_images: Vec<NodeId>,
 }
@@ -142,6 +150,8 @@ impl Document {
             custom_elements: Default::default(),
             scope: None,
             contents: Default::default(),
+            stocks: Default::default(),
+            shadows: Default::default(),
             top: Vec::new(),
             custom_errors: Default::default(),
             sheets_off: Default::default(),
@@ -149,9 +159,11 @@ impl Document {
             indeterminate: Default::default(),
             canvases: Default::default(),
             framed: false,
+            motion: Default::default(),
             loose_images: Vec::new(),
             scroll: Default::default(),
             scripting: false,
+            xhtml: false,
         }
     }
 
@@ -169,6 +181,30 @@ impl Document {
             BACKDROP_TAG => Some("backdrop"),
             _ => None,
         }
+    }
+
+    /// Whether `id` is in the page, not only made by a script.
+    pub fn is_attached(&self, id: NodeId) -> bool {
+        let mut top = self.tree_root(id);
+        while let Some(h) = self.host_of(top) {
+            top = self.tree_root(h);
+        }
+        top == self.root()
+    }
+
+    /// What `id` is if CoGgg generated it: `before`, `after` or `backdrop`.
+    pub fn generated(&self, id: NodeId) -> Option<&'static str> {
+        match self.tag(id) {
+            Some(BACKDROP_TAG) => Some("backdrop"),
+            _ => self.generated_pseudo(id),
+        }
+    }
+
+    /// The element generated for a pseudo-element of `host`, if there is
+    /// one.
+    pub fn pseudo(&self, host: NodeId, which: &str) -> Option<NodeId> {
+        let mut own = self.node(host).children.iter().copied();
+        own.find(|c| self.generated(*c) == Some(which))
     }
 
     /// The generated `::before` (`which = "before"`) or `::after` element of
@@ -199,6 +235,7 @@ impl Document {
         } else {
             self.nodes[host.0].children.push(el);
         }
+        self.unflatten(host);
         el
     }
 
@@ -221,19 +258,25 @@ impl Document {
     }
 
     pub fn append(&mut self, parent: NodeId, child: NodeId) {
+        let slots = self.before_slots(parent, child);
         self.nodes[child.0].parent = Some(parent);
         self.nodes[parent.0].children.push(child);
+        self.unflatten(parent);
+        self.after_slots(slots);
     }
 
     /// Insert `child` into `parent` just before `before` (or at the end if
     /// `before` is not a child of `parent`).
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, before: NodeId) {
+        let slots = self.before_slots(parent, child);
         self.nodes[child.0].parent = Some(parent);
         let kids = &mut self.nodes[parent.0].children;
         match kids.iter().position(|&k| k == before) {
             Some(i) => kids.insert(i, child),
             None => kids.push(child),
         }
+        self.unflatten(parent);
+        self.after_slots(slots);
     }
 
     /// Whether the document renders in quirks mode: no doctype, or one of
@@ -241,8 +284,11 @@ impl Document {
     /// transitional, HTML 4.01 transitional or frameset without a system
     /// identifier). Old table-based sites rely on its rules.
     pub fn quirks_mode(&self) -> bool {
+        if self.xhtml {
+            return false;
+        }
         let d = self.nodes.iter().find_map(|n| match &n.data {
-            NodeData::Doctype(d) => Some(d.trim().to_string()),
+            NodeData::Doctype(d) => Some(d.trim().to_ascii_lowercase()),
             _ => None,
         });
         let Some(d) = d else {
@@ -278,17 +324,34 @@ impl Document {
     /// Set (or add) an attribute on an element. Used for live form
     /// state: a typed value, a ticked box, a chosen option.
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        let slots = self.before_naming(id, name);
         if let Some(el) = self.element_mut(id) {
             match el.attrs.iter_mut().find(|(n, _)| n == name) {
                 Some((_, v)) => *v = value.to_string(),
                 None => el.attrs.push((name.to_string(), value.to_string())),
             }
+            self.renamed(id, name);
         }
+        self.after_slots(slots);
     }
 
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
+        let slots = self.before_naming(id, name);
         if let Some(el) = self.element_mut(id) {
             el.attrs.retain(|(n, _)| n != name);
+            self.renamed(id, name);
+        }
+        self.after_slots(slots);
+    }
+
+    /// An attribute has changed: it may be about slots.
+    fn renamed(&mut self, id: NodeId, attr: &str) {
+        if attr == "name" {
+            self.unflatten(id);
+        } else if attr == "slot" {
+            if let Some(p) = self.parent(id) {
+                self.unflatten(p);
+            }
         }
     }
 
@@ -331,8 +394,9 @@ impl Document {
     pub fn parent_element(&self, id: NodeId) -> Option<NodeId> {
         let mut cur = self.parent(id);
         while let Some(p) = cur {
-            if self.element(p).is_some() {
-                return Some(p);
+            if let Some(e) = self.element(p) {
+                // The top of a tree of its own isn't an element.
+                return (e.tag != FRAGMENT_TAG).then_some(p);
             }
             cur = self.parent(p);
         }
@@ -382,9 +446,8 @@ impl Document {
         cut
     }
 
-    /// All nodes in tree order (pre-order), starting at `from`.
     /// Every node but what is in a `<template>`, which is only a stock of
-    /// content for scripts, in document order.
+    /// content for scripts, in document order, and what is in shadow trees.
     pub fn live_nodes(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut stack = vec![self.root()];
@@ -392,11 +455,15 @@ impl Document {
             out.push(n);
             if self.tag(n) != Some("template") {
                 stack.extend(self.nodes[n.0].children.iter().rev());
+                if let Some(r) = self.shadow_root(n) {
+                    stack.extend(self.nodes[r.0].children.iter().rev());
+                }
             }
         }
         out
     }
 
+    /// All nodes in tree order (pre-order), starting at `from`.
     pub fn descendants(&self, from: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut stack = vec![from];
@@ -426,6 +493,21 @@ impl Document {
         self.descendants(self.root())
             .into_iter()
             .find(|&n| self.element(n).and_then(|e| e.id()) == Some(id))
+    }
+
+    /// The element with this ID in the tree that `near` is in.
+    pub fn get_in_tree(&self, near: NodeId, id: &str) -> Option<NodeId> {
+        self.descendants(self.tree_root(near))
+            .into_iter()
+            .find(|&n| self.element(n).and_then(|e| e.id()) == Some(id))
+    }
+
+    /// Every element of this name that is in the page or in a shadow tree of
+    /// it.
+    pub fn find_shown(&self, tag: &str) -> Vec<NodeId> {
+        let mut all = self.live_nodes();
+        all.retain(|n| self.tag(*n) == Some(tag));
+        all
     }
 
     /// Where links and forms open that don't say it themselves
@@ -525,8 +607,12 @@ impl Document {
 
     /// Take `id` out of its parent (it stays in the arena, detached).
     pub fn detach(&mut self, id: NodeId) {
-        if let Some(p) = self.nodes[id.0].parent.take() {
+        if let Some(p) = self.nodes[id.0].parent {
+            let slots = self.before_slots(p, id);
+            self.nodes[id.0].parent = None;
             self.nodes[p.0].children.retain(|&c| c != id);
+            self.unflatten(p);
+            self.after_slots(slots);
             // What isn't on the page any more isn't open over it.
             for i in (0..self.top.len()).rev() {
                 let mut cur = Some(self.top[i].node);
@@ -563,6 +649,7 @@ impl Document {
             attrs: Vec::new(),
         }));
         self.contents.insert(template, f);
+        self.stocks.insert(f);
         f
     }
 
@@ -592,10 +679,16 @@ impl Document {
         };
         let top = copy(self, id);
         let mut todo = if deep { vec![(id, top)] } else { Vec::new() };
+        if !deep && self.has_shadows() {
+            todo.extend(self.copy_shadow(None, id, top, false));
+        }
         while let Some((from, to)) = todo.pop() {
             if let Some(&f) = self.contents.get(&from) {
                 let new = self.content_of(to);
                 todo.push((f, new));
+            }
+            if self.has_shadows() {
+                todo.extend(self.copy_shadow(None, from, to, false));
             }
             for child in self.node(from).children.clone() {
                 // `::before` and `::after` are made anew where needed.
@@ -621,6 +714,7 @@ impl Document {
                 let new = self.content_of(to);
                 todo.push((f, new));
             }
+            todo.extend(self.copy_shadow(Some(src), from, to, true));
             for &c in &src.node(from).children {
                 if src.is_generated(c) {
                     continue;

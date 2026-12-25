@@ -190,6 +190,23 @@ start page as "Images (v0.3)").
   their callbacks (no shadow trees, no `is=`); elements by their `id` as
   names; `<meta http-equiv="refresh">`.
 
+**New in 3.5: moving styles, components, other scripts and HTTP/2.**
+- **Network** (`coggg-browser/src/http/`): HTTP/2 and HTTP/1.1 by CoGgg's own
+  code over `rustls`; up to six connections to a server with 1.1, one with 2.
+  No HTTP/3 yet. A page is shown once its style sheets, scripts and pictures
+  at the start are there, or after eight seconds.
+- **Animations and transitions** (`motion.js`, `style/`), from CSS and from
+  scripts; no scroll-driven ones.
+- **Transforms, filters, blending and clipping** are painted on canvases of
+  their own and put together (`compose.rs`). `clip-path` has no `shape()`,
+  `filter` no `url()`.
+- **Columns, container queries, subgrid.** A column spanner inside another box
+  than the columns' own is laid out in its column.
+- **Shadow trees and custom elements**; no scoped registries.
+- **Writing systems** (`text/`, `layout/`): joining and marks from the fonts'
+  own tables, the bidirectional algorithm, `writing-mode`. The caret and the
+  selection in fields go from right to left where the text does.
+
 **New in 3.3: extensions, 3D graphics and apps that work offline.**
 - **Extensions** (`coggg-browser/src/extensions/`, `coggg-shell/src/extensions.rs`,
   `coggg-script/src/extension.js`). Manifest version 3 only. Content scripts have
@@ -223,6 +240,15 @@ start page as "Images (v0.3)").
   (`agent.rs`, `app/family.rs`), so that `parent.f()` and
   `frame.contentDocument` work as they do elsewhere; to a page of another site
   there are only `postMessage`, `location =`, `close` and `focus`.
+- **Frames of other sites** (since 3.5, `app/guests.rs`) are in the room of
+  their own site. In the page around, the frame's app has only the last
+  picture of the page and passes the mouse, the wheel, keys, focus and menus
+  on; the window finds the room, checks what is said and keeps track of which
+  page is around which. A frame that goes to another site moves to that site's
+  room, one that goes to the site around moves back in. Of a very high frame
+  only the part near what can be seen is drawn. Such a page doesn't see the
+  frames beside it (`parent.frames[0]`), and `chrome.scripting` reaches only
+  the frames of the tab's own site.
 - **Windows.** `window.open`, `opener`, names and `target`. A page that a script
   opened in a tab has an engine of its own, so even one of the same site can
   only be sent messages.
@@ -591,7 +617,7 @@ images.**
 No Chromium, Gecko, WebKit, Electron, WebView or third-party HTML/CSS renderer
 is involved. CoGgg uses established libraries only for the window (`winit`),
 pixel buffer (`softbuffer`), the system clipboard (`arboard`), 2D fills (`tiny-skia`), font metrics and glyph
-rasterization (`fontdue`), URLs (`url`), HTTP + TLS (`ureq` with `rustls`,
+rasterization (`fontdue`), URLs (`url`), TLS (`rustls`,
 certificates verified against the operating system's trust store), and
 decoding PNG (`png`) and JPEG (`jpeg-decoder`) bytes into pixels. Everything
 else about images (fetching, limits, sizing, placement, scaling and blending

@@ -11,10 +11,10 @@ use crate::place::Place;
 use crate::scriptnet::is_private_host;
 use ring::rand::SecureRandom;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -123,59 +123,6 @@ impl Link {
         }
         Ok(())
     }
-}
-
-/// The proxy that the environment names, as `ureq` looks for it.
-fn proxy() -> Option<Url> {
-    let names = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"];
-    let named = names.iter().find_map(|n| {
-        let v = std::env::var(n).or_else(|_| std::env::var(n.to_ascii_lowercase()));
-        v.ok().filter(|v| !v.is_empty())
-    })?;
-    let named = if named.contains("://") {
-        named
-    } else {
-        format!("http://{named}")
-    };
-    Url::parse(&named).ok().filter(|u| u.scheme() == "http")
-}
-
-fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
-    let mut last = format!("{host} has no address");
-    // Brackets around an IPv6 address are only for addresses of pages.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let all = (host, port).to_socket_addrs().map_err(|e| e.to_string())?;
-    for a in all.take(8) {
-        match TcpStream::connect_timeout(&a, PATIENCE) {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                return Ok(s);
-            }
-            Err(e) => last = e.to_string(),
-        }
-    }
-    Err(last)
-}
-
-fn tls_settings() -> Result<Arc<rustls::ClientConfig>, String> {
-    static ONE: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
-    ONE.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        let found = rustls_native_certs::load_native_certs().map_err(|e| e.to_string())?;
-        for c in found {
-            let _ = roots.add(c);
-        }
-        // The same as all other connections use.
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Ok(Arc::new(config))
-    })
-    .clone()
 }
 
 /// The head of an answer: its first line and its headers, and what came
@@ -383,9 +330,12 @@ impl Fetcher {
         }
         let host = url.host_str().ok_or("the address has no host")?.to_string();
         let port = url.port_or_known_default().unwrap_or(80);
-        let tcp = match proxy().filter(|_| !is_private_host(&web)) {
+        let tcp = match (!is_private_host(&web) && !crate::net::is_test_name(&host))
+            .then(|| crate::http::proxy(url.scheme() == "wss", &host))
+            .flatten()
+        {
             Some(p) => through(&p, &host, port)?,
-            None => dial(&host, port)?,
+            None => crate::http::dial(&host, port, PATIENCE).map_err(|e| e.text)?,
         };
         let _ = tcp.set_read_timeout(Some(PATIENCE));
         let tls = if secure {
@@ -394,7 +344,7 @@ impl Fetcher {
                 .trim_end_matches(']')
                 .to_string();
             let name = rustls::pki_types::ServerName::try_from(bare).map_err(|e| e.to_string())?;
-            let c = rustls::ClientConnection::new(tls_settings()?, name);
+            let c = rustls::ClientConnection::new(crate::http::tls(false)?, name);
             let mut c = c.map_err(|e| e.to_string())?;
             while c.is_handshaking() {
                 c.complete_io(&mut &tcp).map_err(|e| e.to_string())?;
@@ -476,7 +426,8 @@ impl Fetcher {
 /// A way through a proxy.
 fn through(p: &Url, host: &str, port: u16) -> Result<TcpStream, String> {
     let at = p.host_str().ok_or("the proxy has no host")?;
-    let tcp = dial(at, p.port_or_known_default().unwrap_or(80))?;
+    let its_port = p.port_or_known_default().unwrap_or(80);
+    let tcp = crate::http::dial(at, its_port, PATIENCE).map_err(|e| e.text)?;
     let mut ask = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
     if !p.username().is_empty() {
         let bytes = |s: &str| {

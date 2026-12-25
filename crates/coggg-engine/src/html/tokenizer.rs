@@ -166,7 +166,10 @@ impl Tokenizer {
                 }
                 body.push(c);
             }
-            self.emit(Token::Doctype(body.trim().to_ascii_lowercase()));
+            let body = body.trim();
+            let name = body.split_ascii_whitespace().next().unwrap_or("").len();
+            let (name, rest) = body.split_at(name);
+            self.emit(Token::Doctype(name.to_ascii_lowercase() + rest));
         } else {
             self.pos += 1;
             self.bogus_comment();

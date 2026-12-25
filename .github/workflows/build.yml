@@ -44,6 +44,38 @@ jobs:
           cargo install cargo-audit --locked --quiet
           cargo audit
 
+  # The public web tests (web-platform-tests): a score for every push, shown on
+  # the run's page. It fails when something that passed no longer does; see
+  # CONTRIBUTING.md.
+  web-tests:
+    name: web tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - run: cargo build --release --locked -p coggg-shell
+      - name: The tests, at the version in tests/web/version.txt
+        uses: actions/cache@v4
+        with:
+          path: target/web-platform-tests
+          key: web-tests-${{ hashFiles('tests/web/version.txt', 'tests/web/areas.txt') }}
+      - name: Run them
+        run: python3 scripts/web-tests.py --out web-tests.json --expect expected.json
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-tests
+          path: |
+            web-tests.json
+            expected.json
+          if-no-files-found: ignore
+
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

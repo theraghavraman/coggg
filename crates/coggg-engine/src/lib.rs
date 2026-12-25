@@ -15,6 +15,7 @@
 //! decisions the engine made for it. The engine has no windowing or network
 //! code and runs headless.
 
+pub mod animate;
 mod borders;
 pub mod css;
 pub mod display;
@@ -27,6 +28,8 @@ pub mod image;
 pub mod inspect;
 pub mod layout;
 mod paint_control;
+pub mod shadow;
+pub mod shape;
 pub mod style;
 pub mod text;
 pub mod textmap;
@@ -66,17 +69,28 @@ pub struct StyledDocument {
     pub viewport_height: f32,
     /// Whether any sheet uses `vw`, `vh` and the like.
     viewport_units: bool,
+    /// Whether any sheet animates anything.
+    moving: bool,
+    /// Animations have begun: the page is shown.
+    live: std::sync::atomic::AtomicBool,
     /// Sheets whose element was turned off (`link.disabled`) or taken out by
     /// a script, in case it comes back.
     set_aside: Vec<css::Stylesheet>,
     /// The text each `<style>` element's sheet was made from, and the
     /// address each `<link>` was last loaded from.
-    style_texts: std::collections::HashMap<NodeId, String>,
+    style_texts: std::collections::HashMap<NodeId, Arc<str>>,
+    /// Sheets of shadow trees by their text: copies of a component share
+    /// them.
+    parsed: std::collections::HashMap<Arc<str>, css::Stylesheet>,
     /// The page's own fonts.
     fonts: Mutex<webfont::WebFonts>,
     /// Fonts that canvases use and nothing else may: family, weight, italic.
     canvas_fonts: Mutex<Vec<(String, u16, bool)>>,
 }
+
+/// How often a page is laid out for its container queries at most: sizes
+/// that keep changing each other must come to an end.
+const MOST_ROUNDS: usize = 4;
 
 /// Sheets that aren't the page's belong to no element: to numbers beyond all
 /// of these.
@@ -101,8 +115,11 @@ impl Clone for StyledDocument {
             dynamic: self.dynamic,
             viewport_height: self.viewport_height,
             viewport_units: self.viewport_units,
+            moving: self.moving,
+            live: self.live.load(Relaxed).into(),
             set_aside: self.set_aside.clone(),
             style_texts: self.style_texts.clone(),
+            parsed: Default::default(),
             fonts: Mutex::new(self.fonts().clone()),
             canvas_fonts: Default::default(),
         }
@@ -135,8 +152,9 @@ impl StyledDocument {
         let style_texts = style::sheet_sources(&doc)
             .into_iter()
             .map(|s| match s {
-                style::SheetSource::StyleElement { node, text, .. } => (node, text),
-                style::SheetSource::Link { node, href, .. } => (node, href),
+                style::SheetSource::StyleElement { node, text, .. } => (node, text.into()),
+                style::SheetSource::Link { node, href, .. } => (node, href.into()),
+                style::SheetSource::Adopted { node, text, .. } => (node, text),
             })
             .collect();
         let mut page = StyledDocument {
@@ -148,8 +166,11 @@ impl StyledDocument {
             dynamic: false,
             viewport_height: style::DEFAULT_VIEWPORT_HEIGHT,
             viewport_units: false,
+            moving: false,
+            live: false.into(),
             set_aside: Vec::new(),
             style_texts,
+            parsed: Default::default(),
             fonts: Default::default(),
             canvas_fonts: Default::default(),
         };
@@ -160,8 +181,13 @@ impl StyledDocument {
 
     /// What the sheets in use need to be told about.
     fn note_features(&mut self) {
-        let sheets = || self.sheets.iter().flat_map(|s| s.with_imports(None));
-        let rules = || sheets().flat_map(|s| &s.rules);
+        // Copies of a component have the same rules.
+        let mut seen = std::collections::HashSet::new();
+        let all = self.sheets.iter().flat_map(|s| s.with_imports(None));
+        let all: Vec<&css::Stylesheet> =
+            all.filter(|s| seen.insert(Arc::as_ptr(&s.rules))).collect();
+        let sheets = || all.iter().copied();
+        let rules = || sheets().flat_map(|s| s.rules.iter());
         let units = rules()
             .flat_map(|r| &r.declarations)
             .any(|d| style::vars::uses_viewport(&d.value));
@@ -169,6 +195,10 @@ impl StyledDocument {
         let faces = sheets().flat_map(|s| s.font_faces.iter().map(|f| (f, s.url.as_deref())));
         self.fonts().set_rules(faces);
         self.viewport_units = units;
+        self.moving = sheets().any(|s| !s.keyframes.is_empty())
+            || rules()
+                .flat_map(|r| &r.declarations)
+                .any(|d| d.property.starts_with("transition"));
         self.dynamic = dynamic;
     }
 
@@ -176,25 +206,67 @@ impl StyledDocument {
         self.fonts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The cascade, with each element's font.
-    fn cascade(&self, width: f32, height: f32) -> Arc<Styles> {
-        let mut styles = style::compute_styles(&self.doc, self.sheets.clone(), width, height);
+    /// The cascade, with each element's font. `before` is what there was:
+    /// transitions go on from there, and containers are as large as they
+    /// were.
+    fn cascade(&self, width: f32, before: Option<&Arc<Styles>>) -> Arc<Styles> {
+        let boxes = before.map_or_else(Default::default, |b| b.boxes.clone());
+        self.cascade_in(width, boxes, before)
+    }
+
+    fn cascade_in(
+        &self,
+        width: f32,
+        boxes: style::Boxes,
+        before: Option<&Arc<Styles>>,
+    ) -> Arc<Styles> {
+        let view = (width, self.viewport_height);
+        let live = self.live.load(Relaxed);
+        let nothing;
+        let before = match before {
+            _ if !live => None,
+            Some(b) => Some(&**b),
+            None => {
+                nothing = Styles::default();
+                Some(&nothing)
+            }
+        };
+        let mut styles = style::cascade(&self.doc, &self.sheets, view, boxes, before);
         self.choose_fonts(&mut styles);
         Arc::new(styles)
     }
 
+    /// Whether the page's style sheets animate anything.
+    pub fn moves(&self) -> bool {
+        self.moving
+    }
+
+    /// The page is shown now: its animations begin.
+    pub fn begin(&self) {
+        if !self.live.swap(true, Relaxed) && self.moving {
+            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     /// Give each element the page's font it asks for, as far as loaded.
     fn choose_fonts(&self, styles: &mut Styles) {
-        let mut fonts = self.fonts();
-        if !fonts.is_empty() {
+        if !self.fonts().is_empty() {
             for s in styles.all_mut() {
-                let named = s.font_names.iter().find(|n| fonts.has_family(n));
-                let found = named.and_then(|n| fonts.font(n, s.font_weight, s.is_italic()));
-                if let Some(f) = found {
-                    s.web_font = f.id;
-                    s.normal_line = f.line();
-                }
+                self.choose_font(s);
             }
+        }
+    }
+
+    fn choose_font(&self, s: &mut style::ComputedStyle) {
+        let mut fonts = self.fonts();
+        if fonts.is_empty() {
+            return;
+        }
+        let named = s.font_names.iter().find(|n| fonts.has_family(n));
+        let found = named.and_then(|n| fonts.font(n, s.font_weight, s.is_italic()));
+        if let Some(f) = found {
+            s.web_font = f.id;
+            s.normal_line = f.line();
         }
     }
 
@@ -255,7 +327,10 @@ impl StyledDocument {
             let id = NodeId(i);
             let (owner, texts_of): (_, Vec<&str>) = match &node.data {
                 dom::NodeData::Text(t) => match node.parent {
-                    Some(p) => (p, vec![t]),
+                    Some(_) => match self.doc.flat_parent(id) {
+                        Some(p) => (p, vec![t]),
+                        None => continue,
+                    },
                     None => continue,
                 },
                 dom::NodeData::Element(e) if matches!(e.tag.as_str(), "input" | "textarea") => {
@@ -349,20 +424,23 @@ impl StyledDocument {
             return;
         }
         let sources = style::sheet_sources(&self.doc);
-        let known = |n: NodeId| {
-            let of = |s: &css::Stylesheet| s.owner == Some(n);
-            self.sheets.iter().any(of) || self.set_aside.iter().any(of)
-        };
+        let known: std::collections::HashSet<NodeId> = (self.sheets.iter())
+            .chain(&self.set_aside)
+            .filter_map(|s| s.owner)
+            .collect();
         let wanted: Vec<&style::SheetSource> = sources
             .iter()
             .filter(|s| match s {
-                style::SheetSource::StyleElement { .. } => true,
-                style::SheetSource::Link { node, .. } => known(*node),
+                style::SheetSource::Link { node, .. } => known.contains(node),
+                _ => true,
             })
             .collect();
         let rewritten = |s: &style::SheetSource| match s {
             style::SheetSource::StyleElement { node, text, .. } => {
-                self.style_texts.get(node) != Some(text) || !known(*node)
+                self.style_texts.get(node).map(|t| &**t) != Some(text) || !known.contains(node)
+            }
+            style::SheetSource::Adopted { node, text, .. } => {
+                self.style_texts.get(node) != Some(text) || !known.contains(node)
             }
             style::SheetSource::Link { .. } => false,
         };
@@ -370,6 +448,7 @@ impl StyledDocument {
             && wanted.iter().zip(&self.sheets).all(|(s, sheet)| {
                 let media = sheet.media_attr.as_ref().map(|(m, _)| m.as_str());
                 sheet.owner == Some(s.node())
+                    && sheet.scope == s.scope()
                     && !rewritten(s)
                     && media.unwrap_or("all") == s.media().unwrap_or("all")
             });
@@ -377,36 +456,61 @@ impl StyledDocument {
             return;
         }
         let fresh: Vec<bool> = wanted.iter().map(|s| rewritten(s)).collect();
-        let mut pool: Vec<css::Stylesheet> = std::mem::take(&mut self.sheets);
-        pool.append(&mut self.set_aside);
+        let mut pool: std::collections::HashMap<NodeId, css::Stylesheet> =
+            std::mem::take(&mut self.sheets)
+                .into_iter()
+                .chain(std::mem::take(&mut self.set_aside))
+                .filter_map(|s| Some((s.owner?, s)))
+                .collect();
+        let mut used = std::collections::HashSet::new();
         for (source, fresh) in wanted.into_iter().zip(fresh) {
-            let old = pool.iter().position(|s| s.owner == Some(source.node()));
-            let old = old.map(|i| pool.swap_remove(i));
-            match (source, old) {
-                (
-                    style::SheetSource::StyleElement {
-                        node,
-                        index,
-                        text,
-                        media,
-                    },
-                    _,
-                ) if fresh => {
-                    let mut sheet = style::style_element_sheet(*index, text);
-                    sheet.owner = Some(*node);
-                    if let Some(m) = media {
-                        sheet.restrict_to_media(m);
+            let node = source.node();
+            let old = pool.remove(&node);
+            let text: Arc<str> = match source {
+                style::SheetSource::StyleElement { text, .. } => text.as_str().into(),
+                style::SheetSource::Adopted { text, .. } => text.clone(),
+                style::SheetSource::Link { .. } => "".into(),
+            };
+            let index = match source {
+                style::SheetSource::StyleElement { index, .. } => Some(*index),
+                _ => None,
+            };
+            if source.scope().is_some() {
+                used.insert(text.clone());
+            }
+            if fresh {
+                let made = match self.parsed.get(&text).filter(|_| source.scope().is_some()) {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = match index {
+                            Some(i) => style::style_element_sheet(i, &text),
+                            None => style::adopted_sheet(&text),
+                        };
+                        if source.scope().is_some() {
+                            self.parsed.insert(text.clone(), s.clone());
+                        }
+                        s
                     }
-                    self.sheets.push(sheet);
-                    self.style_texts.insert(*node, text.clone());
+                };
+                let mut sheet = made;
+                sheet.owner = Some(node);
+                sheet.scope = source.scope();
+                if let Some(m) = source.media() {
+                    sheet.restrict_to_media(m);
                 }
-                (_, Some(mut sheet)) => {
-                    sheet.change_media(source.media());
-                    self.sheets.push(sheet);
-                }
-                _ => {}
+                self.sheets.push(sheet);
+                self.style_texts.insert(node, text);
+            } else if let Some(mut sheet) = old {
+                sheet.scope = source.scope();
+                sheet.change_media(source.media());
+                self.sheets.push(sheet);
             }
         }
+        if self.parsed.len() > 2 * used.len() + 50 {
+            self.parsed.retain(|t, _| used.contains(t));
+        }
+        let mut pool: Vec<css::Stylesheet> = pool.into_values().collect();
+        pool.sort_by_key(|s| s.owner);
         self.set_aside = pool;
         self.note_features();
     }
@@ -417,8 +521,8 @@ impl StyledDocument {
         let mut out = Vec::new();
         for s in style::sheet_sources(&self.doc) {
             if let style::SheetSource::Link { node, href, .. } = s {
-                if self.style_texts.get(&node) != Some(&href) {
-                    self.style_texts.insert(node, href.clone());
+                if self.style_texts.get(&node).map(|t| &**t) != Some(&href) {
+                    self.style_texts.insert(node, href.as_str().into());
                     out.push((node, href));
                 }
             }
@@ -430,6 +534,7 @@ impl StyledDocument {
     /// arrived. Takes effect with the next restyle.
     pub fn add_link_sheet(&mut self, node: NodeId, mut sheet: css::Stylesheet) {
         sheet.owner = Some(node);
+        sheet.scope = self.doc.scope_of(node);
         for list in [&mut self.sheets, &mut self.set_aside] {
             list.retain(|s| s.owner != Some(node));
         }
@@ -459,7 +564,8 @@ impl StyledDocument {
     /// Parse HTML whose only style sheets are its `<style>` elements.
     /// Linked sheets are ignored (the browser crate fetches those).
     pub fn from_html(html: &str) -> StyledDocument {
-        let doc = html::parse(html);
+        let mut doc = html::parse(html);
+        doc.declare_shadows(None);
         let sheets = style::sheet_sources(&doc)
             .into_iter()
             .filter_map(|s| match s {
@@ -468,15 +574,17 @@ impl StyledDocument {
                     index,
                     text,
                     media,
+                    scope,
                 } => {
                     let mut sheet = style::style_element_sheet(index, &text);
                     sheet.owner = Some(node);
+                    sheet.scope = scope;
                     if let Some(m) = media {
                         sheet.restrict_to_media(&m);
                     }
                     Some(sheet)
                 }
-                style::SheetSource::Link { .. } => None,
+                _ => None,
             })
             .collect();
         StyledDocument::new(doc, sheets)
@@ -543,7 +651,8 @@ impl StyledDocument {
                 return s;
             }
         }
-        let styles = self.cascade(viewport_width, self.viewport_height);
+        let before = cache.take().map(|c| c.1);
+        let styles = self.cascade(viewport_width, before.as_ref());
         *cache = Some((sig, styles.clone()));
         styles
     }
@@ -555,7 +664,11 @@ impl StyledDocument {
         self.update_sheets();
         style::generate_pseudo_elements(&mut self.doc, &self.sheets);
         let width = f32::from_bits(self.width.load(Relaxed));
-        let fresh = self.cascade(width, self.viewport_height);
+        let before = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.as_ref().map(|c| c.1.clone())
+        };
+        let fresh = self.cascade(width, before.as_ref());
         self.remember(width, fresh.clone());
         self.styles = fresh;
     }
@@ -574,14 +687,25 @@ impl StyledDocument {
         measurer: &dyn TextMeasurer,
         images: &image::ImageSet,
     ) -> Rendering {
-        let styles = self.styles_at(viewport_width);
-        let layout = layout::layout_document(
-            &self.doc,
-            &styles,
-            (viewport_width, self.viewport_height),
-            measurer,
-            images,
-        );
+        let mut styles = self.styles_at(viewport_width);
+        let view = (viewport_width, self.viewport_height);
+        let lay =
+            |styles: &Styles| layout::layout_document(&self.doc, styles, view, measurer, images);
+        let mut layout = lay(&styles);
+        // What containers ask of their size is known only now, and may
+        // change that of others.
+        for _ in 0..MOST_ROUNDS {
+            if !styles.asks_boxes {
+                break;
+            }
+            let boxes = styles.containers(&layout);
+            if style::same_boxes(&boxes, &styles.boxes) {
+                break;
+            }
+            styles = self.cascade_in(viewport_width, Arc::new(boxes), Some(&styles));
+            self.remember(viewport_width, styles.clone());
+            layout = lay(&styles);
+        }
         let display = display::build_display_list(&self.doc, &styles, &layout);
         Rendering {
             viewport_width,
@@ -589,6 +713,48 @@ impl StyledDocument {
             layout: Arc::new(layout),
             display,
         }
+    }
+
+    /// Bring what is animated in `rendering` to the time of the page's clock
+    /// (`doc.motion`). Returns how much that changed.
+    pub fn animate(
+        &self,
+        rendering: &mut Rendering,
+        measurer: &dyn TextMeasurer,
+        images: &image::ImageSet,
+    ) -> style::Moved {
+        let r = rendering;
+        let mut styles = (*r.styles).clone();
+        let moved = styles.animate(&self.doc, &|s| self.choose_font(s));
+        if moved == style::Moved::Nothing {
+            return moved;
+        }
+        r.styles = Arc::new(styles);
+        if let Some((_, s)) = &mut *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
+            *s = r.styles.clone();
+        }
+        if moved == style::Moved::Layout {
+            let view = (r.viewport_width, self.viewport_height);
+            let layout = layout::layout_document(&self.doc, &r.styles, view, measurer, images);
+            r.layout = Arc::new(layout);
+        } else {
+            Arc::make_mut(&mut r.layout).move_again(&r.styles);
+        }
+        r.display = display::build_display_list(&self.doc, &r.styles, &r.layout);
+        moved
+    }
+
+    /// Pictures have changed, but not their sizes.
+    pub fn show_images(&self, rendering: &mut Rendering, images: &image::ImageSet) {
+        let r = rendering;
+        let layout = Arc::make_mut(&mut r.layout);
+        for (n, info) in &mut layout.images {
+            let new = images.get(*n).map(|e| &e.status);
+            if let (Some(image::ImageStatus::Loaded(img)), Some(_)) = (new, &info.pixels) {
+                info.pixels = Some(img.clone());
+            }
+        }
+        r.display = display::build_display_list(&self.doc, &r.styles, &r.layout);
     }
 
     /// Move `rendering`'s sticky boxes to where they are with the page

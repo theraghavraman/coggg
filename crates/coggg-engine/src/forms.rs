@@ -92,6 +92,19 @@ pub fn is_rendered_control(doc: &Document, node: NodeId) -> bool {
         && control_type(doc, node).is_some_and(|t| t != ControlType::Hidden)
 }
 
+/// Whether the browser draws what is in the box: not in one to tick whose
+/// style says that the page does.
+pub fn draws_itself(doc: &Document, styles: &crate::style::Styles, node: NodeId) -> bool {
+    if !is_rendered_control(doc, node) {
+        return false;
+    }
+    let ticks = matches!(
+        control_type(doc, node),
+        Some(ControlType::Checkbox | ControlType::Radio)
+    );
+    !ticks || styles.get(node).is_none_or(|s| s.looks_native())
+}
+
 /// Disabled by its own attribute or by a disabled `<fieldset>` around it.
 pub fn is_disabled(doc: &Document, node: NodeId) -> bool {
     let Some(el) = doc.element(node) else {
@@ -137,7 +150,7 @@ pub fn form_owner(doc: &Document, node: NodeId) -> Option<NodeId> {
 
 /// Every control in the document, in tree order.
 pub fn all_controls(doc: &Document) -> Vec<NodeId> {
-    doc.descendants(doc.root())
+    doc.flat_descendants(doc.root())
         .into_iter()
         .filter(|&n| control_type(doc, n).is_some())
         .collect()
@@ -145,10 +158,76 @@ pub fn all_controls(doc: &Document) -> Vec<NodeId> {
 
 /// The controls of `form`, in tree order.
 pub fn form_controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
-    all_controls(doc)
+    doc.descendants(doc.tree_root(form))
         .into_iter()
+        .filter(|&n| control_type(doc, n).is_some())
         .filter(|&c| form_owner(doc, c) == Some(form))
         .collect()
+}
+
+/// What `tabindex` says, if it is a number.
+pub fn tab_index(doc: &Document, node: NodeId) -> Option<i32> {
+    let t = doc.element(node)?.attr("tabindex")?;
+    t.trim().parse().ok()
+}
+
+/// Whether an element can have the keyboard.
+pub fn is_focusable(doc: &Document, node: NodeId) -> bool {
+    let Some(e) = doc.element(node) else {
+        return false;
+    };
+    if let Some(kind) = control_type(doc, node) {
+        return kind != ControlType::Hidden && !is_disabled(doc, node);
+    }
+    if tab_index(doc, node).is_some() {
+        return true;
+    }
+    let edits = e.attr("contenteditable");
+    match e.tag.as_str() {
+        "a" | "area" => e.attr("href").is_some(),
+        "summary" => doc
+            .parent(node)
+            .is_some_and(|p| doc.first_summary(p) == Some(node)),
+        "audio" | "video" => e.attr("controls").is_some(),
+        _ => edits.is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true")),
+    }
+}
+
+/// Where Tab stops, in order: what has a `tabindex` above 0 comes first,
+/// within the page and within each shadow tree and slot.
+pub fn tab_stops(doc: &Document) -> Vec<NodeId> {
+    /// What is in one tree or slot, without what is in others within it.
+    fn collect(doc: &Document, top: &[NodeId], out: &mut Vec<NodeId>) {
+        let mut list: Vec<(i32, NodeId)> = Vec::new();
+        let mut stack: Vec<NodeId> = top.iter().rev().copied().collect();
+        while let Some(n) = stack.pop() {
+            let host = doc.shadow_root(n).is_some();
+            let slot = doc.tag(n) == Some("slot") && doc.scope_of(n).is_some();
+            let index = tab_index(doc, n);
+            if (host || slot || is_focusable(doc, n)) && index.is_none_or(|i| i >= 0) {
+                list.push((index.unwrap_or(0), n));
+            }
+            if !host && !slot {
+                stack.extend(doc.node(n).children.iter().rev());
+            }
+        }
+        list.sort_by_key(|(i, _)| if *i > 0 { *i } else { i32::MAX });
+        for (_, n) in list {
+            let shadow = doc.shadows.of.get(&n);
+            let inner = shadow.is_some_and(|s| s.delegates_focus);
+            if is_focusable(doc, n) && !inner {
+                out.push(n);
+            }
+            if let Some(r) = shadow.and_then(|s| s.root) {
+                collect(doc, &doc.node(r).children, out);
+            } else if doc.tag(n) == Some("slot") {
+                collect(doc, &doc.flat_children(n), out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(doc, &[doc.root()], &mut out);
+    out
 }
 
 /// Controls Tab moves between, in tree order.
@@ -368,7 +447,7 @@ pub fn radio_group(doc: &Document, node: NodeId) -> Vec<NodeId> {
         return vec![node];
     }
     let form = form_owner(doc, node);
-    all_controls(doc)
+    doc.descendants(doc.tree_root(node))
         .into_iter()
         .filter(|&c| {
             control_type(doc, c) == Some(ControlType::Radio)
@@ -383,7 +462,7 @@ pub fn radio_group(doc: &Document, node: NodeId) -> Vec<NodeId> {
 pub fn label_target(doc: &Document, label: NodeId) -> Option<NodeId> {
     if let Some(id) = doc.element(label).and_then(|e| e.attr("for")) {
         return doc
-            .get_element_by_id(id)
+            .get_in_tree(label, id)
             .filter(|&c| control_type(doc, c).is_some());
     }
     doc.descendants(label)

@@ -31,6 +31,27 @@ pub fn parse_scripted(html: &str) -> Document {
     parse_as(html, true)
 }
 
+/// Parse a page that came as XHTML. What isn't well-formed is read as HTML,
+/// so that at least something is shown.
+pub fn parse_xhtml(text: &str, scripting: bool) -> Document {
+    match xml::parse(text) {
+        Ok(x)
+            if x.doc
+                .document_element()
+                .is_some_and(|r| x.doc.tag(r) == Some("html")) =>
+        {
+            let mut doc = x.doc;
+            doc.scripting = scripting;
+            doc.xhtml = true;
+            doc
+        }
+        _ => {
+            let plain = text.replace("<![CDATA[", "").replace("]]>", "");
+            parse_as(&plain, scripting)
+        }
+    }
+}
+
 fn parse_as(html: &str, scripting: bool) -> Document {
     let tokens = tokenizer::tokenize_as(html, scripting);
     let mut b = TreeBuilder::new();

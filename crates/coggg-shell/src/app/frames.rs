@@ -7,6 +7,7 @@ use super::*;
 use crate::mail::{office, Seat};
 use coggg_browser::framed::Framed;
 use coggg_browser::net::check_reach;
+use coggg_browser::referrer::Asker;
 use coggg_browser::Place;
 use coggg_browser::{charset, page_within};
 
@@ -14,7 +15,7 @@ use coggg_browser::{charset, page_within};
 const MOST_FRAMES: usize = 100;
 const DEEPEST: usize = 8;
 /// How long after a click or a key a page may still open tabs.
-const BY_HAND: Duration = Duration::from_secs(5);
+pub(crate) const BY_HAND: Duration = Duration::from_secs(5);
 /// A frame that may wait is loaded once it is this near.
 const NEAR: f32 = 1200.0;
 
@@ -50,6 +51,7 @@ struct Asked {
     name: String,
     lazy: bool,
     bars: bool,
+    policy: Option<coggg_browser::referrer::Policy>,
 }
 
 /// What a sandboxed page may do all the same.
@@ -105,6 +107,8 @@ pub(crate) struct Within {
     pub bar: bool,
     pub bars: bool,
     pub framed: Arc<Framed>,
+    /// Those of the pages around it that are in this process (3.8).
+    pub own: Vec<Url>,
     pub may: May,
     pub up: Vec<Up>,
 }
@@ -120,12 +124,14 @@ pub(crate) enum Up {
     Close(u64),
     /// A script wrote another page into this window.
     Written(u64),
+    /// A menu, at a place in the window.
+    Menu(Vec<menu::MenuItem>, (f32, f32)),
 }
 
 pub(crate) struct Opening {
     pub url: Url,
     pub post: Option<PostData>,
-    pub from: Option<Url>,
+    pub from: Option<Asker>,
     pub front: bool,
     /// The window for it, if a script knows it already.
     pub window: Option<u64>,
@@ -138,7 +144,7 @@ pub(crate) struct Going {
     pub url: Url,
     pub post: Option<PostData>,
     pub replace: bool,
-    pub from: Option<Url>,
+    pub from: Option<Asker>,
 }
 
 /// Whose something is that comes back later.
@@ -211,6 +217,10 @@ impl Asked {
             name: attr("name").unwrap_or("").to_string(),
             lazy: is("loading", "lazy"),
             bars: !(is("scrolling", "no") || is("scrolling", "off") || is("scrolling", "noscroll")),
+            policy: doc
+                .element(node)
+                .and_then(|e| e.attr("referrerpolicy"))
+                .and_then(coggg_browser::referrer::Policy::named),
         }
     }
 }
@@ -221,6 +231,9 @@ pub(crate) struct Maker {
     /// The address of the page the frames are in.
     pub owner: Url,
     around: Vec<Url>,
+    own: Vec<Url>,
+    link: Option<Rc<guests::Link>>,
+    host_tab: u64,
     may: May,
     fetcher: Fetcher,
     javascript: bool,
@@ -262,12 +275,17 @@ impl Maker {
         app.private = self.private;
         // Its `sessionStorage` is the tab's.
         app.tab_id = self.tab_id;
+        app.link = self.link.clone();
+        app.host_tab = self.host_tab;
+        let mut own = vec![self.owner.clone()];
+        own.extend(self.own.clone());
         app.within = Some(Within {
             place: Rect::default(),
             seen: Rect::default(),
             bar: false,
             bars: asked.bars,
             framed,
+            own,
             may,
             up: Vec::new(),
         });
@@ -314,6 +332,12 @@ impl BrowserApp {
         Some(Maker {
             owner: self.page_url()?,
             around: within.map_or(Vec::new(), |w| w.framed.around.clone()),
+            own: within.map_or(Vec::new(), |w| w.own.clone()),
+            link: self.link.clone(),
+            host_tab: match self.host_tab {
+                0 => self.tab_id,
+                n => n,
+            },
             may: within.map_or(ALL, |w| w.may),
             fetcher: self.fetcher.clone(),
             javascript: self.javascript,
@@ -405,7 +429,10 @@ impl BrowserApp {
             self.status_message = said;
         }
         for u in up {
-            self.hear(u);
+            match u {
+                Up::Menu(items, at) => self.menu_of_frame(node, items, at),
+                u => self.hear(u),
+            }
         }
         self.tell_frames();
         Some(r)
@@ -440,7 +467,10 @@ impl BrowserApp {
     }
 
     /// The page in a frame has loaded, with all it needs at first.
-    fn is_here(&self) -> bool {
+    pub(crate) fn is_here(&self) -> bool {
+        if let Some(g) = &self.guest {
+            return !g.loading;
+        }
         let scripts = self.script.as_ref();
         self.loading.is_none()
             && self.pending_fetch.is_none()
@@ -448,6 +478,35 @@ impl BrowserApp {
             && self.images_pending() == 0
             && !scripts.is_some_and(|s| s.waits_for_modules() || s.waits_for_files())
             && !self.frames_pending()
+    }
+
+    /// A menu of the page in a frame: shown here, or by the pages around.
+    fn menu_of_frame(&mut self, node: NodeId, items: Vec<menu::MenuItem>, at: (f32, f32)) {
+        let Some(f) = self.frames.iter().find(|f| f.node == node) else {
+            return;
+        };
+        let window = f.app.window.0;
+        let theirs = |mut i: menu::MenuItem| {
+            let c = i.command.take();
+            i.command = c.map(|c| menu::Command::InFrame(window, Box::new(c)));
+            i
+        };
+        self.show_room_menu(items.into_iter().map(theirs).collect(), at);
+    }
+
+    /// Do something with the page in the frame of this window.
+    pub(crate) fn in_window(&mut self, window: u64, f: impl FnOnce(&mut BrowserApp)) {
+        if self.window.0 == window {
+            return f(self);
+        }
+        if let Some(i) = frame_that_is(&self.frames, window) {
+            let node = self.frames[i].node;
+            self.with_frame(node, |app| app.in_window_too(window, Box::new(f)));
+        }
+    }
+
+    fn in_window_too(&mut self, window: u64, f: Box<dyn FnOnce(&mut BrowserApp) + '_>) {
+        self.in_window(window, f);
     }
 
     fn hear(&mut self, u: Up) {
@@ -459,6 +518,7 @@ impl BrowserApp {
                 Up::Go(g) => self.go_window(g),
                 Up::Close(w) => self.close_window(w),
                 Up::Written(w) => self.written(w),
+                Up::Menu(..) => {}
             }
         } else if let Up::Written(w) = u {
             self.written(w);
@@ -496,6 +556,12 @@ impl BrowserApp {
     /// The frame that Back or Forward is for: the one that last went on.
     pub(crate) fn frame_to_go(&self, back: bool) -> Option<NodeId> {
         let can = |a: &BrowserApp| {
+            if a.guest
+                .as_ref()
+                .is_some_and(|g| if back { g.back } else { g.forward })
+            {
+                return true;
+            }
             let h = &a.nav.history;
             let own = if back {
                 h.can_go_back()
@@ -507,6 +573,14 @@ impl BrowserApp {
         let mut all: Vec<&Frame> = self.frames.iter().filter(|f| can(&f.app)).collect();
         all.sort_by_key(|f| f.app.shown_at);
         all.last().map(|f| f.node)
+    }
+
+    /// Whether Back or Forward is for a frame of the page, also when the page
+    /// is in a room.
+    pub fn frame_goes(&self, back: bool) -> bool {
+        let remote = self.remote.as_ref();
+        remote.is_some_and(|r| if back { r.back } else { r.forward })
+            || self.frame_to_go(back).is_some()
     }
 
     /// Whether the user has just done something in the page.
@@ -594,6 +668,7 @@ impl BrowserApp {
             // The empty page a frame has at first is no place to go back to.
             let empty = |p: &Page| p.url.as_str() == "about:blank";
             let first = self.within.is_some()
+                && self.guest.is_none()
                 && self.nav.history.entries().len() < 2
                 && self.page.as_ref().is_none_or(empty);
             let go = if g.replace || first {
@@ -628,6 +703,9 @@ impl BrowserApp {
             .tab_where(|t| t.window.0 == g.window || frame_that_is(&t.frames, g.window).is_some());
         if let Some(i) = tab {
             self.with_tab(i, |app| app.go_window(g));
+        } else if let Some(far) = office().window(g.window).and_then(|w| w.far) {
+            // A tab whose page is in another room.
+            self.go_far_window(far, g);
         }
     }
 
@@ -665,7 +743,7 @@ impl BrowserApp {
         if !doc.framed && self.frames.iter().all(|f| is_special(f.node)) {
             return;
         }
-        let mut nodes = doc.find_all("iframe");
+        let mut nodes = doc.find_shown("iframe");
         nodes.truncate(MOST_FRAMES);
         let deep = self.within.as_ref().map_or(0, |w| w.framed.around.len());
         if page.is_error() || deep >= DEEPEST {
@@ -730,6 +808,7 @@ impl BrowserApp {
         let owner = page.url.clone();
         let base = page.base_url();
         let encoding = page.encoding;
+        let its_policy = page.referrer_policy();
         let f = &mut self.frames[i];
         f.told &= f.asked.is_empty();
         if let Some(text) = &f.asked.text {
@@ -768,7 +847,11 @@ impl BrowserApp {
         } else {
             NavRequest::Replace(url)
         };
-        f.app.request_with(go, None, Some(owner));
+        let from = Asker {
+            url: owner,
+            policy: f.asked.policy.unwrap_or(its_policy),
+        };
+        f.app.request_with(go, None, Some(from));
     }
 
     /// The page the element wrote itself.
@@ -791,6 +874,7 @@ impl BrowserApp {
             generation: self.generation,
             request: NavRequest::Go(owner.clone()),
             url: owner,
+            from: None,
         });
         self.finish_load(self.generation, page);
     }
@@ -862,6 +946,7 @@ impl BrowserApp {
                 w.seen = seen;
                 w.bars = f.asked.bars;
             }
+            app.guest_placed();
             if f.waits && at.is_some() && place.y < all.bottom() + NEAR && place.bottom() > -NEAR {
                 near.push(i);
             }
@@ -969,22 +1054,53 @@ impl BrowserApp {
     }
 
     /// Draw the page of a frame where it is.
-    pub(crate) fn draw_frame(&mut self, node: NodeId, canvas: &mut Canvas) {
+    /// In a group, which is painted on a canvas of its own: with the place of
+    /// the frame there, what can be seen of it, and how much larger that
+    /// canvas is.
+    pub(crate) fn draw_frame(
+        &mut self,
+        node: NodeId,
+        canvas: &mut Canvas,
+        group: Option<(Rect, Rect, f32)>,
+    ) {
         let Some(f) = self.frames.iter_mut().find(|f| f.node == node) else {
             return;
         };
         let app = &mut *f.app;
+        let mut own = self.scale;
+        let mut real = None;
+        if let (Some((place, seen, k)), Some(w)) = (group, app.within.as_mut()) {
+            real = Some((w.place, w.seen));
+            w.place = place;
+            w.seen = place.intersection(&seen).unwrap_or_default();
+            own *= k;
+        }
+        let real = |app: &mut BrowserApp| {
+            if let (Some((place, seen)), Some(w)) = (real, app.within.as_mut()) {
+                (w.place, w.seen) = (place, seen);
+            }
+        };
         let seen = app.seen_rect();
         if f.waits || seen.width <= 0.0 || seen.height <= 0.0 {
+            real(app);
             return;
         }
-        app.scale = self.scale;
+        app.scale = own;
+        let scale = canvas.scale;
+        if app.guest.is_some() {
+            canvas.scale = own;
+            app.draw_guest(canvas);
+            canvas.scale = scale;
+            real(app);
+            app.scale = self.scale;
+            return;
+        }
         app.sync_dynamic_state();
         app.draw_page(canvas);
-        let scale = canvas.scale;
-        canvas.scale = self.scale;
+        canvas.scale = own;
         app.draw_scroll_bar(canvas);
         canvas.scale = scale;
+        real(app);
     }
 
     // ------------------------------------------------------- mouse and keyboard
@@ -1015,6 +1131,9 @@ impl BrowserApp {
         let was = std::mem::replace(&mut self.frame_hover, over);
         if let Some(n) = was.filter(|w| Some(*w) != over) {
             self.with_frame(n, |app| {
+                if app.guest_mouse(crate::room::mouse::LEAVE, -1.0, -1.0) {
+                    return;
+                }
                 app.hover_frame(None);
                 app.mouse = (-1.0, -1.0);
                 app.hover_node = None;
@@ -1036,6 +1155,9 @@ impl BrowserApp {
         self.frame_focus = to;
         if let Some(n) = was {
             self.with_frame(n, |app| {
+                if app.guest_input(crate::room::ToRoom::Focus { on: false }) {
+                    return;
+                }
                 app.focus_frame(None);
                 app.blur_control();
                 app.window_event("blur");
@@ -1046,7 +1168,11 @@ impl BrowserApp {
                 if was.is_none() {
                     self.window_event("blur");
                 }
-                self.with_frame(n, |app| app.window_event("focus"));
+                self.with_frame(n, |app| {
+                    if !app.guest_input(crate::room::ToRoom::Focus { on: true }) {
+                        app.window_event("focus");
+                    }
+                });
             }
             None => self.window_event("focus"),
         }

@@ -21,10 +21,12 @@ pub mod databases;
 pub mod downloads;
 pub mod fonts;
 pub mod framed;
+mod http;
 pub mod images;
 mod inline_svg;
 pub mod net;
 pub mod profile;
+pub mod referrer;
 pub mod scriptnet;
 pub mod settings;
 pub mod sitedata;
@@ -91,6 +93,10 @@ pub struct Page {
     pub pending_note: Option<String>,
     /// What the page is to service workers (3.3).
     pub client: Option<std::sync::Arc<clients::Client>>,
+    /// What its server lets others know of it (`Referrer-Policy`), and what
+    /// that server was told of where the user came from.
+    pub policy: referrer::Policy,
+    pub referrer: String,
 }
 
 /// How long a page waits for its style sheets and scripts before it is
@@ -98,7 +104,8 @@ pub struct Page {
 /// after another and waited up to 30 seconds for each.
 pub const SUBRESOURCE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Style sheets and scripts fetched at the same time for one page.
-pub const PARALLEL_FETCHES: usize = 6;
+/// (A server that doesn't speak HTTP/2 gets no more than six at once.)
+pub const PARALLEL_FETCHES: usize = 24;
 
 /// Timings of one page load, for `--timing`. Addresses are kept without
 /// their query, fragment or user name, and no cookies or headers are kept.
@@ -385,8 +392,8 @@ type SubResult = Option<(Result<String, NavError>, std::time::Duration)>;
 /// What to fetch for a page: a style sheet or a script.
 #[derive(Clone)]
 enum Sub {
-    Sheet(Url),
-    Script(Url),
+    Sheet(Url, Option<referrer::Policy>),
+    Script(Url, Option<referrer::Policy>),
 }
 
 /// Fetch a page's style sheets and scripts, up to [`PARALLEL_FETCHES`] at
@@ -425,9 +432,14 @@ fn fetch_subresources(
                 break;
             };
             let t = std::time::Instant::now();
+            let (Sub::Sheet(_, policy) | Sub::Script(_, policy)) = &sub;
+            let opts = FetchOptions {
+                policy: *policy,
+                ..opts.clone()
+            };
             let r = match &sub {
-                Sub::Sheet(u) => fetcher.fetch_stylesheet_with(u, &opts),
-                Sub::Script(u) => fetcher.fetch_script_with(u, &opts),
+                Sub::Sheet(u, _) => fetcher.fetch_stylesheet_with(u, &opts),
+                Sub::Script(u, _) => fetcher.fetch_script_with(u, &opts),
             };
             if tx.send((i, r, t.elapsed())).is_err() {
                 break;
@@ -511,6 +523,11 @@ impl Page {
         Some(self.resolve(&href))
     }
 
+    /// What servers may know of the page, by its own word or its server's.
+    pub fn referrer_policy(&self) -> referrer::Policy {
+        referrer::of_document(&self.styled.doc).unwrap_or(self.policy)
+    }
+
     pub fn is_error(&self) -> bool {
         self.error.is_some()
     }
@@ -554,6 +571,21 @@ impl Page {
         self.render(viewport_width, measurer)
     }
 
+    /// Bring what is animated in `r` to the time of the page's clock.
+    pub fn animate(
+        &mut self,
+        r: &mut coggg_engine::Rendering,
+        measurer: &dyn coggg_engine::TextMeasurer,
+    ) -> coggg_engine::style::Moved {
+        let moved = self.styled.animate(r, measurer, &self.images);
+        if moved != coggg_engine::style::Moved::Nothing
+            && inline_svg::move_inline_svgs(&self.styled.doc, &r.styles, &mut self.images)
+        {
+            self.styled.show_images(r, &self.images);
+        }
+        moved
+    }
+
     /// Record a finished image load for every `<img>` and background image
     /// that uses `url`.
     pub fn set_image_status(&mut self, url: &Url, status: coggg_engine::image::ImageStatus) {
@@ -585,19 +617,34 @@ pub fn page_from_html_with(
     fetcher: Option<&Fetcher>,
     reload: bool,
 ) -> Page {
-    page_from_text(url, None, html_text, charset::UTF_8, fetcher, reload)
+    page_from_text(
+        url,
+        None,
+        (html_text, false),
+        charset::UTF_8,
+        fetcher,
+        reload,
+    )
 }
 
 /// A page that another one, at `url`, wrote for one of its frames.
 pub fn page_within(url: &Url, base: &Url, html_text: &str, fetcher: &Fetcher) -> Page {
     let base = Some(base.clone());
-    page_from_text(url, base, html_text, charset::UTF_8, Some(fetcher), false)
+    page_from_text(
+        url,
+        base,
+        (html_text, false),
+        charset::UTF_8,
+        Some(fetcher),
+        false,
+    )
 }
 
 fn page_from_text(
     url: &Url,
     base: Option<Url>,
-    html_text: &str,
+    // And whether it is XHTML.
+    (html_text, xhtml): (&str, bool),
     encoding: &'static charset::Encoding,
     fetcher: Option<&Fetcher>,
     reload: bool,
@@ -607,11 +654,15 @@ fn page_from_text(
         Some(f) => f.scripts_enabled(),
         None => matches!(url.scheme(), "coggg" | extensions::SCHEME),
     };
-    let doc = if scripting {
+    let doc = if xhtml {
+        html::parse_xhtml(html_text, scripting)
+    } else if scripting {
         html::parse_scripted(html_text)
     } else {
         html::parse(html_text)
     };
+    let mut doc = doc;
+    doc.declare_shadows(None);
     let parse_time = t.elapsed();
     let mut base_page = Page {
         restyle_due: None,
@@ -636,6 +687,8 @@ fn page_from_text(
         timing: LoadTiming::default(),
         pending_note: None,
         client: None,
+        policy: fetcher.map(|f| f.policy).unwrap_or_default(),
+        referrer: String::new(),
     };
     // Temporarily hold the doc to resolve <base>.
     base_page.styled.doc = doc;
@@ -648,6 +701,7 @@ fn page_from_text(
         Ready(Stylesheet),
         Linked {
             node: NodeId,
+            scope: Option<NodeId>,
             url: Url,
             label: String,
             media: Option<String>,
@@ -658,15 +712,19 @@ fn page_from_text(
     for src in sheet_sources(&doc) {
         let media = src.media().map(str::to_string);
         let node = src.node();
+        let scope = src.scope();
         match src {
             SheetSource::StyleElement { index, text, .. } => {
                 let mut sheet = style_element_sheet(index, &text);
                 sheet.owner = Some(node);
+                sheet.scope = scope;
                 if let Some(m) = &media {
                     sheet.restrict_to_media(m);
                 }
                 slots.push(SheetSlot::Ready(sheet));
             }
+            // Scripts haven't run yet.
+            SheetSource::Adopted { .. } => {}
             SheetSource::Link { href, .. } => {
                 let Ok(sheet_url) = base.join(&href) else {
                     log.push(format!(
@@ -681,6 +739,7 @@ fn page_from_text(
                     .unwrap_or_else(|| sheet_url.to_string());
                 slots.push(SheetSlot::Linked {
                     node,
+                    scope,
                     url: sheet_url,
                     label,
                     media,
@@ -700,15 +759,19 @@ fn page_from_text(
         Default::default()
     };
 
+    let own_policy = |n: NodeId| {
+        let named = doc.element(n)?.attr("referrerpolicy")?;
+        referrer::Policy::named(named)
+    };
     let mut subs = Vec::new();
     for slot in &slots {
-        if let SheetSlot::Linked { url, .. } = slot {
-            subs.push(Sub::Sheet(url.clone()));
+        if let SheetSlot::Linked { url, node, .. } = slot {
+            subs.push(Sub::Sheet(url.clone(), own_policy(*node)));
         }
     }
     for p in &planned {
         if let Some(u) = &p.src {
-            subs.push(Sub::Script(u.clone()));
+            subs.push(Sub::Script(u.clone(), own_policy(p.node)));
         }
     }
     let opts = FetchOptions {
@@ -731,14 +794,14 @@ fn page_from_text(
     let mut late_scripts = 0;
     for (sub, r) in subs.iter().zip(fetched.iter()) {
         let (kind, u) = match sub {
-            Sub::Sheet(u) => ("style sheet", u),
-            Sub::Script(u) => ("script", u),
+            Sub::Sheet(u, _) => ("style sheet", u),
+            Sub::Script(u, _) => ("script", u),
         };
         let outcome = match (r, fetcher) {
             (Some((Ok(_), _)), _) => "loaded".to_string(),
             (Some((Err(e), _)), _) => format!("failed: {}", e.title()),
             (None, Some(_)) => {
-                if matches!(sub, Sub::Sheet(_)) {
+                if matches!(sub, Sub::Sheet(..)) {
                     late_sheets += 1;
                 } else {
                     late_scripts += 1;
@@ -762,6 +825,7 @@ fn page_from_text(
             SheetSlot::Ready(sheet) => sheets.push(sheet),
             SheetSlot::Linked {
                 node,
+                scope,
                 url: sheet_url,
                 label,
                 media,
@@ -775,6 +839,7 @@ fn page_from_text(
                         Some(sheet_url.as_str()),
                     );
                     sheet.owner = Some(node);
+                    sheet.scope = scope;
                     if let Some(m) = &media {
                         sheet.restrict_to_media(m);
                     }
@@ -1031,7 +1096,10 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
             escape(&fetched.body)
         )
     } else {
-        let mut p = error_page(&fetched.final_url, &NavError::UnsupportedContent(ct));
+        let mut p = error_page(
+            &fetched.final_url,
+            &NavError::UnsupportedContent(ct.clone()),
+        );
         p.requested = fetched.requested;
         p.redirects = fetched.redirects;
         return p;
@@ -1048,16 +1116,18 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
             "" => None,
             id => fetcher.new_client(id.to_string(), &fetched.final_url, "window"),
         },
+        policy: fetched.frame_rules.policy.unwrap_or_default(),
     };
     let mut page = page_from_text(
         &fetched.final_url,
         None,
-        &html_text,
+        (&html_text, ct == "application/xhtml+xml"),
         fetched.encoding,
         Some(&fetcher.on_behalf(&behalf)),
         opts.reload,
     );
     page.client = behalf.client;
+    page.referrer = fetched.referer.unwrap_or_default();
     page.timing.document = Some(document_time);
     page.timing.redirects = fetched.redirects.len();
     page.timing.document_bytes = html_text.len();

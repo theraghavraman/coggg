@@ -56,6 +56,34 @@ fn legacy_color(v: &str) -> Option<String> {
     None
 }
 
+/// Whether the first letter of an element that has a direction is written
+/// from right to left (`dir="auto"`).
+fn reads_rtl(doc: &Document, id: NodeId) -> bool {
+    let first = |t: &str| {
+        let strong = t.chars().find(|c| c.is_alphabetic());
+        strong.map(crate::shape::is_rtl)
+    };
+    if let Some(e) = doc.element(id).filter(|e| e.tag == "input") {
+        return first(e.attr("value").unwrap_or("")).unwrap_or(false);
+    }
+    let mut todo = vec![id];
+    while let Some(n) = todo.pop() {
+        match &doc.node(n).data {
+            crate::dom::NodeData::Text(t) => {
+                if let Some(r) = first(t) {
+                    return r;
+                }
+            }
+            crate::dom::NodeData::Element(e)
+                if n != id
+                    && (matches!(e.tag.as_str(), "bdi" | "script" | "style" | "textarea")
+                        || e.attr("dir").is_some()) => {}
+            _ => todo.extend(doc.flat_children(n).iter().rev()),
+        }
+    }
+    false
+}
+
 /// The nearest ancestor `<table>` of a table part, stopping at another
 /// table's cell boundary is not needed: the nearest one is the owner.
 fn owning_table(doc: &Document, id: NodeId) -> Option<NodeId> {
@@ -119,6 +147,30 @@ pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
     };
     let attr = |name: &str| el.attr(name);
     let shown = |name: &str, v: &str| format!("{name}=\"{v}\"");
+
+    // Which way the text goes.
+    let way = attr("dir").map(|d| d.trim().to_ascii_lowercase());
+    let known = way
+        .as_deref()
+        .filter(|d| matches!(*d, "ltr" | "rtl" | "auto"));
+    let known = known.or((tag == "bdi").then_some("auto"));
+    if let Some(d) = known {
+        let set = if d == "auto" {
+            match reads_rtl(doc, id) {
+                true => "rtl",
+                false => "ltr",
+            }
+        } else {
+            d
+        };
+        let how = match (tag, d) {
+            ("bdo", _) => "isolate-override",
+            (_, "auto") if matches!(tag, "pre" | "textarea") => "plaintext",
+            _ => "isolate",
+        };
+        let decls = vec![("direction", set.to_string()), ("unicode-bidi", how.into())];
+        push(&shown("dir", d), tag, decls);
+    }
 
     // `fill="var(--ink)"` on a drawing: only the cascade knows the value.
     // Plain values stay with the drawing.

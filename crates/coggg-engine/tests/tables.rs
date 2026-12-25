@@ -302,7 +302,7 @@ fn quirks_mode_tables_do_not_inherit_text_align() {
     );
     assert_eq!(
         r.styles.get(id(&s, "a")).unwrap().text_align,
-        coggg_engine::style::TextAlign::Left
+        coggg_engine::style::TextAlign::Start
     );
     let (s, r) = render(
         "<!DOCTYPE html><center><table><tr><td id=a>x</td></tr></table></center>",

@@ -234,7 +234,7 @@ fn another_site_cant_use_your_sign_in_to_post_a_form() {
     };
     let go = |from: Option<&str>, post| {
         let opts = FetchOptions {
-            initiator: from.map(u),
+            initiator: from.map(|f| u(f).into()),
             post,
             ..Default::default()
         };
@@ -278,7 +278,7 @@ fn a_redirected_form_doesnt_vouch_for_the_site_that_sent_it() {
         format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     });
     let opts = FetchOptions {
-        initiator: Some(u("http://localhost:1/")),
+        initiator: Some(u("http://localhost:1/").into()),
         post: Some(coggg_browser::PostData {
             content_type: "text/plain".into(),
             body: b"x".to_vec(),
@@ -316,7 +316,7 @@ fn internet_pages_cant_send_forms_to_the_local_network() {
     let (router, seen) = serve(|_| ok("Content-Type: text/html\r\n", "saved"));
     let go = |from: Option<&str>, post: bool| {
         let opts = FetchOptions {
-            initiator: from.map(u),
+            initiator: from.map(|f| u(f).into()),
             post: post.then(|| coggg_browser::PostData {
                 content_type: "application/x-www-form-urlencoded".into(),
                 body: b"dns=6.6.6.6".to_vec(),

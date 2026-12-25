@@ -21,7 +21,7 @@ use super::{
 use crate::dom::NodeId;
 use crate::style::{
     format_px as px, ComputedStyle, ContentAlign, Display, FlexDirection, FlexWrap, ItemAlign,
-    Overflow, Position, Size,
+    Overflow, Size,
 };
 
 /// What the flex algorithm computed for one item.
@@ -288,6 +288,9 @@ pub(crate) fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> Layou
         border_colors: None,
         layer: Layer::Normal,
         stuck: 0.0,
+        moved: (0.0, 0.0),
+        cut: (false, false),
+        rules: Vec::new(),
         order: 0,
         area: None,
         fit: super::Fit {
@@ -569,15 +572,7 @@ pub(crate) fn layout_flex(
                         static_x: x,
                         static_y: y,
                     };
-                    let mut abs = ctx.abs.borrow_mut();
-                    let list = if cst.position == Position::Fixed {
-                        abs.first_mut()
-                    } else {
-                        abs.last_mut()
-                    };
-                    if let Some(l) = list {
-                        l.push(pending);
-                    }
+                    ctx.wait(pending);
                     continue;
                 }
                 ord = cst.order;
@@ -1217,6 +1212,11 @@ pub(crate) fn layout_flex(
                 (x + cross_phys, y + main_phys)
             };
             let mb = lb.dims.margin_box();
+            // From right to left, everything is the other way round.
+            let tx = match st.rtl {
+                true => x + width - (tx - x) - mb.width,
+                false => tx,
+            };
             lb.translate(tx - mb.x, ty - mb.y);
             let share = it.main - it.base;
             lb.flex_item = Some(Box::new(FlexItemInfo {

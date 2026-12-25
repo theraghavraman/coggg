@@ -238,8 +238,13 @@ pub fn parse_length(input: &str) -> Option<Length> {
     }
     // The form style::vars leaves for a calc() it can't finish.
     if let Some(inner) = s.strip_prefix("calc(").and_then(|r| r.strip_suffix("px)")) {
-        let (p, n) = inner.split_once("% + ")?;
-        return Some(Length::Calc(p.trim().parse().ok()?, n.trim().parse().ok()?));
+        let (p, n, sign) = match (inner.split_once("% + "), inner.split_once("% - ")) {
+            (Some((p, n)), _) => (p, n, 1.0),
+            (_, Some((p, n))) => (p, n, -1.0),
+            _ => return None,
+        };
+        let n: f32 = n.trim().parse().ok()?;
+        return Some(Length::Calc(p.trim().parse().ok()?, sign * n));
     }
     let split = s
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))

@@ -29,7 +29,7 @@ pub enum Baseline {
 /// The fonts, and letters drawn before.
 pub struct Letters {
     pub fonts: Rc<FontSet>,
-    drawn: HashMap<(usize, char, u32), Rc<Glyph>>,
+    drawn: HashMap<(usize, u16, u32), Rc<Glyph>>,
 }
 
 impl Letters {
@@ -40,13 +40,13 @@ impl Letters {
         }
     }
 
-    fn glyph(&mut self, face: usize, c: char, px: u32) -> Rc<Glyph> {
+    fn glyph(&mut self, face: usize, id: u16, px: u32) -> Rc<Glyph> {
         if self.drawn.len() > 10_000 {
             self.drawn.clear();
         }
         let fonts = &self.fonts;
-        let g = self.drawn.entry((face, c, px));
-        g.or_insert_with(|| Rc::new(fonts.draw(face, c, px as f32 / 4.0)))
+        let g = self.drawn.entry((face, id, px));
+        g.or_insert_with(|| Rc::new(fonts.draw(face, id, px as f32 / 4.0)))
             .clone()
     }
 }
@@ -124,18 +124,23 @@ impl Canvas {
     fn outlines(&self, letters: &Letters, text: &str, m: &Matrix, out: &mut Shape) {
         let font = self.st.font;
         let size = font.size as f64;
-        for (c, x, face) in letters.fonts.layout_chars(text, &font) {
-            if c.is_whitespace() {
-                continue;
-            }
+        for l in letters.fonts.letters(text, &font) {
+            let (face, x) = (l.face, l.x);
             let lean = if letters.fonts.slants(face, &font) {
                 size * SLANT
             } else {
                 0.0
             };
             // Letters are measured upwards.
-            let place = m.after(&Matrix::new([size, 0.0, lean, -size, x as f64, 0.0]));
-            out.letters(&place, &letters.fonts.outline(face, c));
+            let place = m.after(&Matrix::new([
+                size,
+                0.0,
+                lean,
+                -size,
+                x as f64,
+                -l.y as f64,
+            ]));
+            out.letters(&place, &letters.fonts.outline(face, l.glyph));
         }
     }
 
@@ -194,8 +199,8 @@ impl Canvas {
             return false;
         }
         let fonts = letters.fonts.clone();
-        let laid = fonts.layout_chars(text, &font);
-        if laid.iter().any(|l| fonts.slants(l.2, &font)) {
+        let laid = fonts.letters(text, &font);
+        if laid.iter().any(|l| fonts.slants(l.face, &font)) {
             return false;
         }
         let key = (px * 4.0).round() as u32;
@@ -204,13 +209,10 @@ impl Canvas {
         let live = self.live.clone();
         let mut p = live.get();
         let wide = p.width as usize;
-        for (c, off, face) in laid {
-            if c.is_whitespace() {
-                continue;
-            }
-            let g = letters.glyph(face, c, key);
-            let gx = (m.e + off as f64 * scale + g.x as f64).round();
-            let gy = (m.f - g.y as f64 - g.height as f64).round();
+        for l in laid {
+            let g = letters.glyph(l.face, l.glyph, key);
+            let gx = (m.e + l.x as f64 * scale + g.x as f64).round();
+            let gy = (m.f - l.y as f64 * scale - g.y as f64 - g.height as f64).round();
             if gx.abs() > 1e6 || gy.abs() > 1e6 {
                 continue;
             }

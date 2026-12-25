@@ -197,7 +197,7 @@ pub(crate) fn get(url: &Url, post: Option<&PostData>) -> Result<Step, NavError> 
         return Ok(Step::ok("text/html", echo_page(url, post).as_bytes()));
     }
     if let Some((_, loc)) = REDIRECTS.iter().find(|(p, _)| *p == path) {
-        return Ok(Step::Redirect(loc.to_string(), 301));
+        return Ok(Step::Redirect(loc.to_string(), 301, None));
     }
     match FILES.iter().find(|(p, _, _)| *p == path) {
         Some((_, ct, body)) => Ok(Step::ok(ct, body.as_bytes())),

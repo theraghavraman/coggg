@@ -61,9 +61,9 @@ h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: 
 p, dl, figure, pre { margin-top: 1em; margin-bottom: 1em; }
 blockquote { margin: 1em 40px; }
 figure { margin-left: 40px; margin-right: 40px; }
-dd { margin-left: 40px; }
+dd { margin-inline-start: 40px; }
 
-ul, ol, menu, dir { margin-top: 1em; margin-bottom: 1em; padding-left: 40px; }
+ul, ol, menu, dir { margin-top: 1em; margin-bottom: 1em; padding-inline-start: 40px; }
 ul, menu, dir { list-style-type: disc; }
 ol { list-style-type: decimal; }
 ul ul, ol ul { list-style-type: circle; margin-top: 0; margin-bottom: 0; }
@@ -73,6 +73,7 @@ ol ol, ul ol { margin-top: 0; margin-bottom: 0; }
 a[href] { color: #0000ee; text-decoration: underline; }
 
 b, strong, th, dt, legend { font-weight: bold; }
+slot { display: contents; }
 details > summary { display: list-item; list-style: disclosure-closed inside; }
 details[open] > summary { list-style-type: disclosure-open; }
 pre, code, kbd, samp, tt, var { font-family: monospace; }
@@ -95,6 +96,7 @@ hr { border-top: 1px solid #a0a0a0; margin-top: 0.5em; margin-bottom: 0.5em; }
 fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0; }
 /* Form controls (drawn by CoGgg; see layout/control.rs). */
 input, textarea, select, button { font-size: 13.333px; font-family: sans-serif; font-weight: normal; font-style: normal; color: black; line-height: normal; text-align: start; }
+input, textarea, select, button { appearance: auto; }
 input, textarea { background-color: white; border: 1px solid #767676; border-radius: 2px; padding: 1px 2px; }
 textarea { font-family: monospace; padding: 2px; }
 input[type=hidden] { display: none; }
@@ -113,3 +115,9 @@ select[multiple], select[size] { padding: 0; border-radius: 0; }
 input:disabled, textarea:disabled, select:disabled { background-color: #fafafa; border-color: #c4c4c4; }
 button:disabled, input[type=submit]:disabled, input[type=reset]:disabled, input[type=button]:disabled { background-color: #f6f6f6; border-color: #c4c4c4; color: #757575; }
 option, optgroup { display: none; }
+
+:focus-visible:not(input, select, textarea, button) { outline: auto 2px #3478f6; }
+
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, listing, main, nav, p, plaintext, pre, article, aside, h1, h2, h3, h4, h5, h6, hgroup, section, search, table, caption, colgroup, col, thead, tbody, tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li, bdi, output { unicode-bidi: isolate; }
+bdo { unicode-bidi: isolate-override; }
+textarea { overflow-wrap: break-word; }

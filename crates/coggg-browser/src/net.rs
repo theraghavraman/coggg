@@ -1,5 +1,5 @@
-//! Fetching: HTTPS/HTTP through `ureq` (rustls, normal certificate
-//! verification against the operating system's trust store), local files,
+//! Fetching: HTTP/2 and HTTP/1.1 ([`crate::http`], with rustls and normal
+//! certificate verification against the operating system's trust store), files,
 //! and the bundled `coggg://demo/` pages. Redirects are followed here, one hop
 //! at a time, so the final URL is always known.
 
@@ -14,11 +14,14 @@ use crate::databases::Databases;
 use crate::extensions::rules::{Header, Question, Verdict};
 use crate::extensions::{Extensions, SCHEME};
 use crate::framed::{FrameRules, Framed};
+use crate::http::{Client as Http, HttpError, Kind, Request};
 use crate::place::Place;
 use crate::profile::{self, ProfileData};
+use crate::referrer::{Asker, Policy};
 use crate::scriptnet::How;
 use crate::settings::Settings;
 use crate::sitedata::SiteStorage;
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -134,6 +137,32 @@ impl fmt::Display for NavError {
     }
 }
 
+/// Set for `--web-tests` only: names that end in `.test`, which no real site
+/// can have, are this computer, where the tests' server is.
+static TEST_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn use_test_names() {
+    TEST_NAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a name is one of the tests' server, which is on this computer.
+pub(crate) fn is_test_name(host: &str) -> bool {
+    TEST_NAMES.load(std::sync::atomic::Ordering::Relaxed)
+        && host.ends_with(".test")
+        && !host.starts_with("nonexistent.")
+}
+
+/// The addresses of `host:port`.
+pub(crate) fn resolve(host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let (name, port) = host.rsplit_once(':').unwrap_or((host, "443"));
+    if is_test_name(name) {
+        let port = port.parse().map_err(std::io::Error::other)?;
+        return Ok(vec![([127, 0, 0, 1], port).into()]);
+    }
+    host.to_socket_addrs().map(Iterator::collect)
+}
+
 /// Whether the page at `from` may open or load `to` at all (2.2).
 ///
 /// A web page never reaches files on the computer or CoGgg's own pages
@@ -239,6 +268,8 @@ pub struct Fetched {
     pub download: Option<crate::downloads::DownloadInfo>,
     /// Who may show it in a frame.
     pub frame_rules: FrameRules,
+    /// What the server was told of where the request came from.
+    pub referer: Option<String>,
 }
 
 /// A response body as raw bytes (images).
@@ -254,6 +285,8 @@ pub struct FetchedBytes {
     pub download: Option<crate::downloads::DownloadInfo>,
     /// Who may show it in a frame.
     pub frame_rules: FrameRules,
+    /// What the server was told of where the request came from.
+    pub referer: Option<String>,
 }
 
 /// How one request should treat cookies and the cache.
@@ -267,7 +300,12 @@ pub struct FetchOptions {
     /// when the user did (address bar, bookmark, Reload). Servers are told
     /// where a form comes from, and `SameSite` cookies stay behind when it
     /// was another site.
-    pub initiator: Option<Url>,
+    pub initiator: Option<Asker>,
+    /// What the server may know of the page, if an element or a script says
+    /// something else than its page.
+    pub policy: Option<Policy>,
+    /// What this very request says in `Referer` (set for each hop).
+    pub referer: Option<String>,
     /// The page's encoding, for a style sheet or script that names none.
     pub encoding: Option<&'static charset::Encoding>,
     /// Revalidate cached responses even when they are fresh (Reload).
@@ -298,6 +336,9 @@ pub struct PostData {
 /// cache and the profile (history and bookmarks).
 #[derive(Debug)]
 pub struct NetState {
+    http: Http,
+    /// What other sites have allowed scripts to ask, and until when.
+    pub(crate) allowed: Mutex<HashMap<String, std::time::Instant>>,
     cookies: Mutex<CookieJar>,
     cache: Mutex<HttpCache>,
     profile: Mutex<ProfileData>,
@@ -341,8 +382,8 @@ impl fmt::Debug for Linked {
 /// Clones share cookies, the cache and the profile.
 #[derive(Clone)]
 pub struct Fetcher {
-    proxied: ureq::Agent,
-    direct: ureq::Agent,
+    /// What the page whose requests these are lets servers know of it.
+    pub(crate) policy: Policy,
     state: Arc<NetState>,
     /// How long a connection may stay silent ([`IDLE_TIMEOUT`] unless
     /// changed with [`Fetcher::with_idle_timeout`]).
@@ -378,6 +419,8 @@ impl Fetcher {
     /// A fetcher that keeps cookies, cache and history in memory only.
     pub fn new() -> Fetcher {
         Fetcher::with_state(NetState {
+            http: Http::default(),
+            allowed: Default::default(),
             cookies: Mutex::new(CookieJar::new()),
             cache: Mutex::new(HttpCache::memory()),
             profile: Mutex::new(ProfileData::ephemeral()),
@@ -409,6 +452,8 @@ impl Fetcher {
             .map(|t| CookieJar::from_text(&t, now))
             .unwrap_or_default();
         Fetcher::with_state(NetState {
+            http: Http::default(),
+            allowed: Default::default(),
             cookies: Mutex::new(jar),
             cache: Mutex::new(HttpCache::with_dir(&dir.join(profile::CACHE_DIR))),
             profile: Mutex::new(ProfileData::load(dir)),
@@ -435,19 +480,8 @@ impl Fetcher {
     }
 
     fn build(state: Arc<NetState>, idle: Duration) -> Fetcher {
-        let build = |proxy: bool| {
-            ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(CONNECT_TIMEOUT.min(idle.max(Duration::from_millis(100))))
-                .timeout_read(idle)
-                .timeout_write(idle)
-                .user_agent(USER_AGENT)
-                .try_proxy_from_env(proxy)
-                .build()
-        };
         Fetcher {
-            proxied: build(true),
-            direct: build(false),
+            policy: Policy::default(),
             state,
             idle,
             framed: None,
@@ -471,6 +505,8 @@ impl Fetcher {
             keeps.then_some(f)
         };
         let f = Fetcher::with_state(NetState {
+            http: Http::default(),
+            allowed: Default::default(),
             cookies: Mutex::new(CookieJar::new()),
             cache: Mutex::new(HttpCache::memory()),
             profile: Mutex::new(ProfileData::ephemeral()),
@@ -931,7 +967,7 @@ impl Fetcher {
                     .settings()
                     .resolve_input(&q)
                     .map_or_else(|_| "coggg://newtab".to_string(), |u| u.to_string());
-                return Some(Step::Redirect(to, 302));
+                return Some(Step::Redirect(to, 302, None));
             }
             "downloads" => {
                 match value("action") {
@@ -997,18 +1033,40 @@ impl Fetcher {
         }
     }
 
-    fn agent_for(&self, url: &Url) -> &ureq::Agent {
+    /// A request to `url` as this fetcher sends it: for the site `partition`,
+    /// and wanted with `urgency`.
+    pub(crate) fn to_send<'a>(
+        &self,
+        method: &'a str,
+        url: &'a Url,
+        partition: &Url,
+        urgency: u8,
+    ) -> Request<'a> {
         let loopback = match url.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            Some(url::Host::Domain(d)) => d == "localhost",
+            Some(url::Host::Domain(d)) => d == "localhost" || is_test_name(d),
             None => false,
         };
-        if loopback {
-            &self.direct
-        } else {
-            &self.proxied
+        Request {
+            method,
+            url,
+            headers: vec![("User-Agent".into(), USER_AGENT.into())],
+            body: None,
+            partition: crate::cookies::site_of(partition.host_str().unwrap_or("")),
+            urgency,
+            connect_timeout: CONNECT_TIMEOUT.min(self.idle.max(Duration::from_millis(100))),
+            idle: self.idle,
+            proxied: !loopback,
         }
+    }
+
+    pub(crate) fn client_http(&self) -> &Http {
+        &self.state.http
+    }
+
+    pub(crate) fn state(&self) -> &NetState {
+        &self.state
     }
 
     /// Fetch a document, following redirects.
@@ -1035,6 +1093,7 @@ impl Fetcher {
             encoding,
             download: f.download,
             frame_rules: f.frame_rules,
+            referer: f.referer,
         })
     }
 
@@ -1111,6 +1170,19 @@ impl Fetcher {
             .initiator
             .as_ref()
             .map_or_else(|| "null".into(), |p| p.site_text());
+        // The page it comes from, and how much of its address is told.
+        let asker = match (&opts.initiator, &opts.first_party) {
+            (Some(a), _) => Some(a.clone()),
+            (None, Some(page)) => Some(Asker {
+                url: page.clone(),
+                policy: self.policy,
+            }),
+            _ => None,
+        };
+        let mut policy = opts
+            .policy
+            .or(asker.as_ref().map(|a| a.policy))
+            .unwrap_or_default();
         loop {
             if let Some(page) = &opts.first_party {
                 current = check_subresource(page, current)?;
@@ -1126,15 +1198,10 @@ impl Fetcher {
                     ));
                 }
             }
-            let hop_opts;
-            let opts = if post != opts.post {
-                hop_opts = FetchOptions {
-                    post: post.clone(),
-                    ..opts.clone()
-                };
-                &hop_opts
-            } else {
-                opts
+            let opts = &FetchOptions {
+                post: post.clone(),
+                referer: asker.as_ref().and_then(|a| policy.header(&a.url, &current)),
+                ..opts.clone()
             };
             let hop = self.one_hop(
                 &current,
@@ -1158,7 +1225,8 @@ impl Fetcher {
                 }
             };
             match step {
-                Step::Redirect(location, status) => {
+                Step::Redirect(location, status, changed) => {
+                    policy = changed.unwrap_or(policy);
                     if !matches!(status, 307 | 308) {
                         post = None;
                     }
@@ -1178,10 +1246,8 @@ impl Fetcher {
                         )));
                     }
                     // A room loads only its own site's pages: the window
-                    // moves the tab to the next site's room.
-                    let top = opts.first_party.is_none()
-                        && opts.framed.is_none()
-                        && opts.destination == "document";
+                    // moves the tab, or the frame, to the next site's room.
+                    let top = matches!(opts.destination, "document" | "iframe");
                     if self.link().is_some()
                         && top
                         && crate::broker::room_site(&next) != crate::broker::room_site(url)
@@ -1209,6 +1275,7 @@ impl Fetcher {
                         bytes: body,
                         download: None,
                         frame_rules,
+                        referer: opts.referer.clone(),
                     })
                 }
                 Step::Downloaded(d) => {
@@ -1221,6 +1288,7 @@ impl Fetcher {
                         bytes: Vec::new(),
                         download: Some(d),
                         frame_rules: Default::default(),
+                        referer: None,
                     })
                 }
             }
@@ -1286,7 +1354,7 @@ impl Fetcher {
                         let asked = current.query_pairs().any(|(k, v)| k == "check" && v == "1");
                         let result = if asked {
                             match Url::parse(&crate::updates::api_url()) {
-                                Ok(api) => crate::updates::check(self.agent_for(&api)),
+                                Ok(api) => crate::updates::check(self, &api),
                                 Err(_) => crate::updates::Check::Failed(
                                     "The update address is not valid.".into(),
                                 ),
@@ -1325,7 +1393,7 @@ impl Fetcher {
             "script" | "image" | "font" => opts.destination,
             _ => "other",
         };
-        let by = opts.first_party.as_ref().or(opts.initiator.as_ref());
+        let by = opts.first_party.as_ref().or(opts.initiator.as_deref());
         self.extensions().judge(&Question {
             url,
             kind,
@@ -1341,7 +1409,7 @@ impl Fetcher {
         opts: &FetchOptions,
         from: Option<&Url>,
     ) -> Result<Step, NavError> {
-        let by = opts.first_party.as_ref().or(opts.initiator.as_ref());
+        let by = opts.first_party.as_ref().or(opts.initiator.as_deref());
         // Where a rule of the extension itself leads is up to the extension.
         let by = by.filter(|_| from.is_none());
         match self.extensions().file(url, by) {
@@ -1389,6 +1457,8 @@ impl Fetcher {
                 credentials: credentials.into(),
                 cache: if opts.reload { "no-cache" } else { "default" }.into(),
                 destination: opts.destination.into(),
+                referrer: opts.referer.clone().unwrap_or_default(),
+                policy: opts.policy.unwrap_or(self.policy).name().into(),
             },
             client: self.client.as_ref().map_or("", |c| &c.id).to_string(),
             resulting: opts.new_client.clone(),
@@ -1407,7 +1477,7 @@ impl Fetcher {
         };
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(to) = header("location") {
-                return Some(Ok(Step::Redirect(to.trim().to_string(), r.status)));
+                return Some(Ok(Step::Redirect(to.trim().to_string(), r.status, None)));
             }
         }
         let content_type = match r.content_type.as_str() {
@@ -1467,7 +1537,6 @@ impl Fetcher {
             }
             _ => SentBy::SameSite,
         };
-        let agent = self.agent_for(url);
         // A page may keep arriving for longer than a style sheet or script.
         let page_load = accept.starts_with("text/html");
         let deadline = if page_load {
@@ -1476,47 +1545,52 @@ impl Fetcher {
             RESOURCE_DEADLINE
         };
         let started = std::time::Instant::now();
-        let mut req = match &opts.post {
-            Some(p) => agent
-                .post(url.as_str())
-                .set("Content-Type", &p.content_type)
-                .set("Origin", origin),
-            None => agent.get(url.as_str()),
+        let method = if opts.post.is_some() { "POST" } else { "GET" };
+        let partition = opts
+            .framed
+            .as_ref()
+            .and_then(|f| f.around.last())
+            .or(opts.first_party.as_ref())
+            .unwrap_or(url);
+        let mut req = self.to_send(method, url, partition, urgency(opts, accept));
+        let mut set = |n: &str, v: &str| req.headers.push((n.into(), v.into()));
+        if let Some(p) = &opts.post {
+            set("Content-Type", &p.content_type);
+            set("Origin", origin);
         }
-        .set("Accept", accept)
-        .set("Accept-Language", "en");
+        set("Accept", accept);
+        set("Accept-Language", "en");
+        if let Some(r) = &opts.referer {
+            set("Referer", r);
+        }
         if cookies_allowed {
             if let Some(h) = self.cookies().header_for_request(url, now, sent_by) {
-                req = req.set("Cookie", &h);
+                set("Cookie", &h);
             }
         }
         if let Some(c) = cached.as_ref().filter(|c| c.has_validator()) {
             if let Some(e) = &c.etag {
-                req = req.set("If-None-Match", e);
+                set("If-None-Match", e);
             }
             if let Some(lm) = &c.last_modified {
-                req = req.set("If-Modified-Since", lm);
+                set("If-Modified-Since", lm);
             }
         }
         for (name, how) in &verdict.headers[0] {
             // What the connection itself needs is not theirs to change.
             if !matches!(&**name, "host" | "content-length" | "connection") {
-                req = match how {
-                    Header::Set(v) | Header::Append(v) => req.set(name, v),
-                    Header::Remove => req.set(name, ""),
-                };
+                if !matches!(how, Header::Append(_)) {
+                    req.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+                }
+                if let Header::Set(v) | Header::Append(v) = how {
+                    req.headers.push((name.clone(), v.clone()));
+                }
             }
         }
-        let sent = match &opts.post {
-            Some(p) => req.send_bytes(&p.body),
-            None => req.call(),
-        };
-        let resp = match sent {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
-            Err(ureq::Error::Transport(t)) => return Err(classify_transport(&t, url, self.idle)),
-        };
-        let status = resp.status();
+        req.body = opts.post.as_ref().map(|p| &p.body[..]);
+        let sent = self.client_http().send(&req);
+        let resp = sent.map_err(|e| explain(&e, url, self.idle))?;
+        let status = resp.status;
         let set_cookies: Vec<String> = resp
             .all("set-cookie")
             .iter()
@@ -1550,7 +1624,8 @@ impl Fetcher {
         }
         if (300..400).contains(&status) && status != 304 {
             if let Some(loc) = resp.header("location") {
-                return Ok(Step::Redirect(loc.trim().to_string(), status));
+                let policy = Policy::from_headers(resp.all("referrer-policy"));
+                return Ok(Step::Redirect(loc.trim().to_string(), status, policy));
             }
         }
         let content_type = resp
@@ -1564,7 +1639,8 @@ impl Fetcher {
         };
         let some = |n: &str| if gone(n) { Vec::new() } else { resp.all(n) };
         let frame_rules =
-            FrameRules::from_headers(some("x-frame-options"), some("content-security-policy"));
+            FrameRules::from_headers(some("x-frame-options"), some("content-security-policy"))
+                .with_policy(Policy::from_headers(some("referrer-policy")));
         // A page load that isn't something CoGgg shows (or that the server
         // marks as an attachment) is streamed to the downloads folder.
         let disposition = resp.header("content-disposition").map(str::to_string);
@@ -1575,11 +1651,9 @@ impl Fetcher {
             if let Some(dir) = self.download_dir() {
                 let name =
                     crate::downloads::file_name_for(url, disposition.as_deref(), &content_type);
-                let total = resp
-                    .header("content-length")
-                    .and_then(|v| v.trim().parse().ok());
+                let total = resp.length();
                 let active = self.start_download(&name, total);
-                let mut reader = resp.into_reader();
+                let mut reader = resp.body;
                 let saved = crate::downloads::save_with(
                     &mut reader,
                     &dir,
@@ -1600,15 +1674,15 @@ impl Fetcher {
             }
         }
         let mut bytes = Vec::new();
-        let mut reader = resp.into_reader().take(limit + 1);
+        let mut reader = resp.body.take(limit + 1);
         let mut buf = [0u8; 16 * 1024];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     bytes.extend_from_slice(&buf[..n]);
-                    // ureq's own overall timeout would override the idle
-                    // timeout, so the deadline is checked here.
+                    // Silence is the connection's to notice; this is for a
+                    // server that goes on for ever.
                     if started.elapsed() > deadline {
                         let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline");
                         return Err(body_error(
@@ -1678,8 +1752,9 @@ fn cached_step(c: &CachedResponse, limit: u64, state: &NetState) -> Result<Step,
 }
 
 pub(crate) enum Step {
-    /// Location and status.
-    Redirect(String, u16),
+    /// Location and status, and what the servers after it may know of where
+    /// the request comes from.
+    Redirect(String, u16, Option<Policy>),
     /// Saved to the downloads folder.
     Downloaded(crate::downloads::DownloadInfo),
     Done {
@@ -1701,55 +1776,42 @@ impl Step {
     }
 }
 
-fn classify_transport(t: &ureq::Transport, url: &Url, idle: Duration) -> NavError {
-    use ureq::ErrorKind as K;
-    let host = url.host_str().unwrap_or("").to_string();
-    let detail = t.to_string();
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
-        return NavError::Tls(format!(
-            "Could not verify the identity of {host} ({detail})"
-        ));
-    }
-    let timed_out = lower.contains("timed out") || lower.contains("timeout") || has_timeout(t);
-    if t.kind() == K::ConnectionFailed && timed_out {
-        return NavError::Timeout(format!(
-            "CoGgg could not reach {host} within {} seconds. Your connection may be slow, or the site may be down.",
-            CONNECT_TIMEOUT.min(idle).as_secs_f32().round()
-        ));
-    }
-    match t.kind() {
-        K::Dns => NavError::Dns(format!("no server found for \"{host}\"")),
-        K::ConnectionFailed => {
-            NavError::Connection(format!("Could not connect to {host}: {detail}"))
-        }
-        K::ProxyConnect | K::ProxyUnauthorized => NavError::Connection(format!(
-            "The network proxy refused the connection to {host}: {detail}"
-        )),
-        K::InvalidUrl => NavError::InvalidAddress(url.to_string()),
-        K::UnknownScheme => NavError::UnsupportedScheme(url.scheme().to_string()),
-        K::Io if timed_out => NavError::Timeout(format!(
-            "CoGgg connected to {host}, but it sent no answer for {} seconds.",
-            idle.as_secs_f32().round()
-        )),
-        _ => NavError::Other(format!("{host}: {detail}")),
+/// How soon a request's answer is wanted, for servers that send several at
+/// once: 0 at once, 7 whenever there is time.
+fn urgency(opts: &FetchOptions, accept: &str) -> u8 {
+    match opts.destination {
+        "document" | "style" => 0,
+        _ if accept.starts_with("text/html") => 0,
+        "script" => 1,
+        "font" => 2,
+        "image" => 5,
+        _ => 3,
     }
 }
 
-/// Whether an operating-system timeout is behind `e`. The message can't tell:
-/// Windows words it "A connection attempt failed because the connected party
-/// did not properly respond after a period of time", in the user's language.
-fn has_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
-    let mut next = Some(e);
-    while let Some(e) = next {
-        if e.downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
-        {
-            return true;
-        }
-        next = e.source();
+/// An error of the network, in words for the page that says so.
+fn explain(e: &HttpError, url: &Url, idle: Duration) -> NavError {
+    let host = url.host_str().unwrap_or("").to_string();
+    let detail = &e.text;
+    match e.kind {
+        Kind::Tls => NavError::Tls(format!(
+            "Could not verify the identity of {host} ({detail})"
+        )),
+        Kind::ConnectTimeout => NavError::Timeout(format!(
+            "CoGgg could not reach {host} within {} seconds. Your connection may be slow, or the site may be down.",
+            CONNECT_TIMEOUT.min(idle).as_secs_f32().round()
+        )),
+        Kind::Dns => NavError::Dns(format!("no server found for \"{host}\"")),
+        Kind::Connect => NavError::Connection(format!("Could not connect to {host}: {detail}")),
+        Kind::Proxy => NavError::Connection(format!(
+            "The network proxy refused the connection to {host}: {detail}"
+        )),
+        Kind::Timeout => NavError::Timeout(format!(
+            "CoGgg connected to {host}, but it sent no answer for {} seconds.",
+            idle.as_secs_f32().round()
+        )),
+        Kind::Broken => NavError::Other(format!("{host}: {detail}")),
     }
-    false
 }
 
 /// What went wrong while a response body was arriving. A pause longer than
@@ -1805,11 +1867,29 @@ fn fetch_file(url: &Url, limit: u64) -> Result<Step, NavError> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let ct = match ext.as_str() {
-        "html" | "htm" | "xhtml" => "text/html",
+        "html" | "htm" => "text/html",
+        "xhtml" | "xht" => "application/xhtml+xml",
         "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
         "txt" | "md" | "rs" | "toml" | "json" => "text/plain",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
         _ => "application/octet-stream",
     };
     Ok(Step::ok(ct, &bytes))
@@ -1847,7 +1927,7 @@ fn fetch_data(url: &Url, limit: u64) -> Result<Step, NavError> {
     })
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1927,18 +2007,15 @@ mod tests {
     use std::io;
 
     fn classify(e: io::Error) -> NavError {
-        let ureq::Error::Transport(t) = ureq::Error::from(e) else {
-            panic!("not a transport error");
-        };
         let url = Url::parse("http://slow.example/").unwrap();
-        classify_transport(&t, &url, Duration::from_secs(30))
+        let e = HttpError::io(&e, "The connection broke");
+        explain(&e, &url, Duration::from_secs(30))
     }
 
     #[test]
     fn a_timeout_is_recognized_by_its_kind_not_its_wording() {
-        // What Windows says (error 10060), wrapped as ureq wraps it.
-        let windows = "Error encountered in the status line: A connection attempt failed \
-                       because the connected party did not properly respond after a period \
+        // What Windows says (error 10060).
+        let windows = "A connection attempt failed because the connected party did not properly respond after a period \
                        of time. (os error 10060)";
         let e = classify(io::Error::new(io::ErrorKind::TimedOut, windows));
         assert!(matches!(e, NavError::Timeout(_)), "{e:?}");

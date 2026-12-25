@@ -232,6 +232,11 @@ fn run() -> Result<(), String> {
             .cloned()
             .ok_or_else(|| format!("{} needs a value", args[*i - 1]))
     };
+    if args.first().is_some_and(|a| a == "--web-tests") {
+        coggg_browser::net::use_test_names();
+        coggg_shell::webtests::run();
+        return Ok(());
+    }
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
@@ -793,7 +798,8 @@ impl Shell {
             let generation = batch.generation;
             std::thread::spawn(move || {
                 let mut loader = ImageLoader::new(fetcher, ImageLimits::default())
-                    .for_page(&batch.page_url, batch.reload);
+                    .for_page(&batch.page_url, batch.reload)
+                    .with_policies(&batch.jobs);
                 let urls: Vec<Url> = batch.jobs.into_iter().map(|j| j.url).collect();
                 // The tab navigated away, closed or pressed Stop: abandon
                 // the rest instead of downloading images nobody will see.
