@@ -149,7 +149,7 @@ fn one_elements_style_as_the_page_is_now() {
     doc.append(d, new);
     let mut probe = Probe::new(&s);
     for n in [p, new] {
-        let style = probe.style(&doc, n).unwrap();
+        let style = probe.node(&doc, n, 1).unwrap().computed.clone();
         let of = |name: &str| computed_by_name(name, &style).unwrap();
         assert_eq!(of("color"), "rgb(2, 2, 2)");
         assert_eq!(of("font-size"), "20px");

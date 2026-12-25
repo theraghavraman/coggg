@@ -67,13 +67,13 @@ fn letters_are_measured_and_drawn_by_the_pages_font() {
     let a = fonts.face_id_for(&f, 'A');
     assert_eq!(z, fonts.face_id_for(&FontSpec { web: 0, ..f }, 'z'));
     // The picture is drawn, not left out like an icon without its font.
-    let icon = fonts.layout_chars("\u{e001}A", &f);
-    assert_eq!((icon[0].1, icon[1].1), (0.0, 100.0));
+    let icon = fonts.letters("\u{e001}A", &f);
+    assert_eq!((icon[0].x, icon[1].x), (0.0, 100.0));
 
-    let g = fonts.draw(a, 'A', 10.0);
+    let g = fonts.draw(a, fonts.glyph(a, 'A'), 10.0);
     assert_eq!((g.x, g.y, g.width, g.height), (0, 0, 6, 7));
     assert!(g.coverage.iter().all(|&c| c == 255));
-    let g = fonts.draw(a, 'B', 15.0);
+    let g = fonts.draw(a, fonts.glyph(a, 'B'), 15.0);
     assert_eq!((g.x, g.y, g.width, g.height), (1, 0, 4, 8));
     // Half of the first column, half of the last and half of the top row.
     let rows: Vec<&[u8]> = g.coverage.chunks(4).collect();
@@ -152,7 +152,8 @@ fn bold_and_italic_are_made_up_when_missing() {
     let draw = |i: &str| {
         let f = font(&s, i);
         let face = fonts.face_id_for(&f, 'A');
-        (fonts.draw(face, 'A', 48.0).width, fonts.slants(face, &f))
+        let g = fonts.glyph(face, 'A');
+        (fonts.draw(face, g, 48.0).width, fonts.slants(face, &f))
     };
     let (plain, bold, italic) = (draw("p"), draw("b"), draw("i"));
     assert_eq!(bold, (plain.0 + 2, false));
@@ -170,7 +171,8 @@ fn variable_fonts_take_the_weight_asked_for() {
     let width = |i: &str| fonts.width("A", &font(&s, i)).round();
     assert_eq!([width("a"), width("b"), width("c")], [60.0, 80.0, 100.0]);
     let f = font(&s, "c");
-    assert_eq!(fonts.draw(fonts.face_id_for(&f, 'A'), 'A', 10.0).width, 10);
+    let face = fonts.face_id_for(&f, 'A');
+    assert_eq!(fonts.draw(face, fonts.glyph(face, 'A'), 10.0).width, 10);
 }
 
 #[test]
@@ -213,7 +215,8 @@ fn damaged_fonts_are_refused() {
             let f = font(&s, "p");
             let r = s.render(100.0, &fonts);
             assert!(r.layout.height.is_finite());
-            fonts.draw(fonts.face_id_for(&f, 'A'), 'A', 20.0);
+            let face = fonts.face_id_for(&f, 'A');
+            fonts.draw(face, fonts.glyph(face, 'A'), 20.0);
         }
     }
 }

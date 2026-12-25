@@ -8,7 +8,8 @@ use crate::borders::{self, Borders};
 use crate::css::values::Color;
 use crate::dom::{Document, NodeId};
 use crate::image::RgbaImage;
-use crate::layout::{ImageLayoutInfo, Layer, LayoutBox, LayoutTree, Rect};
+use crate::layout::{ImageLayoutInfo, Layer, LayoutBox, LayoutTree, Rect, Turned};
+use crate::style::visual::{Filter, Matrix, Outline};
 use crate::style::{BgPos, BgRepeat, BgSize, BorderStyle, ComputedStyle, ObjectFit, Styles};
 use crate::text::FontSpec;
 use std::collections::HashMap;
@@ -88,6 +89,10 @@ pub enum Paint {
         cutout: Rect,
         cutout_radii: [f32; 4],
     },
+    /// Everything up to the [`Paint::End`] that belongs to it is painted on
+    /// its own first, and then together.
+    Begin(Arc<Group>),
+    End,
     /// Text clipped to `clip` (an image's alt-text fallback).
     ClippedText {
         clip: Rect,
@@ -97,6 +102,47 @@ pub enum Paint {
         font: FontSpec,
         color: Color,
     },
+}
+
+/// How things painted together get onto what is below them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    /// Around all that is in it, before its filters and its matrix.
+    pub bounds: Rect,
+    /// From where it is laid out to where it is seen.
+    pub matrix: Option<Matrix>,
+    pub opacity: f32,
+    pub filters: Vec<Filter>,
+    /// The shape cut out of it, where it was laid out.
+    pub shape: Option<Outline>,
+    /// Which of [`crate::style::visual::BLENDS`] mixes it with what is
+    /// below.
+    pub blend: u8,
+    /// Filters for what is behind this box (with its corners' radii).
+    pub behind: Option<(Vec<Filter>, Rect, [f32; 4])>,
+}
+
+impl Group {
+    /// Around what it paints, where it is seen.
+    pub fn seen(&self) -> Rect {
+        let mut r = self.bounds;
+        if let Some(s) = &self.shape {
+            let b = s.bounds();
+            r = r.intersection(&b).unwrap_or(Rect::new(r.x, r.y, 0.0, 0.0));
+        }
+        let mut e: f32 = 0.0;
+        for f in &self.filters {
+            e += f.reach();
+        }
+        if let Some((_, b, _)) = &self.behind {
+            r = r.union(b);
+        }
+        let r = Rect::new(r.x - e, r.y - e, r.width + 2.0 * e, r.height + 2.0 * e);
+        match &self.matrix {
+            Some(m) => m.around(r),
+            None => r,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,6 +231,8 @@ impl DisplayItem {
                 }
             }
             Paint::ClippedText { clip, .. } => *clip,
+            Paint::Begin(g) => g.seen(),
+            Paint::End => Rect::new(0.0, 0.0, 0.0, 0.0),
             Paint::Polygon { points, .. } => {
                 let xs = points.iter().map(|p| p.0);
                 let ys = points.iter().map(|p| p.1);
@@ -288,6 +336,7 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
     let mut items = Vec::new();
     let mut fixed = Vec::new();
     let mut rounds = Vec::new();
+    let mut grouped = Default::default();
     if let Some(root) = &layout.root {
         let p = Painter {
             styles,
@@ -298,6 +347,10 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             scrollers: &layout.scrollers,
             rounds: Default::default(),
             fixed: std::cell::RefCell::new(Vec::new()),
+            turned: &layout.turned,
+            outlines: &layout.outlines,
+            grouped: Default::default(),
+            fade: std::cell::Cell::new(1.0),
             doc,
             window: Rect::new(0.0, 0.0, layout.viewport_width, layout.viewport_height),
         };
@@ -305,13 +358,14 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             p.paint_canvas(n, root, layout, &mut items);
         }
         p.paint_stack(root, None, &mut items);
+        grouped = p.grouped.into_inner();
         rounds = p.rounds.into_inner();
         let mut layers = p.fixed.into_inner();
         layers.sort_by_key(|(z, _)| *z);
         fixed = layers.into_iter().flat_map(|(_, v)| v).collect();
     }
-    apply_visibility_and_opacity(doc, styles, &mut items);
-    apply_visibility_and_opacity(doc, styles, &mut fixed);
+    apply_visibility_and_opacity(doc, styles, &grouped, &mut items);
+    apply_visibility_and_opacity(doc, styles, &grouped, &mut fixed);
     DisplayList {
         items,
         fixed,
@@ -482,6 +536,12 @@ struct Painter<'a> {
     rounds: std::cell::RefCell<Vec<Round>>,
     /// Fixed layers found while painting: (z-index, their paint).
     fixed: std::cell::RefCell<Vec<(i32, Vec<DisplayItem>)>>,
+    turned: &'a HashMap<NodeId, Turned>,
+    outlines: &'a HashMap<NodeId, Outline>,
+    /// Elements whose opacity is that of a group.
+    grouped: std::cell::RefCell<std::collections::HashSet<NodeId>>,
+    /// The opacity of all groups around what is painted now.
+    fade: std::cell::Cell<f32>,
     doc: &'a Document,
     window: Rect,
 }
@@ -644,11 +704,228 @@ impl Painter<'_> {
         }
     }
 
+    /// Paint a box with all that is in it as one layer. What `opacity`,
+    /// `transform`, `filter` and the like do is done to the whole.
+    fn paint_stack(&self, b: &LayoutBox, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
+        let group = b.node.and_then(|n| Some((n, self.group(n, &b.dims)?)));
+        let Some((node, mut g)) = group else {
+            return self.paint_layers(b, clip, out);
+        };
+        let turned = self.turned.get(&node);
+        if turned.is_some_and(|t| t.holds) {
+            let mut planes = Vec::new();
+            self.paint_deep(b, Matrix::ONE, &mut planes);
+            // What is further away first.
+            planes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, g, items) in planes {
+                self.finish(g, items, clip, 0, out);
+            }
+            return;
+        }
+        if turned.is_some_and(|t| t.hides_back && t.matrix.shows_back()) {
+            return;
+        }
+        let first = self.rounds.borrow().len();
+        let before = self.fade.get();
+        self.fade.set(before * g.opacity);
+        self.grouped.borrow_mut().insert(node);
+        let mut inner = Vec::new();
+        self.paint_layers(b, None, &mut inner);
+        self.fade.set(before);
+        g.matrix = turned.map(|t| t.matrix);
+        self.finish(g, inner, clip, first, out);
+    }
+
+    /// The group that an element's style asks for, still without bounds and
+    /// matrix.
+    fn group(&self, node: NodeId, dims: &crate::layout::Dimensions) -> Option<Group> {
+        let st = self.styles.get(node)?;
+        let turned = self.turned.contains_key(&node);
+        let v = st.visual.as_ref();
+        let paints = |v: &crate::style::visual::Visual| {
+            !v.filter.is_empty()
+                || !v.backdrop.is_empty()
+                || v.clip.is_some()
+                || v.blend != 0
+                || v.isolated
+        };
+        if st.opacity >= 1.0 && !turned && !v.is_some_and(|v| paints(v)) {
+            return None;
+        }
+        let bb = dims.border_box();
+        let shape = self.outlines.get(&node).cloned();
+        Some(Group {
+            bounds: bb,
+            matrix: None,
+            opacity: st.opacity.clamp(0.0, 1.0),
+            filters: v.map_or(Vec::new(), |v| v.filter.clone()),
+            shape,
+            blend: v.map_or(0, |v| v.blend),
+            behind: v
+                .filter(|v| !v.backdrop.is_empty())
+                .map(|v| (v.backdrop.clone(), bb, radii_of(st, bb))),
+        })
+    }
+
+    /// Put a group's items into the list, as a group only if it must be.
+    fn finish(
+        &self,
+        mut g: Group,
+        mut inner: Vec<DisplayItem>,
+        clip: Option<Clip>,
+        first_round: usize,
+        out: &mut Vec<DisplayItem>,
+    ) {
+        if (inner.is_empty() && g.behind.is_none()) || g.opacity <= 0.0 {
+            return;
+        }
+        let blends = inner
+            .iter()
+            .any(|i| matches!(&i.paint, Paint::Begin(g) if g.blend != 0));
+        let moved = g
+            .matrix
+            .as_ref()
+            .map_or(Some((0.0, 0.0)), Matrix::only_moves);
+        let simple = g.filters.is_empty()
+            && g.shape.is_none()
+            && g.blend == 0
+            && g.behind.is_none()
+            && !blends;
+        if let Some(by) = moved.filter(|_| simple) {
+            let whole = g.opacity >= 0.999;
+            if whole || apart(&inner) {
+                if !whole {
+                    for i in &mut inner {
+                        fade_paint(&mut i.paint, g.opacity);
+                    }
+                }
+                self.carry(&mut inner, first_round, by, clip);
+                out.append(&mut inner);
+                return;
+            }
+        }
+        let mut all: Option<Rect> = None;
+        for i in &inner {
+            let r = i.bounds();
+            if r.width > 0.0 && r.height > 0.0 {
+                all = Some(all.map_or(r, |a| a.union(&r)));
+            }
+        }
+        g.bounds = match all {
+            Some(r) => r,
+            None if g.behind.is_some() => Rect::new(g.bounds.x, g.bounds.y, 0.0, 0.0),
+            None => return,
+        };
+        let item = |paint| DisplayItem {
+            node: None,
+            paint,
+            clip,
+        };
+        out.push(item(Paint::Begin(Arc::new(g))));
+        out.append(&mut inner);
+        out.push(item(Paint::End));
+    }
+
+    /// Move items that were painted without anything around them to their
+    /// place in `clip`.
+    fn carry(
+        &self,
+        items: &mut [DisplayItem],
+        first_round: usize,
+        (dx, dy): (f32, f32),
+        clip: Option<Clip>,
+    ) {
+        let outer = clip.map_or(0, |c| c.round);
+        if let Some(own) = self.rounds.borrow_mut().get_mut(first_round..) {
+            for r in own {
+                r.rect.x += dx;
+                r.rect.y += dy;
+                if r.within == 0 {
+                    r.within = outer;
+                }
+            }
+        }
+        let mut depth = 0;
+        for i in items {
+            if matches!(i.paint, Paint::End) {
+                depth -= 1;
+            }
+            if dx != 0.0 || dy != 0.0 {
+                move_paint(&mut i.paint, dx, dy);
+            }
+            // What is in a group is clipped where that is painted.
+            if depth == 0 {
+                i.clip = match i.clip {
+                    None => clip,
+                    Some(c) => {
+                        let r =
+                            Rect::new(c.rect.x + dx, c.rect.y + dy, c.rect.width, c.rect.height);
+                        let round = if c.round == 0 { outer } else { c.round };
+                        match clip {
+                            Some(o) => clip_with(Some(o), r).map(|n| Clip { round, ..n }),
+                            None => Some(Clip { rect: r, round }),
+                        }
+                    }
+                };
+            } else if let Some(c) = &mut i.clip {
+                c.rect.x += dx;
+                c.rect.y += dy;
+            }
+            if matches!(i.paint, Paint::Begin(_)) {
+                depth += 1;
+            }
+        }
+    }
+
+    /// The planes of a box whose children share its space
+    /// (`transform-style: preserve-3d`), each with how near it is.
+    fn paint_deep(
+        &self,
+        b: &LayoutBox,
+        above: Matrix,
+        planes: &mut Vec<(f32, Group, Vec<DisplayItem>)>,
+    ) {
+        let Some(node) = b.node else { return };
+        let Some(mut g) = self.group(node, &b.dims) else {
+            return;
+        };
+        let turned = self.turned.get(&node);
+        let matrix = turned.map_or(above, |t| above.times(&t.matrix));
+        self.grouped.borrow_mut().insert(node);
+        let mut inner = Vec::new();
+        let mut deeper = Vec::new();
+        if turned.is_some_and(|t| t.holds) {
+            let (mut floats, mut positioned) = (Vec::new(), Vec::new());
+            self.paint_flow(b, None, true, &mut inner, &mut floats, &mut positioned);
+            for (f, c) in floats {
+                self.paint_stack(f, c, &mut inner);
+            }
+            positioned.sort_by_key(|(z, b, _)| (*z, b.order));
+            for (_, p, c) in positioned {
+                let deep = p.node.and_then(|n| self.turned.get(&n));
+                if deep.is_some_and(|t| t.deep) {
+                    deeper.push(p);
+                } else {
+                    self.paint_stack(p, c, &mut inner);
+                }
+            }
+        } else {
+            self.paint_layers(b, None, &mut inner);
+        }
+        if !turned.is_some_and(|t| t.hides_back && matrix.shows_back()) {
+            g.matrix = Some(matrix.pressed());
+            planes.push((matrix.depth(b.dims.border_box()), g, inner));
+        }
+        for c in deeper {
+            self.paint_deep(c, matrix, planes);
+        }
+    }
+
     /// Paint a box as the root of a stacking layer: positioned boxes with a
     /// negative z-index first, then the box and its normal-flow content,
     /// then floats, then positioned boxes by z-index (document order for
     /// equal values).
-    fn paint_stack(&self, b: &LayoutBox, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
+    fn paint_layers(&self, b: &LayoutBox, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
         let mut normal = Vec::new();
         let mut floats: Vec<(&LayoutBox, Option<Clip>)> = Vec::new();
         // Each with the clip where it was found: a positioned box sits under
@@ -695,7 +972,24 @@ impl Painter<'_> {
                     if let Some(n) = b.node.filter(|_| st.is_some_and(|s| s.top_layer > 0)) {
                         self.backdrop(n, &mut own);
                     }
+                    // The groups around it don't hold it, but fade it.
+                    let fade = self.fade.replace(1.0);
                     self.paint_stack(b, None, &mut own);
+                    self.fade.set(fade);
+                    if fade < 0.999 {
+                        let whole = Group {
+                            bounds: self.window,
+                            matrix: None,
+                            opacity: fade,
+                            filters: Vec::new(),
+                            shape: None,
+                            blend: 0,
+                            behind: None,
+                        };
+                        let first = self.rounds.borrow().len();
+                        let items = std::mem::take(&mut own);
+                        self.finish(whole, items, None, first, &mut own);
+                    }
                     self.fixed.borrow_mut().push((z, own));
                     return;
                 }
@@ -728,6 +1022,9 @@ impl Painter<'_> {
                     clip,
                 });
             }
+            if !b.rules.is_empty() {
+                self.paint_rules(b, node, st, clip, out);
+            }
             if let Some(r) = self.clips.get(&node) {
                 child_clip = self.clip_round(clip, st, b.dims.border_box(), *r);
             }
@@ -737,6 +1034,32 @@ impl Painter<'_> {
         }
         self.paint_lines(b, child_clip, out);
         self.paint_scroll_thumb(b, clip, out);
+    }
+
+    /// The lines between columns, as if each were the left border of a box.
+    fn paint_rules(
+        &self,
+        b: &LayoutBox,
+        node: NodeId,
+        st: &ComputedStyle,
+        clip: Option<Clip>,
+        out: &mut Vec<DisplayItem>,
+    ) {
+        let Some(c) = st.visual.as_ref().and_then(|v| v.columns.as_ref()) else {
+            return;
+        };
+        if c.rule_width <= 0.0 || matches!(c.rule_style, BorderStyle::None | BorderStyle::Hidden) {
+            return;
+        }
+        for r in &b.rules {
+            let borders = Borders {
+                radii: [0.0; 4],
+                widths: [0.0, 0.0, 0.0, c.rule_width],
+                colors: [c.rule_color.unwrap_or(st.color); 4],
+                styles: [c.rule_style; 4],
+            };
+            borders::paint(node, *r, &borders, clip, out);
+        }
     }
 
     /// A thin bar at the right of a scrolling box that shows how far its
@@ -781,7 +1104,14 @@ impl Painter<'_> {
         out: &mut Vec<DisplayItem>,
     ) {
         let bb = b.dims.border_box();
-        let radii = radii_of(st, bb);
+        let mut radii = radii_of(st, bb);
+        // The sides on which it was cut in two are straight.
+        if b.cut.0 {
+            (radii[0], radii[1]) = (0.0, 0.0);
+        }
+        if b.cut.1 {
+            (radii[2], radii[3]) = (0.0, 0.0);
+        }
         let rounded = radii.iter().any(|r| *r > 0.0);
         // Outer shadows go under the background, last layer first.
         for sh in st.box_shadow.iter().rev().filter(|s| !s.inset) {
@@ -895,6 +1225,44 @@ impl Painter<'_> {
         borders::paint(node, bb, &borders, clip, out);
     }
 
+    /// `text-shadow`: the text again, moved, in another colour and blurred.
+    fn text_shadows(
+        &self,
+        f: &crate::layout::Fragment,
+        shadows: &[crate::style::effects::Shadow],
+        clip: Option<Clip>,
+        out: &mut Vec<DisplayItem>,
+    ) {
+        for s in shadows.iter().rev().filter(|s| s.color.a > 0) {
+            let item = |clip| DisplayItem {
+                node: Some(f.owner),
+                paint: Paint::Text {
+                    x: f.rect.x + s.dx,
+                    baseline: f.baseline + s.dy,
+                    text: f.text.clone(),
+                    font: f.font,
+                    color: s.color,
+                },
+                clip,
+            };
+            if s.blur < 0.5 {
+                out.push(item(clip));
+                continue;
+            }
+            let blurred = Group {
+                bounds: f.rect,
+                matrix: None,
+                opacity: 1.0,
+                filters: vec![Filter::Blur(s.blur / 2.0)],
+                shape: None,
+                blend: 0,
+                behind: None,
+            };
+            let first = self.rounds.borrow().len();
+            self.finish(blurred, vec![item(None)], clip, first, out);
+        }
+    }
+
     fn paint_lines(&self, b: &LayoutBox, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
         for line in &b.lines {
             for ib in &line.inline_boxes {
@@ -943,22 +1311,48 @@ impl Painter<'_> {
                 if let Some(content) = f.image_content {
                     // Inline image or control: its background and borders,
                     // then pixels, fallback or the control's content.
+                    let dims = crate::layout::Dimensions {
+                        content: f.rect,
+                        ..Default::default()
+                    };
+                    let group = self.group(f.owner, &dims);
+                    let first = self.rounds.borrow().len();
+                    let mut own = Vec::new();
+                    let clip_in = clip.filter(|_| group.is_none());
                     if let Some(st) = self.styles.get(f.owner) {
-                        paint_inline_box(f.owner, st, f.rect, clip, out);
+                        paint_inline_box(f.owner, st, f.rect, clip_in, &mut own);
                     }
                     paint_image(
                         f.owner,
                         content,
                         self.images.get(&f.owner),
                         self.styles,
-                        self.clip_content(clip, f.owner, f.rect, content),
-                        out,
+                        self.clip_content(clip_in, f.owner, f.rect, content),
+                        &mut own,
                     );
+                    match group {
+                        Some(mut g) => {
+                            self.grouped.borrow_mut().insert(f.owner);
+                            let turned = self.turned.get(&f.owner);
+                            g.matrix = turned.map(|t| t.matrix);
+                            if !turned.is_some_and(|t| t.hides_back && t.matrix.shows_back()) {
+                                self.finish(g, own, clip, first, out);
+                            }
+                        }
+                        None => out.append(&mut own),
+                    }
                     continue;
                 }
                 if f.text.is_empty() {
                     // An inline-block's place on the line: it paints itself.
                     continue;
+                }
+                if let Some(l) = self
+                    .styles
+                    .get(f.owner)
+                    .and_then(|s| s.text_shadow.as_ref())
+                {
+                    self.text_shadows(f, l, clip, out);
                 }
                 out.push(DisplayItem {
                     node: Some(f.owner),
@@ -1151,9 +1545,15 @@ fn scale_alpha(c: &mut Color, f: f32) {
 }
 
 /// `visibility: hidden` drops an element's own paint; `opacity` fades an
-/// element and everything inside it (applied to each paint command, which
-/// matches group opacity wherever the element's parts don't overlap).
-fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec<DisplayItem>) {
+/// element and everything inside it. That of boxes is up to their groups;
+/// here it is applied to each paint command of elements without a box,
+/// which looks the same wherever the element's parts don't overlap.
+fn apply_visibility_and_opacity(
+    doc: &Document,
+    styles: &Styles,
+    grouped: &std::collections::HashSet<NodeId>,
+    items: &mut Vec<DisplayItem>,
+) {
     let mut cache: HashMap<NodeId, f32> = HashMap::new();
     let mut opacity = |n: NodeId| -> f32 {
         if let Some(v) = cache.get(&n) {
@@ -1162,10 +1562,10 @@ fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec
         let mut f = 1.0;
         let mut cur = Some(n);
         while let Some(e) = cur {
-            if let Some(st) = styles.get(e) {
+            if let Some(st) = styles.get(e).filter(|_| !grouped.contains(&e)) {
                 f *= st.opacity;
             }
-            cur = doc.parent_element(e);
+            cur = doc.flat_parent(e);
         }
         cache.insert(n, f);
         f
@@ -1180,37 +1580,137 @@ fn apply_visibility_and_opacity(doc: &Document, styles: &Styles, items: &mut Vec
     for it in items.iter_mut() {
         let Some(n) = it.node else { continue };
         let f = opacity(n);
-        if f >= 0.999 {
-            continue;
+        if f < 0.999 {
+            fade_paint(&mut it.paint, f);
         }
-        match &mut it.paint {
-            Paint::Rect { color, .. }
-            | Paint::Text { color, .. }
-            | Paint::RoundedRect { color, .. }
-            | Paint::RoundedBorder { color, .. }
-            | Paint::Polyline { color, .. }
-            | Paint::Polygon { color, .. }
-            | Paint::ClippedText { color, .. }
-            | Paint::Shadow { color, .. } => scale_alpha(color, f),
-            Paint::Gradient { stops, .. } => {
-                for (_, c) in stops.iter_mut() {
-                    scale_alpha(c, f);
-                }
+    }
+}
+
+/// Paint something with that much opacity.
+fn fade_paint(paint: &mut Paint, f: f32) {
+    match paint {
+        Paint::Rect { color, .. }
+        | Paint::Text { color, .. }
+        | Paint::RoundedRect { color, .. }
+        | Paint::RoundedBorder { color, .. }
+        | Paint::Polyline { color, .. }
+        | Paint::Polygon { color, .. }
+        | Paint::ClippedText { color, .. }
+        | Paint::Shadow { color, .. } => scale_alpha(color, f),
+        Paint::Gradient { stops, .. } => {
+            for (_, c) in stops.iter_mut() {
+                scale_alpha(c, f);
             }
-            Paint::Frame { .. } => {}
-            Paint::Image { image, .. } => {
-                let mut img = (**image).clone();
-                for px in img.pixels.as_chunks_mut::<4>().0 {
+        }
+        Paint::Frame { .. } | Paint::Begin(_) | Paint::End => {}
+        Paint::Image { image, .. } => {
+            let mut img = (**image).clone();
+            for px in img.pixels.as_chunks_mut::<4>().0 {
+                px[3] = (px[3] as f32 * f).round() as u8;
+            }
+            for fr in img.frames.iter_mut() {
+                for px in fr.pixels.as_chunks_mut::<4>().0 {
                     px[3] = (px[3] as f32 * f).round() as u8;
                 }
-                for fr in img.frames.iter_mut() {
-                    for px in fr.pixels.as_chunks_mut::<4>().0 {
-                        px[3] = (px[3] as f32 * f).round() as u8;
-                    }
+            }
+            img.has_alpha = true;
+            *image = Arc::new(img);
+        }
+    }
+}
+
+/// Whether no two of these paint over each other, so that fading each is
+/// the same as fading all of them together.
+fn apart(items: &[DisplayItem]) -> bool {
+    if items.len() > 12 {
+        return false;
+    }
+    let plain = |i: &DisplayItem| {
+        !matches!(
+            i.paint,
+            Paint::Begin(_) | Paint::End | Paint::Image { .. } | Paint::Frame { .. }
+        )
+    };
+    items.iter().all(plain)
+        && (0..items.len()).all(|a| {
+            (0..a).all(|b| {
+                let both = items[a].bounds().intersection(&items[b].bounds());
+                both.is_none_or(|r| r.width <= 0.01 || r.height <= 0.01)
+            })
+        })
+}
+
+/// Move what is painted.
+fn move_paint(paint: &mut Paint, dx: f32, dy: f32) {
+    let by = |r: &mut Rect| {
+        r.x += dx;
+        r.y += dy;
+    };
+    match paint {
+        Paint::Rect { rect, .. }
+        | Paint::Image { rect, .. }
+        | Paint::Frame { rect }
+        | Paint::RoundedRect { rect, .. }
+        | Paint::RoundedBorder { rect, .. } => {
+            by(rect);
+            if let Paint::RoundedBorder { part, .. } = paint {
+                for p in part {
+                    p.0 += dx;
+                    p.1 += dy;
                 }
-                img.has_alpha = true;
-                *image = Arc::new(img);
             }
         }
+        Paint::Text { x, baseline, .. } => {
+            *x += dx;
+            *baseline += dy;
+        }
+        Paint::ClippedText {
+            clip, x, baseline, ..
+        } => {
+            by(clip);
+            *x += dx;
+            *baseline += dy;
+        }
+        Paint::Polygon { points, .. } | Paint::Polyline { points, .. } => {
+            for p in points {
+                p.0 += dx;
+                p.1 += dy;
+            }
+        }
+        Paint::Gradient { rect, geometry, .. } => {
+            by(rect);
+            match geometry {
+                GradientGeometry::Linear { x0, y0, x1, y1 } => {
+                    *x0 += dx;
+                    *x1 += dx;
+                    *y0 += dy;
+                    *y1 += dy;
+                }
+                GradientGeometry::Radial { cx, cy, .. } => {
+                    *cx += dx;
+                    *cy += dy;
+                }
+            }
+        }
+        Paint::Shadow { rect, cutout, .. } => {
+            by(rect);
+            by(cutout);
+        }
+        Paint::Begin(g) => {
+            let g = Arc::make_mut(g);
+            by(&mut g.bounds);
+            if let Some(m) = &mut g.matrix {
+                *m = Matrix::shift(dx, dy, 0.0)
+                    .times(m)
+                    .times(&Matrix::shift(-dx, -dy, 0.0));
+            }
+            if let Some(s) = &mut g.shape {
+                s.shift(dx, dy);
+            }
+            if let Some((_, r, _)) = &mut g.behind {
+                by(r);
+            }
+        }
+        Paint::End => {}
     }
 }

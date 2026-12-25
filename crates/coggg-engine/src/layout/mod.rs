@@ -7,15 +7,20 @@
 //! [`NodeId`] it came from, and block boxes keep human-readable notes about
 //! the sizing decisions that were made, for the inspector.
 
+mod columns;
 mod control;
 mod flex;
 mod float;
 mod grid;
 pub use grid::grid_template_areas;
 mod inline;
+mod moves;
 mod replaced;
 mod sticky;
 mod table;
+mod tracks;
+
+pub use moves::Turned;
 
 pub use control::{control_name, ControlPaint, PLACEHOLDER, SELECT_ARROW_W};
 pub use flex::FlexItemInfo;
@@ -167,6 +172,9 @@ pub struct Fragment {
     pub font: FontSpec,
     pub color: Color,
     pub decoration: TextDecoration,
+    /// Its place among those of its line in the order they are read, which
+    /// isn't the one from left to right where both kinds of writing meet.
+    pub order: u32,
     /// For an inline image: its content box (the fragment's `rect` is the
     /// border box). `None` for text.
     pub image_content: Option<Rect>,
@@ -225,6 +233,12 @@ pub struct LayoutBox {
     /// How far `position: sticky` has moved the box from where it was laid
     /// out.
     pub stuck: f32,
+    /// How far `transform` has.
+    pub moved: (f32, f32),
+    /// It goes on in the column before (its top is cut off), or after.
+    pub cut: (bool, bool),
+    /// Where lines go between its columns.
+    pub rules: Vec<Rect>,
     /// Its element's place in the document. Boxes on the same layer are
     /// painted in this order, wherever layout has put them.
     pub order: u32,
@@ -244,7 +258,7 @@ pub(crate) struct Fit {
     pub done: f32,
     /// How many of the box's children are in its flow. The others are
     /// absolutely positioned against it.
-    flow: usize,
+    pub(super) flow: usize,
     /// Those, to be placed again.
     pending: Vec<AbsPending>,
     /// Where in the box's notes those about its flex or grid layout are.
@@ -253,7 +267,7 @@ pub(crate) struct Fit {
     below: Option<Margins>,
     /// Where absolutely positioned boxes would be if they were not. The box
     /// can move after they were put on the list of their containing block.
-    statics: Vec<(NodeId, f32, f32)>,
+    pub(super) statics: Vec<(NodeId, f32, f32)>,
 }
 
 /// Painting layer of a box: floats paint over the in-flow blocks around
@@ -297,6 +311,27 @@ impl LineBox {
     }
 }
 
+impl Ctx<'_> {
+    /// Put a box that is out of the flow on the list of what it is placed
+    /// against.
+    pub(crate) fn wait(&self, pending: AbsPending) {
+        let mut abs = self.abs.borrow_mut();
+        let st = self.style(pending.block.node);
+        let list = if st.position == Position::Fixed {
+            let holder = match st.top_layer {
+                0 => self.holders.borrow().last().copied().unwrap_or(0),
+                _ => 0,
+            };
+            abs.get_mut(holder)
+        } else {
+            abs.last_mut()
+        };
+        if let Some(l) = list {
+            l.push(pending);
+        }
+    }
+}
+
 impl LayoutBox {
     /// Move the box and everything in it by (`dx`, `dy`).
     pub fn translate(&mut self, dx: f32, dy: f32) {
@@ -322,6 +357,10 @@ impl LayoutBox {
         for s in &mut self.fit.statics {
             s.1 += dx;
             s.2 += dy;
+        }
+        for r in &mut self.rules {
+            r.x += dx;
+            r.y += dy;
         }
         for c in &mut self.children {
             c.translate(dx, dy);
@@ -378,6 +417,12 @@ pub struct LayoutTree {
     pub clips: std::collections::HashMap<NodeId, Rect>,
     /// Some box is `position: sticky` and may move when the page scrolls.
     pub sticky: bool,
+    /// Boxes that are turned or sized by `transform`.
+    pub turned: std::collections::HashMap<NodeId, moves::Turned>,
+    /// The columns and rows of grids, as scripts read them.
+    pub tracks: std::collections::HashMap<NodeId, (String, String)>,
+    /// What `clip-path` leaves of boxes.
+    pub outlines: std::collections::HashMap<NodeId, crate::style::visual::Outline>,
     /// Elements the mouse goes through.
     pub intangible: std::collections::HashSet<NodeId>,
 }
@@ -529,7 +574,7 @@ fn build_block(doc: &Document, styles: &Styles, node: NodeId) -> BuildBlock {
     // So does a drawing: its shapes are not boxes.
     // What is inside a canvas or a frame is for browsers without them.
     let own = matches!(doc.tag(node), Some("svg" | "canvas" | "iframe"));
-    if own || crate::forms::is_rendered_control(doc, node) {
+    if own || crate::forms::draws_itself(doc, styles, node) {
         return BuildBlock {
             node,
             children: Vec::new(),
@@ -663,12 +708,12 @@ fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineIte
         // Only the marks of boxes that would be in the middle or at the end
         // of the empty line say something new.
         items.retain(|it| {
-            let align = styles.get(it.owner).map(|s| s.text_align);
-            matches!(it.kind, ItemKind::Mark { block: false })
-                && matches!(
-                    align,
-                    Some(crate::style::TextAlign::Center | crate::style::TextAlign::Right)
-                )
+            use crate::style::TextAlign as A;
+            let away = styles.get(it.owner).is_some_and(|s| {
+                matches!(s.text_align, A::Center | A::Right | A::End)
+                    || (s.rtl && s.text_align != A::Left)
+            });
+            matches!(it.kind, ItemKind::Mark { block: false }) && away
         });
     }
     if !items.is_empty() {
@@ -712,7 +757,7 @@ fn collect(
         .element(parent)
         .is_some_and(|e| e.tag == "details" && e.attr("open").is_none());
     let summary = closed.then(|| doc.first_summary(parent)).flatten();
-    for &child in &doc.node(parent).children {
+    for &child in doc.flat_children(parent).iter() {
         if closed && Some(child) != summary {
             continue;
         }
@@ -817,7 +862,17 @@ fn collect(
                                 ))),
                             }),
                             "input" | "textarea" | "select" => {
-                                if crate::forms::is_rendered_control(doc, child) {
+                                let drawn = crate::forms::draws_itself(doc, styles, child);
+                                if !drawn && crate::forms::is_rendered_control(doc, child) {
+                                    run.push(InlineItem {
+                                        source: child,
+                                        owner: child,
+                                        path: path.to_vec(),
+                                        kind: ItemKind::InlineBlock(Box::new(build_block(
+                                            doc, styles, child,
+                                        ))),
+                                    });
+                                } else if drawn {
                                     run.push(InlineItem {
                                         source: child,
                                         owner: child,
@@ -873,6 +928,13 @@ pub(crate) struct Ctx<'a> {
     /// Absolutely positioned boxes waiting for their containing block to
     /// finish, innermost containing block last.
     pub(crate) abs: std::cell::RefCell<Vec<Vec<AbsPending>>>,
+    /// Which of these lists are of boxes that fixed ones are placed
+    /// against, too.
+    pub(crate) holders: std::cell::RefCell<Vec<usize>>,
+    /// The sizes of each grid's columns and rows, as scripts read them.
+    pub(crate) tracks: std::cell::RefCell<std::collections::HashMap<NodeId, (String, String)>>,
+    /// The tracks that subgrids lie in.
+    pub(crate) subgrids: std::cell::RefCell<std::collections::HashMap<NodeId, grid::Subgrid>>,
     /// Inline-blocks placed by `inline::layout_lines`, waiting for the box
     /// that holds their line to take them.
     pub(crate) inline_blocks: std::cell::RefCell<Vec<LayoutBox>>,
@@ -1009,7 +1071,7 @@ impl Ctx<'_> {
 
     pub fn is_image(&self, n: NodeId) -> bool {
         matches!(self.doc.tag(n), Some("img" | "svg" | "canvas" | "iframe"))
-            || crate::forms::is_rendered_control(self.doc, n)
+            || crate::forms::draws_itself(self.doc, self.styles, n)
     }
 
     /// Size an image and remember the result for the inspector.
@@ -1029,6 +1091,12 @@ impl Ctx<'_> {
             self.image_info.borrow_mut().insert(n, info.clone());
         }
         info
+    }
+
+    pub(crate) fn root_font_size(&self) -> f32 {
+        let root = self.doc.document_element();
+        root.and_then(|r| self.styles.get(r))
+            .map_or(16.0, |s| s.font_size)
     }
 
     /// The style a box is laid out with.
@@ -1081,6 +1149,9 @@ pub fn layout_document(
             scrollers: Vec::new(),
             clips: Default::default(),
             sticky: false,
+            turned: Default::default(),
+            outlines: Default::default(),
+            tracks: Default::default(),
             intangible: Default::default(),
         };
     };
@@ -1092,6 +1163,9 @@ pub fn layout_document(
         image_info: Default::default(),
         floats: Default::default(),
         abs: Default::default(),
+        holders: Default::default(),
+        subgrids: Default::default(),
+        tracks: Default::default(),
         inline_blocks: Default::default(),
         quirks: doc.quirks_mode(),
         plain: ComputedStyle {
@@ -1116,9 +1190,9 @@ pub fn layout_document(
             px(viewport_width)
         ),
     );
-    apply_translate(styles, &mut root);
+    let (turned, outlines) = moves::apply(styles, &mut root);
     let mut order = vec![0; doc.nodes.len()];
-    for (i, n) in doc.descendants(doc.root()).into_iter().enumerate() {
+    for (i, n) in doc.flat_descendants(doc.root()).into_iter().enumerate() {
         order[n.0] = i as u32;
     }
     root.number(&order);
@@ -1144,6 +1218,9 @@ pub fn layout_document(
     let mut height = root.dims.margin_box().bottom();
     reach(&root, &clips, &mut height);
     let mut tree = LayoutTree {
+        turned,
+        outlines,
+        tracks: ctx.tracks.take(),
         sticky: false,
         intangible: (0..doc.nodes.len())
             .map(NodeId)
@@ -1525,13 +1602,19 @@ pub(crate) fn layout_block(
         || holds_flow(ctx, b.node, st)
         || st.display == Display::Flex
         || st.display == Display::Grid
+        || st.visual.as_ref().is_some_and(|v| v.columns.is_some())
         || replaced.is_some();
-    let abs_cb = depth == 0 || st.is_positioned() || st.translate.is_some();
+    let holds_fixed = st.holds_fixed();
+    let abs_cb = depth == 0 || st.is_positioned() || holds_fixed;
     if establishes_bfc {
         ctx.floats.borrow_mut().push(Default::default());
     }
     if abs_cb {
         ctx.abs.borrow_mut().push(Vec::new());
+        if holds_fixed || depth == 0 {
+            let list = ctx.abs.borrow().len() - 1;
+            ctx.holders.borrow_mut().push(list);
+        }
     }
     ctx.heights.borrow_mut().push(definite_h);
 
@@ -1548,7 +1631,19 @@ pub(crate) fn layout_block(
     let direct_inline = b.children.len() == 1 && matches!(b.children[0], BuildChild::Inline(_));
     let is_grid = st.display == Display::Grid && replaced.is_none();
     let is_flex = st.display == Display::Flex || is_grid;
-    if is_grid {
+    let columns = st.visual.as_ref().and_then(|v| v.columns.as_ref());
+    let columns = columns.filter(|_| {
+        !is_flex && replaced.is_none() && b.anon_cell.is_none() && !is_button(ctx, b.node)
+    });
+    let mut rules = Vec::new();
+    if let Some(c) = columns {
+        let at = Rect::new(x, content_y, content_w, 0.0);
+        let out = columns::layout_columns(ctx, b, st, c, at, definite_h, depth);
+        children = out.children;
+        rules = out.rules;
+        cursor = content_y + out.height;
+        notes.extend(out.notes);
+    } else if is_grid {
         let mut out = grid::layout_grid(ctx, b, x, content_y, content_w, definite_h, depth);
         for c in &mut out.children {
             place_positioned_item(ctx, c, content_w);
@@ -1580,7 +1675,7 @@ pub(crate) fn layout_block(
             }
         }
     }
-    for child in b.children.iter().filter(|_| !is_flex) {
+    for child in b.children.iter().filter(|_| !is_flex && columns.is_none()) {
         match child {
             BuildChild::Block(cb) => {
                 if depth > crate::html::MAX_DEPTH {
@@ -1595,15 +1690,7 @@ pub(crate) fn layout_block(
                         static_x: x,
                         static_y: cursor,
                     };
-                    let mut abs = ctx.abs.borrow_mut();
-                    let list = if cst.position == Position::Fixed {
-                        abs.first_mut()
-                    } else {
-                        abs.last_mut()
-                    };
-                    if let Some(l) = list {
-                        l.push(pending);
-                    }
+                    ctx.wait(pending);
                     statics.push((cb.node, x, cursor));
                     continue;
                 }
@@ -1673,6 +1760,13 @@ pub(crate) fn layout_block(
                 })();
                 ctx.in_flow.set(true);
                 let mut lb = layout_block(ctx, cb, cx, cw, y_start, depth + 1, None);
+                if st.rtl {
+                    // Blocks begin at the right.
+                    let dx = cx + cw - lb.dims.margin_box().right();
+                    if dx.abs() > 0.01 {
+                        lb.translate(dx, 0.0);
+                    }
+                }
                 #[allow(clippy::redundant_closure_call)]
                 (|| {
                     if cw < content_w - 0.5 {
@@ -1755,6 +1849,9 @@ pub(crate) fn layout_block(
                             border_colors: None,
                             layer: Layer::Normal,
                             stuck: 0.0,
+                            moved: (0.0, 0.0),
+                            cut: (false, false),
+                            rules: Vec::new(),
                             order: 0,
                             area: None,
                             fit: Fit::default(),
@@ -1917,6 +2014,9 @@ pub(crate) fn layout_block(
         border_colors: None,
         layer: Layer::Normal,
         stuck: 0.0,
+        moved: (0.0, 0.0),
+        cut: (false, false),
+        rules,
         order: 0,
         area: None,
         fit: Fit::default(),
@@ -1944,6 +2044,9 @@ pub(crate) fn layout_block(
     }
     if abs_cb {
         let mut pending = ctx.abs.borrow_mut().pop().unwrap_or_default();
+        if holds_fixed || depth == 0 {
+            ctx.holders.borrow_mut().pop();
+        }
         settle(&lb, &mut pending);
         if depth == 0 {
             // The root's are placed against the window: fixed ones for
@@ -1951,6 +2054,7 @@ pub(crate) fn layout_block(
             let window = Rect::new(0.0, 0.0, ctx.viewport.0, ctx.viewport.1);
             pending.reverse();
             ctx.abs.borrow_mut().push(Vec::new());
+            ctx.holders.borrow_mut().push(0);
             while let Some(p) = pending.pop() {
                 let child = layout_abs(ctx, &p, window, depth + 1, true);
                 // Fixed boxes in it are placed against the window too.
@@ -1962,6 +2066,7 @@ pub(crate) fn layout_block(
                 pending.extend(inner.into_iter().rev());
                 lb.children.push(child);
             }
+            ctx.holders.borrow_mut().pop();
             ctx.abs.borrow_mut().pop();
         } else {
             lb.fit.pending = pending;
@@ -2154,35 +2259,6 @@ fn place_positioned_item(ctx: &Ctx, lb: &mut LayoutBox, cb_w: f32) {
         }
     }
     lb.layer = Layer::Positioned { z: st.level() };
-}
-
-/// `transform: translate(…)` and `translate` (2.1): move boxes after
-/// layout, without changing the space they take. Percentages are of the
-/// box itself.
-fn apply_translate(styles: &Styles, b: &mut LayoutBox) {
-    if let Some(t) = b
-        .node
-        .and_then(|n| styles.get(n))
-        .and_then(|s| s.translate.as_ref())
-    {
-        let bb = b.dims.border_box();
-        let dx = t.0.resolve(bb.width).unwrap_or(0.0);
-        let dy = t.1.resolve(bb.height).unwrap_or(0.0);
-        if dx != 0.0 || dy != 0.0 {
-            b.translate(dx, dy);
-            b.notes.push(format!(
-                "transform moves it by ({}, {}) without changing the space it takes",
-                px(dx),
-                px(dy)
-            ));
-        }
-        if b.layer == Layer::Normal {
-            b.layer = Layer::Positioned { z: 0 };
-        }
-    }
-    for c in &mut b.children {
-        apply_translate(styles, c);
-    }
 }
 
 /// `left`/`top` (or `right`/`bottom`) offsets of a relatively positioned
@@ -2425,7 +2501,7 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
             _ => String::new(),
         }
     ));
-    lb.layer = if st.position == Position::Fixed {
+    lb.layer = if st.position == Position::Fixed && root_cb {
         lb.notes.push(
             "position: fixed is placed against the window and stays put while the page scrolls"
                 .into(),
@@ -2607,6 +2683,8 @@ fn make_marker(ctx: &Ctx, node: NodeId, lb: &LayoutBox) -> Marker {
             .first()
             .and_then(|l| l.fragments.iter().find(|f| f.source == node))
             .map_or(lb.dims.content.x, |f| f.rect.x)
+    } else if st.rtl {
+        lb.dims.content.right() + gap
     } else {
         lb.dims.content.x - gap - w
     };

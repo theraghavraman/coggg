@@ -171,7 +171,11 @@ pub(crate) fn load_imports(
             return;
         }
         let wait = deadline.saturating_duration_since(Instant::now());
-        let subs = jobs.iter().flatten().cloned().map(crate::Sub::Sheet);
+        let subs = jobs
+            .iter()
+            .flatten()
+            .cloned()
+            .map(|u| crate::Sub::Sheet(u, None));
         let (mut results, _) = crate::fetch_subresources(
             fetcher,
             subs.collect(),

@@ -9,7 +9,7 @@ use coggg_engine::{FontSet, FontSpec, Rect};
 use std::collections::HashMap;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-type GlyphKey = (usize, char, u32);
+type GlyphKey = (usize, u16, u32);
 
 pub struct Canvas {
     pub pixmap: Pixmap,
@@ -74,6 +74,19 @@ impl Canvas {
             self.glyphs.clear();
         }
         self.scale = scale;
+    }
+
+    /// An empty canvas for a part of what is drawn, with the letters that
+    /// are known here. Give it back with [`Canvas::take_back`].
+    pub fn child(&mut self, physical_w: u32, physical_h: u32, scale: f32) -> Canvas {
+        Canvas {
+            glyphs: std::mem::take(&mut self.glyphs),
+            ..Canvas::new(physical_w, physical_h, scale)
+        }
+    }
+
+    pub fn take_back(&mut self, child: Canvas) {
+        self.glyphs = child.glyphs;
     }
 
     pub fn logical_size(&self) -> (f32, f32) {
@@ -738,18 +751,16 @@ impl Canvas {
             self.glyphs.clear();
         }
         let pw = self.pixmap.width() as i32;
-        for (c, off, face) in fonts.layout_chars(text, &font) {
-            if c.is_whitespace() {
-                continue;
-            }
-            let key = (face, c, key_size);
+        for l in fonts.letters(text, &font) {
+            let (face, off) = (l.face, l.x);
+            let key = (face, l.glyph, key_size);
             let slants = fonts.slants(face, &font);
             let m = &*self
                 .glyphs
                 .entry(key)
-                .or_insert_with(|| fonts.draw(face, c, raster_px));
+                .or_insert_with(|| fonts.draw(face, l.glyph, raster_px));
             let gx = ((x + off) * s + m.x as f32).round() as i32;
-            let gy = (base_y - m.y as f32 - m.height as f32).round() as i32;
+            let gy = (base_y - l.y * s - m.y as f32 - m.height as f32).round() as i32;
             if gx >= clip_x1
                 || gy >= clip_y1
                 || gx + m.width as i32 <= clip_x0
@@ -770,7 +781,7 @@ impl Canvas {
                 data[i] = blend(data[i], color.r);
                 data[i + 1] = blend(data[i + 1], color.g);
                 data[i + 2] = blend(data[i + 2], color.b);
-                data[i + 3] = 255;
+                data[i + 3] = blend(data[i + 3], 255);
             };
             for row in 0..m.height as i32 {
                 let py = gy + row;
@@ -885,11 +896,10 @@ impl Canvas {
                     continue;
                 }
                 let i = ((py * pw + px) * 4) as usize;
-                for k in 0..3 {
+                for k in 0..4 {
                     let v = out[k] + data[i + k] as f32 * (1.0 - alpha);
                     data[i + k] = v.round().clamp(0.0, 255.0) as u8;
                 }
-                data[i + 3] = 255;
             }
         }
     }
@@ -954,10 +964,9 @@ impl Canvas {
                 } else if q != [0; 4] {
                     // Drawn in 3D, a colour can be brighter than it is opaque.
                     let rest = 255 - q[3] as u32;
-                    for k in 0..3 {
+                    for k in 0..4 {
                         d[k] = (q[k] as u32 + (d[k] as u32 * rest + 127) / 255).min(255) as u8;
                     }
-                    d[3] = 255;
                 }
             }
         }
@@ -973,7 +982,7 @@ impl Canvas {
 
 /// Three passes of a box blur over premultiplied RGBA, horizontal then
 /// vertical: a close, fast stand-in for a Gaussian blur.
-fn box_blur(data: &mut [u8], w: usize, h: usize, r: usize) {
+pub fn box_blur(data: &mut [u8], w: usize, h: usize, r: usize) {
     if w == 0 || h == 0 || r == 0 {
         return;
     }

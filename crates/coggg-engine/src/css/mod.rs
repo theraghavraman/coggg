@@ -6,9 +6,11 @@
 //! line it came from so the inspector can point at it.
 
 pub mod color;
+pub mod container;
 pub mod math;
 pub mod selector;
 pub mod values;
+pub mod written;
 
 use selector::{parse_selector_list, Selector};
 
@@ -50,6 +52,26 @@ pub struct Rule {
     /// Cascade layer (`@layer`) the rule sits in, as an index into
     /// [`Stylesheet::layers`]. `None` means unlayered (2.0.1).
     pub layer: Option<usize>,
+    /// Innermost `@container`, as an index into [`Stylesheet::containers`].
+    pub container: Option<usize>,
+    /// In `@starting-style`: only what a transition begins from.
+    pub starting: bool,
+}
+
+/// A `@keyframes` rule: how far (0 to 1), and what is so there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyframesRule {
+    pub name: String,
+    pub frames: Vec<(Vec<f64>, Vec<Declaration>)>,
+}
+
+/// An `@property` rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropertyRule {
+    pub name: String,
+    pub syntax: String,
+    pub inherits: bool,
+    pub initial: Option<String>,
 }
 
 /// One feature test inside a media query.
@@ -148,7 +170,7 @@ pub struct Stylesheet {
     /// Full URL of an external sheet, if any.
     pub url: Option<String>,
     /// Rules in source order, including those inside `@media` blocks.
-    pub rules: Vec<Rule>,
+    pub rules: std::sync::Arc<Vec<Rule>>,
     /// The element's `media` attribute, and the entry of `media` it became.
     pub media_attr: Option<(String, usize)>,
     /// `@media` blocks in source order; rules point into this list.
@@ -159,6 +181,14 @@ pub struct Stylesheet {
     pub imports: Vec<Import>,
     /// The sheets they brought in, which come before this one's own rules.
     pub imported: Vec<Stylesheet>,
+    /// `@container` blocks in source order; rules point into this list.
+    pub containers: Vec<container::ContainerRule>,
+    pub keyframes: Vec<KeyframesRule>,
+    pub properties: Vec<PropertyRule>,
+    /// The shadow root it belongs to: its rules are for that tree only.
+    pub scope: Option<crate::dom::NodeId>,
+    /// How many shadow trees that tree is in, filled in by the cascade.
+    pub depth: u32,
     /// Cascade layer names (`@layer`) in the order this sheet first
     /// mentions them; nested layers are joined with dots (`base.reset`).
     pub layers: Vec<String>,
@@ -371,7 +401,7 @@ impl Stylesheet {
             *l = format!("{name}.{l}");
         }
         self.layers.insert(0, name.clone());
-        for r in &mut self.rules {
+        for r in std::sync::Arc::make_mut(&mut self.rules) {
             r.layer = Some(r.layer.map_or(0, |l| l + 1));
         }
         for s in &mut self.imported {
@@ -907,7 +937,7 @@ impl Stylesheet {
                 m.parent = Some(outer);
             }
         }
-        for r in &mut self.rules {
+        for r in std::sync::Arc::make_mut(&mut self.rules) {
             if r.media.is_none() {
                 r.media = Some(outer);
             }
@@ -1096,23 +1126,225 @@ pub fn nested_too_deeply(s: &str) -> bool {
 }
 
 /// Parse a style sheet.
+impl Stylesheet {
+    /// Whether any rule has something to do with transitions.
+    pub fn moves(&self) -> bool {
+        let rules = self.rules.iter().flat_map(|r| &r.declarations);
+        rules
+            .into_iter()
+            .any(|d| d.property.starts_with("transition"))
+    }
+
+    pub fn empty(origin: Origin) -> Stylesheet {
+        Stylesheet {
+            owner: None,
+            media_attr: None,
+            font_faces: Vec::new(),
+            imports: Vec::new(),
+            imported: Vec::new(),
+            origin,
+            label: String::new(),
+            url: None,
+            rules: Default::default(),
+            media: Vec::new(),
+            containers: Vec::new(),
+            keyframes: Vec::new(),
+            properties: Vec::new(),
+            scope: None,
+            depth: 0,
+            layers: Vec::new(),
+            layer_ranks: Vec::new(),
+        }
+    }
+}
+
 pub fn parse_stylesheet(text: &str, origin: Origin, label: &str, url: Option<&str>) -> Stylesheet {
     let mut sheet = Stylesheet {
-        owner: None,
-        media_attr: None,
-        font_faces: Vec::new(),
-        imports: Vec::new(),
-        imported: Vec::new(),
-        origin,
         label: label.to_string(),
         url: url.map(str::to_string),
-        rules: Vec::new(),
-        media: Vec::new(),
-        layers: Vec::new(),
-        layer_ranks: Vec::new(),
+        ..Stylesheet::empty(origin)
     };
-    parse_rules(text, 1, None, None, &mut sheet, 0);
+    parse_rules(text, 1, &Within::default(), &mut sheet, 0);
     sheet
+}
+
+/// What is around a rule.
+#[derive(Clone, Default)]
+struct Within {
+    media: Option<usize>,
+    layer: Option<usize>,
+    container: Option<usize>,
+    starting: bool,
+    /// The selector of the rule it is nested in.
+    parent: Option<std::rc::Rc<str>>,
+}
+
+/// `@keyframes` without its name: `from { … } 50%, 60% { … }`.
+fn parse_keyframes(name: &str, block: &str, line: usize) -> Option<KeyframesRule> {
+    let name = name.trim();
+    let bare = name.trim_matches(['"', '\'']);
+    if bare.is_empty() || (bare == name && name.eq_ignore_ascii_case("none")) {
+        return None;
+    }
+    let clean = strip_comments(block);
+    let mut cur = Cursor {
+        chars: clean.chars().collect(),
+        pos: 0,
+        line,
+        _src: block,
+    };
+    let mut frames = Vec::new();
+    loop {
+        cur.skip_ws();
+        if cur.peek().is_none() {
+            break;
+        }
+        let at = cur.read_until(&['{']);
+        if cur.peek() != Some('{') {
+            break;
+        }
+        let (body, line) = cur.read_block();
+        let offsets: Option<Vec<f64>> = at
+            .split(',')
+            .map(|o| match o.trim().to_ascii_lowercase().as_str() {
+                "from" => Some(0.0),
+                "to" => Some(1.0),
+                o => {
+                    let p: f64 = o.strip_suffix('%')?.trim().parse().ok()?;
+                    (0.0..=100.0).contains(&p).then_some(p / 100.0)
+                }
+            })
+            .collect();
+        if let Some(offsets) = offsets {
+            let mut d = parse_declaration_block(&body, line);
+            // `!important` has no place here, nor have animations.
+            d.retain(|d| {
+                !d.important
+                    && (!d.property.starts_with("animation-")
+                        || d.property == "animation-timing-function"
+                        || d.property == "animation-composition")
+            });
+            frames.push((offsets, d));
+        }
+    }
+    Some(KeyframesRule {
+        name: bare.to_string(),
+        frames,
+    })
+}
+
+fn parse_property_rule(name: &str, d: &[Declaration]) -> Option<PropertyRule> {
+    let get = |n: &str| {
+        let v = d.iter().rev().find(|d| d.property == n)?;
+        Some(v.value.trim().to_string())
+    };
+    let syntax = get("syntax")?.trim_matches(['"', '\'']).trim().to_string();
+    let inherits = match get("inherits")?.to_ascii_lowercase().as_str() {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    let initial = get("initial-value");
+    if !name.starts_with("--") || (initial.is_none() && syntax != "*") {
+        return None;
+    }
+    Some(PropertyRule {
+        name: name.to_string(),
+        syntax,
+        inherits,
+        initial,
+    })
+}
+
+/// The block of a style rule: its own declarations, and what is nested in
+/// it with where each begins.
+fn split_nested(block: &str, first_line: usize) -> Option<(String, Vec<(String, usize)>)> {
+    if !block.contains('{') {
+        return None;
+    }
+    let clean = strip_comments(block);
+    let mut cur = Cursor {
+        chars: clean.chars().collect(),
+        pos: 0,
+        line: first_line,
+        _src: block,
+    };
+    let (mut own, mut nested) = (String::new(), Vec::new());
+    loop {
+        while cur.peek().is_some_and(char::is_whitespace) {
+            let c = cur.bump();
+            own.extend(c.filter(|c| *c == '\n'));
+        }
+        if cur.peek().is_none() {
+            break;
+        }
+        let line = cur.line;
+        let start = cur.read_until(&[';', '{']);
+        let is_custom = start.trim_start().starts_with("--") && start.contains(':');
+        match cur.peek() {
+            Some('{') if is_custom => {
+                own.push_str(&start);
+                own.push_str(&cur.read_until(&[';']));
+                own.push(';');
+                cur.bump();
+            }
+            Some('{') => {
+                let (body, _) = cur.read_block();
+                // Lines are counted on in the declarations.
+                own.extend(body.chars().chain(start.chars()).filter(|c| *c == '\n'));
+                nested.push((format!("{}{{{body}}}", start.trim_start()), line));
+            }
+            _ => {
+                own.push_str(&start);
+                own.push(';');
+                cur.bump();
+            }
+        }
+    }
+    Some((own, nested))
+}
+
+/// A nested rule's selector on its own: `&` stands for the rule around it,
+/// and where there is none it comes first.
+fn unnest(prelude: &str, parent: &str) -> String {
+    let around = if parent.contains(',') || parent.contains(' ') {
+        format!(":is({parent})")
+    } else {
+        parent.to_string()
+    };
+    let one = |s: &str| {
+        let s = s.trim();
+        let mut out = String::new();
+        let mut found = false;
+        let mut nest = Nest::default();
+        let mut inside = 0;
+        for c in s.chars() {
+            let plain = nest.plain(c);
+            inside += (c == '[') as i32 - (c == ']') as i32;
+            if c == '&' && (plain || inside == 0) {
+                // `div&`: a type comes first in a compound selector.
+                out.push_str(&around);
+                found = true;
+            } else {
+                out.push(c);
+            }
+        }
+        if found && !s.starts_with(['>', '+', '~']) {
+            out
+        } else {
+            format!("{around} {out}")
+        }
+    };
+    split_top(prelude, ',')
+        .iter()
+        .map(|s| one(s))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Split at `sep` outside brackets and quotes.
+pub fn split_top(s: &str, sep: char) -> Vec<String> {
+    split_outside(s, sep)
 }
 
 /// Parse a list of rules (a whole sheet or the body of an `@media`
@@ -1122,11 +1354,11 @@ pub fn parse_stylesheet(text: &str, origin: Origin, label: &str, url: Option<&st
 fn parse_rules(
     text: &str,
     first_line: usize,
-    media: Option<usize>,
-    layer: Option<usize>,
+    within: &Within,
     sheet: &mut Stylesheet,
     depth: usize,
 ) {
+    let (media, layer) = (within.media, within.layer);
     let clean = strip_comments(text);
     let mut cur = Cursor {
         chars: clean.chars().collect(),
@@ -1178,7 +1410,52 @@ fn parse_rules(
                     if nested_too_deeply(condition) {
                         continue;
                     }
-                    if name == "font-face" {
+                    // In a style rule, declarations may stand in it, too.
+                    let own = |b: String| match &within.parent {
+                        Some(_) => match split_nested(&b, block_line) {
+                            Some((d, nested)) => {
+                                let mut t = format!("&{{{d}}}");
+                                nested.iter().for_each(|n| t.push_str(&n.0));
+                                t
+                            }
+                            None => format!("&{{{b}}}"),
+                        },
+                        None => b,
+                    };
+                    if matches!(
+                        name.as_str(),
+                        "keyframes" | "-webkit-keyframes" | "-moz-keyframes"
+                    ) {
+                        // One with a prefix is for when there is no other.
+                        let k = parse_keyframes(condition, &block, block_line);
+                        let plain = name == "keyframes";
+                        sheet.keyframes.extend(k.filter(|k| {
+                            plain || !sheet.keyframes.iter().any(|o| o.name == k.name)
+                        }));
+                    } else if name == "property" {
+                        let d = parse_declaration_block(&block, block_line);
+                        sheet.properties.extend(parse_property_rule(condition, &d));
+                    } else if name == "container" && depth < 8 {
+                        let (named, test) = container::parse(condition);
+                        sheet.containers.push(container::ContainerRule {
+                            text: condition.split_whitespace().collect::<Vec<_>>().join(" "),
+                            line: at_line,
+                            name: named,
+                            test,
+                            parent: within.container,
+                        });
+                        let inner = Within {
+                            container: Some(sheet.containers.len() - 1),
+                            ..within.clone()
+                        };
+                        parse_rules(&own(block), block_line, &inner, sheet, depth + 1);
+                    } else if name == "starting-style" && depth < 8 {
+                        let inner = Within {
+                            starting: true,
+                            ..within.clone()
+                        };
+                        parse_rules(&own(block), block_line, &inner, sheet, depth + 1);
+                    } else if name == "font-face" {
                         let d = parse_declaration_block(&block, block_line);
                         sheet.font_faces.extend(parse_font_face(&d));
                     } else if name == "media" && depth < 8 {
@@ -1189,24 +1466,30 @@ fn parse_rules(
                             queries: parse_media_query_list(condition),
                             parent: media,
                         });
-                        let idx = sheet.media.len() - 1;
-                        parse_rules(&block, block_line, Some(idx), layer, sheet, depth + 1);
+                        let inner = Within {
+                            media: Some(sheet.media.len() - 1),
+                            ..within.clone()
+                        };
+                        parse_rules(&own(block), block_line, &inner, sheet, depth + 1);
                     } else if name == "supports" && depth < 8 {
                         // The answer doesn't depend on the viewport, so the
                         // block is kept or dropped here (2.0.1).
                         if supports_condition(condition) == Some(true) {
-                            parse_rules(&block, block_line, media, layer, sheet, depth + 1);
+                            parse_rules(&own(block), block_line, within, sheet, depth + 1);
                         }
                     } else if name == "layer" && depth < 8 {
                         // `@layer name { ... }`; an unnamed block gets a name
                         // of its own that nothing else can add to (2.0.1).
-                        let own = if condition.is_empty() {
+                        let its = if condition.is_empty() {
                             format!(" anonymous {}", sheet.layers.len())
                         } else {
                             condition.to_string()
                         };
-                        let idx = declare_layer(sheet, layer, &own);
-                        parse_rules(&block, block_line, media, Some(idx), sheet, depth + 1);
+                        let inner = Within {
+                            layer: Some(declare_layer(sheet, layer, &its)),
+                            ..within.clone()
+                        };
+                        parse_rules(&own(block), block_line, &inner, sheet, depth + 1);
                     }
                 }
                 Some(';') => {
@@ -1239,15 +1522,36 @@ fn parse_rules(
             break; // EOF in prelude: dropped.
         }
         let (block, block_line) = cur.read_block();
+        let prelude: std::rc::Rc<str> = match &within.parent {
+            Some(p) => unnest(&prelude, p).into(),
+            // On its own `&` is the whole document.
+            None if prelude.contains('&') => unnest(&prelude, ":root").into(),
+            None => prelude.trim().into(),
+        };
         if let Some(selectors) = parse_selector_list(&prelude) {
-            let declarations = parse_declaration_block(&block, block_line);
-            sheet.rules.push(Rule {
-                selectors,
-                declarations,
-                line: rule_line,
-                media,
-                layer,
-            });
+            let split = split_nested(&block, block_line);
+            let own = split.as_ref().map_or(&block, |s| &s.0);
+            let declarations = parse_declaration_block(own, block_line);
+            if !declarations.is_empty() || split.is_none() {
+                std::sync::Arc::make_mut(&mut sheet.rules).push(Rule {
+                    selectors,
+                    declarations,
+                    line: rule_line,
+                    media,
+                    layer,
+                    container: within.container,
+                    starting: within.starting,
+                });
+            }
+            let inner = Within {
+                parent: Some(prelude),
+                ..within.clone()
+            };
+            for (text, line) in split.into_iter().flat_map(|s| s.1) {
+                if depth < 12 && !nested_too_deeply(&text) {
+                    parse_rules(&text, line, &inner, sheet, depth + 1);
+                }
+            }
         }
     }
 }
@@ -1367,13 +1671,201 @@ fn physical_name(p: &str) -> Option<String> {
     None
 }
 
+/// The shorthands of animations, transitions, columns and containers.
+fn expand_moving(d: &Declaration) -> Vec<Declaration> {
+    let names: &[(&str, &str)] = match d.property.as_str() {
+        "animation" => &[
+            ("animation-name", "none"),
+            ("animation-duration", "0s"),
+            ("animation-timing-function", "ease"),
+            ("animation-delay", "0s"),
+            ("animation-iteration-count", "1"),
+            ("animation-direction", "normal"),
+            ("animation-fill-mode", "none"),
+            ("animation-play-state", "running"),
+        ],
+        "transition" => &[
+            ("transition-property", "all"),
+            ("transition-duration", "0s"),
+            ("transition-timing-function", "ease"),
+            ("transition-delay", "0s"),
+            ("transition-behavior", "normal"),
+        ],
+        "columns" => &[("column-width", "auto"), ("column-count", "auto")],
+        "column-rule" => &[
+            ("column-rule-width", "medium"),
+            ("column-rule-style", "none"),
+            ("column-rule-color", "currentcolor"),
+        ],
+        _ => &[("container-name", "none"), ("container-type", "normal")],
+    };
+    let lower = d.value.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+    ) {
+        return names
+            .iter()
+            .map(|(n, _)| longhand(d, n, &d.value))
+            .collect();
+    }
+    let bad = || vec![d.clone()];
+    if d.property == "container" {
+        let (name, kind) = d.value.split_once('/').unwrap_or((&d.value, "normal"));
+        return vec![
+            longhand(d, "container-name", name.trim()),
+            longhand(d, "container-type", kind.trim()),
+        ];
+    }
+    let moving = matches!(d.property.as_str(), "animation" | "transition");
+    let entries = if moving {
+        split_top(&d.value, ',')
+    } else {
+        vec![d.value.clone()]
+    };
+    let several = entries.len() > 1;
+    let mut lists: Vec<Vec<String>> = vec![Vec::new(); names.len()];
+    for e in &entries {
+        let mut set: Vec<Option<String>> = vec![None; names.len()];
+        for w in values::split_components(e) {
+            let l = w.to_ascii_lowercase();
+            let time = l
+                .strip_suffix('s')
+                .is_some_and(|n| n.trim_end_matches('m').parse::<f64>().is_ok())
+                || (l.starts_with("calc(") && l.contains('s'));
+            let easing = crate::animate::Easing::parse(&l).is_some();
+            let free = |set: &[Option<String>], i: usize| set[i].is_none();
+            let slot = match d.property.as_str() {
+                "animation" | "transition" if time => {
+                    let (dur, delay) = (1, 3);
+                    if free(&set, dur) {
+                        dur
+                    } else if free(&set, delay) {
+                        delay
+                    } else {
+                        return bad();
+                    }
+                }
+                "animation" | "transition" if easing && free(&set, 2) => 2,
+                "animation" => match l.as_str() {
+                    "infinite" if free(&set, 4) => 4,
+                    n if n.parse::<f64>().is_ok() && free(&set, 4) => 4,
+                    "normal" | "reverse" | "alternate" | "alternate-reverse" if free(&set, 5) => 5,
+                    "none" | "forwards" | "backwards" | "both" if free(&set, 6) => 6,
+                    "running" | "paused" if free(&set, 7) => 7,
+                    _ if free(&set, 0) => 0,
+                    _ => return bad(),
+                },
+                "transition" => match l.as_str() {
+                    "normal" | "allow-discrete" if free(&set, 4) => 4,
+                    "none" if several => return bad(),
+                    _ if free(&set, 0) => 0,
+                    _ => return bad(),
+                },
+                "columns" => match l.as_str() {
+                    "auto" => match (free(&set, 0), free(&set, 1)) {
+                        (true, _) if set[1].is_some() => 0,
+                        (_, true) => 1,
+                        _ => return bad(),
+                    },
+                    n if n.parse::<u32>().is_ok() && free(&set, 1) => 1,
+                    _ if free(&set, 0) => 0,
+                    _ => return bad(),
+                },
+                _ => {
+                    if is_border_style(&l) && free(&set, 1) {
+                        1
+                    } else if (values::parse_length(&l).is_some()
+                        || matches!(l.as_str(), "thin" | "medium" | "thick"))
+                        && free(&set, 0)
+                    {
+                        0
+                    } else if free(&set, 2) {
+                        2
+                    } else {
+                        return bad();
+                    }
+                }
+            };
+            set[slot] = Some(w);
+        }
+        if set.iter().all(Option::is_none) {
+            return bad();
+        }
+        for ((l, v), (_, usual)) in lists.iter_mut().zip(set).zip(names) {
+            l.push(v.unwrap_or_else(|| usual.to_string()));
+        }
+    }
+    // One that isn't valid spoils all of them.
+    let all: Vec<Declaration> = names
+        .iter()
+        .zip(&lists)
+        .map(|((n, _), l)| longhand(d, n, &l.join(", ")))
+        .collect();
+    let good = |l: &Declaration| crate::style::accepts_plain(&l.property, &l.value);
+    if all.iter().all(good) {
+        all
+    } else {
+        bad()
+    }
+}
+
 /// Expand `margin`, `padding`, `border*` and `background` into longhands.
 /// Values that cannot be split are passed through unchanged and will be
 /// rejected (and reported as invalid) by the cascade.
 pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
     // Older sites still write masks with the prefix only.
-    if d.property.starts_with("-webkit-mask") {
-        d.property.drain(.."-webkit-".len());
+    if d.property.starts_with("-webkit-") {
+        let plain = &d.property["-webkit-".len()..];
+        const OLD: [&str; 14] = [
+            "mask",
+            "transform",
+            "animation",
+            "transition",
+            "filter",
+            "backdrop-filter",
+            "clip-path",
+            "column",
+            "perspective",
+            "backface-visibility",
+            "flex",
+            "box-sizing",
+            "box-shadow",
+            "appearance",
+        ];
+        if OLD.iter().any(|p| plain.starts_with(p)) {
+            d.property = plain.to_string();
+        }
+    }
+    if matches!(
+        d.property.as_str(),
+        "animation" | "transition" | "columns" | "column-rule" | "container"
+    ) {
+        return expand_moving(&d);
+    }
+    match d.property.as_str() {
+        "page-break-before" | "page-break-after" | "page-break-inside" => {
+            let v = if d.value.eq_ignore_ascii_case("always") {
+                "page".into()
+            } else {
+                d.value.clone()
+            };
+            let name = d.property["page-".len()..].to_string();
+            return vec![longhand(&d, &name, &v)];
+        }
+        "word-wrap" => return vec![longhand(&d, "overflow-wrap", &d.value)],
+        "all" => {
+            let v = d.value.trim().to_ascii_lowercase();
+            if !matches!(
+                v.as_str(),
+                "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+            ) {
+                return vec![d];
+            }
+            let every = crate::style::Property::ALL.iter().map(|p| p.name());
+            return every.map(|n| longhand(&d, n, &v)).collect();
+        }
+        _ => {}
     }
     if let Some(name) = physical_name(&d.property) {
         let one = longhand(&d, &name, &d.value);

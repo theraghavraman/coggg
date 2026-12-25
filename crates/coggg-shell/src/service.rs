@@ -406,6 +406,7 @@ impl Registration {
         Some(f.on_behalf(&Behalf {
             framed: self.framed.clone(),
             client: None,
+            ..Default::default()
         }))
     }
 

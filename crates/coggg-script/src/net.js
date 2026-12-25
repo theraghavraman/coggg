@@ -349,10 +349,20 @@ globalThis.__c_net = function (nat, streams, page) {
       let mode = pick("mode", "cors");
       if (init.mode !== undefined && mode === "navigate") throw new TypeError("Only the browser makes requests for pages");
       if (from && mode === "navigate" && Object.keys(init).length) mode = "same-origin";
+      let referrer = from ? from.referrer : "about:client";
+      if (init.referrer !== undefined) {
+        const named = String(init.referrer);
+        referrer = named === "" ? "" : resolve(named);
+        if (referrer && !/^[a-z][a-z0-9+.-]*:/i.test(referrer)) throw new TypeError("The referrer is not an address: " + named);
+        // Only a page of one's own can be named.
+        if (referrer && (/^about:client$/i.test(referrer) || new URL(referrer).origin !== location.origin)) referrer = "about:client";
+      }
+      const referrerPolicy = pick("referrerPolicy", "");
+      if (!/^(|no-referrer|no-referrer-when-downgrade|origin|origin-when-cross-origin|same-origin|strict-origin|strict-origin-when-cross-origin|unsafe-url)$/.test(referrerPolicy)) throw new TypeError("There is no such referrer policy: " + referrerPolicy);
       this.#s = {
         method, url, headers: new Headers(init.headers !== undefined ? init.headers : from ? from.headers : undefined),
         signal: signal || new AbortController().signal, credentials: pick("credentials", "same-origin"), mode, destination: from ? from.destination : "", cache: pick("cache", "default"),
-        redirect: pick("redirect", "follow"), referrer: pick("referrer", "about:client"), referrerPolicy: pick("referrerPolicy", ""), integrity: pick("integrity", ""), keepalive: !!init.keepalive,
+        redirect: pick("redirect", "follow"), referrer, referrerPolicy, integrity: pick("integrity", ""), keepalive: !!init.keepalive,
       };
       if (made.type && !this.#s.headers.has("content-type")) this.#s.headers.set("content-type", made.type);
     }
@@ -400,7 +410,7 @@ globalThis.__c_net = function (nat, streams, page) {
     if (signal.aborted) throw signal.reason;
     if (/^blob:/i.test(req.url)) throw new TypeError("Failed to fetch");
     const net = arriving(), asked = req.url;
-    const how = [req.mode, req.redirect, req.credentials, req.cache];
+    const how = [req.mode, req.redirect, req.credentials, req.cache, req.referrer || "no-referrer", req.referrerPolicy];
     return new Promise((ok, no) => {
       const onAbort = () => {
         if (net.ended || net.error) return;

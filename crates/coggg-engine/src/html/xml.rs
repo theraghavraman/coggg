@@ -42,6 +42,7 @@ fn plain(s: &str) -> Result<Cow<'_, str>, String> {
             "gt" => '>',
             "quot" => '"',
             "apos" => '\'',
+            "nbsp" => '\u{a0}',
             _ => {
                 let code = match name.strip_prefix('#') {
                     Some(n) => match n.strip_prefix('x') {

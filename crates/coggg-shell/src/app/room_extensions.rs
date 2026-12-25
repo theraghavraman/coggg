@@ -90,7 +90,8 @@ impl BrowserApp {
                     return true;
                 };
                 // A room speaks only for its own tabs and its own site.
-                let site = rooms.with_room(room, |r| (r.site.clone(), r.tabs.contains(&tab)));
+                let here = self.room_is_in(&rooms, room, tab);
+                let site = rooms.with_room(room, |r| (r.site.clone(), here));
                 let honest = match (site, Url::parse(&url)) {
                     (Some((site, true)), Ok(u)) => {
                         coggg_browser::broker::site_owns(&site, &u)
@@ -136,7 +137,7 @@ impl BrowserApp {
                     .retain(|k, _| !(k.0 == room && k.1 == page));
             }
             Some(FromRoom::MenuClick { ext, tab, info }) => {
-                let owns = rooms.with_room(room, |r| r.tabs.contains(&tab));
+                let owns = Some(self.room_is_in(&rooms, room, tab));
                 let e = self.fetcher.extensions().get(&ext);
                 if let (Some(true), Some(e), Some(m)) = (owns, e, self.manager()) {
                     self.sync_extensions();
@@ -241,6 +242,15 @@ impl BrowserApp {
         }
         self.room_extensions.wishes.insert(id, (room, w));
         Ok(())
+    }
+
+    /// Whether the room has the page of this tab, or of a frame in it.
+    fn room_is_in(&self, rooms: &crate::room::host::Rooms, room: u64, tab: u64) -> bool {
+        rooms.with_room(room, |r| r.tabs.contains(&tab)) == Some(true)
+            || self
+                .hosted
+                .iter()
+                .any(|h| h.room == room && self.tab_around(h.id) == tab)
     }
 
     /// The room of the tab numbered `tab`, if its page is in one.

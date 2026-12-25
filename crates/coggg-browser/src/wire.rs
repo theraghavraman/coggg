@@ -274,6 +274,18 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
     }
 }
 
+impl<A: Wire, B: Wire, C: Wire, D: Wire> Wire for (A, B, C, D) {
+    fn put(&self, w: &mut Writer) {
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+    }
+    fn get(r: &mut Reader) -> WireResult<Self> {
+        Ok((A::get(r)?, B::get(r)?, C::get(r)?, D::get(r)?))
+    }
+}
+
 impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
     fn put(&self, w: &mut Writer) {
         self.0.put(w);

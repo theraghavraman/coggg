@@ -6,10 +6,11 @@
 //! engine's job.
 
 use crate::net::{Fetcher, NavError};
+use crate::referrer::Policy;
 use crate::Page;
 use coggg_engine::image::{AnimFrame, ImageEntry, ImageFormat, ImageSet, ImageStatus, RgbaImage};
 use coggg_engine::NodeId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +52,8 @@ impl Default for ImageLimits {
 pub struct ImageRequest {
     pub node: NodeId,
     pub url: Url,
+    /// Its own word on what the server may know of the page.
+    pub policy: Option<Policy>,
 }
 
 /// Find the page's `<img>` elements, resolve their `src` against the page's
@@ -92,6 +95,10 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
             requests.push(ImageRequest {
                 node,
                 url: u.clone(),
+                policy: doc
+                    .element(node)
+                    .and_then(|e| e.attr("referrerpolicy"))
+                    .and_then(Policy::named),
             });
         }
         set.insert(
@@ -108,7 +115,7 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
     let styles = page
         .styled
         .styles_at(coggg_engine::style::DEFAULT_VIEWPORT_WIDTH);
-    for node in doc.descendants(doc.root()) {
+    for node in doc.live_nodes() {
         let Some(bg) = styles
             .get(node)
             .and_then(|s| s.background_image.as_ref().or(s.background_mask()).cloned())
@@ -144,6 +151,7 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
                 requests.push(ImageRequest {
                     node,
                     url: u.clone(),
+                    policy: None,
                 });
             }
         }
@@ -388,7 +396,7 @@ fn decode_jpeg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> 
 }
 
 /// How many images load at the same time.
-pub const PARALLEL_IMAGES: usize = 6;
+pub const PARALLEL_IMAGES: usize = 16;
 
 /// What a page's images have used of its budget so far.
 #[derive(Default)]
@@ -407,6 +415,7 @@ pub struct ImageLoader {
     used: Mutex<Used>,
     cache: Vec<(Url, ImageStatus)>,
     opts: crate::FetchOptions,
+    policies: HashMap<Url, Policy>,
 }
 
 impl ImageLoader {
@@ -417,6 +426,7 @@ impl ImageLoader {
             used: Mutex::default(),
             cache: Vec::new(),
             opts: Default::default(),
+            policies: Default::default(),
         }
     }
 
@@ -428,6 +438,13 @@ impl ImageLoader {
             reload,
             ..Default::default()
         };
+        self
+    }
+
+    /// What single pictures have to say about [`crate::referrer`]s.
+    pub fn with_policies(mut self, jobs: &[ImageRequest]) -> ImageLoader {
+        let own = jobs.iter().filter_map(|j| Some((j.url.clone(), j.policy?)));
+        self.policies = own.collect();
         self
     }
 
@@ -522,7 +539,11 @@ impl ImageLoader {
             return over();
         }
         let limit = self.limits.max_bytes.min(remaining);
-        let fetched = match self.fetcher.fetch_bytes_with(url, limit, &self.opts) {
+        let opts = crate::FetchOptions {
+            policy: self.policies.get(url).copied(),
+            ..self.opts.clone()
+        };
+        let fetched = match self.fetcher.fetch_bytes_with(url, limit, &opts) {
             Ok(f) => f,
             Err(NavError::TooLarge) => {
                 return ImageStatus::Failed(format!(

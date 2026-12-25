@@ -241,14 +241,8 @@ pub(crate) fn fit(fonts: &FontSet, text: &str, font: &FontSpec, room: f32) -> St
         return text.to_string();
     }
     let dots = fonts.width("…", font);
-    let mut end = 0usize;
-    for (c, x, _) in fonts.layout_chars(text, font) {
-        let _ = c;
-        if x + dots > room {
-            break;
-        }
-        end += 1;
-    }
+    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let end = ends.partition_point(|i| fonts.width(&text[..*i], font) + dots <= room);
     let cut: String = text.chars().take(end.saturating_sub(1)).collect();
     if cut.is_empty() {
         String::new()

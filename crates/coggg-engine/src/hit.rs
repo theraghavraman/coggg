@@ -8,6 +8,7 @@
 
 use crate::dom::{Document, NodeId};
 use crate::layout::{Layer, LayoutBox, LayoutTree};
+use crate::style::visual::{back_at, Matrix};
 
 /// The element under (`x`, `y`), in document coordinates.
 pub fn hit_test(layout: &LayoutTree, x: f32, y: f32) -> Option<NodeId> {
@@ -21,7 +22,12 @@ pub fn hit_test_scrolled(layout: &LayoutTree, x: f32, y: f32, scroll: f32) -> Op
     let mut fixed = Vec::new();
     collect_fixed(root, &mut fixed);
     fixed.sort_by_key(|(z, _)| *z);
-    let at = |y| Hit { layout, x, y };
+    let at = |y| Hit {
+        layout,
+        x,
+        y,
+        space: None,
+    };
     for (_, f) in fixed.iter().rev() {
         if let Some(n) = at(y - scroll).stack(f) {
             return Some(n);
@@ -59,12 +65,67 @@ struct Hit<'a> {
     layout: &'a LayoutTree,
     x: f32,
     y: f32,
+    /// In a box that is turned: the matrix up to here, and the point as it
+    /// was before.
+    space: Option<(Matrix, (f32, f32))>,
+}
+
+/// What a box makes of the point that is looked at.
+enum Inner<'a> {
+    /// It isn't turned.
+    Same,
+    /// Nothing of it can be there.
+    Gone,
+    Turned(Hit<'a>),
 }
 
 impl<'a> Hit<'a> {
+    fn inside(&self, n: NodeId) -> Inner<'a> {
+        let Some(t) = self.layout.turned.get(&n) else {
+            return Inner::Same;
+        };
+        let (m, at) = match self.space {
+            Some((m, at)) if t.deep => (m.times(&t.matrix), at),
+            _ => (t.matrix, (self.x, self.y)),
+        };
+        if t.hides_back && m.shows_back() {
+            return Inner::Gone;
+        }
+        let back = m.back().and_then(|b| back_at(&b, at.0, at.1));
+        match back {
+            Some((x, y)) => Inner::Turned(Hit {
+                layout: self.layout,
+                x,
+                y,
+                space: Some((m, at)),
+            }),
+            None => Inner::Gone,
+        }
+    }
+
+    /// Outside of what `clip-path` leaves of the element.
+    fn cut_away(&self, n: NodeId) -> bool {
+        let outline = self.layout.outlines.get(&n);
+        outline.is_some_and(|o| !o.contains(self.x, self.y))
+    }
+
     /// `b` and what is in it, with the positioned boxes and floats it
     /// paints over its ordinary content.
     fn stack(&self, b: &'a LayoutBox) -> Option<NodeId> {
+        if let Some(n) = b.node {
+            match self.inside(n) {
+                Inner::Same => {}
+                Inner::Gone => return None,
+                Inner::Turned(h) => return h.layers(b),
+            }
+        }
+        self.layers(b)
+    }
+
+    fn layers(&self, b: &'a LayoutBox) -> Option<NodeId> {
+        if b.node.is_some_and(|n| self.cut_away(n)) {
+            return None;
+        }
         let (mut floats, mut positioned) = (Vec::new(), Vec::new());
         self.collect(b, &mut floats, &mut positioned);
         positioned.sort_by_key(|(z, b)| (*z, b.order));
@@ -126,8 +187,23 @@ impl<'a> Hit<'a> {
             return Some(n);
         }
         for line in b.lines.iter().rev() {
+            // Pictures that are turned can be anywhere.
+            for f in line.fragments.iter().filter(|f| f.image_content.is_some()) {
+                if let Inner::Turned(h) = self.inside(f.owner) {
+                    if f.rect.contains(h.x, h.y) && !h.cut_away(f.owner) {
+                        if let Some(n) = self.solid(f.owner) {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
             if y >= line.rect.y && y < line.rect.bottom() {
-                let at = |f: &&crate::layout::Fragment| x >= f.rect.x && x < f.rect.right();
+                let at = |f: &&crate::layout::Fragment| {
+                    x >= f.rect.x
+                        && x < f.rect.right()
+                        && !self.layout.turned.contains_key(&f.owner)
+                        && !self.cut_away(f.owner)
+                };
                 let hit = line.fragments.iter().rev().filter(at);
                 if let Some(n) = hit.filter_map(|f| self.solid(f.owner)).next() {
                     return Some(n);
@@ -152,7 +228,7 @@ pub fn link_at(doc: &Document, node: NodeId) -> Option<(NodeId, String)> {
                 }
             }
         }
-        cur = doc.parent(n);
+        cur = doc.flat_parent(n);
     }
     None
 }

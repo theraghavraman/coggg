@@ -11,6 +11,8 @@
 use crate::cookies::site_of;
 use crate::framed::{FrameRules, Framed};
 use crate::net::{FetchOptions, Fetcher, NavError, PostData, Step};
+use crate::place::Place;
+use crate::referrer::{Asker, Policy};
 use crate::scriptnet::{How, ScriptPart, ScriptRequest, ScriptResponse};
 use crate::socket::{SocketCall, SocketOrder, SocketPart};
 use crate::wire::{Bytes, Reader, Wire, WireError, WireResult, Writer};
@@ -173,6 +175,7 @@ pub enum Answer {
     Redirect {
         location: String,
         status: u16,
+        policy: Option<Policy>,
     },
     Downloaded {
         url: String,
@@ -240,7 +243,7 @@ pub enum Answer {
 
 wire_enum!(Answer {
     Done { status, content_type, body, frame_rules },
-    Redirect { location, status },
+    Redirect { location, status, policy },
     Downloaded { url, path, file_name, bytes, content_type, time },
     Go { to },
     Failed { error },
@@ -303,14 +306,20 @@ impl From<WireFramed> for Framed {
 pub struct WireRules {
     pub options: Vec<String>,
     pub ancestors: Vec<String>,
+    pub policy: Option<Policy>,
 }
-wire_struct!(WireRules { options, ancestors });
+wire_struct!(WireRules {
+    options,
+    ancestors,
+    policy
+});
 
 impl From<&FrameRules> for WireRules {
     fn from(r: &FrameRules) -> Self {
         WireRules {
             options: r.options.clone(),
             ancestors: r.ancestors.clone(),
+            policy: r.policy,
         }
     }
 }
@@ -320,6 +329,7 @@ impl From<WireRules> for FrameRules {
         FrameRules {
             options: r.options,
             ancestors: r.ancestors,
+            policy: r.policy,
         }
     }
 }
@@ -328,7 +338,8 @@ impl From<WireRules> for FrameRules {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Opts {
     pub first_party: Option<Url>,
-    pub initiator: Option<Url>,
+    pub initiator: Option<Asker>,
+    pub referer: Option<String>,
     pub reload: bool,
     pub post: Option<(String, Bytes)>,
     pub framed: Option<WireFramed>,
@@ -337,6 +348,7 @@ pub struct Opts {
 wire_struct!(Opts {
     first_party,
     initiator,
+    referer,
     reload,
     post,
     framed,
@@ -380,6 +392,7 @@ impl Opts {
         Opts {
             first_party: o.first_party.clone(),
             initiator: o.initiator.clone(),
+            referer: o.referer.clone(),
             reload: o.reload,
             post: o
                 .post
@@ -394,6 +407,7 @@ impl Opts {
         FetchOptions {
             first_party: self.first_party.clone(),
             initiator: self.initiator.clone(),
+            referer: self.referer.clone(),
             reload: self.reload,
             post: self.post.as_ref().map(|(t, b)| PostData {
                 content_type: t.clone(),
@@ -464,7 +478,7 @@ impl From<WireNavError> for NavError {
 }
 
 /// [`ScriptRequest`] as it travels.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WireRequest {
     pub url: String,
     pub method: String,
@@ -476,6 +490,8 @@ pub struct WireRequest {
     pub credentials: String,
     pub cache: String,
     pub destination: String,
+    pub referrer: String,
+    pub policy: String,
 }
 wire_struct!(WireRequest {
     url,
@@ -487,7 +503,9 @@ wire_struct!(WireRequest {
     redirect,
     credentials,
     cache,
-    destination
+    destination,
+    referrer,
+    policy
 });
 
 impl From<&ScriptRequest> for WireRequest {
@@ -503,6 +521,8 @@ impl From<&ScriptRequest> for WireRequest {
             credentials: r.how.credentials.clone(),
             cache: r.how.cache.clone(),
             destination: r.how.destination.clone(),
+            referrer: r.how.referrer.clone(),
+            policy: r.how.policy.clone(),
         }
     }
 }
@@ -521,6 +541,8 @@ impl From<WireRequest> for ScriptRequest {
                 credentials: r.credentials,
                 cache: r.cache,
                 destination: r.destination,
+                referrer: r.referrer,
+                policy: r.policy,
             },
         }
     }
@@ -616,9 +638,11 @@ impl Answer {
                 body: body.0,
                 frame_rules: frame_rules.into(),
             }),
-            Answer::Redirect { location, status } => {
-                HopResult::Step(Step::Redirect(location, status))
-            }
+            Answer::Redirect {
+                location,
+                status,
+                policy,
+            } => HopResult::Step(Step::Redirect(location, status, policy)),
             Answer::Downloaded {
                 url,
                 path,
@@ -654,7 +678,11 @@ impl Answer {
                 body: Bytes(body),
                 frame_rules: (&frame_rules).into(),
             },
-            Ok(Step::Redirect(location, status)) => Answer::Redirect { location, status },
+            Ok(Step::Redirect(location, status, policy)) => Answer::Redirect {
+                location,
+                status,
+                policy,
+            },
             Ok(Step::Downloaded(d)) => Answer::Downloaded {
                 url: d.url,
                 path: d.path.to_string_lossy().into_owned(),
@@ -758,34 +786,28 @@ pub struct Desk<'a> {
     pub clipboard: &'a dyn Fn(Option<String>) -> Option<String>,
 }
 
-/// Whether a page at `url`, shown in a frame as `framed` says (or not in a
-/// frame), may be acted for by a room for `site`: the page is of the site,
-/// or is in a frame on a page of the site.
+/// Whether a room for `site` may act for a page at `url`, shown in a frame as
+/// `framed` says (or not in a frame): the page is of the site. What is
+/// around it doesn't count: a frame of another site has a room of its own
+/// (3.8).
 fn acts_for(site: &str, url: &Url, framed: Option<&WireFramed>) -> bool {
-    if site_owns(site, url) && framed.is_none_or(|f| f.around.iter().all(|a| site_owns(site, a))) {
-        return true;
+    if room_site(url).is_some() {
+        return site_owns(site, url);
     }
-    // A frame of another site: what it keeps is kept apart for the page
-    // around it, which has to be the room's.
-    framed.is_some_and(|f| f.around.last().is_some_and(|top| site_owns(site, top)))
+    // A page without a site (`data:`, an extension's) is in the room of the
+    // page it is in, or has one for itself.
+    let around = framed.map_or(&[][..], |f| &f.around);
+    site.starts_with("opaque:") || around.iter().any(|a| site_owns(site, a))
 }
 
 /// Whether a storage key (see [`Fetcher::site_key`]) belongs to `site`.
 fn key_belongs(site: &str, key: &str) -> bool {
-    let of = |k: &str| -> Option<String> {
-        if let Some(path) = k.strip_prefix("file:") {
-            let _ = path;
-            return Some("file:".into());
-        }
-        Url::parse(k).ok().and_then(|u| room_site(&u))
-    };
-    match key.split_once(" in ") {
-        // Kept apart for the top site `top`: a registrable domain.
-        Some((_, top)) => site
-            .split_once("://")
-            .is_some_and(|(_, own)| own == top.trim()),
-        None => of(key).as_deref() == Some(site),
+    if key.starts_with("file:") {
+        return site == "file:";
     }
+    // Of a page in a frame it is kept apart for the site around: `X in top`.
+    let own = key.split_once(" in ").map_or(key, |(own, _)| own);
+    Url::parse(own).is_ok_and(|u| site_owns(site, &u))
 }
 
 impl Desk<'_> {
@@ -1012,21 +1034,14 @@ impl Desk<'_> {
         from: Option<Url>,
     ) -> Answer {
         let opts = opts.options();
-        // Whose request is it? A page's own load, or something a page of
-        // the room loads (`first_party`), or a page in a frame.
-        let page = opts.first_party.as_ref().unwrap_or(&url);
+        // Whose request is it? A page's own load, of a tab or a frame, or
+        // something a page of the room loads (`first_party`). A link to
+        // another site moves the tab or the frame to another room first.
+        let itself = matches!(opts.destination, "document" | "iframe");
+        let page = opts.first_party.as_ref().filter(|_| !itself);
+        let page = page.unwrap_or(&url);
         let framed = opts.framed.as_deref().map(WireFramed::from);
-        let ok = match (&opts.first_party, opts.destination) {
-            // The page of a tab: its address is the room's site (a link to
-            // another site moves the tab to another room first).
-            (None, "document") if framed.is_none() => site_owns(self.site, &url),
-            // A frame's page: the page around is the room's.
-            (None, _) => match &framed {
-                Some(f) => f.around.last().is_some_and(|t| site_owns(self.site, t)),
-                None => site_owns(self.site, &url),
-            },
-            (Some(_), _) => acts_for(self.site, page, framed.as_ref()),
-        };
+        let ok = acts_for(self.site, page, framed.as_ref());
         // Only a room of files reads files; nobody reads CoGgg's pages.
         let scheme_ok = match url.scheme() {
             "file" => self.site == "file:",
@@ -1040,6 +1055,18 @@ impl Desk<'_> {
                 crate::redact(&url)
             ));
         }
+        // No room speaks for another site's page.
+        let mut opts = opts;
+        opts.referer = opts.referer.filter(|r| {
+            let own = |u: &Url| site_owns(self.site, u) || Some(u) == opts.first_party.as_ref();
+            Url::parse(r).is_ok_and(|u| {
+                own(&u)
+                    || opts
+                        .framed
+                        .as_ref()
+                        .is_some_and(|f| f.around.iter().any(|a| a.site() == u.site()))
+            })
+        });
         let f = self.fetcher.framed(opts.framed.clone());
         let hop = f.one_hop(
             &url,
@@ -1151,9 +1178,10 @@ mod tests {
         assert!(key_belongs(s, "https://www.example.com:8443"));
         assert!(!key_belongs(s, "https://example.org"));
         assert!(!key_belongs(s, "http://example.com"));
-        // Another site in a frame on this one: kept apart for this one.
-        assert!(key_belongs(s, "https://ads.example.net in example.com"));
-        assert!(!key_belongs(s, "https://example.com in example.org"));
+        // In a frame on another site: kept apart, but still this one's.
+        assert!(key_belongs(s, "https://www.example.com in example.org"));
+        // Another site in a frame on this one has a room of its own.
+        assert!(!key_belongs(s, "https://ads.example.net in example.com"));
         assert!(key_belongs("file:", "file:/tmp/a.html"));
         assert!(!key_belongs(s, "file:/tmp/a.html"));
     }
@@ -1243,20 +1271,32 @@ mod tests {
             value: "money=0".into(),
             framed: None
         })));
-        // Pretending to be a frame on its own page doesn't open the bank's
-        // jar either: that is kept apart.
+        // Nor by pretending that it is in a frame on its own page.
         let framed = Some(WireFramed {
             around: vec![u("https://a.example/")],
             scripts: true,
             alone: false,
         });
-        assert_eq!(
-            ask(Ask::Cookies {
-                url: u("https://bank.example/"),
-                framed,
+        assert!(no(&ask(Ask::Cookies {
+            url: u("https://bank.example/"),
+            framed: framed.clone(),
+        })));
+        assert!(no(&ask(Ask::Storage {
+            key: "https://bank.example in a.example".into(),
+            tab: 1
+        })));
+        // A page without a site of its own is the page's around it.
+        let about = |around: &str| Ask::ScriptFetch {
+            page: u("data:text/html,x"),
+            request: WireRequest::default(),
+            framed: Some(WireFramed {
+                around: vec![u(around)],
+                scripts: true,
+                alone: false,
             }),
-            Answer::Text { text: "".into() }
-        );
+        };
+        assert!(no(&ask(about("https://bank.example/"))));
+        assert!(!no(&ask(about("https://a.example/"))));
         // Storage, files of a site, fonts, the clipboard.
         assert!(no(&ask(Ask::Storage {
             key: "https://bank.example".into(),
@@ -1300,6 +1340,11 @@ mod tests {
         };
         for a in [
             hop("https://bank.example/", None, "document"),
+            hop(
+                "https://bank.example/",
+                Some("https://a.example/"),
+                "iframe",
+            ),
             hop("file:///etc/passwd", None, "document"),
             hop("file:///etc/passwd", Some("https://a.example/"), "image"),
             hop("coggg://settings/", None, "document"),

@@ -1,0 +1,59 @@
+# Which of the public web tests run on every push, one folder or file a line.
+# `-` leaves something out. The number after a name is how many files run at
+# most there, evenly spread, so that the whole run stays under a quarter of an
+# hour. `scripts/web-tests.py /css/css-grid/` runs all of a folder.
+/dom/nodes/ 180
+/dom/events/ 60
+/dom/ranges/ 25
+/dom/collections/
+/dom/lists/
+/dom/traversal/
+/dom/abort/
+/url/ 30
+/domparsing/ 50
+/shadow-dom/ 150
+/custom-elements/ 100
+/encoding/ 20
+/referrer-policy/ 100
+/fetch/api/ 80
+/xhr/ 80
+/webstorage/ 30
+/FileAPI/ 30
+/streams/ 30
+/html/dom/ 60
+/html/semantics/forms/ 130
+/html/semantics/embedded-content/media-elements/ 60
+/html/semantics/document-metadata/ 30
+/html/semantics/links/ 30
+/html/browsers/ 40
+/web-animations/ 60
+/css/selectors/ 140
+/css/cssom/ 90
+/css/cssom-view/ 80
+/css/css-animations/ 90
+/css/css-transitions/ 70
+/css/css-transforms/ 170
+/css/filter-effects/ 90
+/css/css-masking/clip-path/ 80
+/css/css-multicol/ 130
+/css/css-conditional/ 130
+/css/css-contain/ 30
+/css/css-grid/subgrid/ 60
+/css/css-grid/ 130
+/css/css-flexbox/ 110
+/css/css-text/ 130
+/css/css-writing-modes/ 40
+/css/css-values/ 80
+/css/css-color/ 60
+/css/css-cascade/ 40
+/css/css-variables/ 50
+/css/css-position/ 50
+/css/css-backgrounds/ 60
+/css/css-ui/ 40
+/css/css-sizing/ 60
+/css/css-scoping/
+
+# Not for a browser without a window, or never over.
+-/dom/nodes/moveBefore/
+-/dom/nodes/crashtests/
+-/html/browsers/browsing-the-web/back-forward-cache/

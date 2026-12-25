@@ -10,7 +10,7 @@ use coggg_browser::Fetcher;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -76,6 +76,9 @@ pub struct Rooms {
     pub javascript: std::cell::Cell<bool>,
     /// Windows of one room that a page of another holds.
     far: RefCell<Vec<Far>>,
+    /// Ports whose ends are in two rooms: for each end the room, and the
+    /// number it has there.
+    lines: RefCell<Vec<[(u64, u64); 2]>>,
     /// The extensions as the rooms were last told of them.
     extensions: RefCell<Option<ToRoom>>,
     /// For each room, where extensions' word for its pages goes: on to the
@@ -122,6 +125,9 @@ pub struct Remote {
     pub loading: bool,
     pub cursor: u8,
     pub error: bool,
+    /// A frame of the page has something to go back or forward to.
+    pub back: bool,
+    pub forward: bool,
     /// Where the room's history starts in the tab's, and how many entries
     /// it has.
     pub start: usize,
@@ -150,6 +156,7 @@ impl Rooms {
             sandbox: true,
             javascript: std::cell::Cell::new(true),
             far: RefCell::new(Vec::new()),
+            lines: RefCell::new(Vec::new()),
             extensions: RefCell::new(None),
             relays: RefCell::new(HashMap::new()),
         }
@@ -367,7 +374,47 @@ impl Rooms {
         Some(mail)
     }
 
+    /// A message goes from one room to another, and the ports in it do too.
+    pub fn move_ports(&self, from: u64, to: u64, values: &mut [super::WireDatum]) {
+        // Apart from the numbers that rooms give.
+        static NEXT: AtomicU64 = AtomicU64::new(1 << 50);
+        let mut data: Vec<_> = values.iter_mut().take(1).collect();
+        let Some(first) = data.pop() else { return };
+        crate::mail::each_port(std::slice::from_mut(&mut first.0), |n| {
+            let mut lines = self.lines.borrow_mut();
+            let new = NEXT.fetch_add(1, Ordering::Relaxed);
+            let end = lines.iter_mut().flatten().find(|e| **e == (from, n));
+            match end {
+                Some(e) => *e = (to, new),
+                None => {
+                    if lines.len() >= MOST_FAR {
+                        lines.remove(0);
+                    }
+                    lines.push([(from, n), (to, new)]);
+                }
+            }
+            new
+        });
+    }
+
+    /// Pass on what was said at a port in `room`.
+    pub fn port_word(&self, room: u64, port: u64, mut values: Vec<super::WireDatum>) {
+        let end = (room, port);
+        let known = self.lines.borrow().iter().position(|l| l.contains(&end));
+        let Some(i) = known else { return };
+        if values.is_empty() {
+            self.lines.borrow_mut().remove(i);
+            return;
+        }
+        let [a, b] = self.lines.borrow()[i];
+        let (to, port) = if a == end { b } else { a };
+        self.move_ports(room, to, &mut values);
+        self.send(to, &ToRoom::PortWord { port, values });
+    }
+
     fn forget_far(&self, room: u64) {
+        let gone = |l: &[(u64, u64); 2]| l.iter().any(|e| e.0 == room);
+        self.lines.borrow_mut().retain(|l| !gone(l));
         self.relays.borrow_mut().remove(&room);
         self.far.borrow_mut().retain(|f| {
             let of = matches!(f.target, FarTarget::Window { room: r, .. } if r == room);

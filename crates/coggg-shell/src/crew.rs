@@ -1099,7 +1099,7 @@ impl Worker {
 
 /// A script's request the way the network takes it.
 pub fn request_of(f: FetchCall) -> ScriptRequest {
-    let [mode, redirect, credentials, cache] = f.how;
+    let [mode, redirect, credentials, cache, referrer, policy] = f.how;
     ScriptRequest {
         url: f.url,
         method: f.method,
@@ -1112,6 +1112,8 @@ pub fn request_of(f: FetchCall) -> ScriptRequest {
             credentials,
             cache,
             destination: String::new(),
+            referrer,
+            policy,
         },
     }
 }

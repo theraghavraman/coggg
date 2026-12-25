@@ -23,8 +23,9 @@ use crate::clients::{Said, Wanted};
 use crate::cookies::same_site;
 use crate::extensions::rules::{change, Question, Verdict};
 use crate::extensions::SCHEME;
-use crate::net::{Fetcher, NavError, USER_AGENT};
+use crate::net::{Fetcher, NavError};
 use crate::place::Place;
+use crate::referrer::Policy;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use url::Url;
@@ -58,6 +59,11 @@ pub struct How {
     pub credentials: String,
     pub cache: String,
     pub destination: String,
+    /// An address of the page's own site to name instead of the page's;
+    /// `no-referrer` for none.
+    pub referrer: String,
+    /// A referrer policy of its own.
+    pub policy: String,
 }
 
 /// What the page gets back.
@@ -166,8 +172,15 @@ fn lists(header: Option<&str>, want: &str, star: bool) -> bool {
     })
 }
 
-/// Ask another origin whether it takes this request (a CORS preflight).
+/// Most preflights that are remembered, and the longest time.
+const MAX_ALLOWED: usize = 1000;
+const LONGEST_ALLOWED: u64 = 7200;
+
+/// Ask another origin whether it takes this request (a CORS preflight), if
+/// it didn't say so just now.
 fn preflight(
+    fetcher: &Fetcher,
+    page: &Url,
     url: &Url,
     origin: &str,
     method: &str,
@@ -180,29 +193,34 @@ fn preflight(
             url.host_str().unwrap_or("the server")
         ))
     };
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(USER_AGENT)
-        .try_proxy_from_env(!is_private_host(url))
-        .build();
-    let mut r = agent
-        .request("OPTIONS", url.as_str())
-        .set("Origin", origin)
-        .set("Access-Control-Request-Method", method);
-    if !headers.is_empty() {
-        r = r.set("Access-Control-Request-Headers", &headers.join(","));
-    }
-    let resp = match r.call() {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(code, _)) => {
-            return refused(format!("answered {code} when asked for permission"))
-        }
-        Err(ureq::Error::Transport(t)) => return Err(format!("Network error: {t}")),
+    let mut names = headers.to_vec();
+    names.sort();
+    names.dedup();
+    let names = names.join(",");
+    let question = format!("{origin} {method} {credentials} {names} {url}");
+    let allowed = || {
+        let a = fetcher.state().allowed.lock();
+        a.unwrap_or_else(|e| e.into_inner())
     };
-    if !(200..300).contains(&resp.status()) {
-        return refused("tried to redirect the permission check".into());
+    let now = std::time::Instant::now();
+    if allowed().get(&question).is_some_and(|until| *until > now) {
+        return Ok(());
+    }
+    let mut r = fetcher.to_send("OPTIONS", url, page, 3);
+    r.idle = std::time::Duration::from_secs(30);
+    let mut set = |n: &str, v: &str| r.headers.push((n.into(), v.into()));
+    set("Accept", "*/*");
+    set("Origin", origin);
+    set("Access-Control-Request-Method", method);
+    if !names.is_empty() {
+        set("Access-Control-Request-Headers", &names);
+    }
+    let resp = fetcher.client_http().send(&r);
+    let resp = resp.map_err(|e| format!("Network error: {e}"))?;
+    match resp.status {
+        200..=299 => {}
+        300..=399 => return refused("tried to redirect the permission check".into()),
+        code => return refused(format!("answered {code} when asked for permission")),
     }
     let allow = resp
         .header("access-control-allow-origin")
@@ -220,6 +238,17 @@ fn preflight(
             return refused(format!("doesn't take the \"{h}\" header from other sites"));
         }
     }
+    let keep = resp.header("access-control-max-age");
+    let keep = keep.map_or(Some(5), |v| v.trim().parse().ok()).unwrap_or(5);
+    let until = now + std::time::Duration::from_secs(keep.min(LONGEST_ALLOWED));
+    let mut allowed = allowed();
+    if allowed.len() >= MAX_ALLOWED {
+        allowed.retain(|_, t| *t > now);
+        if allowed.len() >= MAX_ALLOWED {
+            allowed.clear();
+        }
+    }
+    allowed.insert(question, until);
     Ok(())
 }
 
@@ -356,6 +385,8 @@ impl Fetcher {
                 credentials: or(&req.how.credentials, include),
                 cache: or(&req.how.cache, "default"),
                 destination: req.how.destination.clone(),
+                referrer: req.how.referrer.clone(),
+                policy: req.how.policy.clone(),
             },
             client: client.id.clone(),
             ..Default::default()
@@ -465,6 +496,8 @@ impl Fetcher {
         let page_origin = page.site_text();
         if !same_origin && needs_preflight {
             preflight(
+                self,
+                page,
                 &url,
                 &page_origin,
                 &method,
@@ -472,6 +505,13 @@ impl Fetcher {
                 req.include_credentials,
             )?;
         }
+        // What the servers are told of the page.
+        let mut policy = Policy::named(&req.how.policy).unwrap_or(self.policy);
+        let named = match req.how.referrer.as_str() {
+            "" | "about:client" => Some(page.clone()),
+            "no-referrer" => None,
+            r => Url::parse(r).ok().filter(|u| u.site() == page.site()),
+        };
         let page_private = is_private_host(page) || page.scheme() == SCHEME;
         let mut current = url.clone();
         let mut method = method;
@@ -507,17 +547,21 @@ impl Fetcher {
             }
             let mut headers = sent_headers.clone();
             change(&mut headers, &verdict.headers[0]);
-            let agent = ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(std::time::Duration::from_secs(10))
-                .timeout_read(PATIENCE)
-                .timeout_write(PATIENCE)
-                .user_agent(USER_AGENT)
-                .try_proxy_from_env(!is_private_host(&current))
-                .build();
-            let mut r = agent.request(&method, current.as_str());
-            for (k, v) in &headers {
-                r = r.set(k, v);
+            let around = self.frame().and_then(|f| f.around.last().cloned());
+            let partition = around.as_ref().unwrap_or(page);
+            let mut r = self.to_send(&method, &current, partition, 3);
+            r.idle = PATIENCE;
+            r.headers.extend(headers);
+            if !r
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("accept"))
+            {
+                r.headers.push(("Accept".into(), "*/*".into()));
+            }
+            if let Some(p) = &named {
+                let told = policy.header(p, &current);
+                r.headers.extend(told.map(|t| ("Referer".into(), t)));
             }
             let to_own_origin = ours(&current);
             let extension = page.scheme() == SCHEME;
@@ -526,23 +570,19 @@ impl Fetcher {
                 && (to_own_origin && (!extension || req.include_credentials)
                     || (req.include_credentials && same_site(page, &current)));
             if !to_own_origin || !matches!(method.as_str(), "GET" | "HEAD") {
-                r = r.set("Origin", &page_origin);
+                r.headers.push(("Origin".into(), page_origin.clone()));
             }
             let now = crate::profile::now();
             if send_cookies {
                 if let Some(h) = self.cookies().header_for(&current, now) {
-                    r = r.set("Cookie", &h);
+                    r.headers.push(("Cookie".into(), h));
                 }
             }
-            let sent = match &body {
-                Some(b) if method != "GET" && method != "HEAD" => r.send_bytes(b),
-                _ => r.call(),
-            };
-            let resp = match sent {
-                Ok(resp) => resp,
-                Err(ureq::Error::Status(_, resp)) => resp,
-                Err(ureq::Error::Transport(t)) => return Err(format!("Network error: {t}")),
-            };
+            if method != "GET" && method != "HEAD" {
+                r.body = body.as_deref();
+            }
+            let resp = self.client_http().send(&r);
+            let resp = resp.map_err(|e| format!("Network error: {e}"))?;
             if send_cookies {
                 let set: Vec<String> = resp
                     .all("set-cookie")
@@ -559,7 +599,7 @@ impl Fetcher {
                     self.save_cookies();
                 }
             }
-            let st = resp.status();
+            let st = resp.status;
             if (300..400).contains(&st) && st != 304 {
                 if let Some(loc) = resp.header("location") {
                     if req.how.redirect == "manual" {
@@ -604,9 +644,14 @@ impl Fetcher {
                         // A password or token for one site is not for the next.
                         sent_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
                     }
-                    if matches!(st, 301..=303) {
+                    policy = Policy::from_headers(resp.all("referrer-policy")).unwrap_or(policy);
+                    if matches!(st, 301 | 302) && method == "POST"
+                        || st == 303 && method != "HEAD" && method != "GET"
+                    {
                         method = "GET".into();
                         body = None;
+                        sent_headers
+                            .retain(|(k, _)| !k.to_ascii_lowercase().starts_with("content-"));
                     }
                     current = next;
                     continue;
@@ -615,8 +660,8 @@ impl Fetcher {
             break resp;
         };
         let final_url = current;
-        let status = resp.status();
-        let status_text = resp.status_text().to_string();
+        let status = resp.status;
+        let status_text = resp.status_text.clone();
         let same_origin = ours(&final_url);
         let opaque = no_cors && !same_origin;
         if !same_origin && !opaque {
@@ -642,7 +687,6 @@ impl Fetcher {
             }
         }
         let content_type = resp.header("content-type").unwrap_or("").to_string();
-        let names = resp.headers_names();
         let safelisted = |n: &str| {
             matches!(
                 n,
@@ -655,13 +699,24 @@ impl Fetcher {
                     | "pragma"
             )
         };
-        let headers: Vec<(String, String)> = names
-            .iter()
-            .filter(|n| same_origin || opaque || safelisted(n))
-            .filter(|n| n.as_str() != "set-cookie")
-            .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
-            .collect();
-        let mut headers = headers;
+        // The server may let other sites read more of them.
+        let exposed = resp.all("access-control-expose-headers").join(",");
+        let any = !(req.include_credentials && same_site(page, &final_url));
+        let shown =
+            |n: &str| same_origin || opaque || safelisted(n) || lists(Some(&exposed), n, any);
+        let mut headers: Vec<(String, String)> = Vec::new();
+        for (n, v) in &resp.headers {
+            if matches!(n.as_str(), "set-cookie" | "set-cookie2") || !shown(n) {
+                continue;
+            }
+            match headers.iter_mut().find(|(k, _)| k == n) {
+                Some((_, all)) => {
+                    all.push_str(", ");
+                    all.push_str(v);
+                }
+                None => headers.push((n.clone(), v.clone())),
+            }
+        }
         change(&mut headers, &verdict.headers[1]);
         let kind = match (opaque, same_origin) {
             (true, _) => "opaque",
@@ -678,7 +733,7 @@ impl Fetcher {
             headers,
             kind: kind.into(),
         };
-        Ok((head, resp.into_reader()))
+        Ok((head, resp.body))
     }
 }
 

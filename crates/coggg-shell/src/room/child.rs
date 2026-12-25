@@ -3,7 +3,8 @@
 //! output, runs the pages of one site and draws them, and asks the window for
 //! everything outside the process.
 
-use super::{command, load, mouse, FromRoom, ToRoom};
+use super::{command, load, mouse, FrameNews, FromRoom, Spot, ToRoom};
+use crate::app::guests::GuestWish;
 use crate::app::room_mode::{RoomOut, TabSummary};
 use crate::app::{
     BrowserApp, Button, CursorKind, FontJob, Key, Mods, ScriptFetchJob, ScriptFile, ScriptJob,
@@ -11,6 +12,7 @@ use crate::app::{
 use crate::canvas::Canvas;
 use crate::clipboard::{Clipboard, SharedClipboard};
 use coggg_browser::broker::{Answer, Ask, Broker};
+use coggg_browser::referrer::Asker;
 use coggg_browser::scriptnet::ScriptPart;
 use coggg_browser::socket::SocketOrder;
 use coggg_browser::wire::{from_bytes, read_frame, to_bytes, write_frame, Bytes};
@@ -47,6 +49,7 @@ const PAGE_STACK: usize = 64 << 20;
 const PATIENCE: Duration = Duration::from_secs(150);
 
 /// What the room's loop hears.
+#[allow(clippy::large_enum_variant)]
 enum Event {
     Msg(ToRoom),
     Loaded(u64, Box<Page>),
@@ -54,6 +57,8 @@ enum Event {
     ScriptFetch(Arc<ScriptFetchJob>, Arc<Mutex<Vec<ScriptPart>>>),
     Image(u64, Url, ImageStatus),
     Mail,
+    /// Something was said to a page in another room.
+    Words,
     Font(Box<FontJob>, Result<Arc<FontData>, String>),
     /// The window went away.
     Gone,
@@ -356,8 +361,101 @@ pub fn run() -> i32 {
     0
 }
 
+/// The page of a frame in a page of another room.
+struct Guest {
+    id: u64,
+    app: BrowserApp,
+    spot: Spot,
+    canvas: Canvas,
+    /// How far below the frame's upper edge the picture begins, in pixels.
+    top: u32,
+    last: Vec<u8>,
+    sent: Option<FrameNews>,
+    dirty: bool,
+}
+
+/// Not more often than the screen can show.
+const PICTURE_EVERY: Duration = Duration::from_millis(8);
+
+/// When the page has something to do by itself.
+fn due_in(app: &mut BrowserApp) -> Option<Duration> {
+    let all = [app.next_frame_in(), app.next_script_timer_in()];
+    all.into_iter().flatten().min()
+}
+
+/// How high the picture of a frame is at most, in pixels, unless more of it
+/// can be seen.
+const HIGHEST: u32 = 4096;
+
+impl Guest {
+    /// The part of the frame its picture has: enough for a little scrolling
+    /// of the page around. False if nothing of the frame can be seen.
+    fn fit(&mut self) -> bool {
+        let s = self.spot;
+        let (_, y, w, h) = s.seen;
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        let px = |v: f32| (v * s.scale).round().clamp(1.0, 16384.0) as u32;
+        let (width, whole) = (px(s.width), px(s.height));
+        let high = whole.min(HIGHEST.max(px(h) + 2));
+        let (from, to) = ((y * s.scale) as u32, ((y + h) * s.scale) as u32);
+        let has = |top: u32| from >= top && to <= top + high;
+        let p = &self.canvas.pixmap;
+        if (p.width(), p.height()) != (width, high) || self.canvas.scale != s.scale {
+            self.canvas.resize(width, high, s.scale);
+            self.last.clear();
+        } else if has(self.top) {
+            return true;
+        }
+        let top = from.saturating_sub((high - (to - from).min(high)) / 2);
+        let top = top.min(whole - high);
+        if top != self.top {
+            self.top = top;
+            self.last.clear();
+        }
+        true
+    }
+}
+
+/// The rows of `now` that are not as in `last`, which it becomes.
+fn changed_rows(now: &[u8], last: &mut Vec<u8>, row: usize) -> Vec<(u32, u32, Bytes)> {
+    let same_size = last.len() == now.len();
+    let h = now.len() / row;
+    let changed = |y: usize| {
+        let r = y * row..(y + 1) * row;
+        !same_size || now[r.clone()] != last[r]
+    };
+    let mut strips = Vec::new();
+    let mut y = 0;
+    while y < h {
+        if !changed(y) {
+            y += 1;
+            continue;
+        }
+        let start = y;
+        while y < h && changed(y) {
+            y += 1;
+        }
+        let rows = Bytes(now[start * row..y * row].to_vec());
+        strips.push((start as u32, (y - start) as u32, rows));
+    }
+    if same_size {
+        for (y, _, px) in &strips {
+            let at = *y as usize * row;
+            last[at..at + px.0.len()].copy_from_slice(&px.0);
+        }
+    } else {
+        last.clear();
+        last.extend_from_slice(now);
+    }
+    strips
+}
+
 struct Room {
     app: BrowserApp,
+    /// Frames of pages in other rooms (3.8).
+    guests: Vec<Guest>,
     fetcher: Fetcher,
     out: Out,
     tx: Sender<Event>,
@@ -402,6 +500,13 @@ impl Room {
         );
         {
             let tx = Mutex::new(tx.clone());
+            crate::mail::set_far_wake(Box::new(move || {
+                let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = tx.send(Event::Words);
+            }));
+        }
+        {
+            let tx = Mutex::new(tx.clone());
             app.mail().set_wake(Box::new(move || {
                 let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = tx.send(Event::Mail);
@@ -409,6 +514,7 @@ impl Room {
         }
         Room {
             app,
+            guests: Vec::new(),
             fetcher,
             out,
             tx,
@@ -442,8 +548,10 @@ impl Room {
             }
             if events.is_empty() {
                 // A timer or the next picture of an animation.
-                self.guarded("running the page's timers", |r| r.app.run_page_scripts());
                 self.dirty = true;
+                for g in &mut self.guests {
+                    g.dirty |= due_in(&mut g.app) == Some(Duration::ZERO);
+                }
             }
             for e in events {
                 match e {
@@ -455,6 +563,15 @@ impl Room {
                             return;
                         }
                     }
+                }
+            }
+            // Timers, and what the pages hear of scrolling and the like.
+            if self.dirty {
+                self.guarded("running the page's timers", |r| r.app.run_page_scripts());
+            }
+            for i in 0..self.guests.len() {
+                if self.guests[i].dirty {
+                    self.for_guest(i, |app| app.run_page_scripts());
                 }
             }
             self.guarded("finishing up", |r| r.after());
@@ -472,16 +589,50 @@ impl Room {
         }
     }
 
-    fn next_wake(&mut self) -> Duration {
-        let a = self.app.next_frame_in();
-        let b = self.app.next_script_timer_in();
-        let d = match (a, b) {
-            (Some(a), Some(b)) => a.min(b),
-            (a, b) => a.or(b).unwrap_or(Duration::from_secs(1)),
+    /// The same for the page of a frame of another room.
+    fn for_guest(&mut self, i: usize, f: impl FnOnce(&mut BrowserApp)) {
+        let Some(g) = self.guests.get_mut(i) else {
+            return;
         };
-        if self.dirty {
-            return Duration::ZERO;
+        g.dirty = true;
+        let url = g.app.current_url();
+        let r =
+            coggg_browser::crash::guard(
+                "running a page in a frame",
+                url.as_ref(),
+                || f(&mut g.app),
+            );
+        if let Err(c) = r {
+            g.app.page_crashed(&c);
         }
+    }
+
+    fn guest(&self, id: u64) -> Option<usize> {
+        self.guests.iter().position(|g| g.id == id)
+    }
+
+    /// Something came for the page that `is` says: one in a frame of another
+    /// room, or else one of the tabs.
+    fn deliver(&mut self, is: impl Fn(&BrowserApp) -> bool, f: impl FnOnce(&mut BrowserApp)) {
+        match self.guests.iter().position(|g| is(&g.app)) {
+            Some(i) => self.for_guest(i, f),
+            None => {
+                self.dirty = true;
+                f(&mut self.app);
+            }
+        }
+    }
+
+    fn next_wake(&mut self) -> Duration {
+        let mut d = due_in(&mut self.app);
+        for g in &mut self.guests {
+            d = [d, due_in(&mut g.app)].into_iter().flatten().min();
+        }
+        if self.dirty || self.guests.iter().any(|g| g.dirty) {
+            // Once the screen can show it.
+            return PICTURE_EVERY.saturating_sub(self.drawn_at.elapsed());
+        }
+        let d = d.unwrap_or(Duration::from_secs(1));
         d.max(Duration::from_millis(1))
     }
 
@@ -495,7 +646,8 @@ impl Room {
     }
 
     fn window_of(&self, app_tab: u64) -> Option<u64> {
-        self.windows.get(&app_tab).copied()
+        let guest = || self.guest(app_tab).map(|_| app_tab);
+        self.windows.get(&app_tab).copied().or_else(guest)
     }
 
     /// Make the shown tab the active one again.
@@ -507,27 +659,160 @@ impl Room {
 
     /// True when the room should end.
     fn handle(&mut self, e: Event) -> bool {
-        self.dirty = true;
         match e {
             Event::Msg(m) => return self.message(m),
-            Event::Loaded(generation, page) => self.app.finish_load(generation, *page),
-            Event::Mail => self.app.read_mail(),
-            Event::Image(generation, url, status) => {
-                self.app.finish_image(generation, &url, status)
+            Event::Loaded(n, page) => {
+                self.deliver(|a| a.knows(n), |a| a.finish_load(n, *page));
             }
-            Event::Font(job, font) => self.app.finish_font(&job, font),
-            Event::Script(job, text) => self.app.finish_script(&job, text),
+            Event::Mail => {
+                self.dirty = true;
+                self.app.read_mail();
+                for i in 0..self.guests.len() {
+                    self.for_guest(i, |a| a.read_mail());
+                }
+            }
+            Event::Image(n, url, status) => {
+                self.deliver(|a| a.knows(n), |a| a.finish_image(n, &url, status));
+            }
+            Event::Font(job, font) => {
+                let n = job.generation;
+                self.deliver(|a| a.knows(n), |a| a.finish_font(&job, font));
+            }
+            Event::Script(job, text) => {
+                let n = job.generation;
+                self.deliver(|a| a.knows(n), |a| a.finish_script(&job, text));
+            }
             Event::ScriptFetch(job, parts) => {
                 let parts = std::mem::take(&mut *parts.lock().unwrap_or_else(|e| e.into_inner()));
-                self.app.script_fetch_parts(&job, parts);
+                let n = job.generation;
+                self.deliver(|a| a.knows(n), |a| a.script_fetch_parts(&job, parts));
             }
+            // They go out after each round.
+            Event::Words => {}
             Event::Gone => return true,
         }
         false
     }
 
+    /// The page of a frame in a page of another room.
+    fn guest_page(
+        &mut self,
+        id: u64,
+        wish: GuestWish,
+        url: Url,
+        replace: bool,
+        post: Option<PostData>,
+        initiator: Option<Asker>,
+    ) {
+        let spot = wish.size;
+        let (i, new) = match self.guest(id) {
+            Some(i) => {
+                self.for_guest(i, |app| app.guest_again(wish));
+                (i, false)
+            }
+            None => {
+                let app = self.app.guest_app(id, wish);
+                let tx = Mutex::new(self.tx.clone());
+                app.mail().set_wake(Box::new(move || {
+                    let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = tx.send(Event::Mail);
+                }));
+                self.guests.push(Guest {
+                    id,
+                    app,
+                    spot,
+                    canvas: Canvas::new(1, 1, spot.scale),
+                    top: 0,
+                    last: Vec::new(),
+                    sent: None,
+                    dirty: true,
+                });
+                (self.guests.len() - 1, true)
+            }
+        };
+        self.guests[i].spot = spot;
+        let req = match replace && !new {
+            true => NavRequest::Replace(url),
+            false => NavRequest::Go(url),
+        };
+        self.for_guest(i, |app| app.load_as(req, post, initiator));
+    }
+
     fn message(&mut self, m: ToRoom) -> bool {
+        // What is only for a page in a frame leaves the tab as it is.
+        self.dirty |= !matches!(
+            m,
+            ToRoom::Guest { .. }
+                | ToRoom::GuestSpot { .. }
+                | ToRoom::GuestInput { .. }
+                | ToRoom::FrameNews { .. }
+                | ToRoom::Go { .. }
+                | ToRoom::Letter { .. }
+                | ToRoom::Far { .. }
+                | ToRoom::Word { .. }
+                | ToRoom::PortWord { .. }
+                | ToRoom::Extensions { .. }
+                | ToRoom::Answer { .. }
+        );
         match m {
+            ToRoom::Guest {
+                tab,
+                url,
+                replace,
+                post,
+                initiator,
+                around,
+                may,
+                bars,
+                parent,
+                top,
+                name,
+                session,
+                size,
+            } => {
+                let wish = GuestWish {
+                    around,
+                    may,
+                    bars,
+                    parent,
+                    top,
+                    name,
+                    session,
+                    size,
+                };
+                let post = post.map(|(content_type, b)| PostData {
+                    content_type,
+                    body: b.0,
+                });
+                self.guest_page(tab, wish, url, replace, post, initiator);
+            }
+            ToRoom::GuestSpot { tab, size } => {
+                if let Some(i) = self.guest(tab) {
+                    self.guests[i].spot = size;
+                    self.for_guest(i, |app| app.place_guest(size));
+                }
+            }
+            ToRoom::GuestInput { tab, what } => {
+                let m = from_bytes::<ToRoom>(&what.0);
+                if let (Some(i), Ok(m)) = (self.guest(tab), m) {
+                    self.for_guest(i, |app| app.guest_event(m));
+                }
+            }
+            ToRoom::FrameNews { frame, what } => {
+                self.deliver(|a| a.has_guest(frame), |a| a.frame_news(frame, what));
+            }
+            ToRoom::Go {
+                window,
+                url,
+                replace,
+                post,
+                initiator,
+            } => {
+                self.deliver(
+                    |a| a.has_window(window),
+                    |a| a.go_as_told(window, url, replace, post, initiator),
+                );
+            }
             ToRoom::Hello { .. } | ToRoom::Answer { .. } => {}
             ToRoom::Bye {} => return true,
             ToRoom::Load {
@@ -584,15 +869,25 @@ impl Room {
                 values,
             } => {
                 let to = match window {
-                    0 => match self.index_of(tab).and_then(|i| self.app.tab_window(i)) {
-                        Some(w) => w,
-                        None => return false,
-                    },
+                    0 => {
+                        let guest = self.guest(tab).map(|i| self.guests[i].app.window_number());
+                        let own = || self.app.tab_window(self.index_of(tab)?);
+                        match guest.or_else(own) {
+                            Some(w) => w,
+                            None => return false,
+                        }
+                    }
                     w => w,
                 };
                 let mut office = crate::mail::office();
                 let stub = office.far_window(from, &origin);
-                office.say(to, &meant, stub, values.into_iter().map(|v| v.0).collect());
+                let mut values: Vec<_> = values.into_iter().map(|v| v.0).collect();
+                office.take_ports(&mut values);
+                office.say(to, &meant, stub, values);
+            }
+            ToRoom::PortWord { port, values } => {
+                let values = values.into_iter().map(|v| v.0).collect();
+                crate::mail::office().port_heard(port, values);
             }
             ToRoom::Extensions { list, menus } => {
                 let link = self.link.clone();
@@ -626,7 +921,9 @@ impl Room {
                 values,
             } => {
                 if let Some(kind) = intern(&kind) {
-                    self.app.mail().put(crate::mail::Letter {
+                    let of = |g: &&Guest| g.app.has_scripts(page);
+                    let app = self.guests.iter().find(of).map_or(&self.app, |g| &g.app);
+                    app.mail().put(crate::mail::Letter {
                         page,
                         id,
                         what: crate::mail::What::News(
@@ -686,6 +983,10 @@ impl Room {
                 self.show_again();
             }
             ToRoom::Close { tab } => {
+                if let Some(i) = self.guest(tab) {
+                    self.guests.remove(i);
+                    return false;
+                }
                 if let Some(i) = self.index_of(tab) {
                     self.app.drop_tab(i);
                 }
@@ -746,7 +1047,12 @@ impl Room {
             ToRoom::Preedit { text } => self.app.set_preedit(text),
             ToRoom::Commit { text } => self.app.text_input(&text),
             ToRoom::Command { what, arg } => self.command(what, &arg),
-            ToRoom::Picked { menu, item } => self.app.room_picked(menu, item),
+            ToRoom::Picked { menu, item } => {
+                self.app.room_picked(menu, item);
+                for i in 0..self.guests.len() {
+                    self.for_guest(i, |app| app.room_picked(menu, item));
+                }
+            }
             ToRoom::Focus { on } => self.app.window_focus(on),
             ToRoom::Redraw {} => self.last.clear(),
         }
@@ -805,10 +1111,31 @@ impl Room {
     /// window what changed, and draw.
     fn after(&mut self) {
         self.app.sync_extensions();
+        for i in 0..self.guests.len() {
+            self.guests[i].app.sync_extensions();
+        }
         self.pump();
         for o in self.app.take_room_out() {
             self.hand_over(o);
         }
+        for g in &mut self.guests {
+            for m in g.app.guest_wants(g.id) {
+                self.out.send(&m);
+            }
+            let (window, what) = g.app.guest_is();
+            if g.sent.as_ref() != Some(&what) {
+                g.sent = Some(what.clone());
+                let tab = g.id;
+                self.out.send(&FromRoom::GuestIs { tab, window, what });
+            }
+        }
+        self.send_words();
+        self.show_pages();
+    }
+
+    /// What pages said to pages in other rooms, and at ports whose other
+    /// ends are there.
+    fn send_words(&mut self) {
         for w in crate::mail::take_far_words() {
             self.out.send(&FromRoom::Word {
                 far: w.far,
@@ -818,9 +1145,56 @@ impl Room {
                 values: w.values.into_iter().map(crate::room::WireDatum).collect(),
             });
         }
+        for (port, values) in crate::mail::take_port_words() {
+            let values = values.into_iter().map(crate::room::WireDatum).collect();
+            self.out.send(&FromRoom::PortWord { port, values });
+        }
+    }
+
+    /// The pages' state and pictures.
+    fn show_pages(&mut self) {
         self.report();
-        if self.dirty {
+        if (self.dirty || self.guests.iter().any(|g| g.dirty))
+            && self.drawn_at.elapsed() >= PICTURE_EVERY
+        {
+            self.drawn_at = Instant::now();
             self.draw();
+            self.draw_guests();
+        }
+    }
+
+    /// Draw the pages in frames of other rooms that can be seen.
+    fn draw_guests(&mut self) {
+        for i in 0..self.guests.len() {
+            let g = &mut self.guests[i];
+            if !std::mem::take(&mut g.dirty) || !g.fit() {
+                continue;
+            }
+            let url = g.app.current_url();
+            let from = g.top as f32 / g.spot.scale;
+            let drawn = coggg_browser::crash::guard("drawing a frame", url.as_ref(), || {
+                g.app.draw_as_guest(&mut g.canvas, from)
+            });
+            if let Err(c) = drawn {
+                g.app.page_crashed(&c);
+                g.dirty = true;
+                continue;
+            }
+            let p = &g.canvas.pixmap;
+            let (width, height) = (p.width(), p.height());
+            let strips = changed_rows(p.data(), &mut g.last, width as usize * 4);
+            if !strips.is_empty() {
+                self.out.send(&FromRoom::GuestIs {
+                    tab: g.id,
+                    window: g.app.window_number(),
+                    what: FrameNews::Picture {
+                        top: g.top,
+                        width,
+                        height,
+                        strips,
+                    },
+                });
+            }
         }
     }
 
@@ -867,6 +1241,7 @@ impl Room {
                 opener,
             },
             RoomOut::Menu {
+                tab,
                 menu,
                 x,
                 y,
@@ -874,6 +1249,7 @@ impl Room {
                 link,
                 selection,
             } => FromRoom::Menu {
+                tab: self.window_of(tab).unwrap_or(0),
                 menu,
                 x,
                 y,
@@ -882,6 +1258,13 @@ impl Room {
                 selection,
             },
             RoomOut::Order { what, arg } => FromRoom::Order { what, arg },
+            RoomOut::Frame { tab, frame, act } => FromRoom::Frame {
+                // Of a frame that goes with its tab, that is gone by now.
+                tab: self.window_of(tab).unwrap_or(tab),
+                frame,
+                act,
+            },
+            RoomOut::Say(m) => m,
         };
         self.out.send(&m);
     }
@@ -919,6 +1302,8 @@ impl Room {
                 index: index as u32,
                 cursor: if i == active { cursor } else { 0 },
                 error,
+                back: i == active && self.app.frame_goes(true),
+                forward: i == active && self.app.frame_goes(false),
             };
             if self.sent.get(&tab) != Some(&m) {
                 self.out.send(&m);
@@ -929,49 +1314,21 @@ impl Room {
 
     /// Draw the shown tab and send the rows that changed.
     fn draw(&mut self) {
-        let Some(tab) = self.shown else {
+        let Some(tab) = self.shown.filter(|_| self.dirty) else {
             self.dirty = false;
             return;
         };
         if self.index_of(tab) != Some(self.app.active_tab()) {
             self.show_again();
         }
-        // Not more often than the screen can show.
-        if self.drawn_at.elapsed() < Duration::from_millis(8) {
-            return;
-        }
         self.dirty = false;
-        self.drawn_at = Instant::now();
         self.app.draw(&mut self.canvas);
         let w = self.canvas.pixmap.width();
         let h = self.canvas.pixmap.height();
-        let row = w as usize * 4;
-        let now = self.canvas.pixmap.data();
-        let same_size = self.last.len() == now.len();
-        let mut strips = Vec::new();
-        let mut y = 0usize;
-        while y < h as usize {
-            let changed = |y: usize| {
-                !same_size || now[y * row..(y + 1) * row] != self.last[y * row..(y + 1) * row]
-            };
-            if !changed(y) {
-                y += 1;
-                continue;
-            }
-            let start = y;
-            while y < h as usize && changed(y) {
-                y += 1;
-            }
-            strips.push((
-                start as u32,
-                (y - start) as u32,
-                Bytes(now[start * row..y * row].to_vec()),
-            ));
-        }
+        let strips = changed_rows(self.canvas.pixmap.data(), &mut self.last, w as usize * 4);
         if strips.is_empty() {
             return;
         }
-        self.last = now.to_vec();
         self.out.send(&FromRoom::Strips {
             tab,
             width: w,
@@ -985,8 +1342,22 @@ impl Room {
     fn pump(&mut self) {
         if let Ok(mut l) = self.live.lock() {
             *l = self.app.live_generations();
+            for g in &self.guests {
+                l.extend(g.app.live_generations());
+            }
         }
-        while let Some(job) = self.app.take_fetch_job() {
+        self.pump_for(None);
+        for i in 0..self.guests.len() {
+            self.pump_for(Some(i));
+        }
+    }
+
+    fn pump_for(&mut self, guest: Option<usize>) {
+        let app = match guest {
+            Some(i) => &mut self.guests[i].app,
+            None => &mut self.app,
+        };
+        while let Some(job) = app.take_fetch_job() {
             let fetcher = self.fetcher.clone();
             let tx = self.tx.clone();
             let _ = std::thread::Builder::new()
@@ -997,7 +1368,7 @@ impl Room {
                     let _ = tx.send(Event::Loaded(job.generation, Box::new(page)));
                 });
         }
-        while let Some(job) = self.app.take_font_job() {
+        while let Some(job) = app.take_font_job() {
             let fetcher = self.fetcher.clone();
             let tx = self.tx.clone();
             std::thread::spawn(move || {
@@ -1005,7 +1376,7 @@ impl Room {
                 let _ = tx.send(Event::Font(Box::new(job), font));
             });
         }
-        while let Some(job) = self.app.take_script_fetch() {
+        while let Some(job) = app.take_script_fetch() {
             let fetcher = self.fetcher.on_behalf(&job.behalf);
             let tx = self.tx.clone();
             let live = self.live.clone();
@@ -1029,7 +1400,7 @@ impl Room {
                 });
             });
         }
-        while let Some(job) = self.app.take_script_job() {
+        while let Some(job) = app.take_script_job() {
             let fetcher = self.fetcher.clone();
             let tx = self.tx.clone();
             std::thread::spawn(move || {
@@ -1037,14 +1408,15 @@ impl Room {
                 let _ = tx.send(Event::Script(Box::new(job), text));
             });
         }
-        while let Some(batch) = self.app.take_image_batch() {
+        while let Some(batch) = app.take_image_batch() {
             let fetcher = self.fetcher.on_behalf(&batch.behalf);
             let tx = self.tx.clone();
             let live = self.live.clone();
             let generation = batch.generation;
             std::thread::spawn(move || {
                 let mut loader = ImageLoader::new(fetcher, ImageLimits::default())
-                    .for_page(&batch.page_url, batch.reload);
+                    .for_page(&batch.page_url, batch.reload)
+                    .with_policies(&batch.jobs);
                 let urls: Vec<Url> = batch.jobs.into_iter().map(|j| j.url).collect();
                 let wanted = || {
                     live.lock()

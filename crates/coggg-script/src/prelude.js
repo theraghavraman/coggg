@@ -7,12 +7,12 @@
   const nat = {};
   // What the language itself has.
   const usual = new Set(Object.getOwnPropertyNames(G).filter((k) => !k.startsWith("__c_")));
-  for (const k of ["nodeType", "tag", "parent", "children", "text", "setText", "getAttr",
+  for (const k of ["nodeType", "tag", "parent", "children", "text", "doctype", "setText", "getAttr",
     "setAttr", "removeAttr", "attrNames", "create", "createText", "insert", "detach", "clone", "content",
-    "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect",
-    "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "supports", "store", "scrollMax", "near", "runNext",
+    "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect", "rects",
+    "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "style", "supports", "store", "scrollMax", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx", "worlds"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx", "worlds", "anim", "shadow", "rootIn", "hostOf", "slotOf", "top", "attached", "components"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -20,10 +20,18 @@
   const { then } = Promise.prototype, { apply } = Reflect;
   const settled = Object.defineProperty(Promise.resolve(), "constructor", { value: undefined });
   const microtask = (f) => { apply(then, settled, [() => { try { f(); } catch (e) { reportError(e); } }]); };
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL, __c_extension: makeExtension } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "canvas", "workers", "idb", "windows", "service", "webgl", "extension"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_standards: makeStandards, __c_motion: makeMotion, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL, __c_extension: makeExtension, __c_shadowed: makeShadow } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "standards", "motion", "canvas", "workers", "idb", "windows", "service", "webgl", "extension", "shadowed"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
-  let version = 0, onChange = null;
+  let version = 0, onChange = null, stirring = false;
+  // Ranges stay where they are while the tree changes around them: whoever
+  // looks after them is told before anything goes and after it came.
+  let track = null;
+  const tracked = {
+    detach: (id) => { const p = nat.parent(id); if (p >= 0) track.leaves(p, id, nat.children(p).indexOf(id)); },
+    setInnerHTML: (id) => { for (const c of nat.children(id)) track.leaves(id, c, 0); },
+    setText: (id) => { if (nat.nodeType(id) === 1) tracked.setInnerHTML(id); },
+  };
   // Extensions have scripts beside those of the page, in worlds of their own:
   // the tree is the same, but not the objects for it. `crossing`: there are
   // such worlds; `apart`: this is one. What happens here is told to the
@@ -32,12 +40,13 @@
   const fresh = () => { const t = nat.worlds("turn"); if (t !== turn) { turn = t; version++; } };
   for (const k of ["setAttr", "removeAttr", "insert", "detach", "setInnerHTML", "setText", "insertHTML"]) {
     const f = nat[k];
-    nat[k] = (a, b, c) => { version++; if (onChange) onChange(); if ((k === "setAttr" && /^on/i.test(b)) || (/HTML/.test(k) && /\son\w+\s*=/i.test(k === "setInnerHTML" ? b : c))) unread = true; return f(a, b, c); };
+    nat[k] = (a, b, c) => { version++; if (stirring && (k !== "setAttr" || /^(slot|name)$/i.test(b))) stir(); if (onChange) onChange(); if ((k === "setAttr" && /^on/i.test(b)) || (/HTML/.test(k) && /\son\w+\s*=/i.test(k === "setInnerHTML" ? b : c))) unread = true; return f(a, b, c); };
+    if (tracked[k]) { const g = nat[k]; nat[k] = (a, b, c) => { if (track) tracked[k](a); return g(a, b, c); }; }
   }
   // A <script> put into the page runs at once.
   {
     const insert = nat.insert;
-    nat.insert = (p, c, r) => { if (loose.size) settle(c); if (insert(p, c, r)) runInserted(); };
+    nat.insert = (p, c, r) => { if (loose.size) settle(c); if (track) tracked.detach(c); const ran = insert(p, c, r); if (track) track.came(p, nat.children(p).indexOf(c)); if (ran) runInserted(); };
   }
   function runInserted() {
     for (;;) {
@@ -94,43 +103,19 @@
     if (t === 9) { if (id === 0) return document; w = new Document(id); wrappers.set(id, w); return w; }
     if (t === 1) {
       const tag = nat.tag(id);
+      if (tag === "coggg-fragment") return nat.hostOf(id) < 0 ? fragmentOf(id) : shadowRootOf(id);
       const C = isSvg(id, tag) ? svgByTag.get(tag) || SVGElement : byTag.get(tag) || (tag && tag.includes("-") ? HTMLElement : HTMLUnknownElement);
       w = new C(id);
       if (C === HTMLCanvasElement && nat.parent(id) < 0) { loose.set(id, new WeakRef(w)); lost.register(w, id); return w; }
       wrappers.set(id, w);
-      if (registry.size && registry.has(tag)) upgrade(w);
     } else if (t === 3 || t === 8) { wrapping = true; w = t === 3 ? new Text(id) : new Comment(id); wrapping = false; }
     else w = t === 10 ? new DocumentType(id) : new Node(id);
     wrappers.set(id, w);
     return w;
   }
-  const onPage = (n) => { let i = n[ID]; while (i > 0) i = nat.parent(i); return i === 0; };
-  // ------------------------------------------------------- custom elements
-  // Name -> class, and back. Only elements with a name of their own
-  // (`<my-menu>`), not `is=`.
-  const registry = new Map();
-  const names = new Map();
-  const waiting = new Map(); // name -> callbacks of whenDefined()
-  const upgraded = new WeakSet();
-  const connectedSet = new WeakSet();
-  let constructing = null;
-
-  function upgrade(el) {
-    const C = registry.get(nat.tag(el[ID]));
-    if (!C || upgraded.has(el)) return;
-    upgraded.add(el);
-    constructing = el;
-    try { new C(); } catch (e) { reportError(e); } finally { constructing = null; }
-    const watched = C.observedAttributes || [];
-    for (const a of watched) {
-      const v = nat.getAttr(el[ID], a);
-      if (v !== null && v !== undefined) call(el, "attributeChangedCallback", a, null, v);
-    }
-  }
-  function call(el, name, ...args) {
-    if (typeof el[name] === "function") try { el[name](...args); } catch (e) { reportError(e); }
-  }
-  // Elements were put into or taken out of the tree at or below `id`.
+  const onPage = (n) => nat.attached(n[ID]);
+  // Components (shadow.js), once they are there.
+  let shadow = null;
   // A frame without an address has loaded as soon as it is in the page.
   function framesIn(id) {
     for (const i of nat.tag(id) === "iframe" ? [id] : nat.qsa(id, "iframe")) {
@@ -140,39 +125,12 @@
       dispatchEvent(wrap(i), new Event("load"));
     }
   }
-  function moved(id, inserted) {
+  // Elements were put into or taken out of the tree at or below `id`.
+  // `again`: from somewhere else in it.
+  function moved(id, inserted, again) {
     if (inserted && nat.nodeType(id) === 1 && nat.env("framed")) framesIn(id);
-    if (!registry.size || nat.nodeType(id) !== 1) return;
-    const all = registry.has(nat.tag(id)) ? [id] : [];
-    for (const name of registry.keys()) all.push(...nat.qsa(id, name));
-    for (const i of all) {
-      const el = wrap(i);
-      if (inserted) {
-        upgrade(el);
-        if (onPage(el) && !connectedSet.has(el)) { connectedSet.add(el); call(el, "connectedCallback"); }
-      } else if (connectedSet.has(el) && !onPage(el)) { connectedSet.delete(el); call(el, "disconnectedCallback"); }
-    }
+    shadow.moved(id, inserted, again);
   }
-  const customElements = {
-    define(name, C) {
-      name = String(name);
-      if (!/^[a-z][^A-Z\s]*-[^A-Z\s]*$/.test(name)) throw new SyntaxError(`"${name}" is not a valid custom element name`);
-      if (typeof C !== "function") throw new TypeError("The second argument is not a constructor");
-      if (registry.has(name) || names.has(C)) throw new DOMException(`"${name}" or its class is already defined`, "NotSupportedError");
-      registry.set(name, C);
-      out("define", name);
-      names.set(C, name);
-      const root = document.documentElement;
-      if (root) for (const id of nat.qsa(root[ID], name)) moved(id, true);
-      for (const f of waiting.get(name) || []) f(C);
-      waiting.delete(name);
-    },
-    get: (name) => registry.get(name),
-    getName: (C) => names.get(C) || null,
-    whenDefined: (name) => registry.has(name) ? Promise.resolve(registry.get(name))
-      : new Promise((f) => { waiting.set(name, (waiting.get(name) || []).concat(f)); }),
-    upgrade(root) { moved(idOf(root), true); },
-  };
 
   class NodeList extends Array {
     static get [Symbol.species]() { return Array; }
@@ -247,8 +205,8 @@
     return null;
   };
   const isSvg = (id, tag) => {
-    const ns = namespaces.get(id);
-    return ns ? ns === SVG_NS : tag !== null && SVG_TAGS.has(tag);
+    if (namespaces.has(id)) return namespaces.get(id) === SVG_NS;
+    return tag !== null && SVG_TAGS.has(tag);
   };
 
   // ---------------------------------------------------------------- events
@@ -290,11 +248,11 @@
     preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
     stopPropagation() { this._stop = true; }
     stopImmediatePropagation() { this._stop = true; this._stopNow = true; }
-    composedPath() { return this._path || []; }
+    composedPath() { return this._way ? shadow.composedPath(this) : this.eventPhase === 0 ? [] : [...this._path]; }
     get srcElement() { return this.target; }
     get cancelBubble() { return this._stop; }
     set cancelBubble(v) { if (v) this._stop = true; }
-    initEvent(t, bubbles, cancelable) { this.type = String(t); this.bubbles = !!bubbles; this.cancelable = !!cancelable; }
+    initEvent(t, bubbles, cancelable) { if (!arguments.length) throw new TypeError("initEvent: a type is needed"); if (this.eventPhase !== 0) return; this._begun = true; this._stop = this._stopNow = false; this.defaultPrevented = false; this.isTrusted = false; this.target = null; this.type = String(t); this.bubbles = !!bubbles; this.cancelable = !!cancelable; }
     initUIEvent(t, b, c, view, detail) { this.initEvent(t, b, c); this.detail = detail || 0; }
     initMouseEvent(t, b, c, view, detail) { this.initUIEvent(t, b, c, view, detail); }
     initCustomEvent(t, b, c, detail) { this.initEvent(t, b, c); this.detail = detail === undefined ? null : detail; }
@@ -303,7 +261,7 @@
   }
   for (const [k, v] of Object.entries({ NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 })) { Event[k] = v; Event.prototype[k] = v; }
   class CustomEvent extends Event { constructor(t, i) { super(t, i); this.detail = i && "detail" in i ? i.detail : null; } }
-  class UIEvent extends Event { constructor(t, i) { super(t, i); this.view = G; this.detail = (i && i.detail) || 0; } }
+  class UIEvent extends Event { constructor(t, i) { super(t, i); this.view = (i && i.view) || null; this.detail = (i && i.detail) || 0; } }
   class MouseEvent extends UIEvent {
     constructor(t, i) {
       super(t, i); i = i || {};
@@ -347,7 +305,7 @@
   class MessageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.data = i.data; this.origin = i.origin || ""; this.source = i.source || null; this.ports = i.ports || []; } }
   class StorageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.key = i.key ?? null; this.newValue = i.newValue ?? null; this.oldValue = i.oldValue ?? null; this.url = i.url || ""; this.storageArea = i.storageArea || null; } }
   class InputEvent extends UIEvent { constructor(t, i) { super(t, i); this.data = (i && i.data) || null; this.inputType = (i && i.inputType) || "insertText"; } }
-  class FocusEvent extends UIEvent { constructor(t, i) { super(t, i); this.relatedTarget = null; } }
+  class FocusEvent extends UIEvent { constructor(t, i) { super(t, i); this.relatedTarget = (i && i.relatedTarget) || null; } }
   class SubmitEvent extends Event { constructor(t, i) { super(t, i); this.submitter = (i && i.submitter) || null; } }
 
   class ErrorEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.message = i.message || ""; this.filename = i.filename || ""; this.lineno = i.lineno || 0; this.colno = i.colno || 0; this.error = i.error === undefined ? null : i.error; } }
@@ -463,6 +421,8 @@
     return (ev.defaultPrevented ? 1 : 0) | (ev._early ? 2 : 0);
   }
   function send(target, ev, given) {
+    if (ev.isTrusted && !ev.composed && (ev instanceof UIEvent || ev.type === "input")) ev.composed = true;
+    if (!given && target instanceof Node && shadow.any()) { const outer = told; try { return shadow.send(target, ev, invoke, (e) => { told = e; }); } finally { told = outer; } }
     ev.target = target;
     const path = given || [];
     if (given) ; else if (target !== G) {
@@ -488,7 +448,7 @@
       const capture = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
       const once = !!(opts && typeof opts === "object" && opts.once);
       const signal = opts && typeof opts === "object" ? opts.signal : null;
-      if (signal) { if (signal.aborted) return; signal.addEventListener("abort", () => this.removeEventListener(type, fn, opts)); }
+      if (signal) { if (signal.aborted) return; signal.addEventListener("abort", () => EventTarget.prototype.removeEventListener.call(this, type, fn, opts)); }
       const k = keyOf(this);
       let entry = listeners.get(k);
       if (!entry) { entry = {}; listeners.set(k, entry); }
@@ -505,15 +465,25 @@
       entry[type] = entry[type].filter((l) => !(l.fn === fn && l.capture === capture && (l.gone = true)));
     }
     dispatchEvent(ev) {
-      if (ev.type === "click" && this instanceof Element && ev instanceof MouseEvent) return clickOn(this, ev);
-      return dispatchEvent(this, ev);
+      if (!(ev instanceof Event)) throw new TypeError("dispatchEvent: an event is needed");
+      if (ev.eventPhase !== 0 || ev._begun === false) throw new DOMException("The event is being told already, or was never begun", "InvalidStateError");
+      ev.isTrusted = false;
+      // Often called without `window.`.
+      const me = this ?? G;
+      if (ev.type === "click" && me instanceof Element && ev instanceof MouseEvent) return clickOn(me, ev);
+      return dispatchEvent(me, ev);
     }
+  }
+
+  class Window extends EventTarget {
+    constructor() { throw new TypeError("Illegal constructor"); }
+    static [Symbol.hasInstance](w) { return w === G || Reflect.apply(Function.prototype[Symbol.hasInstance], this, [w]); }
   }
 
   // A click made by a script, and what the element does when clicked.
   function clickOn(el, ev) {
     let t = el;
-    while (t && !/^(a|area|button|input|label|select|summary)$/.test(t.localName)) t = t.parentElement;
+    while (t && !/^(a|area|button|input|label|select|summary)$/.test(t.localName)) t = shadow.around(t);
     if (t && t.localName !== "a" && t.disabled) return true;
     const box = t && t.localName === "input" && /^(checkbox|radio)$/.test(t.type) ? t : null;
     // A box changes first, and changes back if the click is cancelled.
@@ -534,6 +504,18 @@
   }
 
   // ------------------------------------------------------------------ nodes
+  // These as they are at first: pages put things of their own in their place
+  // and call the old ones from there.
+  const basic = {};
+  const putIn = (p, nodes, ref) => {
+    if (nodes.length === 1) { basic.insertBefore.call(p, nodes[0], ref); return; }
+    if (!nodes.length) return;
+    // The place is before the first that isn't one of these.
+    while (ref && nodes.includes(ref)) ref = wrap(nat.near(ref[ID], 2));
+    const f = new DocumentFragment();
+    for (const n of nodes) basic.insertBefore.call(f, n, null);
+    basic.insertBefore.call(p, f, ref);
+  };
   class Node extends EventTarget {
     constructor(id) { super(); Object.defineProperty(this, ID, { value: id }); }
     get nodeType() { return nat.nodeType(this[ID]); }
@@ -557,7 +539,6 @@
     get lastChild() { return wrap(nat.near(this[ID], 1)); }
     get nextSibling() { return wrap(nat.near(this[ID], 2)); }
     get previousSibling() { return wrap(nat.near(this[ID], 3)); }
-    get isConnected() { return onPage(this) || (others > 0 && this.ownerDocument !== document); }
     get textContent() { return nat.text(this[ID]); }
     set textContent(v) { nat.setText(this[ID], v === null || v === undefined ? "" : String(v)); }
     get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 ? nat.text(this[ID]) : null; }
@@ -578,15 +559,18 @@
       }
       return [idOf(n)];
     }
-    appendChild(n) { for (const k of this._adopt(n)) { nat.insert(this[ID], k, -1); moved(k, true); } return n; }
+    appendChild(n) { return basic.insertBefore.call(this, n, null); }
     insertBefore(n, ref) {
-      if (ref === n) ref = n.nextSibling;
+      if (ref === n) ref = wrap(nat.near(n[ID], 2));
       const r = ref === null || ref === undefined ? -1 : idOf(ref);
-      for (const k of this._adopt(n)) { nat.insert(this[ID], k, r); moved(k, true); }
+      const kids = this._adopt(n), again = kids.length === 1 && nat.parent(kids[0]) >= 0;
+      for (const k of kids) nat.insert(this[ID], k, r);
+      // Components hear of it once all is there.
+      for (const k of kids) moved(k, true, again);
       return n;
     }
     removeChild(n) { if (nat.parent(idOf(n)) !== this[ID]) throw new DOMException("The node to be removed is not a child of this node", "NotFoundError"); nat.detach(n[ID]); moved(n[ID], false); return n; }
-    replaceChild(n, old) { this.insertBefore(n, old); return this.removeChild(old); }
+    replaceChild(n, old) { basic.insertBefore.call(this, n, old); return basic.removeChild.call(this, old); }
     remove() { nat.detach(this[ID]); moved(this[ID], false); }
     cloneNode(deep) {
       const copy = nat.clone(this[ID], !!deep);
@@ -608,7 +592,6 @@
       const kids = nat.children(a[i - 1]);
       return kids.indexOf(a[i]) < kids.indexOf(b[i]) ? 4 : 2;
     }
-    getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n; }
     normalize() {
       let before = null;
       for (const c of [...this.childNodes]) {
@@ -621,12 +604,12 @@
     _nodes(args) {
       return args.map((a) => (a instanceof Node || isAbroad(a) ? a : document.createTextNode(String(a))));
     }
-    append(...a) { for (const n of this._nodes(a)) this.appendChild(n); }
-    prepend(...a) { const f = this.firstChild; for (const n of this._nodes(a)) this.insertBefore(n, f); }
-    before(...a) { const p = this.parentNode; if (p) for (const n of this._nodes(a)) p.insertBefore(n, this); }
-    after(...a) { const p = this.parentNode; if (!p) return; const nx = this.nextSibling; for (const n of this._nodes(a)) p.insertBefore(n, nx); }
-    replaceWith(...a) { const p = this.parentNode; if (!p) return; this.before(...a); this.remove(); }
-    replaceChildren(...a) { for (const c of [...this.childNodes]) c.remove(); this.append(...a); }
+    append(...a) { putIn(this, this._nodes(a), null); }
+    prepend(...a) { putIn(this, this._nodes(a), wrap(nat.near(this[ID], 0))); }
+    before(...a) { const p = wrap(nat.parent(this[ID])); if (p) putIn(p, this._nodes(a), this); }
+    after(...a) { const p = wrap(nat.parent(this[ID])); if (p) putIn(p, this._nodes(a), wrap(nat.near(this[ID], 2))); }
+    replaceWith(...a) { const p = wrap(nat.parent(this[ID])); if (!p) return; const l = this._nodes(a); let next = wrap(nat.near(this[ID], 2)); while (next && l.includes(next)) next = wrap(nat.near(next[ID], 2)); if (!l.includes(this)) basic.remove.call(this); putIn(p, l, next); }
+    replaceChildren(...a) { for (const c of nat.children(this[ID])) basic.remove.call(wrap(c)); putIn(this, this._nodes(a), null); }
   }
   for (const [k, v] of Object.entries({ ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, CDATA_SECTION_NODE: 4, PROCESSING_INSTRUCTION_NODE: 7, ATTRIBUTE_NODE: 2, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11,
     DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16 })) {
@@ -676,14 +659,6 @@
   }
 
   const camelToKebab = (p) => p.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase()).replace(/^(webkit|moz|ms)-/, "-$1-");
-  function parseStyle(text) {
-    const m = new Map();
-    for (const part of (text || "").split(";")) {
-      const i = part.indexOf(":");
-      if (i > 0) m.set(part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim());
-    }
-    return m;
-  }
   // CSS names as scripts write them: `backgroundColor`, `cssFloat`.
   const cssName = (p) => p === "cssFloat" ? "float" : p.startsWith("--") ? p : camelToKebab(p);
   const known = new Map();
@@ -692,77 +667,39 @@
     if (k === undefined) { k = nat.supports(cssName(p), ""); known.set(p, k); }
     return k;
   };
-  // `margin: 1px 2px` also says what `margin-left` is.
-  const SIDES = ["top", "right", "bottom", "left"];
-  const words = (v) => v.match(/(?:[^\s(]|\([^()]*(?:\([^()]*\)[^()]*)*\))+/g) || [];
-  const side = (v, i) => { const l = words(v); return l.length > 4 || !l.length ? "" : l[i] ?? (i === 3 ? l[1] : undefined) ?? l[0]; };
-  function fromShorthand(map, p) {
-    let m = /^(margin|padding)-(top|right|bottom|left)$/.exec(p) || /^()(top|right|bottom|left)$/.exec(p);
-    if (m) { const v = map.get(m[1] || "inset"); return v === undefined ? "" : side(v, SIDES.indexOf(m[2])); }
-    if (p === "row-gap" || p === "column-gap") { const l = words(map.get("gap") || ""); return p === "row-gap" ? l[0] || "" : l[1] || l[0] || ""; }
-    if (p === "overflow-x" || p === "overflow-y") { const l = words(map.get("overflow") || ""); return p === "overflow-x" ? l[0] || "" : l[1] || l[0] || ""; }
-    m = /^border(?:-(top|right|bottom|left))?-(width|style|color)$/.exec(p);
-    if (m) {
-      if (m[1] && map.has("border-" + m[2])) return side(map.get("border-" + m[2]), SIDES.indexOf(m[1]));
-      const v = (m[1] && map.get("border-" + m[1])) || map.get("border");
-      if (v === undefined) return "";
-      const l = words(v), isStyle = (w) => /^(none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)$/i.test(w), isWidth = (w) => /^([\d.+-]|calc|thin$|medium$|thick$)/i.test(w);
-      return l.find(m[2] === "style" ? isStyle : m[2] === "width" ? isWidth : (w) => !isStyle(w) && !isWidth(w)) || (m[2] === "style" ? "none" : m[2] === "width" ? "medium" : "currentcolor");
-    }
-    if (p === "background-color") { const v = map.get("background"); return v !== undefined && words(v).length === 1 && nat.supports("color", v) ? v : ""; }
-    if (/^flex-(grow|shrink|basis)$/.test(p) && map.has("flex")) { const v = map.get("flex"), l = v === "auto" ? ["1", "1", "auto"] : v === "none" ? ["0", "0", "auto"] : words(v); return p === "flex-grow" ? l[0] : p === "flex-shrink" ? (/^[\d.]+$/.test(l[1] || "") ? l[1] : "1") : l.length === 3 ? l[2] : l[1] && !/^[\d.]+$/.test(l[1]) ? l[1] : "0%"; }
-    return "";
-  }
-  // A length of 0 is `0px` when it is read back.
-  const lengths = (p, v) => (v.includes("0") && /^(margin|padding|inset|top$|right$|bottom$|left$|width$|height$|(min|max)-|gap$|(row|column)-gap$|border(-[a-z]+)?-(width|radius)$)/.test(p) ? v.replace(/(^|\s)0(?=\s|$)/g, "$10px") : v);
   // Declarations as an object: those of an element's `style` attribute or
   // of a rule. `get` gives the text they are in, `set` takes it back.
   function declarations(get, set, rule) {
-    let text = null, map = new Map();
-    const read = () => {
-      const now = get();
-      if (now !== text) { text = now; map = parseStyle(now); }
-      return map;
-    };
-    const written = (m) => [...m].filter(([, v]) => v !== "").map(([k, v]) => k + ": " + v + ";").join(" ");
-    const write = (m) => {
-      const s = written(m);
-      if (s === text) return;
-      set(s);
-      text = s; map = m;
-    };
-    const bare = (v) => v.replace(/\s*!\s*important\s*$/i, "");
-    const put = (p, v) => {
-      const m = new Map(read());
-      if (v === "") m.delete(p); else m.set(p, v);
-      write(m);
-    };
-    const value = (p) => { const m = read(), v = m.get(p); return lengths(p, bare(v === undefined ? fromShorthand(m, p) : v)); };
+    const put = (p, v, prio) => { const now = nat.style("set", get(), p, v, !!prio); if (now !== null) set(now); };
+    const value = (p) => nat.style("get", get(), p);
+    const names = () => nat.style("names", get());
     const api = Object.create(CSSStyleDeclaration.prototype, Object.getOwnPropertyDescriptors({
-      getPropertyValue: (p) => { p = String(p); return value(p.startsWith("--") ? p : p.toLowerCase()); },
-      getPropertyPriority: (p) => /!\s*important\s*$/i.test(read().get(String(p)) || "") ? "important" : "",
+      getPropertyValue: (p) => value(String(p)),
+      getPropertyPriority: (p) => (nat.style("important", get(), String(p)) ? "important" : ""),
       setProperty: (p, v, prio) => {
         p = String(p);
         if (!p.startsWith("--")) p = p.toLowerCase();
         v = v === null || v === undefined ? "" : String(v).trim();
-        if (v === "" || !knownName(p) || nat.supports(p, v)) put(p, v && prio ? v + " !important" : v);
+        prio = prio === undefined || prio === null ? "" : String(prio).toLowerCase();
+        if (prio !== "" && prio !== "important") return;
+        if (v === "" || !knownName(p) || nat.supports(p, v)) put(p, v, prio);
       },
-      removeProperty: (p) => { const old = api.getPropertyValue(p); put(String(p), ""); return old; },
-      item: (i) => [...read().keys()][i] || "",
-      get cssText() { return written(read()); },
-      set cssText(v) { set(v === null || v === undefined ? "" : String(v)); },
-      get length() { return read().size; },
+      removeProperty: (p) => { p = String(p); const old = value(p); put(p, ""); return old; },
+      item: (i) => names()[i] || "",
+      get cssText() { return nat.style("text", get()); },
+      set cssText(v) { set(nat.style("text", v === null || v === undefined ? "" : String(v))); },
+      get length() { return names().length; },
       get parentRule() { return rule || null; },
     }));
     return new Proxy(api, {
       get(t, p) {
-        if (typeof p === "symbol") return p === Symbol.toStringTag ? "CSSStyleDeclaration" : p === Symbol.iterator ? () => read().keys() : t[p];
+        if (typeof p === "symbol") return p === Symbol.toStringTag ? "CSSStyleDeclaration" : p === Symbol.iterator ? () => names()[Symbol.iterator]() : t[p];
         if (p in t) return t[p];
-        const v = read().get(cssName(p));
-        if (v !== undefined) return lengths(cssName(p), bare(v));
-        return knownName(p) ? value(cssName(p)) : /^\d+$/.test(p) ? t.item(+p) || undefined : undefined;
+        if (/^\d+$/.test(p)) return names()[p];
+        const name = cssName(p), v = value(name);
+        return v !== "" || knownName(p) ? v : undefined;
       },
-      has(t, p) { return typeof p === "string" && (p in t || knownName(p)); },
+      has(t, p) { return typeof p === "string" && (p in t || knownName(p) || /^\d+$/.test(p) && names().length > +p); },
       set(t, p, v) {
         if (p === "cssText") { t.cssText = v; return true; }
         if (typeof p !== "string") return true;
@@ -770,11 +707,12 @@
         const name = cssName(p);
         // A value that isn't valid changes nothing.
         // One CoGgg doesn't know is kept, for the page to read back.
+        if (/!\s*important$/i.test(v)) return true;
         if (v === "" || !knownName(p) || nat.supports(name, v)) put(name, v);
         return true;
       },
-      ownKeys() { return [...read().keys()]; },
-      getOwnPropertyDescriptor(t, p) { return read().has(p) ? { value: bare(read().get(p)), enumerable: true, configurable: true } : undefined; },
+      ownKeys() { return names().map((_, i) => String(i)); },
+      getOwnPropertyDescriptor(t, p) { if (!/^\d+$/.test(p)) return undefined; const v = names()[p]; return v === undefined ? undefined : { value: v, enumerable: true, configurable: true }; },
     });
   }
   class CSSStyleDeclaration {}
@@ -820,6 +758,8 @@
     return { x, y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h, toJSON() { return this; } };
   }
 
+  // Where it was laid out on the page, whatever `transform` makes of it.
+  const laidOf = (el) => { const r = nat.rect(el[ID]); return r ? { left: r[5], top: r[4], width: r[6], height: r[7] } : { left: 0, top: 0, width: 0, height: 0 }; };
   const px = (el, p) => Math.round(parseFloat(nat.computed(el[ID], p)) || 0);
   const isRoot = (el) => el.localName === "html";
   const isInline = (el) => nat.computed(el[ID], "display") === "inline" && !/^(img|input|button|select|textarea|svg|canvas|video|iframe)$/.test(el.localName);
@@ -848,7 +788,7 @@
   const cssEscape = (t) => (t === "*" ? "*" : cssIdent(t));
   const classSelector = (c) => String(c).trim().split(/\s+/).map((x) => "." + cssIdent(x)).join("");
   class Attr {
-    constructor(name, el) { this.name = this.nodeName = this.localName = name; this._el = el; this._v = ""; this.specified = true; this.nodeType = 2; this.namespaceURI = this.prefix = null; }
+    constructor(name, el) { this.name = this.nodeName = this.localName = name; this._el = el; this._key = name; this._v = ""; this.specified = true; this.namespaceURI = this.prefix = null; }
     get value() { return this._el ? this._el.getAttribute(this.name) || "" : this._v; }
     set value(v) { if (this._el) this._el.setAttribute(this.name, v); else this._v = String(v); }
     get nodeValue() { return this.value; }
@@ -866,7 +806,7 @@
 
   class Element extends Node {
     get tagName() { if (xmlNames.has(this[ID])) return xmlNames.get(this[ID]); const t = nat.tag(this[ID]) || ""; return namespaces.has(this[ID]) || SVG_TAGS.has(t) && isSvg(this[ID], t) ? SVG_NAMES.get(t) || t : t.toUpperCase(); }
-    get namespaceURI() { const id = this[ID]; if (xmlNames.has(id)) return spaceOf(this); return namespaces.get(id) || (isSvg(id, nat.tag(id)) ? SVG_NS : HTML_NS); }
+    get namespaceURI() { const id = this[ID]; if (namespaces.has(id)) return namespaces.get(id); if (xmlNames.has(id)) return spaceOf(this); return isSvg(id, nat.tag(id)) ? SVG_NS : nat.tag(id) === "math" ? MATH_NS : HTML_NS; }
     get prefix() { const n = xmlNames.get(this[ID]); return n && n.includes(":") ? n.replace(/:.*$/, "") : null; }
     get localName() { const n = xmlNames.get(this[ID]); return n ? n.replace(/^.*:/, "") : nat.tag(this[ID]); }
     get id() { return nat.getAttr(this[ID], "id") || ""; }
@@ -894,19 +834,12 @@
     }
     setAttribute(n, v) {
       if (defaults.has(this) && String(n).toLowerCase() === "value") { defaults.set(this, String(v)); return; }
-      const old = upgraded.has(this) ? this.getAttribute(n) : null;
       nat.setAttr(this[ID], String(n), String(v));
       if (this instanceof HTMLCanvasElement && /^(width|height)$/i.test(n)) art.resized(this);
-      this._attributeChanged(n, old, String(v));
     }
     removeAttribute(n) {
-      const old = upgraded.has(this) ? this.getAttribute(n) : null;
       nat.removeAttr(this[ID], String(n));
       if (this instanceof HTMLCanvasElement && /^(width|height)$/i.test(n)) art.resized(this);
-      if (old !== null) this._attributeChanged(n, old, null);
-    }
-    _attributeChanged(n, old, now) {
-      if (upgraded.has(this) && (this.constructor.observedAttributes || []).includes(String(n))) call(this, "attributeChangedCallback", String(n), old, now);
     }
     hasAttribute(n) { return nat.getAttr(this[ID], String(n)) !== null; }
     hasAttributes() { return nat.attrNames(this[ID]).length > 0; }
@@ -926,7 +859,6 @@
     get innerHTML() { return nat.innerHTML(this[ID], false); }
     set innerHTML(v) {
       nat.setInnerHTML(this[ID], v === null ? "" : String(v));
-      if (registry.size) for (const c of nat.children(this[ID])) moved(c, true);
     }
     get outerHTML() { return nat.innerHTML(this[ID], true); }
     set outerHTML(v) {
@@ -934,8 +866,8 @@
       if (!p) return;
       const tmp = document.createElement("div");
       tmp.innerHTML = String(v);
-      for (const c of [...tmp.childNodes]) p.insertBefore(c, this);
-      this.remove();
+      for (const c of [...tmp.childNodes]) basic.insertBefore.call(p, c, this);
+      basic.remove.call(this);
     }
     get innerText() { return nat.innerText(this[ID]); }
     set innerText(v) {
@@ -951,8 +883,6 @@
       const w = { beforebegin: 0, afterbegin: 1, beforeend: 2, afterend: 3 }[String(where).toLowerCase()];
       if (w === undefined) throw new SyntaxError("bad position");
       nat.insertHTML(this[ID], w, String(html));
-      const p = w === 0 || w === 3 ? nat.parent(this[ID]) : this[ID];
-      if (registry.size && p >= 0) for (const c of nat.children(p)) moved(c, true);
     }
     insertAdjacentElement(where, el) {
       const w = String(where).toLowerCase();
@@ -972,11 +902,16 @@
     set style(v) { styleProxy(this).cssText = v; }
     get dataset() { return datasetProxy(this); }
     getBoundingClientRect() { return more.rect(this); }
-    getClientRects() { return nat.rect(this[ID]) ? [more.rect(this)] : []; }
-    get offsetWidth() { return Math.round(rectOf(this).width); }
-    get offsetHeight() { return Math.round(rectOf(this).height); }
+    getClientRects() {
+      if (!nat.rect(this[ID])) return [];
+      const parts = nat.rects(this[ID]), all = [];
+      for (let i = 0; i < parts.length; i += 4) all.push(new more.api.DOMRect(parts[i], parts[i + 1], parts[i + 2], parts[i + 3]));
+      return all.length ? all : [more.rect(this)];
+    }
+    get offsetWidth() { return Math.round(laidOf(this).width); }
+    get offsetHeight() { return Math.round(laidOf(this).height); }
     // Counted from the inner edge of the nearest box others are placed in.
-    get offsetLeft() { const p = this.offsetParent; return Math.round(rectOf(this).left - (p && p !== document.body ? rectOf(p).left + p.clientLeft : 0)); }
+    get offsetLeft() { const p = this.offsetParent; return Math.round(laidOf(this).left - (p && p !== document.body ? laidOf(p).left + p.clientLeft : 0)); }
     get offsetTop() {
       const r = nat.rect(this[ID]), p = this.offsetParent, q = p && p !== document.body ? nat.rect(p[ID]) : null;
       return r ? Math.round(r[4] - (q ? q[4] + p.clientTop : 0)) : 0;
@@ -1017,23 +952,18 @@
     scroll(x, y) { this.scrollTo(x, y); }
     scrollBy(x, y) { this.scrollTop += typeof x === "object" ? (x.top || 0) : Number(y) || 0; }
     focus() {
-      if (nat.env("focus") === this[ID] || focused === this) return;
-      focused = this;
+      const within = shadow.focusIn(this);
+      if (within !== this) { if (within && !shadow.hostOf(this.getRootNode())?.contains(focusedNow())) within.focus(); return; }
+      const was = focusedNow();
+      if (was === this || !canFocus(this)) return;
       const text = this instanceof HTMLInputElement && typeof this.value === "string";
       const at = text ? [this.selectionStart, this.selectionEnd] : null;
-      out("focus", this[ID]);
+      tellFocus(was, this);
       // The caret goes where it was, at first before the text.
-      if (at) out("caret", this[ID] + " " + at.join(" "));
+      if (at && focused === this) out("caret", this[ID] + " " + at.join(" "));
     }
-    blur() { if (focused === this || nat.env("focus") === this[ID]) { focused = null; out("focus", -1); } }
+    blur() { if (focusedNow() === this) tellFocus(this, null); }
     click() { clickOn(this, new MouseEvent("click", { bubbles: true, cancelable: true })); }
-    // What a component puts in its shadow tree is shown in the page's own.
-    attachShadow(o) { if (o && o.mode === "open") shadows.add(this); return this; }
-    get shadowRoot() { return shadows.has(this) ? this : null; }
-    get host() { return this; }
-    get adoptedStyleSheets() { return []; }
-    set adoptedStyleSheets(v) {}
-    get assignedSlot() { return null; }
     setPointerCapture(id) { if (id !== 1) throw new DOMException("There is no such pointer", "NotFoundError"); if (held !== this) { release(); held = this; dispatchEvent(this, new PointerEvent("gotpointercapture", { bubbles: true, ...MOUSE })); } }
     releasePointerCapture() { if (held === this) release(); }
     hasPointerCapture() { return held === this; }
@@ -1049,25 +979,27 @@
     carets.set(el, [v.length, v.length]);
     if (nat.env("focus") === el[ID]) out("caret", el[ID] + " " + v.length + " " + v.length);
   };
-  const shadows = new WeakSet();
   let focused = null;
+  const FOCUSES = /^(input|select|textarea|button|iframe|object|embed|summary)$/;
+  const canFocus = (el) => {
+    if (!el.isConnected || el.disabled === true || (el.localName === "input" && el.type === "hidden")) return false;
+    const able = FOCUSES.test(el.localName) || (/^(a|area)$/.test(el.localName) && el.hasAttribute("href")) || /^\s*-?\d+/.test(el.getAttribute("tabindex") ?? "") || (el.hasAttribute("contenteditable") && el.getAttribute("contenteditable") !== "false") || (/^(audio|video)$/.test(el.localName) && el.hasAttribute("controls")) || el === document.body;
+    return able && (nat.rect(el[ID]) !== null || el.localName === "area" || !nat.env("laidOut")) && nat.computed(el[ID], "visibility") !== "hidden";
+  };
+  // The focus goes from one element to another, at once, and both are told.
+  const tellFocus = (was, now) => {
+    const about = (el, type, other) => { const ev = new FocusEvent(type, { bubbles: /in|out/.test(type), relatedTarget: other }); ev.isTrusted = true; dispatchEvent(el, ev); };
+    focused = now;
+    out("focus", now ? now[ID] : -1);
+    if (was) { about(was, "blur", now); about(was, "focusout", now); }
+    if (now && focused === now) { about(now, "focus", was); if (focused === now) about(now, "focusin", was); }
+  };
+  const focusedNow = () => [focused, wrap(nat.env("focus"))].find((e) => e && e.isConnected) || null;
   class HTMLElement extends Element {
     constructor(id) {
-      if (id === undefined) {
-        // `super()` in a custom element's class: the element being upgraded,
-        // or a new one for `new MyElement()`.
-        let el = constructing;
-        constructing = null;
-        if (!el) {
-          const name = names.get(new.target);
-          if (!name) throw new TypeError("Illegal constructor");
-          const fresh = nat.create(name);
-          el = new HTMLElement(fresh);
-          wrappers.set(fresh, el);
-          upgraded.add(el);
-        }
-        Object.setPrototypeOf(el, new.target.prototype);
-        return el;
+      if (typeof id !== "number") {
+        // `super()` in a custom element's class.
+        return shadow.construct(new.target);
       }
       super(id);
     }
@@ -1077,7 +1009,7 @@
     ["disabled", "disabled", "b"], ["required", "required", "b"], ["readOnly", "readonly", "b"],
     ["multiple", "multiple", "b"], ["autofocus", "autofocus", "b"], ["open", "open", "b"], "htmlFor",
     ["inert", "inert", "b"], ["draggable", "draggable", "b"], ["spellcheck", "spellcheck", "b"], ["noValidate", "novalidate", "b"], ["defaultChecked", "checked", "b"], ["defaultSelected", "selected", "b"],
-    "min", "max", "step", "pattern", "autocomplete", "label", "size", "rows", "cols", "wrap", "accept", "content", "cite", "nonce", "slot", "enctype", "sizes", "srcset", "scope", "summary", ["accessKey", "accesskey"], ["httpEquiv", "http-equiv"], ["maxLength", "maxlength", "n"], ["dateTime", "datetime"], ["allowFullscreen", "allowfullscreen", "b"],
+    "min", "max", "step", "pattern", "autocomplete", "label", "size", "rows", "cols", "wrap", "accept", "content", "cite", "nonce", "enctype", "sizes", "srcset", "scope", "summary", ["accessKey", "accesskey"], ["httpEquiv", "http-equiv"], ["maxLength", "maxlength", "n"], ["dateTime", "datetime"], ["allowFullscreen", "allowfullscreen", "b"],
     ["width", "width", "n"], ["height", "height", "n"], ["colSpan", "colspan", "n"], ["rowSpan", "rowspan", "n"]]);
   Object.defineProperty(HTMLElement.prototype, "contentEditable", {
     get() { return nat.getAttr(this[ID], "contenteditable") || "inherit"; }, set(v) { nat.setAttr(this[ID], "contenteditable", String(v)); }, configurable: true,
@@ -1273,8 +1205,18 @@
     if (!(f instanceof DocumentFragment)) { wrapping = true; f = new DocumentFragment(id); wrapping = false; wrappers.set(id, f); }
     return f;
   };
+  const shadowRootOf = (id) => {
+    wrapping = true;
+    let r;
+    try { r = new shadow.ShadowRoot(id); } finally { wrapping = false; }
+    wrappers.set(id, r);
+    return r;
+  };
+  // Whether a script has seen what is in a <template>, which belongs to a
+  // document of its own.
+  let stocked = false, inert = null;
   class HTMLTemplateElement extends HTMLElement {
-    get content() { return fragmentOf(nat.content(this[ID])); }
+    get content() { stocked = true; return fragmentOf(nat.content(this[ID])); }
     get innerHTML() { return nat.innerHTML(this[ID], false); }
     set innerHTML(v) { nat.setInnerHTML(nat.content(this[ID]), v === null ? "" : String(v)); }
   }
@@ -1349,12 +1291,13 @@
   move(["disabled"], [HTMLInputElement, HTMLOptionElement, P.HTMLOptGroupElement, P.HTMLFieldSetElement, P.HTMLLinkElement]);
   Object.defineProperty(P.HTMLStyleElement.prototype, "disabled", { get() { return nat.sheetOff(this[ID]); }, set(v) { if (this.isConnected) nat.sheetOff(this[ID], !!v); }, configurable: true });
   Object.assign(plainClasses, { HTMLMediaElement, HTMLUnknownElement });
-  Object.defineProperty(plainClasses.HTMLSlotElement.prototype, "assignedNodes", { value() { return []; } });
-  Object.defineProperty(plainClasses.HTMLSlotElement.prototype, "assignedElements", { value() { return []; } });
   for (const C of [plainClasses.HTMLStyleElement, plainClasses.HTMLLinkElement]) Object.defineProperty(C.prototype, "sheet", { get() { return sheetOf(this); }, configurable: true });
 
   // Style sheets as scripts see them: enough to add rules to a <style>.
   const sheets = new WeakMap();
+  // A sheet that belongs to an element is being made.
+  let sheeting = false;
+  const sheetsIn = (tree) => tree.querySelectorAll("style, link[rel~=stylesheet]").map(sheetOf).filter(Boolean);
   class CSSRuleList extends Array { static get [Symbol.species]() { return Array; } item(i) { return this[i] || null; } get [Symbol.toStringTag]() { return "CSSRuleList"; } }
   const rulesOf = (text, sheet, parent) => { const l = new CSSRuleList(); for (const t of splitRules(text)) l.push(ruleOf(t, sheet, parent)); return l; };
   const oneRule = (text, sheet, parent) => { const l = rulesOf(text, sheet, parent); if (l.length !== 1) throw new DOMException("Failed to parse the rule '" + text + "'", "SyntaxError"); return l[0]; };
@@ -1367,9 +1310,9 @@
   class MediaList extends Array { static get [Symbol.species]() { return Array; } get mediaText() { return this.join(", "); } item(i) { return this[i] || null; } appendMedium(m) { if (!this.includes(m)) this.push(m); } deleteMedium(m) { const i = this.indexOf(m); if (i >= 0) this.splice(i, 1); } toString() { return this.mediaText; } }
   const mediaList = (t) => { const l = new MediaList(); for (const m of String(t || "").split(",")) if (m.trim()) l.push(m.trim()); return l; };
   class CSSStyleSheet extends StyleSheet {
-    constructor(o) { super(); this._rules = new CSSRuleList(); this._off = !!(o && o.disabled); this.media = mediaList(o && o.media); this.href = null; this.ownerNode = null; this.ownerRule = null; }
+    constructor(o) { super(); this._made = !sheeting; this._rules = new CSSRuleList(); this._off = !!(o && o.disabled); this.media = mediaList(o && o.media); this.href = null; this.ownerNode = null; this.ownerRule = null; }
     get disabled() { return this.ownerNode ? nat.sheetOff(this.ownerNode[ID]) : this._off; }
-    set disabled(v) { this._off = !!v; if (this.ownerNode) nat.sheetOff(this.ownerNode[ID], this._off); }
+    set disabled(v) { this._off = !!v; if (this.ownerNode) nat.sheetOff(this.ownerNode[ID], this._off); else this._write(); }
     get cssRules() { return this._rules; }
     get rules() { return this._rules; }
     insertRule(text, i = 0) {
@@ -1381,9 +1324,14 @@
     addRule(sel, text, i) { this.insertRule(sel + "{" + text + "}", i === undefined ? this._rules.length : i); return -1; }
     deleteRule(i) { this._rules.splice(placeOf(this._rules, i, this._rules.length - 1), 1); this._write(); }
     removeRule(i = 0) { this.deleteRule(i); }
-    replaceSync(text) { this._rules = rulesOf(text, this, null); this._write(); }
-    replace(text) { this.replaceSync(text); return Promise.resolve(this); }
-    _write() { if (this.ownerNode && this.ownerNode.localName === "style") nat.setText(this.ownerNode[ID], this._rules.map((r) => r._text).join("\n")); }
+    replaceSync(text) {
+      if (!this._made) throw new DOMException("Only the text of a style sheet that a script made can be replaced", "NotAllowedError");
+      const l = rulesOf(String(text), this, null).filter((r) => !(r instanceof CSSImportRule));
+      this._rules.splice(0, Infinity, ...l);
+      this._write();
+    }
+    replace(text) { try { this.replaceSync(text); return Promise.resolve(this); } catch (e) { return Promise.reject(e); } }
+    _write() { if (this._made) shadow.adoptedBy(this); else if (this.ownerNode && this.ownerNode.localName === "style") nat.setText(this.ownerNode[ID], this._rules.map((r) => r._text).join("\n")); }
   }
   // `_text` is the rule as it was written, or as it was changed since.
   class CSSRule {
@@ -1422,7 +1370,8 @@
   class CSSConditionRule extends CSSGroupingRule { get conditionText() { return this._head.replace(/^@[\w-]+\s*/, ""); } }
   class CSSMediaRule extends CSSConditionRule { get media() { return mediaList(this.conditionText); } }
   class CSSSupportsRule extends CSSConditionRule {}
-  class CSSContainerRule extends CSSConditionRule { get containerQuery() { return this.conditionText.replace(/^[^(]*/, ""); } get containerName() { return this.conditionText.replace(/\(.*$/, "").trim(); } }
+  class CSSContainerRule extends CSSConditionRule { get conditionText() { const t = super.conditionText; return t.replace(/(^|[\s(])(STYLE|SCROLL-STATE|AND|OR|NOT)(?=[\s(])/gi, (m) => m.toLowerCase()); } get containerQuery() { return this.conditionText.slice(this.containerName.length).trim(); } get containerName() { const m = /^(?!not[\s(]|style\(|scroll-state\()[^\s(]+/i.exec(this.conditionText); return m ? m[0] : ""; } get conditions() { return this.conditionText ? [Object.freeze({ name: this.containerName, query: this.containerQuery })] : []; } }
+  class CSSStartingStyleRule extends CSSGroupingRule {}
   class CSSLayerBlockRule extends CSSGroupingRule { get name() { return this._head.replace(/^@layer\s*/, ""); } }
   class CSSLayerStatementRule extends CSSRule { get nameList() { return this._text.replace(/^@layer\s*|;$/g, "").split(",").map((n) => n.trim()); } }
   class CSSKeyframeRule extends CSSRule { constructor(...a) { super(...a); this._own = this._body; this._style = declarations(() => this._own, (s) => { this._own = s; this._change(this.keyText + " { " + s + " }"); }, this); } get keyText() { return this._head.split(",").map((k) => { k = k.trim().toLowerCase(); return k === "from" ? "0%" : k === "to" ? "100%" : k; }).join(", "); } set keyText(v) { this._change(v + " { " + this._own + " }"); } get style() { return this._style; } get cssText() { return this.keyText + " { " + this._style.cssText + " }"; } }
@@ -1430,8 +1379,15 @@
   class CSSFontFaceRule extends CSSRule { constructor(...a) { super(...a); this._own = this._body; this._style = declarations(() => this._own, (s) => { this._own = s; this._change("@font-face { " + s + " }"); }, this); } get style() { return this._style; } get cssText() { return "@font-face { " + this._style.cssText + " }"; } }
   class CSSImportRule extends CSSRule { get href() { const m = /(?:url\(\s*)?["']?([^"')\s;]+)/.exec(this._text.replace(/^@import\s*/i, "")); return m ? m[1] : ""; } get media() { return mediaList(this._text.replace(/^@import\s*(url\([^)]*\)|"[^"]*"|'[^']*')\s*|;$/gi, "")); } get styleSheet() { return null; } }
   class CSSNamespaceRule extends CSSRule {}
-  class CSSPropertyRule extends CSSRule { get name() { return this._head.replace(/^@property\s*/, ""); } }
-  const KINDS = [[/^@media\b/i, CSSMediaRule, 4], [/^@supports\b/i, CSSSupportsRule, 12], [/^@container\b/i, CSSContainerRule, 0], [/^@layer\b[^{]*;?$/i, CSSLayerStatementRule, 0], [/^@layer\b/i, CSSLayerBlockRule, 0], [/^@(-webkit-)?keyframes\b/i, CSSKeyframesRule, 7], [/^@font-face\b/i, CSSFontFaceRule, 5], [/^@import\b/i, CSSImportRule, 3], [/^@namespace\b/i, CSSNamespaceRule, 10], [/^@property\b/i, CSSPropertyRule, 0]];
+  class CSSPropertyRule extends CSSRule {
+    get name() { return this._head.replace(/^@property\s*/i, ""); }
+    _of(n) { return nat.style("get", this._body.replace(/(^|;)\s*([\w-]+)\s*:/g, (m, a, k) => a + "--" + k.toLowerCase() + ":"), "--" + n); }
+    get syntax() { return this._of("syntax").replace(/^["']|["']$/g, ""); }
+    get inherits() { return this._of("inherits") === "true"; }
+    get initialValue() { return this._of("initial-value") || null; }
+    get cssText() { const v = this.initialValue; return "@property " + this.name + " { syntax: " + JSON.stringify(this.syntax) + "; inherits: " + this.inherits + ";" + (v === null ? "" : " initial-value: " + v + ";") + " }"; }
+  }
+  const KINDS = [[/^@media\b/i, CSSMediaRule, 4], [/^@supports\b/i, CSSSupportsRule, 12], [/^@container\b/i, CSSContainerRule, 0], [/^@starting-style\b/i, CSSStartingStyleRule, 0], [/^@layer\b[^{]*;?$/i, CSSLayerStatementRule, 0], [/^@layer\b/i, CSSLayerBlockRule, 0], [/^@(-webkit-)?keyframes\b/i, CSSKeyframesRule, 7], [/^@font-face\b/i, CSSFontFaceRule, 5], [/^@import\b/i, CSSImportRule, 3], [/^@namespace\b/i, CSSNamespaceRule, 10], [/^@property\b/i, CSSPropertyRule, 0]];
   for (const [, cls, type] of KINDS) cls._type = type;
   CSSStyleRule._type = 1; CSSKeyframeRule._type = 8;
   const ruleClasses = { StyleSheet, CSSStyleSheet, CSSRuleList, MediaList, CSSRule, CSSGroupingRule, CSSStyleRule, CSSConditionRule, CSSKeyframeRule };
@@ -1461,7 +1417,9 @@
     let s = sheets.get(el);
     const text = el.localName === "style" ? el.textContent : "";
     if (!s || (s._text !== undefined && s._text !== text && text !== s._rules.map((r) => r._text).join("\n"))) {
+      sheeting = true;
       s = new CSSStyleSheet();
+      sheeting = false;
       s.media = mediaList(el.getAttribute("media"));
       s._rules = rulesOf(text, s, null);
       s._text = text;
@@ -1473,7 +1431,7 @@
   }
 
   class DOMException extends Error {
-    constructor(m, n) { super(m || ""); Object.defineProperty(this, "name", { value: n || "Error", configurable: true }); this.code = { NotFoundError: 8, NotSupportedError: 9, SyntaxError: 12, AbortError: 20, QuotaExceededError: 22 }[this.name] || 0; }
+    constructor(m, n) { super(m === undefined ? "" : String(m)); Object.defineProperty(this, "name", { value: n === undefined ? "Error" : String(n && typeof n === "object" ? n.name ?? "Error" : n), configurable: true }); if (n && typeof n === "object" && "cause" in n) this.cause = n.cause; }
   }
 
   // --------------------------------------------------------------- document
@@ -1489,7 +1447,7 @@
       if (id === 0) { this.readyState = "loading"; return; }
       Object.defineProperty(this, "readyState", { value: "complete" });
       others++;
-      if (fresh) { wrappers.set(id, this); this.firstChild.remove(); }
+      if (fresh) { wrappers.set(id, this); kinds.set(id, "application/xml"); this.firstChild.remove(); }
     }
     get currentScript() { return this[ID] === 0 ? wrap(nat.env("script")) : null; }
     get documentElement() { return this[ID] === 0 ? wrap(docIds()[1]) : wrap(nat.near(this[ID], 4)); }
@@ -1527,20 +1485,20 @@
     createComment(t) { return wrap(nat.createText(String(t), true)); }
     createDocumentFragment() { return new DocumentFragment(); }
     createEvent(kind) {
-      const C = { customevent: CustomEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, keyboardevent: KeyboardEvent, uievent: UIEvent, uievents: UIEvent, focusevent: FocusEvent, hashchangeevent: HashChangeEvent }[String(kind).toLowerCase()] || Event;
-      return new C("");
+      const C = { beforeunloadevent: G.BeforeUnloadEvent, compositionevent: G.CompositionEvent, customevent: CustomEvent, devicemotionevent: G.DeviceMotionEvent, deviceorientationevent: G.DeviceOrientationEvent, dragevent: G.DragEvent, event: Event, events: Event, focusevent: FocusEvent, hashchangeevent: HashChangeEvent, htmlevents: Event, keyboardevent: KeyboardEvent, messageevent: MessageEvent, mouseevent: MouseEvent, mouseevents: MouseEvent, storageevent: StorageEvent, svgevents: Event, textevent: G.CompositionEvent, uievent: UIEvent, uievents: UIEvent }[String(kind).toLowerCase()];
+      if (!C) throw new DOMException(`"${kind}" is not a kind of event`, "NotSupportedError");
+      const e = new C("");
+      e._begun = false;
+      return e;
     }
     createRange() { return new dom.api.Range(); }
     createTreeWalker(root, show, filter) { return new TreeWalker(root, show, filter); }
-    createNodeIterator(root, show, filter) { return new NodeIterator(root, show, filter); }
     get implementation() { return implementation; }
-    get styleSheets() { return this.querySelectorAll("style, link[rel~=stylesheet]").map(sheetOf).filter(Boolean); }
-    get adoptedStyleSheets() { return adoptedOnes; }
-    set adoptedStyleSheets(v) { v = [...v]; adoptedList.splice(0, Infinity, ...v); adopt(v); }
+    get styleSheets() { return sheetsIn(this); }
     get doctype() { return wrap(nat.children(this[ID]).find((c) => nat.nodeType(c) === 10)); }
     get fonts() { return { ready: Promise.resolve(), status: "loaded", check: () => true, load: () => Promise.resolve([]), addEventListener() {}, removeEventListener() {}, forEach() {}, add() {}, size: 0 }; }
     get lastModified() { return "01/01/1970 00:00:00"; }
-    get contentType() { return kinds.get(this[ID]) || "text/html"; }
+    get contentType() { return kinds.get(this[ID]) || (this[ID] === 0 && nat.env("xhtml") ? "application/xhtml+xml" : "text/html"); }
     get charset() { return "UTF-8"; }
     get inputEncoding() { return "UTF-8"; }
     get dir() { return this.documentElement ? this.documentElement.dir : ""; }
@@ -1553,7 +1511,7 @@
     get embeds() { return this.querySelectorAll("embed"); }
     get all() { return this.querySelectorAll("*"); }
     get [Symbol.toStringTag]() { return "HTMLDocument"; }
-    get activeElement() { if (this[ID] !== 0) return this.body; return [focused, wrap(nat.env("focus"))].find((e) => e && e.isConnected) || this.body; }
+    get activeElement() { if (this[ID] !== 0) return this.body; return shadow.retarget(focusedNow(), document) || this.body; }
     hasFocus() { return true; }
     get cookie() { return this[ID] === 0 ? nat.env("cookie") : ""; }
     set cookie(v) { if (this[ID] === 0) out("cookie", String(v)); }
@@ -1561,7 +1519,7 @@
     set location(v) { location.href = v; }
     get URL() { return location.href; }
     get documentURI() { return location.href; }
-    get referrer() { return ""; }
+    get referrer() { return this[ID] === 0 ? nat.env("referrer") || "" : ""; }
     get domain() { return location.hostname; }
     get defaultView() { return this[ID] === 0 ? G : null; }
     get visibilityState() { return this[ID] === 0 ? "visible" : "hidden"; }
@@ -1652,20 +1610,6 @@
       if (old.parentNode) old.parentNode.replaceChild(s, old);
     }
   }
-  // Style sheets a script gives the document: a <style> each.
-  let adopted = [];
-  // Pages also `push` to the list.
-  const adoptedList = [];
-  const adoptedOnes = new Proxy(adoptedList, {
-    set(t, p, v) { t[p] = v; if (p === "length" || adopted.length !== t.length || adopted.some((s, i) => s !== t[i])) adopt(t.filter((s) => s instanceof CSSStyleSheet)); return true; },
-    deleteProperty(t, p) { delete t[p]; return true; },
-  });
-  function adopt(list) {
-    for (const s of adopted) if (!list.includes(s) && s.ownerNode) { s.ownerNode.remove(); s.ownerNode = null; }
-    adopted = list;
-    for (const s of list) if (!s.ownerNode && document.head) { s.ownerNode = document.createElement("style"); if (s._off) nat.sheetOff(s.ownerNode[ID], true); s._write(); document.head.appendChild(s.ownerNode); }
-  }
-
   // Walking the tree.
   const NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_FRAGMENT: 1024 };
   class TreeWalker {
@@ -1711,12 +1655,6 @@
     nextSibling() { return this._side(1); }
     previousSibling() { return this._side(-1); }
   }
-  class NodeIterator extends TreeWalker {
-    constructor(...a) { super(...a); this._begun = false; }
-    get referenceNode() { return this.currentNode; }
-    nextNode() { if (!this._begun) { this._begun = true; if (this._test(this.root) === 1) return this.root; } return this._step(1); }
-    detach() {}
-  }
   const document = new Document(0);
   wrappers.set(document[ID], document);
 
@@ -1730,7 +1668,9 @@
     }
     for (let i = 1; i < l.length; i += 2) xmlNames.set(l[i], l[i + 1]);
     if (xml) kinds.set(l[0], type);
-    return wrap(l[0]);
+    const d = wrap(l[0]);
+    standards.at(d, document.URL);
+    return d;
   };
   const implementation = {
     createHTMLDocument(t) { const d = readDocument("<!DOCTYPE html><html><head></head><body></body></html>", "text/html"); if (t !== undefined) d.title = String(t); return d; },
@@ -1748,7 +1688,9 @@
       return readDocument(String(text), type);
     }
   }
-  class XMLSerializer { serializeToString(n) { return n.nodeType === 3 ? n.data : n.outerHTML || (n.documentElement ? n.documentElement.outerHTML : ""); } }
+  // An empty one of the given kind.
+  const newDocument = (type) => { const id = nat.newDoc("<x/>", true)[0], d = wrap(id); d.firstChild.remove(); kinds.set(id, type); return d; };
+  class XMLSerializer { serializeToString(n) { if (!(n instanceof Node) && !(n instanceof Attr)) throw new TypeError("The value is not a node"); return standards.serialize(n); } }
 
   // Changes to the tree, for those who watch it. All go through the natives.
   const watchers = new Set();
@@ -1778,8 +1720,12 @@
   };
   const flush = () => {
     flushing = false;
+    const slots = shadow.slotsChanged();
     for (const w of [...watchers]) { const r = w.takeRecords(); if (r.length) try { w._cb.call(w, r, w); } catch (e) { reportError(e); } }
+    for (const id of slots) dispatchEvent(wrap(id), new Event("slotchange", { bubbles: true }));
   };
+  // What is in slots may change: that is told together with the rest.
+  const stir = () => { if (!flushing) { flushing = true; microtask(flush); } };
   const watch = () => {
     const raw = { ...nat };
     nat.setAttr = (id, n, v) => {
@@ -2243,9 +2189,23 @@
   const more = makeMore(nat, { ID, Element, Document, Event, UIEvent, MouseEvent, EventTarget, DOMException, AbortSignal, dispatchEvent, addTimer, clearTimer, reportError, rectOf, handlersOf: net.handlersOf,
     setStyle: (el, k, v) => { if (k.startsWith("--")) el.style.setProperty(k, v); else el.style[k] = v; }, watched: (f) => { onChange = f; } });
   const { matchMedia } = more;
-  const dom = makeDom(nat, { ID, document, wrap, list, elements, live, Node, Element, HTMLElement, Document, Event, EventTarget, MouseEvent, UIEvent, KeyboardEvent, PointerEvent, SubmitEvent, DOMException, DOMTokenList, NodeList, HTMLCollection, FormData: net.api.FormData, URL,
-    dispatchEvent, addTimer, reflect, more, out, scrollX: () => 0,
+  const dom = makeDom(nat, { components: () => shadow, ID, document, wrap, list, elements, live, Node, Element, HTMLElement, Document, Event, EventTarget, MouseEvent, UIEvent, KeyboardEvent, PointerEvent, SubmitEvent, DOMException, DOMTokenList, NodeList, HTMLCollection, FormData: net.api.FormData, URL,
+    dispatchEvent, addTimer, reflect, more, out, scrollX: () => 0, track: (t) => { track = t; }, Attr,
     classes: { ...plainClasses, HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLAnchorElement, HTMLImageElement, HTMLScriptElement } });
+  shadow = makeShadow(nat, { ID, G, wrap, wrappers, document, Node, Element, HTMLElement, HTMLUnknownElement, HTMLSlotElement: plainClasses.HTMLSlotElement, Document, DocumentFragment, Text, Event, CSSStyleSheet, DOMException, DOMTokenList, dispatchEvent, reportError, list, plainNames: byTag, cssIdent, readDocument, sheetsIn, out,
+    making: () => wrapping, focused: focusedNow, others: () => others > 0, stir: () => { stirring = true; stir(); } });
+  const { ShadowRoot } = shadow;
+  wrapping = true;
+  const customElements = new shadow.CustomElementRegistry();
+  wrapping = false;
+  const changedText = dom.texts;
+  const standards = makeStandards(nat, { ID, document, wrap, live, wrappers, Node, Element, HTMLElement, Document, DocumentType, DocumentFragment, CharacterData, Text, Comment, Attr, DOMTokenList, DOMException, NodeFilter, xmlNames, namespaces, kinds, svgNames: SVG_NAMES,
+    baseURL, cssIdent, URL, isAbroad, newDocument, changed: changedText, others: () => others, address: () => nat.env("url"), holds: (n, p) => shadow.holds(n, p), stocked: () => stocked, inert: () => inert || (inert = newDocument("text/html")), hostIn: (id) => (shadow.any() ? wrap(nat.hostOf(id)) : null), adopted: (...a) => adoptedBy(...a),
+    plain: { importNode: Document.prototype.importNode, adoptNode: Document.prototype.adoptNode, cloneNode: Node.prototype.cloneNode, contains: Node.prototype.contains },
+    classes: { ...plainClasses, HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLAnchorElement, HTMLImageElement, HTMLScriptElement, HTMLTemplateElement, HTMLCanvasElement, SVGElement, NamedNodeMap, HTMLCollection, TreeWalker, ShadowRoot } });
+  const adoptedBy = shadow.finish(standards);
+  for (const k of ["insertBefore", "removeChild", "remove", "cloneNode", "contains"]) basic[k] = Node.prototype[k];
+  const motion = makeMotion(nat, { ID, G, wrap, Element, Event, EventTarget, DOMException, Document, document, dispatchEvent, handlersOf: net.handlersOf, reportError, microtask, events: more.api });
   const art = makeCanvas(nat, { ID, HTMLCanvasElement, HTMLImageElement, DOMException, DOMMatrix: dom.api.DOMMatrix, ImageData: more.api.ImageData, Blob, bytesOf: net.bytesOf, EventTarget, addTimer,
     rightToLeft: (el) => nat.computed(el[ID], "direction") === "rtl", moreContexts: (...a) => webgl.context(...a) });
   const webgl = makeWebGL(nat, { ID, Event, DOMException, dispatchEvent, later: (f) => addTimer(f, 0, [], false),
@@ -2476,21 +2436,20 @@
     screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 },
     visualViewport: Object.assign(new EventTarget(), { offsetLeft: 0, offsetTop: 0, pageLeft: 0, scale: 1 }),
     localStorage: storage("local"), sessionStorage: storage("session"),
-    Window: class Window extends EventTarget { static [Symbol.hasInstance](w) { return w === G; } },
+    Window,
     Node, Element, HTMLElement, HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLAnchorElement, HTMLImageElement,
     HTMLFormElement, HTMLTemplateElement, HTMLScriptElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLCanvasElement, ...plainClasses,
-    SVGElement, ...svgClasses, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentType, DocumentFragment, ShadowRoot: class ShadowRoot extends DocumentFragment {}, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
+    SVGElement, ...svgClasses, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentType, DocumentFragment, ShadowRoot, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, HashChangeEvent, PopStateEvent, MessageEvent, StorageEvent,
     ErrorEvent, CloseEvent, PromiseRejectionEvent, ...more.api,
-    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...art.api, ...idb.api, ...service.api, caches: service.caches, TreeWalker, NodeIterator, NodeFilter,
-    CSS: { escape: cssIdent, supports: (p, v) => v === undefined ? nat.supports("", String(p)) : nat.supports(String(p), String(v)) },
+    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...motion.api, ...art.api, ...idb.api, ...service.api, caches: service.caches, TreeWalker, NodeFilter, ...standards.api,
+    CSS: { escape: cssIdent, supports: (p, v) => v === undefined ? nat.supports("", String(p)) || nat.supports("", "(" + p + ")") : nat.supports(String(p), String(v)) },
     DOMTokenList, Storage, URL, URLSearchParams, AbortController, AbortSignal, ...streams.api, ...net.api, ...xpath, WebSocket,
     MutationObserver, WebKitMutationObserver: MutationObserver, PerformanceObserver: Observer,
     setTimeout: (f, ms, ...a) => addTimer(f, ms, a, false),
     setInterval: (f, ms, ...a) => addTimer(f, ms, a, true),
     clearTimeout: clearTimer, clearInterval: clearTimer,
-    requestAnimationFrame: (f) => addTimer(() => f(nat.env("now")), 16, [], false),
-    cancelAnimationFrame: clearTimer,
+    requestAnimationFrame: motion.requestAnimationFrame, cancelAnimationFrame: motion.cancelAnimationFrame,
     requestIdleCallback: (f) => addTimer(() => f({ didTimeout: false, timeRemaining: () => 10 }), 1, [], false),
     cancelIdleCallback: clearTimer,
     queueMicrotask: (f) => { if (typeof f !== "function") throw new TypeError("queueMicrotask needs a function"); microtask(f); },
@@ -2527,6 +2486,9 @@
   const secure = () => /^(https|coggg|file):|^http:\/\/(localhost|[^/:]+\.localhost|127(\.\d+){3}|\[::1\])(:\d+)?\//i.test(nat.env("url"));
   Object.defineProperty(G, "isSecureContext", { get: secure, configurable: true });
   Object.defineProperty(G, "origin", { get: () => nat.env("origin") || location.origin, configurable: true });
+  // `location = address` goes there.
+  delete api.location;
+  Object.defineProperty(G, "location", { get: () => location, set: v => { location.href = v; }, enumerable: true, configurable: true });
   Object.defineProperty(G, "event", { get: () => told, set(v) { Object.defineProperty(G, "event", { value: v, writable: true, configurable: true }); }, configurable: true });
   for (const k of ["screenX", "screenY", "screenLeft", "screenTop"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
   for (const [k, v] of Object.entries(api)) {
@@ -2542,17 +2504,14 @@
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
     Object.defineProperty(G, name, { value: C, writable: true, configurable: true });
   }
-  // Often called without `window.`, so `this` can't be relied on.
-  G.addEventListener = (...a) => EventTarget.prototype.addEventListener.apply(G, a);
-  G.removeEventListener = (...a) => EventTarget.prototype.removeEventListener.apply(G, a);
-  G.dispatchEvent = (ev) => dispatchEvent(G, ev);
 
   // ------------------------------------------------------ shell entry points
   const hidden = (name, f) => Object.defineProperty(G, name, { value: f, writable: false, enumerable: false, configurable: false });
   const telling = (name, f) => hidden(name, (...a) => { endTurn(); direct = true; try { return f(...a); } finally { direct = false; } });
   // An element with an id is reachable by that name: `<p id=total>` as
   // `total`, unless a script or the browser uses the name.
-  Object.setPrototypeOf(G, new Proxy(Object.getPrototypeOf(G), {
+  Object.setPrototypeOf(G, Window.prototype);
+  Object.setPrototypeOf(Window.prototype, new Proxy(EventTarget.prototype, {
     has(t, k) { return Reflect.has(t, k) || (typeof k === "string" && !k.startsWith("__") && (nat.byId(k) >= 0 || windows.named(k) !== undefined)); },
     get(t, k, r) {
       if (Reflect.has(t, k) || typeof k !== "string" || k.startsWith("__")) return Reflect.get(t, k, r);
@@ -2573,7 +2532,10 @@
     for (const [scope, names] of Object.entries(map.scopes || {})) add(scope, names);
     return out.join("\n");
   });
+  let fixed = false;
   hidden("__coggg_scriptDone", () => {
+    // A worker has put one of its own in its place before this.
+    if (!fixed) { fixed = true; Object.defineProperty(G, "location", { configurable: false }); }
     if (!written) return;
     const w = written;
     written = null;
@@ -2670,7 +2632,7 @@
     const was = under;
     if (now !== was) {
       under = now;
-      const ups = (el) => { const l = []; for (let e = el; e instanceof Element; e = e.parentElement) l.push(e); if (el) l.push(document); return l; };
+      const ups = (el) => { const l = []; for (let e = el; e instanceof Element; e = shadow.around(e)) l.push(e); if (el) l.push(document); return l; };
       const [left, come] = [ups(was), ups(now)];
       if (was) {
         both(was, "out", { relatedTarget: now });
@@ -2711,6 +2673,8 @@
       endTurn();
     }
   });
+  hidden("__coggg_frame", (now, notes) => { endTurn(); motion.frame(now, notes); nat.drain(); endTurn(); });
+  hidden("__coggg_wantsFrame", () => motion.wants());
   hidden("__coggg_busy", () => ready.length > 0 || later.length > 0);
   hidden("__coggg_nextTimer", () => {
     return ready.length || later.length ? 0 : timers.length ? timers[0].due : -1;

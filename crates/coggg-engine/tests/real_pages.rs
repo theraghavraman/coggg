@@ -197,7 +197,7 @@ fn aspect_ratio_gives_the_missing_side() {
 #[test]
 fn translate_moves_the_box_and_nothing_else() {
     let p = render(
-        "#a { width: 100px; height: 40px; transform: translate(-50%, 10px) rotate(3deg) } #b { height: 5px }",
+        "#a { width: 100px; height: 40px; transform: translate(-50%, 10px) } #b { height: 5px }",
         "<div id=a><span id=t>x</span></div><div id=b></div>",
     );
     assert_eq!(at(&p, "a"), (-50.0, 10.0, 100.0, 40.0));

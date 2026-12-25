@@ -1,10 +1,46 @@
 # Changelog
 
-## Unreleased
+## 3.5.0
 
-- The JavaScript engine is no longer copied into this repository. It comes
+A score for every change, styles that move, components, Arabic and Hindi,
+HTTP/2, and frames of other sites in processes of their own.
+
+- **The public web tests run on every push** (web-platform-tests, 3,428
+  files). 3.4.0 passed 61,881 of its checks, 3.5.0 passes 90,548 of 108,584,
+  83.4 %. The run's page shows the score and what got better or worse, and the
+  run fails when something that passed no longer does. See CONTRIBUTING.md.
+- **Styles that move and turn.** CSS animations and transitions, the Web
+  Animations interface, `transform` with `rotate`, `scale`, `translate` and
+  perspective, `filter` and `backdrop-filter`, `mix-blend-mode` and
+  `clip-path`.
+- **Layout.** Columns, container queries and subgrid.
+- **Components.** Shadow trees with slots, styles of their own, `::part`,
+  `::slotted`, `:host`, events that keep their inside to themselves, custom
+  elements in all their forms, declarative shadow trees.
+- **Arabic, Hebrew, Hindi and other scripts.** Letters join, vowel signs stand
+  where they belong, text from right to left (`dir`, bidirectional text) in
+  pages, tables, lists and form fields, lines that break as the language
+  wants.
+- **Faster pages.** HTTP/2, with many requests at a time over one connection,
+  and connections that are kept for the next request.
+- **Frames of other sites are in processes of their own.** A page can't share a
+  process with an advert or a payment form of another site any more. Mouse,
+  keyboard, menus, messages and ports go between them through the window,
+  and a room gets nothing of another site whatever it says about frames.
+- **Referrers.** Servers learn where a request comes from as in other
+  browsers, with `Referrer-Policy`, `referrerpolicy` and `rel=noreferrer`.
+  Before, CoGgg sent no `Referer`, which some sites need.
+- **`location = address` goes there.** It did nothing before, and many pages
+  use it.
+- Right clicks work in frames, Back and Forward go through the pages of a frame
+  whose tab is in a room, and Tab goes through links as well as fields.
+- Sizes and addresses that scripts ask for (`link.href` and many others) are as
+  the standards say.
+- **The JavaScript engine is 0.4.0** and turns WebAssembly and regular
+  expressions into machine code, too; programs in WebAssembly run five to
+  sixteen times as fast. It is no longer copied into this repository but comes
   from [its own](https://github.com/theraghavraman/coggg-js), at a fixed
-  version, 0.3.2: the same code as in 3.4.0.
+  version.
 - **`min()`, `max()` and `clamp()` with percentages** work, sums and nested
   functions included: `width: min(1180px, 100% - 40px)`, which many sites
   use for their main column, was ignored, so the page lost its side margins.

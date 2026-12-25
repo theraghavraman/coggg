@@ -5,6 +5,7 @@
 use super::*;
 use crate::mail::office;
 use coggg_browser::extensions::When;
+use coggg_browser::referrer::Asker;
 use coggg_browser::scriptnet::{ScriptPart, ScriptResponse};
 use coggg_browser::Place;
 use coggg_engine::dom::Document;
@@ -19,6 +20,9 @@ use std::sync::atomic::Ordering;
 /// Most navigations scripts may start for one page load (stops redirect
 /// loops written in script).
 const MAX_SCRIPT_NAVIGATIONS: u32 = 5;
+
+/// How long a frame is shown, in milliseconds.
+const FRAME_MS: f64 = 1000.0 / 60.0;
 
 /// Most events told to scripts while they still handle another: two fields
 /// that send the focus to each other would go on forever.
@@ -160,6 +164,74 @@ impl BrowserApp {
         self.run_page_scripts();
     }
 
+    /// Bring the clock of the page's animations up to date before its
+    /// styles are worked out.
+    pub(crate) fn sync_clock(&self) {
+        if let Some(p) = &self.page {
+            p.styled.doc.motion.lock().at_least(self.script_now_ms());
+        }
+    }
+
+    /// Whether the page wants to be drawn again before long: something in
+    /// it moves, or its scripts asked.
+    fn wants_frame(&mut self) -> bool {
+        let Some(p) = &self.page else { return false };
+        // What isn't laid out yet can't begin to move.
+        (p.styled.moves() && self.rendering.is_none())
+            || p.styled.doc.motion.lock().waits()
+            || self.script.as_mut().is_some_and(|s| s.wants_frame())
+    }
+
+    /// Animations go on, and scripts that wait for the next frame have
+    /// their turn.
+    fn run_frame(&mut self) {
+        let now = self.script_now_ms();
+        if now < self.last_frame + FRAME_MS - 0.5 && now >= self.last_frame {
+            return;
+        }
+        if !self.wants_frame() {
+            return;
+        }
+        self.last_frame = now;
+        let _ = self.rendering();
+        if let Some(p) = &self.page {
+            p.styled.doc.motion.lock().tick(now);
+        }
+        self.move_page();
+        let news = self.page.as_ref();
+        let news = news.is_some_and(|p| p.styled.doc.motion.lock().has_news());
+        let asked = self.script.as_mut().is_some_and(|s| s.wants_frame());
+        if self.script.is_none() || !(news || asked) {
+            if let Some(p) = self.page.as_ref().filter(|_| news) {
+                // Nobody listens.
+                p.styled.doc.motion.lock().take_notices();
+            }
+            return;
+        }
+        if let Some(out) = self.with_scripts(|ps, doc, env| ps.frame(doc, env)) {
+            self.apply_script_outcome(out);
+        }
+    }
+
+    /// Bring what is shown to where animations are now.
+    pub(crate) fn move_page(&mut self) {
+        let (Some((_, r)), Some(p)) = (&mut self.rendering, &mut self.page) else {
+            return;
+        };
+        if p.restyle_due.is_some() {
+            // All is worked out anew anyway.
+            return;
+        }
+        let url = p.url.clone();
+        let fonts = &*self.fonts;
+        let moved =
+            coggg_browser::crash::guard("animating the page", Some(&url), || p.animate(r, fonts));
+        if moved.is_ok_and(|m| m != coggg_engine::style::Moved::Nothing) {
+            self.text_map = Some(coggg_engine::textmap::TextMap::build(&r.layout));
+            self.layout_serial += 1;
+        }
+    }
+
     fn script_env(&mut self) -> Env {
         let view = self.view_rect();
         let laid_out = self.rendering.is_some();
@@ -194,9 +266,14 @@ impl BrowserApp {
             base: page
                 .filter(|p| p.alias.is_some())
                 .map(|p| p.base_url().to_string()),
+            referrer: page.map(|p| p.referrer.clone()).unwrap_or_default(),
             cookie: page.map_or(String::new(), |p| self.fetcher.script_cookies(&p.url)),
             now_ms: self.script_now_ms(),
-            focus: self.control_focus.as_ref().map(|f| f.node),
+            focus: self
+                .control_focus
+                .as_ref()
+                .map(|f| f.node)
+                .or(self.script_focus),
             caret: self.field_selection(),
             history_state: self.nav.history.state().map(str::to_string),
             history_length: self.nav.history.entries().len(),
@@ -246,12 +323,16 @@ impl BrowserApp {
             url: url.clone(),
         })));
         self.measured = None;
+        let (clock, offset) = (self.script_clock, self.script_clock_offset);
         env.measure = Some(Measure(Rc::new(move |doc: &mut Document| {
+            let now = clock.elapsed().as_secs_f64() * 1000.0 + offset;
+            doc.motion.lock().at_least(now);
             let mut bench = rest.borrow_mut();
             let (page, last) = &mut *bench;
             std::mem::swap(&mut page.styled.doc, doc);
             page.styled.viewport_height = view.1;
             let laid = coggg_browser::crash::guard("measuring for a script", Some(&url), || {
+                page.styled.begin();
                 page.styled.restyle();
                 page.render(view.0, &*fonts)
             });
@@ -387,7 +468,7 @@ impl BrowserApp {
         let links: Vec<(NodeId, &str)> = page
             .styled
             .doc
-            .find_all("link")
+            .find_shown("link")
             .into_iter()
             .filter_map(|n| {
                 let loaded = page.styled.has_link_sheet(n) || rel(n, "preload");
@@ -536,6 +617,7 @@ impl BrowserApp {
                 }
             });
         }
+        self.run_frame();
     }
 
     /// Whether the page's scripts have more to do at once, not at a time.
@@ -560,7 +642,11 @@ impl BrowserApp {
         let worlds = self.worlds.iter_mut().map(|w| &mut w.script);
         let all = worlds.chain([&mut self.script]).flatten();
         let timer = all.filter_map(|s| s.next_timer()).min_by(f64::total_cmp);
-        let timer = timer.map(|t| Duration::from_millis((t - now).max(0.0) as u64));
+        let frame = self
+            .wants_frame()
+            .then(|| (self.last_frame + FRAME_MS).min(now + FRAME_MS));
+        let timer = timer.into_iter().chain(frame).min_by(f64::total_cmp);
+        let timer = timer.map(|t| Duration::from_micros(((t - now).max(0.0) * 1e3) as u64));
         // The page may also be about to go elsewhere by itself.
         let refresh = self.refresh_in().filter(|_| self.loading.is_none());
         if (self.images_news && self.script.is_some()) || self.frames_have_news() {
@@ -785,6 +871,10 @@ impl BrowserApp {
             return;
         };
         if page.restyle_due.take().is_some() {
+            let now = self.script_clock.elapsed().as_secs_f64() * 1000.0;
+            let mut motion = page.styled.doc.motion.lock();
+            motion.at_least(now + self.script_clock_offset);
+            drop(motion);
             page.styled.restyle();
             self.rendering = None;
             self.text_map = None;
@@ -923,6 +1013,9 @@ impl BrowserApp {
         if out.stored {
             self.fetcher.storage_changed_in(&page_url, self.tab_id);
         }
+        if out.moved && !out.mutated {
+            self.move_page();
+        }
         if out.painted {
             let wants = |p: &Page| p.styled.canvas_wants_fonts();
             if self.page.as_ref().is_some_and(wants) {
@@ -1034,8 +1127,16 @@ impl BrowserApp {
         }
         self.follow_field();
         match out.focus {
-            Some(Some(n)) => self.focus_from_script(n),
-            Some(None) => self.blur_control(),
+            Some(Some(n)) => {
+                self.focus_told = true;
+                self.focus_from_script(n);
+                self.focus_told = false;
+            }
+            Some(None) => {
+                self.focus_told = true;
+                self.blur_control();
+                self.focus_told = false;
+            }
             None => {}
         }
         if let Some((node, a, b)) = out.caret {
@@ -1095,7 +1196,10 @@ impl BrowserApp {
         match a.kind.as_str() {
             "window-go" | "window-open" => {
                 let Some(page) = &self.page else { return };
-                let from = page.url.clone();
+                let from = Asker {
+                    url: page.url.clone(),
+                    policy: page.referrer_policy(),
+                };
                 let url = match text(0) {
                     "" | "about:blank" => Url::parse("about:blank"),
                     u => Url::parse(u),
@@ -1158,7 +1262,7 @@ impl BrowserApp {
     }
 
     /// `element.click()` / `form.submit()` from script: the default action.
-    fn activate_from_script(&mut self, node: NodeId) {
+    pub(crate) fn activate_from_script(&mut self, node: NodeId) {
         let Some(page) = self.page.as_ref() else {
             return;
         };
@@ -1169,7 +1273,7 @@ impl BrowserApp {
         }
         if let Some(Ok(u)) = page.link_target(node) {
             let target = self.link_goes(node);
-            self.go(u, None, &target);
+            self.go_from(node, u, None, &target);
             return;
         }
         if let Some(kind) = coggg_engine::forms::control_type(doc, node) {

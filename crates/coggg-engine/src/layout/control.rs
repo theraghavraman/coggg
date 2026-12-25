@@ -10,37 +10,134 @@ use super::Ctx;
 use crate::css::values::Color;
 use crate::dom::NodeId;
 use crate::forms::{self, ControlType};
-use crate::style::{fmt_size, format_px as px, Size};
-use crate::text::FontSpec;
+use crate::style::{fmt_size, format_px as px, Size, TextAlign};
+use crate::text::{FontSpec, TextMeasurer};
 
 /// What to draw inside a form control's content box.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlPaint {
     pub kind: ControlType,
+    /// `appearance: none`: without what the browser adds of its own.
+    pub plain: bool,
     /// Lines of text with their widths: the value, the placeholder, a
     /// button's label or the chosen option. A text area's value is
     /// wrapped to its width.
     pub lines: Vec<(String, f32)>,
+    /// The byte of the text each of `lines` begins at.
+    pub starts: Vec<usize>,
     /// `lines` is the placeholder (drawn grey).
     pub placeholder: bool,
     pub checked: bool,
     pub disabled: bool,
-    /// How far a one-line field's text is scrolled left so its end shows.
-    pub scroll_x: f32,
+    /// Which share of a line's free room is on its left: 0, ½ or 1.
+    pub align: f32,
     pub line_height: f32,
     /// Offset from the top of a line to its baseline.
     pub baseline: f32,
     pub font: FontSpec,
     pub color: Color,
-    /// A list box (`<select multiple>` or `size` > 1): each option's label
-    /// and whether it is selected.
-    pub rows: Vec<(String, bool)>,
+    /// A list box (`<select multiple>` or `size` > 1): each option's label,
+    /// its width and whether it is selected.
+    pub rows: Vec<(String, f32, bool)>,
     /// `<input type=color>`: the chosen colour.
     pub swatch: Option<Color>,
     /// `<input type=range>`: where the thumb sits, 0 to 1.
     pub fraction: f32,
     /// `<input type=file>`: width of its "Choose File" button.
     pub file_button_w: f32,
+}
+
+impl ControlPaint {
+    /// Where line `i` begins in a box `width` wide. Of a line that is too
+    /// long the end shows, where people type, and of a placeholder its
+    /// beginning.
+    pub fn line_x(&self, i: usize, width: f32) -> f32 {
+        let free = width - self.lines.get(i).map_or(0.0, |l| l.1);
+        if free >= 0.0 {
+            return free * self.align;
+        }
+        let wraps = self.kind == ControlType::TextArea;
+        if (self.placeholder || wraps) == self.font.rtl {
+            free
+        } else {
+            0.0
+        }
+    }
+
+    /// The line the caret is in when it stands before byte `at`.
+    fn line_of(&self, at: usize) -> usize {
+        self.starts.partition_point(|s| *s <= at).max(1) - 1
+    }
+
+    /// Where the caret stands before byte `at` of the text: px from the left
+    /// edge of a box `width` wide, and the line.
+    pub fn caret(&self, m: &dyn TextMeasurer, width: f32, at: usize) -> (f32, usize) {
+        let i = self.line_of(at);
+        let Some((line, _)) = self.lines.get(i).filter(|_| !self.placeholder) else {
+            return (width * self.align, 0);
+        };
+        let at = at - self.starts[i];
+        let stops = m.stops(line, &self.font);
+        let stop = stops.iter().rev().find(|s| s.0 <= at);
+        (self.line_x(i, width) + stop.map_or(0.0, |s| s.1), i)
+    }
+
+    /// What to mark for the bytes `from..to`: the line, and px from the left
+    /// edge. In a line with both directions they may stand apart.
+    pub fn marks(
+        &self,
+        m: &dyn TextMeasurer,
+        width: f32,
+        from: usize,
+        to: usize,
+    ) -> Vec<(usize, f32, f32)> {
+        let mut out: Vec<(usize, f32, f32)> = Vec::new();
+        for (i, (line, w)) in self.lines.iter().enumerate().skip(self.line_of(from)) {
+            let start = self.starts[i];
+            if start >= to {
+                break;
+            }
+            let left = self.line_x(i, width);
+            for s in m.stops(line, &self.font).windows(2) {
+                if start + s[0].0 < from || start + s[0].0 >= to || s[0].1 == s[1].1 {
+                    continue;
+                }
+                let (a, b) = (left + s[0].1.min(s[1].1), left + s[0].1.max(s[1].1));
+                match out.last_mut().filter(|l| l.0 == i) {
+                    Some(l) if (l.2 - a).abs() < 0.01 => l.2 = b,
+                    Some(l) if (l.1 - b).abs() < 0.01 => l.1 = a,
+                    _ => out.push((i, a, b)),
+                }
+            }
+            // The end of the line itself is chosen too, where Enter was hit.
+            let end = start + line.len();
+            if to > end && self.starts.get(i + 1).is_some_and(|n| *n > end) {
+                match self.font.rtl {
+                    true => out.push((i, 0.0, left)),
+                    false => out.push((i, left + w, width)),
+                }
+            }
+        }
+        out
+    }
+
+    /// The byte of the text before which the caret stands after a click at
+    /// `x` in the line `i`.
+    pub fn byte_at(&self, m: &dyn TextMeasurer, width: f32, i: usize, x: f32) -> usize {
+        let i = i.min(self.lines.len().max(1) - 1);
+        let Some((line, _)) = self.lines.get(i).filter(|_| !self.placeholder) else {
+            return 0;
+        };
+        let x = x - self.line_x(i, width);
+        let mut stops = m.stops(line, &self.font);
+        // The next line begins where this one ends if it was cut in two.
+        if self.starts.get(i + 1) == Some(&(self.starts[i] + line.len())) && stops.len() > 1 {
+            stops.pop();
+        }
+        let near =
+            |a: &&(usize, f32), b: &&(usize, f32)| (a.1 - x).abs().total_cmp(&(b.1 - x).abs());
+        self.starts[i] + stops.iter().min_by(near).map_or(0, |s| s.0)
+    }
 }
 
 /// Grey of placeholder and disabled text.
@@ -54,41 +151,46 @@ pub const PLACEHOLDER: Color = Color {
 /// Width reserved for a drop-down's arrow.
 pub const SELECT_ARROW_W: f32 = 18.0;
 
-fn wrap(ctx: &Ctx, text: &str, font: &FontSpec, width: f32) -> Vec<(String, f32)> {
-    let mut out = Vec::new();
+/// The lines of a text area's text, and where each begins.
+fn wrap(ctx: &Ctx, text: &str, font: &FontSpec, width: f32) -> (Vec<(String, f32)>, Vec<usize>) {
+    let measure = |t: &str| ctx.measurer.width(t, font);
+    let (mut lines, mut starts) = (Vec::new(), Vec::new());
+    let mut para_at = 0;
     for para in text.split('\n') {
-        let mut line = String::new();
-        for word in para.split_inclusive(' ') {
-            let candidate = format!("{line}{word}");
-            if !line.is_empty() && ctx.measurer.width(candidate.trim_end(), font) > width {
-                let w = ctx.measurer.width(&line, font);
-                out.push((std::mem::take(&mut line), w));
-                // A word longer than the line is broken by character.
-                let mut rest = word.to_string();
-                while ctx.measurer.width(rest.trim_end(), font) > width && rest.chars().count() > 1
-                {
-                    let mut cut = String::new();
-                    for c in rest.chars() {
-                        let mut next = cut.clone();
-                        next.push(c);
-                        if ctx.measurer.width(&next, font) > width && !cut.is_empty() {
-                            break;
-                        }
+        // The line so far, as bytes of the paragraph.
+        let (mut from, mut to) = (0, 0);
+        let mut put = |from: usize, to: usize| {
+            lines.push((para[from..to].to_string(), measure(&para[from..to])));
+            starts.push(para_at + from);
+        };
+        for (at, word) in para.split_inclusive(' ').scan(0, |at, w| {
+            *at += w.len();
+            Some((*at - w.len(), w))
+        }) {
+            let end = at + word.len();
+            if measure(para[from..end].trim_end()) > width {
+                if to > from {
+                    put(from, to);
+                    from = to;
+                }
+                // A word longer than the line is cut where it must be.
+                while measure(para[from..end].trim_end()) > width {
+                    let cuts = para[from..end].char_indices().map(|(i, _)| from + i);
+                    let mut cuts = cuts.skip(1).peekable();
+                    let Some(mut cut) = cuts.next() else { break };
+                    while let Some(next) = cuts.next_if(|n| measure(&para[from..*n]) <= width) {
                         cut = next;
                     }
-                    let w = ctx.measurer.width(&cut, font);
-                    rest = rest[cut.len()..].to_string();
-                    out.push((cut, w));
+                    put(from, cut);
+                    from = cut;
                 }
-                line = rest;
-            } else {
-                line = candidate;
             }
+            to = end;
         }
-        let w = ctx.measurer.width(&line, font);
-        out.push((line, w));
+        put(from, to);
+        para_at += para.len() + 1;
     }
-    out
+    (lines, starts)
 }
 
 /// Size the control `node`; see [`super::replaced::size_image`] for the
@@ -103,7 +205,8 @@ pub(crate) fn size_control(
     let st = ctx.style(node);
     let el = doc.element(node).expect("control element");
     let kind = forms::control_type(doc, node).unwrap_or(ControlType::Text);
-    let font = ctx.font(node);
+    let mut font = ctx.font(node);
+    font.rtl = st.rtl;
     let vm = ctx.measurer.metrics(&font);
     let lh = st.line_height_px().max(vm.ascent + vm.descent);
     let baseline = (lh - (vm.ascent + vm.descent)) / 2.0 + vm.ascent;
@@ -118,11 +221,19 @@ pub(crate) fn size_control(
     let mut steps = Vec::new();
     let mut paint = ControlPaint {
         kind,
+        plain: !st.looks_native(),
         lines: Vec::new(),
+        starts: vec![0],
         placeholder: false,
         checked: forms::is_checked(doc, node),
         disabled,
-        scroll_x: 0.0,
+        align: match st.text_align {
+            TextAlign::Center => 0.5,
+            TextAlign::Right => 1.0,
+            TextAlign::Left => 0.0,
+            TextAlign::Start | TextAlign::Justify => st.rtl as u8 as f32,
+            TextAlign::End => !st.rtl as u8 as f32,
+        },
         line_height: lh,
         baseline,
         font,
@@ -164,7 +275,10 @@ pub(crate) fn size_control(
             let widest = opts.iter().map(|o| measure(&o.label)).fold(0.0, f32::max);
             let rows = forms::select_rows(doc, node);
             if rows > 1 {
-                paint.rows = opts.iter().map(|o| (o.label.clone(), o.selected)).collect();
+                paint.rows = opts
+                    .iter()
+                    .map(|o| (o.label.clone(), measure(&o.label), o.selected))
+                    .collect();
                 (
                     widest + 8.0,
                     rows as f32 * lh,
@@ -295,13 +409,10 @@ pub(crate) fn size_control(
                 paint.color = PLACEHOLDER;
             }
             if kind == ControlType::TextArea {
-                paint.lines = wrap(ctx, &shown, &font, width.max(cw));
+                (paint.lines, paint.starts) = wrap(ctx, &shown, &font, width.max(cw));
             } else {
                 let one = shown.replace(['\r', '\n'], "");
                 let w = measure(&one);
-                if w > width && !paint.placeholder {
-                    paint.scroll_x = w - width;
-                }
                 paint.lines = vec![(one, w)];
             }
         }

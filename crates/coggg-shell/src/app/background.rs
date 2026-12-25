@@ -78,7 +78,9 @@ impl BrowserApp {
 
     /// Tell the pages what was left for them.
     pub fn read_mail(&mut self) {
-        for l in self.mail.take() {
+        // One by one: what is left may go on to somebody else meanwhile.
+        for _ in 0..self.mail.len() {
+            let Some(l) = self.mail.take_one() else { break };
             if let What::Wish(w) = l.what {
                 self.do_wish(*w);
                 continue;
@@ -89,6 +91,9 @@ impl BrowserApp {
             } else {
                 self.elsewhere(whose, |app| app.hand_over(l));
             }
+        }
+        if !self.mail.is_empty() {
+            self.mail.nudge_window();
         }
         self.sync_extensions();
     }

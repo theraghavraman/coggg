@@ -89,7 +89,8 @@ pub(crate) fn paint_control(
     match c.kind {
         ControlType::Text | ControlType::Password => {
             if let Some((s, _)) = c.lines.first() {
-                text(out, content.x - c.scroll_x, one_baseline, s, c.color);
+                let x = content.x + c.line_x(0, content.width);
+                text(out, x, one_baseline, s, c.color);
             }
         }
         ControlType::TextArea => {
@@ -98,7 +99,8 @@ pub(crate) fn paint_control(
                 if top > content.bottom() {
                     break;
                 }
-                text(out, content.x, top + c.baseline, s, c.color);
+                let x = content.x + c.line_x(i, content.width);
+                text(out, x, top + c.baseline, s, c.color);
             }
         }
         ControlType::Submit
@@ -111,7 +113,7 @@ pub(crate) fn paint_control(
             }
         }
         ControlType::Select if !c.rows.is_empty() => {
-            for (i, (label, selected)) in c.rows.iter().enumerate() {
+            for (i, (label, w, selected)) in c.rows.iter().enumerate() {
                 let top = content.y + i as f32 * c.line_height;
                 if top >= content.bottom() {
                     break;
@@ -131,13 +133,20 @@ pub(crate) fn paint_control(
                         );
                     }
                 }
-                text(out, content.x + 4.0, top + c.baseline, label, c.color);
+                let mut x = content.x + 4.0;
+                if c.font.rtl {
+                    x = content.right() - 4.0 - w;
+                }
+                text(out, x, top + c.baseline, label, c.color);
             }
         }
         ControlType::Select => {
-            if let Some((s, _)) = c.lines.first() {
+            let rtl = c.font.rtl;
+            if let Some((s, w)) = c.lines.first() {
                 let clip_w = (content.width - SELECT_ARROW_W).max(0.0);
-                let r = Rect::new(content.x, content.y, clip_w, content.height);
+                let left = content.x + if rtl { content.width - clip_w } else { 0.0 };
+                let r = Rect::new(left, content.y, clip_w, content.height);
+                let x = if rtl { r.right() - w } else { r.x };
                 let r = match clip {
                     Some(cl) => cl.intersection(&r).unwrap_or(Rect::new(r.x, r.y, 0.0, 0.0)),
                     None => r,
@@ -149,7 +158,7 @@ pub(crate) fn paint_control(
                         clip,
                         Paint::ClippedText {
                             clip: r,
-                            x: content.x,
+                            x,
                             baseline: one_baseline,
                             text: s.clone(),
                             font: c.font,
@@ -158,8 +167,14 @@ pub(crate) fn paint_control(
                     );
                 }
             }
+            if c.plain {
+                return;
+            }
             // The arrow: a small chevron.
-            let cx = content.right() - SELECT_ARROW_W / 2.0;
+            let cx = match rtl {
+                true => content.x + SELECT_ARROW_W / 2.0,
+                false => content.right() - SELECT_ARROW_W / 2.0,
+            };
             let cy = content.y + content.height / 2.0;
             push(
                 out,

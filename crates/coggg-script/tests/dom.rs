@@ -278,8 +278,8 @@ fn hostile_scripts_are_contained() {
         // Growth and nesting.
         ("let s='x';while(true)s+=s", false),
         ("eval('['.repeat(1e5))", false),
-        ("eval('1'+'+1'.repeat(1e5))", false),
-        ("eval('!'.repeat(1e5)+'1')", false),
+        ("eval('1'+'+1'.repeat(1e6))", false),
+        ("eval('!'.repeat(1e6)+'1')", false),
         (
             "let o={};for(let i=0;i<1e5;i++)o={o};JSON.stringify(o)",
             false,

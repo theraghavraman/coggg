@@ -124,7 +124,10 @@ fn collect(b: &LayoutBox, out: &mut Vec<Run>, w: &mut Walk) {
         for (li, line) in b.lines.iter().enumerate() {
             let start = run.chars.len();
             let f0 = run.frags.len();
-            for f in &line.fragments {
+            // In the order they are read.
+            let mut parts: Vec<_> = line.fragments.iter().collect();
+            parts.sort_by_key(|f| f.order);
+            for f in parts {
                 if f.image_content.is_some() || f.text.is_empty() {
                     continue;
                 }
@@ -217,12 +220,7 @@ impl TextMap {
 
     /// Char x positions (boundaries) of a fragment, from its left edge.
     fn boundaries(f: &Frag, measurer: &dyn TextMeasurer) -> Vec<(usize, f32)> {
-        let mut out = Vec::with_capacity(f.text.len() + 1);
-        for (bi, _) in f.text.char_indices() {
-            out.push((bi, measurer.width(&f.text[..bi], &f.font)));
-        }
-        out.push((f.text.len(), measurer.width(&f.text, &f.font)));
-        out
+        measurer.stops(&f.text, &f.font)
     }
 
     /// The text position closest to document point (`x`, `y`): the nearest
@@ -235,8 +233,7 @@ impl TextMap {
                 if line.frags.is_empty() {
                     continue;
                 }
-                let first = &run.frags[line.frags.start];
-                let last = &run.frags[line.frags.end - 1];
+                let frags = || run.frags[line.frags.clone()].iter();
                 let top = line.rect.y;
                 let bottom = line.rect.bottom();
                 let dy = if y < top {
@@ -246,7 +243,8 @@ impl TextMap {
                 } else {
                     0.0
                 };
-                let (l, r) = (first.rect.x, last.rect.right());
+                let l = frags().map(|f| f.rect.x).fold(f32::INFINITY, f32::min);
+                let r = frags().map(|f| f.rect.right()).fold(0.0, f32::max);
                 let dx = if x < l {
                     l - x
                 } else if x > r {
@@ -343,8 +341,10 @@ impl TextMap {
             .into_iter()
             .map(|(fi, bs, be)| {
                 let f = &run.frags[fi];
-                let x0 = measurer.width(&f.text[..bs], &f.font);
-                let x1 = measurer.width(&f.text[..be], &f.font);
+                let stops = measurer.stops(&f.text, &f.font);
+                let at = |b: usize| stops.iter().find(|s| s.0 == b).map_or(0.0, |s| s.1);
+                let (a, b) = (at(bs), at(be));
+                let (x0, x1) = (a.min(b), a.max(b));
                 Rect::new(f.rect.x + x0, f.rect.y, (x1 - x0).max(1.0), f.rect.height)
             })
             .collect()

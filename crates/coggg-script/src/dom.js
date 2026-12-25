@@ -325,7 +325,7 @@ globalThis.__c_dom = function (nat, page) {
   const press = (el) => { const l = nat.open(el[ID], "press", -1); if (l === null) return false; tell(l); return true; };
 
   // -------------------------------------------------------- parts of a page
-  const isText = (n) => { const t = n.nodeType; return t === 3 || t === 8; };
+  const isText = (n) => { const t = n.nodeType; return t === 3 || t === 8 || t === 4 || t === 7; };
   const sizeOf = (n) => (isText(n) ? n.data.length : nat.children(n[ID]).length);
   const indexOf = (n) => nat.children(n.parentNode[ID]).indexOf(n[ID]);
   const after = (n) => { while (n && !n.nextSibling) n = n.parentNode; return n && n.nextSibling; };
@@ -345,10 +345,31 @@ globalThis.__c_dom = function (nat, page) {
     get endContainer() { return this.#b; } get endOffset() { return Math.min(this.#j, sizeOf(this.#b)); }
     get collapsed() { return this.#a === this.#b && this.startOffset === this.endOffset; }
     static set(r, a, i, b, j) { r.#a = a; r.#i = i; r.#b = b; r.#j = j; }
+    // `f` gives the place a range's end has now.
+    static move(r, f) { [r.#a, r.#i] = f(r.#a, r.#i); [r.#b, r.#j] = f(r.#b, r.#j); }
   }
+  // The ranges there are, and what becomes of them when the tree changes.
+  const alive = new Set();
+  const moveRange = AbstractRange.move;
+  delete AbstractRange.move;
+  const everyRange = (f) => { for (const w of alive) { const r = w.deref(); if (r) moveRange(r, f); else alive.delete(w); } };
+  const born = (r) => {
+    if (!alive.size) page.track({
+      // The child with this number is about to go,
+      leaves(p, c, at) { if (alive.size) everyRange((n, i) => { let k = n[ID]; if (k === undefined) return [n, i]; if (k === p) return [n, i > at ? i - 1 : i]; while (k >= 0 && k !== c) k = nat.parent(k); return k === c ? [wrap(p), at] : [n, i]; }); },
+      // and here one has come.
+      came(p, at) { if (alive.size) everyRange((n, i) => (n[ID] === p && i > at ? [n, i + 1] : [n, i])); },
+    });
+    alive.add(new WeakRef(r));
+  };
+  const texts = {
+    text(t, at, gone, come) { if (alive.size) everyRange((n, i) => (n === t && i > at ? [n, i <= at + gone ? at : i + come - gone] : [n, i])); },
+    split(t, next, at) { if (alive.size) { const p = t.parentNode, k = p && indexOf(t); everyRange((n, i) => (n === t && i > at ? [next, i - at] : n === p && i === k + 1 ? [n, i + 1] : [n, i])); } },
+    join(t, gone, at) { if (alive.size) { const p = gone.parentNode, k = p && indexOf(gone); everyRange((n, i) => (n === gone ? [t, i + at] : n === p && i === k ? [t, at] : [n, i])); } },
+  };
   const setRange = AbstractRange.set;
   delete AbstractRange.set;
-  class StaticRange extends AbstractRange { constructor(o) { super(ID); setRange(this, o.startContainer, o.startOffset, o.endContainer, o.endOffset); } }
+  class StaticRange extends AbstractRange { constructor(o) { super(ID); if (!o || typeof o !== "object") throw new TypeError("StaticRange: where it begins and ends is needed"); for (const k of ["startContainer", "endContainer"]) { if (!(o[k] instanceof Node) && !(o[k] instanceof page.Attr)) throw new TypeError(k + " is not a node"); if (o[k].nodeType === 10 || o[k].nodeType === 2) throw new DOMException("This kind of node has no inside", "InvalidNodeTypeError"); } setRange(this, o.startContainer, o.startOffset, o.endContainer, o.endOffset); } }
   const point = (n, o) => { if (!(n instanceof Node)) throw new TypeError("The first value is not a Node"); o = o >>> 0; if (n.nodeType === 10) throw new DOMException("A doctype has no inside", "InvalidNodeTypeError"); if (o > sizeOf(n)) throw new DOMException("The place " + o + " is beyond the end", "IndexSizeError"); return o; };
   const parentOf = (n) => { if (!n.parentNode) throw new DOMException("The node has no parent", "InvalidNodeTypeError"); return n.parentNode; };
   // Copy ("clone"), take out ("extract") or remove ("delete") what is in a
@@ -370,7 +391,7 @@ globalThis.__c_dom = function (nat, page) {
     return f;
   };
   class Range extends AbstractRange {
-    constructor() { super(ID); }
+    constructor() { super(ID); born(this); }
     get commonAncestorContainer() { let n = this.startContainer; while (!n.contains(this.endContainer)) n = n.parentNode; return n; }
     setStart(n, o) { o = point(n, o); const b = this.endContainer, j = this.endOffset; if (n.getRootNode() !== b.getRootNode() || order(n, o, b, j) > 0) setRange(this, n, o, n, o); else setRange(this, n, o, b, j); }
     setEnd(n, o) { o = point(n, o); const a = this.startContainer, i = this.startOffset; if (n.getRootNode() !== a.getRootNode() || order(a, i, n, o) > 0) setRange(this, n, o, n, o); else setRange(this, a, i, n, o); }
@@ -394,14 +415,16 @@ globalThis.__c_dom = function (nat, page) {
     surroundContents(n) { const f = this.extractContents(); n.replaceChildren(); this.insertNode(n); n.appendChild(f); this.selectNode(n); }
     cloneRange() { const r = new Range(); setRange(r, this.startContainer, this.startOffset, this.endContainer, this.endOffset); return r; }
     compareBoundaryPoints(how, r) {
+      if (arguments.length < 2 || !(r instanceof Range)) throw new TypeError("compareBoundaryPoints: a kind of comparison and a range are needed");
+      how = Number(how) & 0xffff;
       const [a, i] = how === 0 || how === 3 ? [this.startContainer, this.startOffset] : [this.endContainer, this.endOffset];
       const [b, j] = how === 0 || how === 1 ? [r.startContainer, r.startOffset] : [r.endContainer, r.endOffset];
       if (!(how >= 0 && how <= 3)) throw new DOMException("There is no such comparison", "NotSupportedError");
       if (a.getRootNode() !== b.getRootNode()) throw new DOMException("The ranges are in different trees", "WrongDocumentError");
       return order(a, i, b, j);
     }
-    comparePoint(n, o) { o = point(n, o); return order(n, o, this.startContainer, this.startOffset) < 0 ? -1 : order(n, o, this.endContainer, this.endOffset) > 0 ? 1 : 0; }
-    isPointInRange(n, o) { return n.getRootNode() === this.startContainer.getRootNode() && this.comparePoint(n, o) === 0; }
+    comparePoint(n, o) { if (!(n instanceof Node)) throw new TypeError("The first value is not a Node"); if (n.getRootNode() !== this.startContainer.getRootNode()) throw new DOMException("The place is in another tree", "WrongDocumentError"); o = point(n, o); return order(n, o, this.startContainer, this.startOffset) < 0 ? -1 : order(n, o, this.endContainer, this.endOffset) > 0 ? 1 : 0; }
+    isPointInRange(n, o) { if (!(n instanceof Node)) throw new TypeError("The first value is not a Node"); return n.getRootNode() === this.startContainer.getRootNode() && this.comparePoint(n, o) === 0; }
     intersectsNode(n) { const p = n.parentNode; if (n.getRootNode() !== this.startContainer.getRootNode()) return false; if (!p) return true; const i = indexOf(n); return order(p, i, this.endContainer, this.endOffset) < 0 && order(p, i + 1, this.startContainer, this.startOffset) > 0; }
     createContextualFragment(html) { const f = document.createDocumentFragment(); nat.setInnerHTML(f[ID], String(html), true); return f; }
     // The boxes of the elements the range has a part of.
@@ -538,25 +561,56 @@ globalThis.__c_dom = function (nat, page) {
 
   // What a custom element knows about itself.
   const internals = new WeakMap();
+  // The states it says it is in, for `:state()`.
+  class CustomStateSet extends Set {
+    #el;
+    constructor(k, el) { if (k !== ID) throw new TypeError("Illegal constructor"); super(); this.#el = el; }
+    add(v) { v = String(v); if (this.#el && !this.has(v)) nat.shadow("state", this.#el[ID], v, true); return super.add(v); }
+    delete(v) { v = String(v); if (this.has(v)) nat.shadow("state", this.#el[ID], v, false); return super.delete(v); }
+    clear() { for (const v of [...this]) this.delete(v); }
+    get [Symbol.toStringTag]() { return "CustomStateSet"; }
+  }
+  const FLAGS = ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"];
   class ElementInternals {
-    #el; #error = ""; #states = new Set();
-    constructor(k, el) { if (k !== ID) throw new TypeError("Illegal constructor"); this.#el = el; }
-    get shadowRoot() { return this.#el.shadowRoot; }
-    get form() { return this.#el.closest("form"); }
-    get labels() { return labels.__lookupGetter__("labels").call(this.#el); }
+    #el; #error = ""; #flags = {}; #states; #anchor = null; #validity;
+    constructor(k, el) {
+      if (k !== ID) throw new TypeError("Illegal constructor");
+      this.#el = el;
+      this.#states = new CustomStateSet(ID, el);
+      const flags = () => this.#flags;
+      this.#validity = Object.create(ValidityState.prototype, Object.fromEntries([...FLAGS.map((f) => [f, { get: () => !!flags()[f], enumerable: true }]), ["valid", { get: () => !FLAGS.some((f) => flags()[f]), enumerable: true }]]));
+    }
+    #formed() { if (!page.components().stateOf(this.#el)?.def.formAssociated) throw new DOMException("The element isn't one that belongs to forms", "NotSupportedError"); return this.#el; }
+    get shadowRoot() { return page.components().any() ? wrap(nat.rootIn(this.#el[ID])) : null; }
+    get form() { return page.components().formOf(this.#formed()); }
+    get labels() { const el = this.#formed(); return list([...el.getRootNode().querySelectorAll("label")].filter((l) => l.control === el).map((l) => l[ID])); }
     get states() { return this.#states; }
-    get willValidate() { return true; }
-    get validity() { const e = this.#error !== ""; return { valid: !e, customError: e, valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false, rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false }; }
-    get validationMessage() { return this.#error; }
-    setValidity(flags, message) { this.#error = Object.values(flags || {}).some(Boolean) ? String(message || "") : ""; }
-    setFormValue(v) { const name = attr(this.#el, "name"); values.set(this.#el, v === null || v === undefined || !name ? [] : v instanceof page.FormData ? [...v] : [[name, v]]); }
-    checkValidity() { return this.#error === "" || (complain(this.#el), false); }
+    get willValidate() { const el = this.#formed(); return !(page.components().isOff(el) || el.hasAttribute("readonly") || el.closest("datalist")); }
+    get validity() { this.#formed(); return this.#validity; }
+    get validationMessage() { this.#formed(); return this.#error; }
+    setValidity(flags, message, anchor) {
+      const el = this.#formed(), now = {};
+      for (const f of FLAGS) now[f] = !!(flags && flags[f]);
+      const wrong = FLAGS.some((f) => now[f]);
+      if (wrong && (message === undefined || String(message) === "")) throw new TypeError("A message is needed");
+      if (anchor !== undefined && (!(anchor instanceof HTMLElement) || !(function in_(n) { for (; n; n = n.parentNode || (page.components().isShadow(n) ? page.components().hostOf(n) : null)) if (n === el) return n !== anchor; return false; })(anchor))) { if (!(anchor instanceof HTMLElement)) throw new TypeError("The value is not an element"); if (anchor !== el) throw new DOMException("The place is not in the element", "NotFoundError"); }
+      this.#flags = now;
+      this.#anchor = anchor || null;
+      this.#error = wrong ? String(message) : "";
+    }
+    setFormValue(v) { const el = this.#formed(); values.set(el, v === null || v === undefined ? [] : v instanceof page.FormData ? [...v] : v); }
+    checkValidity() { const el = this.#formed(); return !this.willValidate || this.#validity.valid || (complain(el), false); }
     reportValidity() { return this.checkValidity(); }
   }
+  {
+    const aria = "Atomic AutoComplete BrailleLabel BrailleRoleDescription Busy Checked ColCount ColIndex ColIndexText ColSpan Current Description Disabled Expanded HasPopup Hidden Invalid KeyShortcuts Label Level Live Modal MultiLine MultiSelectable Orientation Placeholder PosInSet Pressed ReadOnly Relevant Required RoleDescription RowCount RowIndex RowIndexText RowSpan Selected SetSize Sort ValueMax ValueMin ValueNow ValueText".split(" ");
+    const said = new WeakMap();
+    for (const k of ["role", ...aria.map((a) => "aria" + a)]) Object.defineProperty(ElementInternals.prototype, k, { get() { return said.get(this)?.[k] ?? null; }, set(v) { if (!said.has(this)) said.set(this, {}); said.get(this)[k] = v === null || v === undefined ? null : String(v); }, configurable: true, enumerable: true });
+  }
   const values = new WeakMap();
-  add(HTMLElement, { attachInternals() { if (!this.localName.includes("-") || internals.has(this)) throw new DOMException("The element has none, or gave them already", "NotSupportedError"); const i = new ElementInternals(ID, this); internals.set(this, i); return i; } });
+  add(HTMLElement, { attachInternals() { const c = page.components().stateOf(this); if (!c || c.def.noInternals || c.def.name !== c.def.local || !/^(custom|precustomized)$/.test(c.state) || internals.has(this)) throw new DOMException("The element has none, or gave them already", "NotSupportedError"); const i = new ElementInternals(ID, this); internals.set(this, i); return i; } });
   // What custom elements add to a form's data.
-  const extra = (form) => [...form.querySelectorAll("*")].flatMap((e) => values.get(e) || []);
+  const extra = (form) => page.components().facesIn(form.getRootNode()).filter((e) => page.components().formOf(e) === form && !page.components().isOff(e) && values.has(e)).flatMap((e) => { const v = values.get(e), name = attr(e, "name"); return Array.isArray(v) ? v : name ? [[name, v]] : []; });
 
   // -------------------------------------------------------------- the rest
   constants(Node, { ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6, NOTATION_NODE: 12, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 });
@@ -639,7 +693,7 @@ globalThis.__c_dom = function (nat, page) {
   [...cellNames.map((k, i) => [k, i]), ["a", 0], ["b", 1], ["c", 4], ["d", 5], ["e", 12], ["f", 13]].forEach(([k, i]) => { Object.defineProperty(DOMMatrixReadOnly.prototype, k, { get() { return this._m[i]; }, configurable: true }); Object.defineProperty(DOMMatrix.prototype, k, { get() { return this._m[i]; }, set(v) { this._m[i] = Number(v); }, configurable: true }); });
 
   return {
-    api: { ValidityState, RadioNodeList, HTMLFormControlsCollection, HTMLOptionsCollection, FileList, AbstractRange, StaticRange, Range, Selection, ElementInternals, CustomStateSet: Set, TimeRanges, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix },
-    selection, tell, press, extra,
+    api: { ValidityState, RadioNodeList, HTMLFormControlsCollection, HTMLOptionsCollection, FileList, AbstractRange, StaticRange, Range, Selection, ElementInternals, CustomStateSet, CustomStateSet: Set, TimeRanges, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix },
+    selection, tell, press, extra, texts,
   };
 };

@@ -29,6 +29,10 @@ pub struct FontData {
 }
 
 impl FontData {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Read a TrueType or OpenType file.
     pub fn parse(bytes: Vec<u8>) -> Result<FontData, String> {
         let face = Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
@@ -117,14 +121,23 @@ impl OutlineBuilder for Segs {
     }
 }
 
-/// The shape `face` has for `c`, or for what it lacks.
-pub(crate) fn outline(face: &Face, c: char) -> Vec<Seg> {
+/// A letter as `face` draws it, `scale` pixels for each of its units.
+pub(crate) fn draw(face: &Face, glyph: u16, scale: f32) -> Option<Glyph> {
+    let mut lines = Lines {
+        scale,
+        ..Default::default()
+    };
+    face.outline_glyph(GlyphId(glyph), &mut lines)?;
+    lines.fill()
+}
+
+/// The shape of a letter in `face`.
+pub(crate) fn outline(face: &Face, glyph: u16) -> Vec<Seg> {
     let mut segs = Segs {
         k: 1.0 / (face.units_per_em() as f32).max(16.0),
         out: Vec::new(),
     };
-    let glyph = face.glyph_index(c).unwrap_or(GlyphId(0));
-    face.outline_glyph(glyph, &mut segs);
+    face.outline_glyph(GlyphId(glyph), &mut segs);
     segs.out
 }
 
@@ -140,6 +153,17 @@ impl Cut {
             face.set_variation(Tag::from_bytes(b"wght"), w);
         }
         Some(f(&face))
+    }
+
+    /// The file, and the weight set on it, to read its rules from.
+    pub fn source(&self) -> (Arc<FontData>, Option<f32>) {
+        (self.data.clone(), self.weight)
+    }
+
+    /// The letter it draws for `c`; 0 is the one for what it lacks.
+    pub fn glyph(&self, c: char) -> u16 {
+        self.with(|f| f.glyph_index(c).map_or(0, |g| g.0))
+            .unwrap_or(0)
     }
 
     pub fn has(&self, c: char) -> bool {
@@ -168,21 +192,15 @@ impl Cut {
             / self.data.upem
     }
 
-    /// The shape of `c`, in parts of the font's size.
-    pub fn outline(&self, c: char) -> Vec<Seg> {
-        self.with(|f| outline(f, c)).unwrap_or_default()
+    /// The shape of a letter, in parts of the font's size.
+    pub fn outline(&self, glyph: u16) -> Vec<Seg> {
+        self.with(|f| outline(f, glyph)).unwrap_or_default()
     }
 
-    /// Draw `c` at `px` pixels.
-    pub fn draw(&self, c: char, px: f32) -> Glyph {
+    /// Draw a letter at `px` pixels.
+    pub fn draw(&self, glyph: u16, px: f32) -> Glyph {
         self.with(|f| {
-            let g = f.glyph_index(c)?;
-            let mut lines = Lines {
-                scale: px / self.data.upem,
-                ..Default::default()
-            };
-            f.outline_glyph(g, &mut lines)?;
-            let mut glyph = lines.fill()?;
+            let mut glyph = draw(f, glyph, px / self.data.upem)?;
             if self.embolden {
                 embolden(&mut glyph, px / 24.0);
             }

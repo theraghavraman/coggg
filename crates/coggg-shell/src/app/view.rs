@@ -2,6 +2,7 @@
 //! methods (2.2).
 
 use super::*;
+use crate::room::ToRoom;
 use coggg_browser::settings::ZOOM_STEPS;
 
 /// Something only the window can do, asked for by a key or a menu.
@@ -265,6 +266,15 @@ impl BrowserApp {
             self.room_send_commit(text);
             return;
         }
+        if self.guest_input(ToRoom::Commit { text: text.into() }) {
+            return;
+        }
+        if self.focused_field().is_none() {
+            if let Some(n) = self.frame_focus {
+                self.with_frame(n, |app| app.text_input(text));
+                return;
+            }
+        }
         if self.focused_field().is_some() || self.control_has_text_focus() {
             self.key(Key::Char(text.to_string()), Mods::default());
         }
@@ -274,6 +284,14 @@ impl BrowserApp {
     pub fn set_preedit(&mut self, text: Option<String>) {
         if self.remote.is_some() && self.focused_field() != Some(Field::Address) {
             self.room_send_preedit(text);
+            return;
+        }
+        if self.guest.is_some() {
+            self.guest_input(ToRoom::Preedit { text });
+            return;
+        }
+        if let Some(n) = self.frame_focus.filter(|_| self.focused_field().is_none()) {
+            self.with_frame(n, |app| app.set_preedit(text));
             return;
         }
         self.preedit = text.filter(|t| !t.is_empty());

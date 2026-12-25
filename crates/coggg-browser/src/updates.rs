@@ -148,31 +148,23 @@ pub fn judge(current: &str, tag: &str) -> Check {
 }
 
 /// Ask the releases service once. Blocking; runs with the page load.
-pub fn check(agent: &ureq::Agent) -> Check {
-    let url = api_url();
-    let reply = agent
-        .get(&url)
-        .set("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(15))
-        .call();
-    let reply = match reply {
+pub fn check(fetcher: &crate::Fetcher, url: &url::Url) -> Check {
+    let mut ask = fetcher.to_send("GET", url, url, 0);
+    ask.idle = std::time::Duration::from_secs(15);
+    let accept = ("Accept".into(), "application/vnd.github+json".into());
+    ask.headers.push(accept);
+    let reply = match fetcher.client_http().send(&ask) {
         Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => {
-            return Check::Failed("No release has been published yet.".into())
-        }
-        Err(ureq::Error::Status(code, _)) => {
-            return Check::Failed(format!("The releases service answered with error {code}."))
-        }
-        Err(ureq::Error::Transport(t)) => {
-            return Check::Failed(format!(
-                "Couldn't reach the releases service ({}).",
-                t.kind()
-            ))
-        }
+        Err(e) => return Check::Failed(format!("Couldn't reach the releases service ({e}).")),
     };
+    match reply.status {
+        200..=299 => {}
+        404 => return Check::Failed("No release has been published yet.".into()),
+        code => return Check::Failed(format!("The releases service answered with error {code}.")),
+    }
     let mut body = String::new();
     if reply
-        .into_reader()
+        .body
         .take(MAX_REPLY)
         .read_to_string(&mut body)
         .is_err()

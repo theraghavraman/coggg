@@ -126,7 +126,7 @@ impl BrowserApp {
             ink,
             r,
         );
-        self.draw_frame(BESIDE, canvas);
+        self.draw_frame(BESIDE, canvas, None);
     }
 
     // ------------------------------------------------- pages nobody sees

@@ -44,7 +44,8 @@ struct Level {
 }
 
 struct Letter {
-    c: char,
+    /// A character, or a word whose letters join.
+    text: String,
     node: NodeId,
     owner: NodeId,
     x: f32,
@@ -133,12 +134,21 @@ impl Placer<'_> {
             _ => 0.0,
         };
         let mut before = String::new();
+        // Letters that join stay together.
+        let joined = t.chars().any(coggg_engine::shape::is_complex);
+        let mut units: Vec<String> = Vec::new();
         for c in t.chars() {
             let c = if c.is_whitespace() { ' ' } else { c };
-            if c == ' ' && self.blank || self.letters.len() >= MOST_LETTERS {
+            match units.last_mut() {
+                Some(u) if joined && c != ' ' && u != " " => u.push(c),
+                _ => units.push(c.to_string()),
+            }
+        }
+        for c in units {
+            if c == " " && self.blank || self.letters.len() >= MOST_LETTERS {
                 continue;
             }
-            self.blank = c == ' ';
+            self.blank = c == " ";
             let get = |f: fn(&Level) -> &Vec<f32>| {
                 let mut inner = self.levels.iter().rev();
                 inner.find_map(|l| f(l).get(l.had).copied())
@@ -157,21 +167,21 @@ impl Placer<'_> {
             // With the one before it, for pairs that stand closer.
             let was = self.fonts.width(&before, &font);
             let now = {
-                before.push(c);
+                before.push_str(&c);
                 self.fonts.width(&before, &font)
             };
-            let alone = self.fonts.width(c.encode_utf8(&mut [0; 4]), &font);
+            let alone = self.fonts.width(&c, &font);
             let closer = if was > 0.0 { now - was - alone } else { 0.0 };
+            before.clear();
+            before.push_str(&c);
             self.letters.push(Letter {
-                c,
+                text: c,
                 node,
                 owner,
                 x: self.pen.0 + closer,
                 y: self.pen.1 + down,
             });
             self.pen.0 += closer + alone;
-            before.clear();
-            before.push(c);
             self.levels.iter_mut().for_each(|l| l.had += 1);
         }
     }
@@ -198,53 +208,59 @@ pub fn shapes(doc: &Document, styles: &Styles, text: NodeId) -> HashMap<NodeId, 
         p.long = numbers(long, 0.0).first().copied();
         p.element(text, 0);
         // A space at the end doesn't count.
-        if let Some(l) = p.letters.pop_if(|l| l.c == ' ') {
+        if let Some(l) = p.letters.pop_if(|l| l.text == " ") {
             p.pen.0 = l.x;
         }
         p.end_chunk();
         let mut out: HashMap<NodeId, String> = HashMap::new();
-        let mut known: HashMap<(char, NodeId), (Vec<Seg>, f32)> = HashMap::new();
+        type Shapes = Vec<(Vec<Seg>, f32, (f32, f32))>;
+        let mut known: HashMap<(&str, NodeId), Shapes> = HashMap::new();
         for l in &p.letters {
             let Some(st) = styles.get(l.owner) else {
                 continue;
             };
             let font = st.font();
-            let (segs, lean) = known.entry((l.c, l.owner)).or_insert_with(|| {
-                let face = fonts.face_id_for(&font, l.c);
-                let lean = if fonts.slants(face, &font) {
-                    0.249
-                } else {
-                    0.0
-                };
-                (fonts.outline(face, l.c), lean)
+            let shapes = known.entry((&l.text, l.owner)).or_insert_with(|| {
+                let all = fonts.letters(&l.text, &font).into_iter();
+                all.map(|k| {
+                    let lean = if fonts.slants(k.face, &font) {
+                        0.249
+                    } else {
+                        0.0
+                    };
+                    (fonts.outline(k.face, k.glyph), lean, (k.x, k.y))
+                })
+                .collect()
             });
-            let (s, lean) = (font.size, *lean);
             let d = out.entry(l.node).or_default();
-            let at = |x: f32, y: f32| (l.x + (x + y * lean) * s, l.y - y * s);
-            for seg in segs.iter() {
-                let _ = match *seg {
-                    Seg::Move(x, y) => {
-                        let p = at(x, y);
-                        write!(d, "M{:.2} {:.2}", p.0, p.1)
-                    }
-                    Seg::Line(x, y) => {
-                        let p = at(x, y);
-                        write!(d, "L{:.2} {:.2}", p.0, p.1)
-                    }
-                    Seg::Quad(a, b, x, y) => {
-                        let (c, p) = (at(a, b), at(x, y));
-                        write!(d, "Q{:.2} {:.2} {:.2} {:.2}", c.0, c.1, p.0, p.1)
-                    }
-                    Seg::Cubic(a, b, e, f, x, y) => {
-                        let (c, k, p) = (at(a, b), at(e, f), at(x, y));
-                        write!(
-                            d,
-                            "C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
-                            c.0, c.1, k.0, k.1, p.0, p.1
-                        )
-                    }
-                    Seg::Close => write!(d, "Z"),
-                };
+            for (segs, lean, from) in shapes.iter() {
+                let s = font.size;
+                let at = |x: f32, y: f32| (l.x + from.0 + (x + y * lean) * s, l.y - from.1 - y * s);
+                for seg in segs.iter() {
+                    let _ = match *seg {
+                        Seg::Move(x, y) => {
+                            let p = at(x, y);
+                            write!(d, "M{:.2} {:.2}", p.0, p.1)
+                        }
+                        Seg::Line(x, y) => {
+                            let p = at(x, y);
+                            write!(d, "L{:.2} {:.2}", p.0, p.1)
+                        }
+                        Seg::Quad(a, b, x, y) => {
+                            let (c, p) = (at(a, b), at(x, y));
+                            write!(d, "Q{:.2} {:.2} {:.2} {:.2}", c.0, c.1, p.0, p.1)
+                        }
+                        Seg::Cubic(a, b, e, f, x, y) => {
+                            let (c, k, p) = (at(a, b), at(e, f), at(x, y));
+                            write!(
+                                d,
+                                "C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+                                c.0, c.1, k.0, k.1, p.0, p.1
+                            )
+                        }
+                        Seg::Close => write!(d, "Z"),
+                    };
+                }
             }
         }
         out

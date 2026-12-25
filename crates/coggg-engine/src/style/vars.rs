@@ -5,13 +5,13 @@
 //!
 //! These run on the declaration's text, so every property parser gets
 //! them for free: `var(--gap)` becomes the custom property's value, `50vw`
-//! becomes pixels, and `calc(2em + 4px)` becomes `36px`. A function that
+//! becomes pixels, and `calc(2em + 4px)` becomes `36px`. A `calc()` that
 //! mixes a percentage with lengths can't be finished before layout, so it
-//! is left with only percentages and pixels in it, such as
-//! `min(600px, 100% - 40px)`: the length parser turns that into a size that
-//! layout resolves against the containing block (see [`crate::css::math`]).
+//! is left as `calc(P% + Npx)`, and `min()`, `max()` and `clamp()` with their
+//! arguments worked out as far as possible. The length parser turns both into
+//! a size that layout resolves against the containing block.
 
-use crate::css::math::{number, Math};
+use crate::css::math::Math;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -19,12 +19,39 @@ use std::sync::Arc;
 /// then its own declarations), values already substituted.
 pub type CustomProps = Arc<HashMap<String, String>>;
 
+/// Units that `parse_length` leaves to us.
+fn other_units(value: &str) -> bool {
+    ["lh", "ic", "cap", "rch", "rex", "q"].iter().any(|u| {
+        value.match_indices(u).any(|(i, _)| {
+            let b = value.as_bytes();
+            let before = i.checked_sub(1).map(|i| b[i]);
+            let after = b.get(i + u.len());
+            before.is_some_and(|c| c.is_ascii_digit() || c == b'.')
+                && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// Whether a value depends on the size of a container.
+pub fn uses_containers(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.windows(3).any(|w| {
+        w[..2].eq_ignore_ascii_case(b"cq") && matches!(w[2] | 32, b'w' | b'i' | b'h' | b'b' | b'm')
+    })
+}
+
 /// Whether a value depends on the size of the window.
 pub fn uses_viewport(value: &str) -> bool {
     let b = value.as_bytes();
     // vw, vh, vmin and vmax, also as svh, lvh and dvh.
     b.windows(2).enumerate().any(|(i, w)| {
         matches!(w, b"vw" | b"vh" | b"VW" | b"VH")
+            || (matches!(w, b"vi" | b"vb") && i > 0 && {
+                // Not in `visible`.
+                let before = b[i - 1];
+                let digit = before.is_ascii_digit() || matches!(before, b's' | b'l' | b'd' | b'.');
+                digit && !b.get(i + 2).is_some_and(|c| c.is_ascii_alphanumeric())
+            })
             || (matches!(w, b"vm") && matches!(b.get(i + 2), Some(b'i' | b'a')))
     })
 }
@@ -160,64 +187,175 @@ pub fn resolve_custom(parent: &CustomProps, declared: &[(&str, &str)]) -> Custom
 
 /// Lengths for the unit conversions: the font size `em` refers to, the
 /// root font size, the viewport.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct UnitCtx {
     pub em: f32,
     pub rem: f32,
     pub vw: f32,
     pub vh: f32,
+    /// The nearest container, for `cqw` and `cqh`.
+    pub cq: (f32, f32),
 }
 
-/// What a part of a math expression comes to.
+/// What a value in a math expression is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Is {
+    Number,
+    /// Pixels and a percentage.
+    Length,
+    /// Degrees.
+    Angle,
+    /// Seconds.
+    Time,
+}
+
 #[derive(Clone, Debug, PartialEq)]
-enum Val {
-    /// A plain number (for `*` and `/`).
-    Number(f32),
-    Length(Math),
+struct Val {
+    pct: f64,
+    v: f64,
+    is: Is,
+    /// A length that isn't known before layout, such as `min(600px, 50%)`.
+    /// It stands in for the two numbers, which are 0 then.
+    later: Option<Math>,
 }
 
-/// Units other than `px`, `%` and the like need a `UnitCtx`.
-fn parse_term(t: &str, u: Option<&UnitCtx>) -> Option<Val> {
+impl Val {
+    fn of(v: f64, is: Is) -> Val {
+        Val {
+            pct: 0.0,
+            v,
+            is,
+            later: None,
+        }
+    }
+
+    fn percent(pct: f64) -> Val {
+        Val {
+            pct,
+            ..Val::of(0.0, Is::Length)
+        }
+    }
+
+    /// A length, for a function that layout works out.
+    fn math(self) -> Option<Math> {
+        let line = || Math::Line(self.pct as f32, self.v as f32);
+        (self.is == Is::Length).then(|| self.later.clone().unwrap_or_else(line))
+    }
+
+    fn times(self, k: f64) -> Val {
+        Val {
+            pct: if self.pct == 0.0 { 0.0 } else { self.pct * k },
+            v: self.v * k,
+            is: self.is,
+            later: self.later.map(|m| m.times(k as f32)),
+        }
+    }
+
+    fn plus(self, r: Val) -> Option<Val> {
+        if self.is != r.is {
+            return None;
+        }
+        if self.later.is_some() || r.later.is_some() {
+            return Some(self.math()?.plus(r.math()?).into());
+        }
+        Some(Val {
+            pct: self.pct + r.pct,
+            v: self.v + r.v,
+            ..self
+        })
+    }
+}
+
+impl From<Math> for Val {
+    fn from(m: Math) -> Val {
+        match m {
+            Math::Line(p, n) => Val {
+                pct: p.into(),
+                ..Val::of(n.into(), Is::Length)
+            },
+            m => Val {
+                later: Some(m),
+                ..Val::of(0.0, Is::Length)
+            },
+        }
+    }
+}
+
+fn parse_term(t: &str, u: &UnitCtx) -> Option<Val> {
     let t = t.trim();
     if t.is_empty() {
         return None;
     }
+    use std::f64::consts::{E, PI};
+    let (sign, word) = match t.strip_prefix('-') {
+        Some(w) => (-1.0, w),
+        None => (1.0, t),
+    };
+    let named = match word.to_ascii_lowercase().as_str() {
+        "pi" => Some(PI),
+        "e" => Some(E),
+        "infinity" => Some(f64::INFINITY),
+        "nan" => Some(f64::NAN),
+        _ => None,
+    };
+    if let Some(v) = named {
+        return Some(Val::of(sign * v, Is::Number));
+    }
     let split = t
-        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e'))
+        .find(|c: char| {
+            !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')
+        })
         .unwrap_or(t.len());
     // `e` only belongs to the number when digits follow (1e3), not in `em`.
-    let split = if split > 0 && t[..split].ends_with('e') {
+    let split = if split > 0 && t[..split].ends_with(['e', 'E']) {
         split - 1
     } else {
         split
     };
     let (num, unit) = t.split_at(split);
-    let n: f32 = num.parse().ok()?;
+    let n: f64 = num.parse().ok()?;
     let unit = unit.to_ascii_lowercase();
-    let px = |v: f32| Some(Val::Length(Math::px(v)));
+    let of = |v: f32| f64::from(v);
+    let px = |v: f64| Some(Val::of(v, Is::Length));
+    let deg = |v: f64| Some(Val::of(v, Is::Angle));
+    let cq = (of(u.cq.0), of(u.cq.1));
     match unit.as_str() {
-        "" => Some(Val::Number(n)),
-        "%" => Some(Val::Length(Math::Line(n, 0.0))),
+        "" => Some(Val::of(n, Is::Number)),
+        "%" => Some(Val::percent(n)),
         "px" => px(n),
-        "em" => px(n * u?.em),
-        "rem" => px(n * u?.rem),
-        "ex" | "ch" => px(n * u?.em * 0.5),
-        "vw" => px(n * u?.vw / 100.0),
-        "vh" | "svh" | "lvh" | "dvh" => px(n * u?.vh / 100.0),
-        "vmin" => px(n * u?.vw.min(u?.vh) / 100.0),
-        "vmax" => px(n * u?.vw.max(u?.vh) / 100.0),
+        "em" => px(n * of(u.em)),
+        "rem" => px(n * of(u.rem)),
+        "ex" | "ch" | "cap" | "rex" | "rch" => px(n * of(u.em) * 0.5),
+        "ic" => px(n * of(u.em)),
+        "lh" => px(n * of(u.em) * 1.2),
+        "rlh" => px(n * of(u.rem) * 1.2),
+        "vw" | "vi" | "svw" | "lvw" | "dvw" | "svi" | "lvi" | "dvi" => px(n * of(u.vw) / 100.0),
+        "vh" | "vb" | "svh" | "lvh" | "dvh" | "svb" | "lvb" | "dvb" => px(n * of(u.vh) / 100.0),
+        "cqw" | "cqi" => px(n * cq.0 / 100.0),
+        "cqh" | "cqb" => px(n * cq.1 / 100.0),
+        "cqmin" => px(n * cq.0.min(cq.1) / 100.0),
+        "cqmax" => px(n * cq.0.max(cq.1) / 100.0),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => px(n * of(u.vw.min(u.vh)) / 100.0),
+        "vmax" | "svmax" | "lvmax" | "dvmax" => px(n * of(u.vw.max(u.vh)) / 100.0),
         "pt" => px(n * 96.0 / 72.0),
         "pc" => px(n * 16.0),
         "in" => px(n * 96.0),
         "cm" => px(n * 96.0 / 2.54),
         "mm" => px(n * 96.0 / 25.4),
+        "q" => px(n * 96.0 / 101.6),
+        "deg" => deg(n),
+        "grad" => deg(n * 0.9),
+        "rad" => deg(n.to_degrees()),
+        "turn" => deg(n * 360.0),
+        "s" => Some(Val::of(n, Is::Time)),
+        "ms" => Some(Val::of(n / 1000.0, Is::Time)),
         _ => None,
     }
 }
 
 /// Evaluate a math expression: `+ - * /`, parentheses and nested
 /// functions.
-fn eval(expr: &str, u: Option<&UnitCtx>) -> Option<Val> {
+fn eval(expr: &str, u: &UnitCtx) -> Option<Val> {
     let tokens = tokenize(expr)?;
     let mut p = 0;
     let v = eval_sum(&tokens, &mut p, u)?;
@@ -292,42 +430,42 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
     Some(out)
 }
 
-fn eval_sum(t: &[Tok], p: &mut usize, u: Option<&UnitCtx>) -> Option<Val> {
+fn eval_sum(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
     let mut acc = eval_product(t, p, u)?;
     while let Some(Tok::Op(op @ ('+' | '-'))) = t.get(*p) {
         let op = *op;
         *p += 1;
         let r = eval_product(t, p, u)?;
-        let s = if op == '+' { 1.0 } else { -1.0 };
-        acc = match (acc, r) {
-            (Val::Number(a), Val::Number(b)) => Val::Number(a + s * b),
-            (Val::Length(a), Val::Length(b)) => Val::Length(a.plus(b.times(s))),
-            _ => return None,
-        };
+        acc = acc.plus(if op == '+' { r } else { r.times(-1.0) })?;
     }
     Some(acc)
 }
 
-fn eval_product(t: &[Tok], p: &mut usize, u: Option<&UnitCtx>) -> Option<Val> {
+fn eval_product(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
     let mut acc = eval_atom(t, p, u)?;
     while let Some(Tok::Op(op @ ('*' | '/'))) = t.get(*p) {
         let op = *op;
         *p += 1;
         let r = eval_atom(t, p, u)?;
-        acc = match (op, acc, r) {
-            ('*', Val::Number(a), Val::Number(b)) => Val::Number(a * b),
-            ('*', Val::Number(k), Val::Length(m)) | ('*', Val::Length(m), Val::Number(k)) => {
-                Val::Length(m.times(k))
+        acc = match (op, acc.is, r.is) {
+            ('*', Is::Number, _) => r.times(acc.v),
+            ('*', _, Is::Number) => acc.times(r.v),
+            ('/', _, Is::Number) => acc.times(1.0 / r.v),
+            _ if acc.later.is_some() || r.later.is_some() => return None,
+            // How many times one goes into the other.
+            ('/', a, b) if a == b && acc.pct == 0.0 && r.pct == 0.0 => {
+                Val::of(acc.v / r.v, Is::Number)
             }
-            ('/', Val::Number(a), Val::Number(b)) if b != 0.0 => Val::Number(a / b),
-            ('/', Val::Length(m), Val::Number(k)) if k != 0.0 => Val::Length(m.times(1.0 / k)),
+            ('/', a, b) if a == b && acc.v == 0.0 && r.v == 0.0 => {
+                Val::of(acc.pct / r.pct, Is::Number)
+            }
             _ => return None,
         };
     }
     Some(acc)
 }
 
-fn eval_atom(t: &[Tok], p: &mut usize, u: Option<&UnitCtx>) -> Option<Val> {
+fn eval_atom(t: &[Tok], p: &mut usize, u: &UnitCtx) -> Option<Val> {
     match t.get(*p)? {
         Tok::Open => {
             *p += 1;
@@ -350,56 +488,232 @@ fn eval_atom(t: &[Tok], p: &mut usize, u: Option<&UnitCtx>) -> Option<Val> {
     }
 }
 
-/// `calc(...)`, `min(...)`, `max(...)`, `clamp(a, b, c)`.
-fn eval_func(f: &str, u: Option<&UnitCtx>) -> Option<Val> {
+/// The names of all functions that work something out.
+const MATH: &[&str] = &[
+    "calc",
+    "-webkit-calc",
+    "min",
+    "max",
+    "clamp",
+    "sign",
+    "abs",
+    "round",
+    "mod",
+    "rem",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "pow",
+    "sqrt",
+    "hypot",
+    "log",
+    "exp",
+    "progress",
+];
+
+fn eval_func(f: &str, u: &UnitCtx) -> Option<Val> {
     let open = f.find('(')?;
     let name = f[..open].trim().to_ascii_lowercase();
     let inner = &f[open + 1..f.len() - 1];
-    match name.as_str() {
-        "calc" | "-webkit-calc" => eval(inner, u),
-        "min" | "max" | "clamp" => {
-            let vals: Vec<Val> = split_args(inner)
-                .into_iter()
-                .map(|a| eval(a, u))
-                .collect::<Option<_>>()?;
-            let numbers = matches!(vals.first(), Some(Val::Number(_)));
-            let args = vals
-                .into_iter()
-                .map(|v| match v {
-                    // Pixels stand in for plain numbers.
-                    Val::Number(n) if numbers => Some(Math::px(n)),
-                    Val::Length(m) if !numbers => Some(m),
-                    _ => None,
-                })
-                .collect::<Option<_>>()?;
-            let m = Math::function(&name, args)?;
-            Some(match m {
-                Math::Line(_, n) if numbers => Val::Number(n),
-                m => Val::Length(m),
+    if name == "calc" || name == "-webkit-calc" {
+        return eval(inner, u);
+    }
+    if !MATH.contains(&name.as_str()) {
+        return None;
+    }
+    let mut args = split_args(inner);
+    let mut way = "nearest".to_string();
+    if name == "round" {
+        let first = args.first()?.trim().to_ascii_lowercase();
+        if ["nearest", "up", "down", "to-zero"].contains(&first.as_str()) {
+            way = first;
+            args.remove(0);
+        }
+    }
+    let open_end = |a: &str| name == "clamp" && a.trim().eq_ignore_ascii_case("none");
+    let vals: Vec<Option<Val>> = args
+        .iter()
+        .map(|a| match open_end(a) {
+            true => Some(None),
+            false => eval(a, u).map(Some),
+        })
+        .collect::<Option<_>>()?;
+    let known: Vec<&Val> = vals.iter().flatten().collect();
+    let is = known.first()?.is;
+    let same = known.iter().all(|v| v.is == is);
+    // Comparing a percentage with a length needs the containing block,
+    // which isn't known yet; percentages alone can be compared.
+    let later = known.iter().any(|v| v.later.is_some());
+    let all_pct = !later && known.iter().all(|v| v.v == 0.0) && known.iter().any(|v| v.pct != 0.0);
+    if later || (!all_pct && known.iter().any(|v| v.pct != 0.0)) {
+        return same.then(|| wait(&name, vals))?;
+    }
+    let x: Vec<f64> = known
+        .iter()
+        .map(|v| if all_pct { v.pct } else { v.v })
+        .collect();
+    let like = |v: f64| {
+        Some(match all_pct {
+            true => Val::percent(v),
+            false => Val::of(v, is),
+        })
+    };
+    let number = |v: f64| Some(Val::of(v, Is::Number));
+    let angle = |v: f64| Some(Val::of(v.to_degrees(), Is::Angle));
+    // What sine and the like take: an angle, or a number of radians.
+    let turn = match is {
+        Is::Angle => x[0].to_radians(),
+        _ => x[0],
+    };
+    let plain = is == Is::Number;
+    let either = plain || is == Is::Angle;
+    match (name.as_str(), vals.len()) {
+        ("min", _) if same => like(x.iter().copied().fold(f64::INFINITY, f64::min)),
+        ("max", _) if same => like(x.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+        ("clamp", 3) if same => {
+            let end = |i: usize, none: f64| match &vals[i] {
+                Some(v) if all_pct => v.pct,
+                Some(v) => v.v,
+                None => none,
+            };
+            let mid = end(1, 0.0);
+            vals[1].as_ref()?;
+            like(
+                mid.min(end(2, f64::INFINITY))
+                    .max(end(0, f64::NEG_INFINITY)),
+            )
+        }
+        ("sign", 1) => number(if x[0] > 0.0 {
+            1.0
+        } else if x[0] < 0.0 {
+            -1.0
+        } else {
+            x[0]
+        }),
+        ("abs", 1) => like(x[0].abs()),
+        ("round", n @ (1 | 2)) if same && (n == 2 || plain) => {
+            let step = x.get(1).copied().unwrap_or(1.0).abs();
+            let q = x[0] / step;
+            like(match way.as_str() {
+                "up" => q.ceil() * step,
+                "down" => q.floor() * step,
+                "to-zero" => q.trunc() * step,
+                _ => (q + 0.5).floor() * step,
+            })
+        }
+        ("mod", 2) if same => like(x[0] - (x[0] / x[1]).floor() * x[1]),
+        ("rem", 2) if same => like(x[0] % x[1]),
+        ("sin", 1) if either => number(exact(turn.sin())),
+        ("cos", 1) if either => number(exact(turn.cos())),
+        ("tan", 1) if either => number(exact(turn.tan())),
+        ("asin", 1) if plain => angle(x[0].asin()),
+        ("acos", 1) if plain => angle(x[0].acos()),
+        ("atan", 1) if plain => angle(x[0].atan()),
+        ("atan2", 2) if same => angle(x[0].atan2(x[1])),
+        ("pow", 2) if plain && same => number(x[0].powf(x[1])),
+        ("sqrt", 1) if plain => number(x[0].sqrt()),
+        ("hypot", _) if same => like(x.iter().map(|v| v * v).sum::<f64>().sqrt()),
+        ("log", 1) if plain => number(x[0].ln()),
+        ("log", 2) if plain && same => number(x[0].ln() / x[1].ln()),
+        ("exp", 1) if plain => number(x[0].exp()),
+        ("progress", 3) if same => {
+            let whole = x[2] - x[1];
+            number(if whole == 0.0 {
+                0.0
+            } else {
+                ((x[0] - x[1]) / whole).clamp(0.0, 1.0)
             })
         }
         _ => None,
     }
 }
 
+/// `min()`, `max()` or `clamp()` of lengths that only layout can compare.
+/// `None` in `args` is an end of `clamp()` that is open.
+fn wait(name: &str, args: Vec<Option<Val>>) -> Option<Val> {
+    let mut m: Vec<Option<Math>> = Vec::new();
+    for a in args {
+        m.push(match a {
+            Some(v) => Some(v.math()?),
+            None => None,
+        });
+    }
+    let (name, m) = match (name, m.as_slice()) {
+        ("clamp", [None, Some(_), None]) => ("min", m),
+        ("clamp", [None, Some(_), Some(_)]) => ("min", m),
+        ("clamp", [Some(_), Some(_), None]) => ("max", m),
+        ("clamp", [_, None, _]) => return None,
+        ("min" | "max" | "clamp", _) => (name, m),
+        _ => return None,
+    };
+    Math::function(name, m.into_iter().flatten().collect()).map(Val::from)
+}
+
 /// Read back what [`resolve_units`] left of a math function: one with
 /// nothing but pixels and percentages in it.
 pub fn parse_math(f: &str) -> Option<Math> {
     let open = f.find('(')?;
-    let known = ["calc", "-webkit-calc", "min", "max", "clamp"].contains(&&f[..open]);
-    if !known || crate::css::nested_too_deeply(f) || closing(f, open + 1)? != f.len() - 1 {
+    let known = |w: &str| ["calc", "-webkit-calc", "min", "max", "clamp"].contains(&w);
+    if !known(&f[..open])
+        || crate::css::nested_too_deeply(f)
+        || closing(f, open + 1)? != f.len() - 1
+    {
         return None;
     }
-    match eval_func(f, None)? {
-        Val::Length(m) => Some(m),
-        Val::Number(_) => None,
+    // Other units need more than is known here.
+    let words = f.split(|c: char| !(c.is_ascii_alphabetic() || c == '-'));
+    let mut words = words
+        .map(|w| w.trim_start_matches('-'))
+        .filter(|w| !w.is_empty());
+    if !words.all(|w| w == "px" || w == "webkit-calc" || known(w)) {
+        return None;
+    }
+    eval_func(f, &UnitCtx::default())?.math()
+}
+
+/// `sin(180deg)` is 0, not nearly 0.
+fn exact(v: f64) -> f64 {
+    let r = (v * 1e12).round() / 1e12;
+    if (r * 2.0).fract() == 0.0 {
+        r
+    } else {
+        v
     }
 }
 
-fn render(v: &Val) -> String {
-    match v {
-        Val::Number(n) => number(*n),
-        Val::Length(m) => m.to_string(),
+fn fmt_num(v: f64) -> String {
+    // What is too much for anything is cut off, and nonsense is nothing.
+    let v = if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-33_554_428.0, 33_554_428.0)
+    };
+    let r = (v * 1e6).round() / 1e6;
+    if r.fract() == 0.0 {
+        format!("{}", r as i64)
+    } else {
+        format!("{}", r as f32)
+    }
+}
+
+fn render(v: Val) -> String {
+    if let Some(m) = v.later {
+        return m.to_string();
+    }
+    match v.is {
+        Is::Number => fmt_num(v.v),
+        Is::Angle => format!("{}deg", fmt_num(v.v)),
+        Is::Time => format!("{}s", fmt_num(v.v)),
+        Is::Length if v.pct == 0.0 => format!("{}px", fmt_num(v.v)),
+        Is::Length if v.v == 0.0 => format!("{}%", fmt_num(v.pct)),
+        Is::Length => {
+            let sign = if v.v < 0.0 { '-' } else { '+' };
+            format!("calc({}% {sign} {}px)", fmt_num(v.pct), fmt_num(v.v.abs()))
+        }
     }
 }
 
@@ -426,6 +740,51 @@ fn light_of(value: &str) -> Option<String> {
     out
 }
 
+/// A math function in which everything is known without an element, worked
+/// out. Lengths that depend on fonts or the window aren't.
+pub fn absolute(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let mut unit = String::new();
+    let relative = |u: &str| {
+        !matches!(
+            u,
+            "" | "px"
+                | "pt"
+                | "pc"
+                | "in"
+                | "cm"
+                | "mm"
+                | "q"
+                | "deg"
+                | "grad"
+                | "rad"
+                | "turn"
+                | "s"
+                | "ms"
+                | "e"
+        )
+    };
+    let mut after_digit = false;
+    for c in lower.chars().chain([' ']) {
+        if c.is_ascii_digit() || c == '.' {
+            after_digit = true;
+            unit.clear();
+        } else if after_digit && c.is_ascii_alphabetic() {
+            unit.push(c);
+        } else {
+            if after_digit && relative(&unit) {
+                return None;
+            }
+            after_digit = false;
+            unit.clear();
+        }
+    }
+    let nothing = UnitCtx::default();
+    let v = eval_func(value, &nothing)?;
+    // What waits for layout stays as it was written.
+    v.later.is_none().then(|| render(v))
+}
+
 /// Replace math functions and viewport units in `value` with plain
 /// lengths. Leaves the value alone when there's nothing to do (the common
 /// case), and leaves a function it can't evaluate as written.
@@ -433,13 +792,13 @@ pub fn resolve_units(value: &str, u: &UnitCtx) -> String {
     let light = light_of(value);
     let value = light.as_deref().unwrap_or(value);
     let lower = value.to_ascii_lowercase();
-    let has_fn = ["calc(", "min(", "max(", "clamp("]
-        .iter()
-        .any(|f| lower.contains(f));
-    let has_vp = lower.contains("vw")
-        || lower.contains("vh")
-        || lower.contains("vmin")
-        || lower.contains("vmax");
+    let has_fn = lower.match_indices('(').any(|(i, _)| {
+        let b = lower.as_bytes();
+        let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'-';
+        let from = b[..i].iter().rposition(|c| !word(c)).map_or(0, |p| p + 1);
+        MATH.contains(&&lower[from..i])
+    });
+    let has_vp = uses_viewport(&lower) || uses_containers(&lower) || other_units(&lower);
     if (!has_fn && !has_vp) || crate::css::nested_too_deeply(value) {
         return value.to_string();
     }
@@ -448,18 +807,18 @@ pub fn resolve_units(value: &str, u: &UnitCtx) -> String {
     let bytes = value.as_bytes();
     while i < value.len() {
         let rest = &lower[i..];
-        let func = ["calc(", "-webkit-calc(", "min(", "max(", "clamp("]
+        let func = MATH
             .iter()
-            .find(|f| rest.starts_with(**f))
+            .find(|f| rest.starts_with(**f) && rest.as_bytes().get(f.len()) == Some(&b'('))
             .filter(|_| {
                 i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric() && bytes[i - 1] != b'-'
             });
         if let Some(f) = func {
-            let open = i + f.len();
+            let open = i + f.len() + 1;
             if let Some(close) = closing(value, open) {
                 let whole = &value[i..=close];
-                match eval_func(whole, Some(u)) {
-                    Some(v) => out.push_str(&render(&v)),
+                match eval_func(whole, u) {
+                    Some(v) => out.push_str(&render(v)),
                     None => out.push_str(whole),
                 }
                 i = close + 1;
@@ -474,12 +833,17 @@ pub fn resolve_units(value: &str, u: &UnitCtx) -> String {
                 .map_or(value.len(), |e| i + e);
             let word = &value[i..end];
             let wl = word.to_ascii_lowercase();
-            if ["vw", "vh", "vmin", "vmax", "svh", "lvh", "dvh"]
-                .iter()
-                .any(|s| wl.ends_with(s))
-            {
-                if let Some(v) = parse_term(word, Some(u)) {
-                    out.push_str(&render(&v));
+            let unit = wl.trim_start_matches(|c: char| c.is_ascii_digit() || ".+-".contains(c));
+            let known = unit.starts_with("cq")
+                || other_units(&wl)
+                || (unit.len() > 1
+                    && matches!(
+                        unit.trim_start_matches(['s', 'l', 'd']),
+                        "vw" | "vh" | "vmin" | "vmax" | "vi" | "vb"
+                    ));
+            if known {
+                if let Some(v) = parse_term(word, u) {
+                    out.push_str(&render(v));
                     i = end;
                     continue;
                 }
@@ -505,6 +869,7 @@ mod tests {
             rem: 10.0,
             vw: 1000.0,
             vh: 800.0,
+            cq: (500.0, 400.0),
         }
     }
 
@@ -543,5 +908,32 @@ mod tests {
         );
         assert_eq!(resolve_units("red", &u()), "red");
         assert_eq!(resolve_units("calc(3 * 1.5)", &u()), "4.5");
+        for (from, to) in [
+            ("calc(sign(20rem - 20px) * 180deg)", "180deg"),
+            ("round(up, 101px, 10px)", "110px"),
+            ("mod(-18px, 5px)", "2px"),
+            ("rem(-18px, 5px)", "-3px"),
+            ("sin(30deg)", "0.5"),
+            ("cos(pi)", "-1"),
+            ("atan2(1, 1)", "45deg"),
+            ("calc(pow(2, 3) * 1px)", "8px"),
+            ("hypot(3em, 4em)", "80px"),
+            ("progress(30px, 20px, 40px)", "0.5"),
+            ("clamp(none, 5px, 3px)", "3px"),
+            // What only layout can compare stays, with its ends that are open
+            // left out and all other functions worked out.
+            ("clamp(none, 50%, 3em)", "min(50%, 48px)"),
+            ("clamp(10px, 50%, none)", "max(10px, 50%)"),
+            ("min(abs(-20px), 50% - 1rem)", "min(20px, 50% - 10px)"),
+            ("abs(min(20px, 50%))", "abs(min(20px, 50%))"),
+            ("calc(1s + 500ms)", "1.5s"),
+            ("max(10%, 20%)", "20%"),
+            ("grayscale(calc(10% * 2))", "grayscale(20%)"),
+            ("calc(10px / 2px)", "5"),
+            ("translate(10cqw, 1in)", "translate(50px, 1in)"),
+            ("calc(1px + 1deg)", "calc(1px + 1deg)"),
+        ] {
+            assert_eq!(resolve_units(from, &u()), to, "{from}");
+        }
     }
 }

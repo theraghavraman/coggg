@@ -196,6 +196,8 @@ struct Writer<'a> {
     /// Ids written so far, and ids something referred to.
     written: HashSet<String>,
     wanted: Vec<String>,
+    /// The size of the drawing in its own units.
+    room: (f32, f32),
     /// The shapes of the letters of each text.
     letters: HashMap<NodeId, String>,
 }
@@ -254,11 +256,37 @@ impl Writer<'_> {
         if let Some(n) = ns {
             let declared = |p| matches!(n.source(p), Source::Declared(_));
             let c = &n.computed;
+            // Animated values are nobody's declaration.
+            let moving = n.base.as_deref();
+            let animated = |p: Property| {
+                moving.is_some_and(|b| {
+                    let text = |c| coggg_engine::style::computed_text(p, c);
+                    text(b) != text(c)
+                })
+            };
+            let declared = |p: Property| declared(p) || animated(p);
             for prop in DRAWN {
                 if declared(*prop) {
                     let v = c.drawn_text(*prop).unwrap_or(prop.initial_text());
                     over.push((prop.name(), v.to_string()));
                 }
+            }
+            if let Some(v) = c
+                .visual
+                .as_ref()
+                .filter(|v| root_size.is_none() && v.moves())
+            {
+                // Counted from the corner of the drawing, not of the shape.
+                let (w, h) = self.room;
+                let mut v = (**v).clone();
+                if !declared(Property::TransformOrigin) {
+                    v.origin = Some((Size::Px(0.0), Size::Px(0.0), 0.0));
+                }
+                let m = v.matrix(w, h).pressed().0;
+                let l = [m[0], m[1], m[4], m[5], m[12], m[13]].map(|v| v.to_string());
+                over.push(("transform", format!("matrix({})", l.join(" "))));
+            } else if root_size.is_none() && declared(Property::Transform) {
+                over.push(("transform", String::new()));
             }
             if root_size.is_none() && declared(Property::Opacity) {
                 over.push(("opacity", c.opacity.to_string()));
@@ -266,6 +294,19 @@ impl Writer<'_> {
             if declared(Property::Visibility) {
                 let v = if c.invisible { "hidden" } else { "visible" };
                 over.push(("visibility", v.into()));
+            }
+            // Sizes are properties of these shapes, too.
+            if root_size.is_none() && matches!(tag, "rect" | "image" | "foreignobject") {
+                for (name, prop, size) in [
+                    ("width", Property::Width, &c.width),
+                    ("height", Property::Height, &c.height),
+                ] {
+                    match size {
+                        Size::Px(v) if declared(prop) => over.push((name, v.to_string())),
+                        Size::Percent(v) if declared(prop) => over.push((name, format!("{v}%"))),
+                        _ => {}
+                    }
+                }
             }
             if declared(Property::FontSize) {
                 over.push(("font-size", c.font_size.to_string()));
@@ -378,9 +419,11 @@ impl Writer<'_> {
 
 /// Write the `<svg>` element `node` as a stand-alone file of `size`.
 fn markup(doc: &Document, styles: &Styles, node: NodeId, size: (f32, f32)) -> Option<String> {
+    let room = view_box(doc.element(node)).unwrap_or(size);
     let mut w = Writer {
         doc,
         styles,
+        room,
         out: String::new(),
         written: HashSet::new(),
         wanted: Vec::new(),
@@ -437,7 +480,7 @@ pub(crate) fn with_letters(text: &str, size: (f32, f32)) -> Option<String> {
 pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, set: &mut ImageSet) {
     let limits = ImageLimits::default();
     let mut pixels = 0u64;
-    for node in doc.find_all("svg") {
+    for node in doc.find_shown("svg") {
         // An <svg> inside another is part of the outer drawing.
         let mut up = doc.parent(node);
         let nested = loop {
@@ -503,6 +546,49 @@ pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, s
             },
         );
     }
+}
+
+/// Draw those inline drawings again in which something is animated.
+/// Returns whether there are any.
+pub(crate) fn move_inline_svgs(doc: &Document, styles: &Styles, set: &mut ImageSet) -> bool {
+    let mut roots: Vec<NodeId> = Vec::new();
+    {
+        let motion = doc.motion.lock();
+        for n in motion.anims.values().filter_map(|a| a.node) {
+            let mut root = None;
+            let mut up = doc.parent(n);
+            while let Some(p) = up {
+                if doc.tag(p) == Some("svg") {
+                    root = Some(p);
+                }
+                up = doc.parent(p);
+            }
+            if let Some(r) = root.filter(|r| !roots.contains(r)) {
+                roots.push(r);
+            }
+        }
+    }
+    let limits = ImageLimits::default();
+    let mut any = false;
+    for node in roots {
+        let size = raster_size(doc, styles, node, set.laid.get(&node));
+        let Some(text) = markup(doc, styles, node, size) else {
+            continue;
+        };
+        let drawn = crate::crash::guard("drawing an inline SVG", None, || {
+            decode(text.as_bytes(), &limits)
+        });
+        if let Ok(Ok(img)) = drawn {
+            let entry = ImageEntry {
+                src: "inline <svg>".into(),
+                url: None,
+                status: ImageStatus::Loaded(Arc::new(img)),
+            };
+            set.insert(node, entry);
+            any = true;
+        }
+    }
+    any
 }
 
 /// After a layout: drawings whose size was only a guess, and a wrong one,

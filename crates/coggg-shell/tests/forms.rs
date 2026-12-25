@@ -73,8 +73,13 @@ fn typing_and_tab_then_enter_submits_with_get() {
             .find(|&n| d.element(n).and_then(|e| e.attr("name")) == Some("q"))
             .unwrap()
     };
-    // Tab from nothing focuses the first field.
-    headless::press_key(&mut app, &f, "Tab").unwrap();
+    // Tab goes through the links before the first field, and then there.
+    for _ in 0..20 {
+        headless::press_key(&mut app, &f, "Tab").unwrap();
+        if app.focused_control().is_some() {
+            break;
+        }
+    }
     assert_eq!(app.focused_control(), Some(doc_q(&app)));
     headless::type_text(&mut app, &f, "cats & dogs");
     headless::press_key(&mut app, &f, "Backspace").unwrap();

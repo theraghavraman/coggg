@@ -398,7 +398,7 @@ pub(crate) fn paint(
         // Two borders, one in the other.
         let s = style(first);
         let share = if s == Double { 3.0 } else { 2.0 };
-        let outer = b.widths.map(|w| (w / share).round().clamp(1.0, w));
+        let outer = b.widths.map(|w| (w / share).round().max(1.0).min(w));
         let inner: [f32; 4] = if s == Double {
             outer.map(|w| w)
         } else {

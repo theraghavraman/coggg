@@ -5,6 +5,7 @@ use super::*;
 use crate::room::host::{apply_strips, FarTarget, News, Remote, Rooms};
 use crate::room::{command, load, mouse, FromRoom, ToRoom, WireKey};
 use coggg_browser::broker::Answer;
+use coggg_browser::referrer::Asker;
 use coggg_browser::wire::Bytes;
 
 impl BrowserApp {
@@ -34,7 +35,7 @@ impl BrowserApp {
         req: &NavRequest,
         target: Option<&Url>,
         post: &Option<PostData>,
-        initiator: &Option<Url>,
+        initiator: &Option<Asker>,
     ) -> bool {
         let Some(rooms) = self.windows_rooms() else {
             return false;
@@ -155,7 +156,7 @@ impl BrowserApp {
         url: Url,
         kind: u8,
         post: Option<PostData>,
-        initiator: Option<Url>,
+        initiator: Option<Asker>,
         at: usize,
     ) {
         let Some(rooms) = self.windows_rooms() else {
@@ -223,7 +224,8 @@ impl BrowserApp {
     /// The tab's page leaves its room.
     pub(crate) fn leave_remote(&mut self) {
         if let Some(r) = self.remote.take() {
-            if let Some(rooms) = &self.rooms {
+            if let Some(rooms) = self.rooms.clone() {
+                self.end_hosted_of(&rooms, r.room, self.tab_id);
                 rooms.remove_tab(r.room, self.tab_id);
             }
         }
@@ -257,7 +259,7 @@ impl BrowserApp {
             .and_then(|t| t.remote.as_mut())
     }
 
-    fn index_of_tab(&self, tab: u64) -> Option<usize> {
+    pub(crate) fn index_of_tab(&self, tab: u64) -> Option<usize> {
         if self.tab_id == tab {
             return Some(self.active);
         }
@@ -274,17 +276,30 @@ impl BrowserApp {
         };
         self.tell_rooms_extensions();
         let news = rooms.take_news();
-        let any = !news.is_empty();
+        let mut seen = false;
         for n in news {
             match n {
-                News::From(room, m) => self.room_said(room, *m),
-                News::Gone(room, why) => self.room_gone(room, &why),
+                News::From(room, m) => {
+                    // What only goes on to another room changes nothing here.
+                    seen |= !matches!(
+                        *m,
+                        FromRoom::GuestIs { .. }
+                            | FromRoom::Word { .. }
+                            | FromRoom::PortWord { .. }
+                            | FromRoom::Frame { .. }
+                    );
+                    self.room_said(room, *m);
+                }
+                News::Gone(room, why) => {
+                    seen = true;
+                    self.room_gone(room, &why);
+                }
             }
         }
-        if any {
+        if seen {
             self.note_processes();
         }
-        any
+        seen
     }
 
     /// What `coggg://processes` shows.
@@ -309,7 +324,7 @@ impl BrowserApp {
             return;
         };
         let mut m = Some(m);
-        if self.room_extension_news(room, &mut m) {
+        if self.room_extension_news(room, &mut m) || self.hosted_said(&rooms, room, &mut m) {
             return;
         }
         let Some(m) = m else { return };
@@ -340,6 +355,8 @@ impl BrowserApp {
                 index,
                 cursor,
                 error,
+                back,
+                forward,
             } => {
                 let Some(i) = self.index_of_tab(tab) else {
                     return;
@@ -353,6 +370,7 @@ impl BrowserApp {
                     r.loading = loading;
                     r.cursor = cursor;
                     r.error = error;
+                    (r.back, r.forward) = (back, forward);
                     if !entries.is_empty() {
                         r.len = entries.len();
                         let start = r.start;
@@ -411,15 +429,8 @@ impl BrowserApp {
             } => {
                 // The new tab's page gets a window for its opener, and the
                 // opener's page one for the new tab, both through here.
-                let opener_far = (opener != 0).then(|| {
-                    rooms.far_id(
-                        None,
-                        FarTarget::Window {
-                            room,
-                            window: opener,
-                        },
-                    )
-                });
+                let opener_far =
+                    (opener != 0).then(|| rooms.far_id(None, self.as_known(room, opener)));
                 self.pending_opener = opener_far;
                 self.opened_tab = None;
                 if background {
@@ -450,6 +461,7 @@ impl BrowserApp {
                 values,
             } => self.room_word(&rooms, room, far, from, origin, meant, values),
             FromRoom::Menu {
+                tab,
                 menu,
                 x,
                 y,
@@ -461,15 +473,20 @@ impl BrowserApp {
                     .into_iter()
                     .enumerate()
                     .map(|(i, (label, keys, enabled))| menu::MenuItem {
-                        command: (!label.is_empty())
-                            .then_some(menu::Command::Room(room, menu, i as u32)),
+                        command: (!label.is_empty()).then_some(match label == "Paste" {
+                            true => menu::Command::RoomPaste(room, menu, i as u32),
+                            false => menu::Command::Room(room, menu, i as u32),
+                        }),
                         label,
                         keys,
                         enabled,
                     })
                     .collect();
                 let top = self.chrome_height();
-                self.show_room_menu(items, (x, y + top));
+                // Of a page in a frame, it is the frame's corner that the
+                // place is from.
+                let (dx, dy) = self.hosted_offset(tab);
+                self.show_room_menu(items, (x + dx, y + dy + top));
             }
             FromRoom::Order { what, arg } => match what {
                 crate::room::order::OPEN_INTERNAL => self.open_internal(&arg),
@@ -513,6 +530,17 @@ impl BrowserApp {
             | FromRoom::ExtGone { .. }
             | FromRoom::MenuClick { .. }
             | FromRoom::WishDone { .. } => {}
+            FromRoom::Frame { tab, frame, act } => self.frame_act(&rooms, room, tab, frame, act),
+            FromRoom::GoFar {
+                tab,
+                far,
+                url,
+                replace,
+                post,
+                initiator,
+            } => self.go_far(&rooms, room, tab, far, url, replace, post, initiator),
+            FromRoom::PortWord { port, values } => rooms.port_word(room, port, values),
+            FromRoom::GuestIs { .. } => {}
         }
     }
 
@@ -543,13 +571,15 @@ impl BrowserApp {
         let (to_room, tab, window) = match target {
             FarTarget::Window { room, window } => (room, 0, window),
             FarTarget::Tab(tab) => {
-                let Some(r) = self.remote_room_of(tab) else {
+                let Some(r) = self.hosted_room(tab).or(self.remote_room_of(tab)) else {
                     return;
                 };
                 (r, tab, 0)
             }
         };
-        let from = rooms.far_id(Some(to_room), FarTarget::Window { room, window: from });
+        let from = rooms.far_id(Some(to_room), self.as_known(room, from));
+        let mut values = values;
+        rooms.move_ports(room, to_room, &mut values);
         rooms.send(
             to_room,
             &ToRoom::Word {
@@ -564,7 +594,7 @@ impl BrowserApp {
     }
 
     /// The room that tab `tab` (by its number) shows a page of.
-    fn remote_room_of(&self, tab: u64) -> Option<u64> {
+    pub(crate) fn remote_room_of(&self, tab: u64) -> Option<u64> {
         if self.tab_id == tab {
             return self.remote.as_ref().map(|r| r.room);
         }
@@ -605,7 +635,8 @@ impl BrowserApp {
                     Some("This page's process stopped. Reload starts it again.".into());
             });
         }
-        if let Some(rooms) = &self.rooms {
+        if let Some(rooms) = self.rooms.clone() {
+            self.hosted_gone(&rooms, room, why);
             rooms.forget(room);
         }
     }
@@ -631,6 +662,7 @@ impl BrowserApp {
             again.extend(url.map(|u| (i, u)));
         }
         rooms.end_all();
+        self.hosted.clear();
         for (i, url) in again {
             self.with_tab(i, |app| {
                 app.request_with(NavRequest::Replace(url), None, None)
@@ -868,7 +900,7 @@ impl BrowserApp {
         self.room_send(ToRoom::Preedit { text });
     }
 
-    fn mods_now(&self) -> Mods {
+    pub(crate) fn mods_now(&self) -> Mods {
         Mods {
             shift: self.shift_held,
             ctrl: self.primary_held,

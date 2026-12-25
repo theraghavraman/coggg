@@ -4,6 +4,7 @@
 
 use super::*;
 use coggg_browser::broker::site_owns;
+use coggg_browser::referrer::Asker;
 
 /// What the app in a room has for the window.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,7 +16,7 @@ pub enum RoomOut {
         url: Url,
         replace: bool,
         post: Option<PostData>,
-        initiator: Option<Url>,
+        initiator: Option<Asker>,
     },
     /// Back or forward past the first or last page the room has.
     HistoryStep { tab: u64, step: i32 },
@@ -23,13 +24,14 @@ pub enum RoomOut {
         tab: u64,
         url: Url,
         background: bool,
-        initiator: Option<Url>,
+        initiator: Option<Asker>,
         /// The window the opening page holds for it, and that page's own
         /// window (0 if none).
         opened: u64,
         opener: u64,
     },
     Menu {
+        tab: u64,
         menu: u64,
         x: f32,
         y: f32,
@@ -39,15 +41,21 @@ pub enum RoomOut {
     },
     /// See [`crate::room::order`].
     Order { what: u8, arg: String },
+    /// About a frame whose page is of another site.
+    Frame {
+        tab: u64,
+        frame: u64,
+        act: crate::room::FrameAct,
+    },
+    /// Anything that needs nothing done to it.
+    Say(crate::room::FromRoom),
 }
 
 /// What a room's app keeps for itself.
 #[derive(Debug, Default)]
 pub struct RoomMode {
-    pub site: String,
-    pub out: Vec<RoomOut>,
-    menus: u64,
-    menu: Option<(u64, Vec<menu::MenuItem>)>,
+    pub(crate) link: Rc<guests::Link>,
+    pub(crate) menu: Option<(u64, Vec<menu::MenuItem>)>,
 }
 
 /// One tab as the window sees it.
@@ -65,8 +73,13 @@ pub struct TabSummary {
 impl BrowserApp {
     /// Run as a room for `site`: see [`crate::room`].
     pub fn enter_room(&mut self, site: &str) {
-        self.room = Some(Box::new(RoomMode {
+        let link = Rc::new(guests::Link {
             site: site.to_string(),
+            ..Default::default()
+        });
+        self.link = Some(link.clone());
+        self.room = Some(Box::new(RoomMode {
+            link,
             ..Default::default()
         }));
     }
@@ -76,15 +89,24 @@ impl BrowserApp {
     }
 
     pub fn take_room_out(&mut self) -> Vec<RoomOut> {
-        match self.room.as_mut() {
-            Some(r) => std::mem::take(&mut r.out),
+        match &self.link {
+            Some(l) => std::mem::take(&mut l.out.borrow_mut()),
             None => Vec::new(),
         }
     }
 
-    fn room_out(&mut self, o: RoomOut) {
-        if let Some(r) = self.room.as_mut() {
-            r.out.push(o);
+    pub(crate) fn room_out(&self, o: RoomOut) {
+        if let Some(l) = &self.link {
+            l.out.borrow_mut().push(o);
+        }
+    }
+
+    /// The window's number for the tab shown, or for the frame this is.
+    fn own_number(&self) -> u64 {
+        if self.is_guest {
+            self.host_tab
+        } else {
+            self.tab_id
         }
     }
 
@@ -94,8 +116,9 @@ impl BrowserApp {
         match &self.room {
             None => true,
             Some(r) => {
-                site_owns(&r.site, url)
-                    || (r.site.starts_with("opaque:") && matches!(url.scheme(), "data" | "about"))
+                site_owns(&r.link.site, url)
+                    || (r.link.site.starts_with("opaque:")
+                        && matches!(url.scheme(), "data" | "about"))
             }
         }
     }
@@ -107,9 +130,9 @@ impl BrowserApp {
         req: &NavRequest,
         url: Option<&Url>,
         post: &Option<PostData>,
-        initiator: &Option<Url>,
+        initiator: &Option<Asker>,
     ) -> bool {
-        if self.room.is_none() || self.within.is_some() {
+        if self.room.is_none() {
             return false;
         }
         let Some(url) = url else {
@@ -119,14 +142,14 @@ impl BrowserApp {
                 NavRequest::Forward => 1,
                 _ => return false,
             };
-            let tab = self.tab_id;
+            let tab = self.own_number();
             self.room_out(RoomOut::HistoryStep { tab, step });
             return true;
         };
         if self.room_owns(url) {
             return false;
         }
-        let tab = self.tab_id;
+        let tab = self.own_number();
         self.room_out(RoomOut::Navigate {
             tab,
             url: url.clone(),
@@ -140,7 +163,7 @@ impl BrowserApp {
     /// A page of this room was redirected to another site: the window sends
     /// the tab there. True if it did.
     pub(crate) fn room_redirected(&mut self, page: &Page) -> bool {
-        if self.room.is_none() || self.within.is_some() {
+        if self.link.is_none() {
             return false;
         }
         let Some(coggg_browser::NavError::OtherSite(next)) = &page.error else {
@@ -149,18 +172,26 @@ impl BrowserApp {
         let Ok(url) = Url::parse(next) else {
             return false;
         };
-        let replace = self
-            .loading
-            .as_ref()
-            .is_some_and(|l| matches!(l.request, NavRequest::Replace(_)));
-        self.loading = None;
-        let tab = self.tab_id;
+        let Some(was) = self.loading.take() else {
+            return false;
+        };
+        let replace = matches!(was.request, NavRequest::Replace(_));
+        if self.room.is_none() {
+            // A frame of a page here: another room has the page for it now.
+            let req = match replace {
+                true => NavRequest::Replace(url),
+                false => NavRequest::Go(url),
+            };
+            self.request_with(req, None, was.from);
+            return true;
+        }
+        let tab = self.own_number();
         self.room_out(RoomOut::Navigate {
             tab,
             url,
             replace,
             post: None,
-            initiator: Some(page.url.clone()),
+            initiator: was.from,
         });
         true
     }
@@ -171,13 +202,13 @@ impl BrowserApp {
         &mut self,
         url: &Url,
         background: bool,
-        initiator: Option<Url>,
+        initiator: Option<Asker>,
         opened: Option<u64>,
     ) -> bool {
         if self.room.is_none() {
             return false;
         }
-        let tab = self.tab_id;
+        let tab = self.own_number();
         let opened = opened.unwrap_or(0);
         let opener = crate::mail::office()
             .window(opened)
@@ -234,11 +265,11 @@ impl BrowserApp {
     pub(crate) fn room_menu(&mut self, items: &[menu::MenuItem], at: (f32, f32)) -> bool {
         let link = self.hover_link.as_ref().and_then(|l| Url::parse(l).ok());
         let selection = self.page_selection_text().unwrap_or_default();
+        let tab = self.own_number();
         let Some(r) = self.room.as_mut() else {
             return false;
         };
-        r.menus += 1;
-        let id = r.menus;
+        let id = coggg_script::unique();
         let list = items
             .iter()
             .map(|i| {
@@ -250,7 +281,8 @@ impl BrowserApp {
             })
             .collect();
         r.menu = Some((id, items.to_vec()));
-        r.out.push(RoomOut::Menu {
+        r.link.out.borrow_mut().push(RoomOut::Menu {
+            tab,
             menu: id,
             x: at.0,
             y: at.1,
@@ -266,12 +298,9 @@ impl BrowserApp {
         let Some(r) = self.room.as_mut() else {
             return;
         };
-        let Some((id, items)) = r.menu.take() else {
+        let Some((_, items)) = r.menu.take_if(|m| m.0 == menu) else {
             return;
         };
-        if id != menu {
-            return;
-        }
         let command = items.get(item as usize).and_then(|i| i.command.clone());
         if let Some(c) = command {
             self.run_command(c);
@@ -314,7 +343,7 @@ impl BrowserApp {
     }
 
     /// Start a load in the active tab as the window asks.
-    pub fn load_as(&mut self, req: NavRequest, post: Option<PostData>, initiator: Option<Url>) {
+    pub fn load_as(&mut self, req: NavRequest, post: Option<PostData>, initiator: Option<Asker>) {
         self.quick_moves = 0;
         self.request_with(req, post, initiator);
     }

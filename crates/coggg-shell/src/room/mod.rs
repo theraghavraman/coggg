@@ -18,9 +18,10 @@ pub mod sandbox;
 
 use crate::app::{Key, Mods};
 use coggg_browser::broker::{Answer, Ask};
+use coggg_browser::referrer::Asker;
 use coggg_browser::socket::SocketOrder;
 use coggg_browser::wire::{Bytes, Reader, Wire, WireError, WireResult, Writer};
-use coggg_browser::wire_enum;
+use coggg_browser::{wire_enum, wire_struct};
 use url::Url;
 
 /// How a page is to be loaded in a room's tab.
@@ -59,7 +60,7 @@ pub enum ToRoom {
         url: Url,
         kind: u8,
         post: Option<(String, Bytes)>,
-        initiator: Option<Url>,
+        initiator: Option<Asker>,
         /// The window's number for the window whose page opened this tab,
         /// if one did (0 if not).
         opener: u64,
@@ -159,6 +160,58 @@ pub enum ToRoom {
         kind: String,
         values: Vec<WireDatum>,
     },
+    /// The page of a frame in a page of another room: `tab` is the window's
+    /// number for it.
+    Guest {
+        tab: u64,
+        url: Url,
+        replace: bool,
+        post: Option<(String, Bytes)>,
+        initiator: Option<Asker>,
+        /// The pages around it, the nearest first.
+        around: Vec<Url>,
+        /// See `May::bits`, and whether it may have a scroll bar.
+        may: u8,
+        bars: bool,
+        /// The window's numbers for `parent` and `top`.
+        parent: u64,
+        top: u64,
+        name: String,
+        /// The tab it is in, for `sessionStorage`.
+        session: u64,
+        size: Spot,
+    },
+    /// Where the frame is now and how large.
+    GuestSpot {
+        tab: u64,
+        size: Spot,
+    },
+    /// A message like those for the page shown (a [`ToRoom`] itself), for the
+    /// page in a frame.
+    GuestInput {
+        tab: u64,
+        what: Bytes,
+    },
+    /// Word of the page in the room's own frame `frame`, which another room
+    /// has.
+    FrameNews {
+        frame: u64,
+        what: FrameNews,
+    },
+    /// Another page for the room's window `window`: one of another room said
+    /// so, and it may.
+    Go {
+        window: u64,
+        url: Url,
+        replace: bool,
+        post: Option<(String, Bytes)>,
+        initiator: Option<Asker>,
+    },
+    /// What was said at the other end of a port that is in another room.
+    PortWord {
+        port: u64,
+        values: Vec<WireDatum>,
+    },
     /// An extension's background asks for something in one of the room's
     /// tabs (`css` or `execute`); `granted`: the user let it use the tab.
     Wish {
@@ -193,7 +246,116 @@ wire_enum!(ToRoom {
     Far { window, far },
     Extensions { list, menus },
     Letter { page, id, kind, values },
+    Guest { tab, url, replace, post, initiator, around, may, bars, parent, top, name, session, size },
+    GuestSpot { tab, size },
+    GuestInput { tab, what },
+    FrameNews { frame, what },
+    PortWord { port, values },
+    Go { window, url, replace, post, initiator },
     Wish { id, tab, ext, what, args, granted },
+});
+
+/// The place of a frame in the picture of the page around it, which it has a
+/// part of, and how large everything is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spot {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub zoom: f32,
+    pub scale: f32,
+    /// What of the frame can be seen, from its own corner.
+    pub seen: (f32, f32, f32, f32),
+}
+wire_struct!(Spot {
+    x,
+    y,
+    width,
+    height,
+    zoom,
+    scale,
+    seen
+});
+
+impl Spot {
+    pub fn seen(&self) -> coggg_engine::layout::Rect {
+        let (x, y, w, h) = self.seen;
+        coggg_engine::layout::Rect::new(x, y, w, h)
+    }
+}
+
+/// Of a frame's page in another room, for the page around.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrameNews {
+    /// Parts of its picture, as in [`FromRoom::Strips`]. Of a very high frame
+    /// that is only the part near what can be seen: it begins `top` pixels
+    /// below the frame's upper edge.
+    Picture {
+        top: u32,
+        width: u32,
+        height: u32,
+        strips: Vec<(u32, u32, Bytes)>,
+    },
+    State {
+        loading: bool,
+        cursor: u8,
+        /// It can scroll further up and down, and go back and forward.
+        up: bool,
+        down: bool,
+        back: bool,
+        forward: bool,
+        /// What has the keyboard there takes text.
+        typing: bool,
+        /// The address of the link under the mouse.
+        link: String,
+        origin: String,
+    },
+    /// It is nowhere any more.
+    Gone { why: String },
+}
+wire_enum!(FrameNews {
+    Picture { top, width, height, strips },
+    State { loading, cursor, up, down, back, forward, typing, link, origin },
+    Gone { why },
+});
+
+/// What a room has to say about a frame of its pages that shows a page of
+/// another site.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum FrameAct {
+    Load {
+        url: Url,
+        replace: bool,
+        post: Option<(String, Bytes)>,
+        initiator: Option<Asker>,
+        /// The room's own pages around it, the nearest first.
+        around: Vec<Url>,
+        may: u8,
+        bars: bool,
+        /// The room's numbers for the frame's window, for that of the page
+        /// it is in, and for the top one if that is the room's too (else 0).
+        window: u64,
+        parent: u64,
+        top: u64,
+        name: String,
+        size: Spot,
+    },
+    Spot {
+        size: Spot,
+    },
+    /// See [`ToRoom::GuestInput`].
+    Input {
+        what: Bytes,
+    },
+    Close {},
+}
+wire_enum!(FrameAct {
+    Load { url, replace, post, initiator, around, may, bars, window, parent, top, name, size },
+    Spot { size },
+    Input { what },
+    Close {},
 });
 
 /// Kinds of [`ToRoom::Mouse`].
@@ -256,6 +418,9 @@ pub enum FromRoom {
         index: u32,
         cursor: u8,
         error: bool,
+        /// A frame of the page has another page to go back or forward to.
+        back: bool,
+        forward: bool,
     },
     /// The tab has to go to a page of another site (or one of the window's
     /// own pages): the window moves it.
@@ -264,7 +429,7 @@ pub enum FromRoom {
         url: Url,
         replace: bool,
         post: Option<(String, Bytes)>,
-        initiator: Option<Url>,
+        initiator: Option<Asker>,
     },
     /// Back or forward past what the room has.
     HistoryStep {
@@ -276,7 +441,7 @@ pub enum FromRoom {
         tab: u64,
         url: Url,
         background: bool,
-        initiator: Option<Url>,
+        initiator: Option<Asker>,
         /// The room's window for it that the opening page holds, and the
         /// window of that page (0 if none).
         opened: u64,
@@ -285,6 +450,8 @@ pub enum FromRoom {
     /// Show a menu (a right click) at a point of the room; the window
     /// answers with [`ToRoom::Picked`].
     Menu {
+        /// The tab, or the page in a frame of another room.
+        tab: u64,
         menu: u64,
         x: f32,
         y: f32,
@@ -346,16 +513,42 @@ pub enum FromRoom {
         ok: bool,
         value: String,
     },
+    /// About the frame `frame` (the room's number) in a page of tab `tab`.
+    Frame {
+        tab: u64,
+        frame: u64,
+        act: FrameAct,
+    },
+    /// Said at a port whose other end is in another room; nothing: closed.
+    PortWord {
+        port: u64,
+        values: Vec<WireDatum>,
+    },
+    /// Of the page in a frame of another room, whose window here is `window`.
+    GuestIs {
+        tab: u64,
+        window: u64,
+        what: FrameNews,
+    },
+    /// Another page for the far window `far`, says the page in `tab`.
+    GoFar {
+        tab: u64,
+        far: u64,
+        url: Url,
+        replace: bool,
+        post: Option<(String, Bytes)>,
+        initiator: Option<Asker>,
+    },
 }
 
 wire_enum!(FromRoom {
     Ready { pid, sandbox },
     Strips { tab, width, height, strips },
-    State { tab, url, title, loading, entries, index, cursor, error },
+    State { tab, url, title, loading, entries, index, cursor, error, back, forward },
     Navigate { tab, url, replace, post, initiator },
     HistoryStep { tab, step },
     OpenTab { tab, url, background, initiator, opened, opener },
-    Menu { menu, x, y, items, link, selection },
+    Menu { tab, menu, x, y, items, link, selection },
     Order { what, arg },
     Ask { id, ask },
     SocketOrder { id, order },
@@ -365,6 +558,10 @@ wire_enum!(FromRoom {
     ExtGone { page },
     MenuClick { ext, tab, info },
     WishDone { id, ok, value },
+    Frame { tab, frame, act },
+    PortWord { port, values },
+    GuestIs { tab, window, what },
+    GoFar { tab, far, url, replace, post, initiator },
 });
 
 /// Kinds of [`FromRoom::Order`].
