@@ -6,8 +6,8 @@ A score for every change, styles that move, components, Arabic and Hindi,
 HTTP/2, and frames of other sites in processes of their own.
 
 - **The public web tests run on every push** (web-platform-tests, 3,428
-  files). 3.4.0 passed 61,881 of its checks, 3.5.0 passes 90,343 of 108,584,
-  83.2 %. The run's page shows the score and what got better or worse, and the
+  files). 3.4.0 passed 61,881 of its checks, 3.5.0 passes 90,548 of 108,584,
+  83.4 %. The run's page shows the score and what got better or worse, and the
   run fails when something that passed no longer does. See CONTRIBUTING.md.
 - **Styles that move and turn.** CSS animations and transitions, the Web
   Animations interface, `transform` with `rotate`, `scale`, `translate` and
