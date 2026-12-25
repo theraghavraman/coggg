@@ -724,12 +724,15 @@ fn a_frame_of_another_site_runs_in_that_sites_process() {
         _ => html(""),
     }
     });
-    let (a_port, _) = serve(move |_| {
-        html(&around(
+    let (a_port, _) = serve(move |p| {
+        match p {
+        "/empty" => html(""),
+        _ => html(&around(
             b_port,
             "f.onload=()=>{let c;try{c=''+f.contentWindow.document}catch(e){c=e.name}\
              f.contentWindow.postMessage('hi '+c+' '+f.contentDocument,'http://localhost:'+f.src.split(':')[2].split('/')[0])}",
-        ))
+        )),
+    }
     });
     let (mut app, f) = window();
     let a = format!("http://127.0.0.1:{a_port}");
@@ -761,7 +764,6 @@ fn a_frame_of_another_site_runs_in_that_sites_process() {
     assert!(head.contains(&format!("Referer: {a}/")), "{head}");
     // The page goes: so does the other process.
     app.navigate_to(Url::parse(&format!("{a}/empty")).unwrap());
-    app.eval_remote("document.querySelector('iframe').remove()");
     assert!(
         wait(&mut app, &f, |a| processes(a).len() == 1),
         "{:?}",
