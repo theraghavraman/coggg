@@ -16,7 +16,7 @@ PAGES = {"probe": "/hello.html", "hello": "/hello.html", "css": "/css.html",
          "acid3": "/acid3/test.html", "html5": "/html5test/index.html"}
 QUERY = {"speedometer": "startAutomatically=true", "jetstream": "startAutomatically=true"}
 # seconds altogether, seconds without any news
-LIMIT = {"speedometer": (2700, 240), "jetstream": (3600, 240), "motionmark": (900, 480), "octane": (900, 180),
+LIMIT = {"speedometer": (2700, 240), "jetstream": (3600, 180), "motionmark": (900, 480), "octane": (900, 180),
          "kraken": (1500, 180), "sunspider": (400, 90), "acid3": (90, 60), "html5": (90, 60), "css": (90, 60),
          "probe": (45, 45), "hello": (45, 45)}
 cur = {"run": "", "bench": "", "news": [], "t": 0}
@@ -165,7 +165,7 @@ def run(name, bench, query="", keep=None):
             checked = now; rows = tree(prof); mb = sum(r[2] for r in rows) / 1024; peak = max(peak, mb)
             if not rows and now - began > 12: how = "closed"
             elif now - began > total: how = "timeout"
-            elif now - last > quiet: how = "hang"
+            elif now - last > (45 if bench == "speedometer" and res["logs"] else quiet): how = "hang"
     res["how"] = how; res.setdefault("seconds", round(time.time() - began, 1)); res["peak_rss_mb"] = round(peak)
     if keep: keep(res, prof)
     stop(prof); shutil.rmtree(prof, ignore_errors=True)
@@ -180,7 +180,7 @@ def run(name, bench, query="", keep=None):
 def jetstream(name):
     """All tests; after a crash or hang, the rest once more without the one it happened in."""
     r = run(name, "jetstream"); done = {}
-    for _ in range(12):
+    for _ in range(20):
         t = (r.get("result") or {}).get("tests") if isinstance(r.get("result"), dict) else None
         t = t or (r.get("progress") or {}).get("tests") or {}
         done.update({k: v for k, v in t.items() if isinstance(v, dict) or v == "ERROR"})

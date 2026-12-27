@@ -99,12 +99,15 @@
         var tests = {};
         post("progress", { tests: tests });
         setTimeout(function () {
+          var skip = /skip=([\w,]+)/.exec(location.search), only = /only=([\w,]+)/.exec(location.search);
+          skip = skip ? skip[1].split(",") : [];
+          if (only) BenchmarkSuite.suites = BenchmarkSuite.suites.filter(function (s) { return only[1].split(",").indexOf(s.name) >= 0; });
           BenchmarkSuite.RunSuites({
             NotifyStart: function (n) { tests[n] = "RUNNING"; post("progress", { tests: tests }); },
             NotifyError: function (n, e) { tests[n] = "ERROR"; post("log", { bench: n, error: String(e && (e.stack || e)).slice(0, 400) }); },
             NotifyResult: function (n, r) { tests[n] = parseFloat(r); post("progress", { tests: tests }); },
             NotifyScore: function (s) { post("done", { score: parseFloat(s), tests: tests }); }
-          }, []);
+          }, skip);
         }, 1500);
       });
     },

@@ -2,18 +2,10 @@ chrome probe
 firefox probe
 ladybird probe
 coggg probe
-chrome sunspider
-firefox sunspider
-ladybird sunspider
-coggg sunspider
-chrome octane
-firefox octane
-ladybird octane
-coggg octane
-chrome speedometer-all
-firefox speedometer-all
-ladybird speedometer-all
-coggg speedometer-all
+chrome octane skip=zlib
+firefox octane skip=zlib
+ladybird octane skip=zlib
+coggg octane skip=zlib
 chrome kraken
 firefox kraken
 ladybird kraken
@@ -22,14 +14,16 @@ chrome motionmark
 firefox motionmark
 ladybird motionmark
 coggg motionmark
+chrome octane skip=zlib
+firefox octane skip=zlib
+ladybird octane skip=zlib
+coggg octane skip=zlib
 chrome jetstream-all
-firefox jetstream-all
 ladybird jetstream-all
+firefox jetstream-all
 coggg jetstream-all
-chrome octane
-firefox octane
-ladybird octane
-coggg octane
+chrome speedometer-all
+coggg speedometer-all
 chrome motionmark
 firefox motionmark
 ladybird motionmark
