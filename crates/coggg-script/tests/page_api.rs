@@ -326,13 +326,19 @@ fn errors_are_told_in_words() {
     let mut p = Page::new("");
     let code = "var told; window.onerror = (m, u, line, col, e) => { told = [m, line, e instanceof TypeError].join('|'); };
                 setTimeout(() => { null.x; }); 1";
-    p.ps.eval(&mut p.doc, env(), code);
+    p.is(code, "1");
     let later = Env {
-        now_ms: 10.0,
+        now_ms: p.ps.next_timer().expect("the error callback was scheduled"),
         ..env()
     };
     let out = p.ps.run_timers(&mut p.doc, later);
-    assert!(out.errors[0].starts_with("TypeError: "), "{:?}", out.errors);
+    assert!(
+        out.errors
+            .first()
+            .is_some_and(|error| error.starts_with("TypeError: ")),
+        "{:?}",
+        out.errors
+    );
     let (told, _) = p.ps.eval(&mut p.doc, env(), "told");
     assert!(told.starts_with("Uncaught TypeError: "), "{told}");
     assert!(told.ends_with("|2|true"), "{told}");
