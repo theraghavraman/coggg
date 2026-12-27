@@ -30,7 +30,7 @@ impl BrowserApp {
     // ---------------------------------------------------------- the panel
 
     pub(crate) fn side_width(&self) -> f32 {
-        if self.side_of.is_some() && self.within.is_none() {
+        if self.side_of.is_some() && self.within.is_none() && !self.page_full {
             SIDE_W.min(self.width * 0.5)
         } else {
             0.0

@@ -13,15 +13,16 @@
 //! [`FlexItemInfo`] on the item's box, so the inspector reports the actual
 //! layout pass rather than recomputing it.
 
-use super::inline;
+use super::align::{self, Put, Sides, StaticAt};
+use super::{inline, size};
 use super::{
-    horizontal_extras, layout_block, AbsPending, BoxKind, BuildBlock, BuildChild, Ctx, Dimensions,
-    Layer, LayoutBox, Rect,
+    layout_block, AbsPending, BoxKind, BuildBlock, BuildChild, Ctx, Dimensions, Layer, LayoutBox,
+    Rect,
 };
 use crate::dom::NodeId;
 use crate::style::{
-    fmt_size, format_px as px, ComputedStyle, ContentAlign, Display, FlexDirection, FlexWrap,
-    ItemAlign, Overflow, Size,
+    fmt_size, format_px as px, ComputedStyle, ContentAlign, FlexDirection, FlexWrap, ItemAlign,
+    Property, Safety, Size, SizeKey, Sizes,
 };
 
 /// What the flex algorithm computed for one item.
@@ -106,122 +107,9 @@ impl FlexItemInfo {
 pub(crate) struct FlexOutput {
     pub children: Vec<LayoutBox>,
     pub content_height: f32,
+    /// The height the items need by themselves.
+    pub natural: f32,
     pub notes: Vec<String>,
-}
-
-/// Max-content width of a block's contents (content box).
-pub(crate) fn max_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 {
-    let key = super::WidthKey::block(b, true);
-    ctx.width_of(Some(key), || measure_max_content(ctx, b, depth))
-}
-
-fn measure_max_content(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 {
-    if b.anon_table {
-        return super::table::table_intrinsic(
-            ctx,
-            &super::table::TableSrc::Anonymous {
-                parent: b.node,
-                children: &b.children,
-            },
-            depth,
-        )
-        .1;
-    }
-    if ctx.is_image(b.node) {
-        return ctx.size_image(b.node, None, None).width;
-    }
-    let st = ctx.box_style(b);
-    if st.display == Display::Table {
-        let (ex, _) = horizontal_extras(st, 0.0);
-        return (super::table::table_intrinsic(ctx, &super::table::TableSrc::Element(b), depth).1
-            - ex)
-            .max(0.0);
-    }
-    if let Size::Px(w) = st.width {
-        return super::clamp_px(st, w);
-    }
-    if depth > crate::html::MAX_DEPTH {
-        return 0.0;
-    }
-    if st.display == Display::Grid {
-        return super::clamp_px(st, super::grid::intrinsic_width(ctx, b, depth, true));
-    }
-    let mut widths = Vec::new();
-    let row = st.display == Display::Flex && st.flex_direction.is_row();
-    // Floats, and the lines beside them, are side by side until something
-    // clears them or starts a new line. (Text as wide as it gets, and
-    // floats to the left and right of it.)
-    let (mut left, mut right, mut line) = (0.0f32, 0.0f32, 0.0f32);
-    for child in &b.children {
-        let cst = match child {
-            BuildChild::Block(cb) if !cb.anon_table => Some(ctx.style(cb.node)),
-            _ => None,
-        };
-        if cst.is_some_and(|s| s.is_out_of_flow()) {
-            continue;
-        }
-        match child {
-            BuildChild::Block(cb) => {
-                let (extras, margins) = if cb.anon_table {
-                    (0.0, 0.0)
-                } else {
-                    horizontal_extras(ctx.style(cb.node), 0.0)
-                };
-                let w = max_content_width(ctx, cb, depth + 1) + extras + margins;
-                if st.display == Display::Flex {
-                    widths.push(w);
-                    continue;
-                }
-                if let Some(s) = cst {
-                    use crate::style::Clear;
-                    if s.clear != Clear::None {
-                        widths.push(left + right + line);
-                        line = 0.0;
-                        if s.clear != Clear::Right {
-                            left = 0.0;
-                        }
-                        if s.clear != Clear::Left {
-                            right = 0.0;
-                        }
-                    }
-                    match s.float {
-                        crate::style::Float::Left => left += w,
-                        crate::style::Float::Right => right += w,
-                        crate::style::Float::None => {}
-                    }
-                    if s.is_floated() {
-                        continue;
-                    }
-                }
-                widths.push(left + right + line);
-                // One that keeps clear of floats goes beside them.
-                let beside = cst.is_none_or(|s| {
-                    s.overflow != Overflow::Visible
-                        || matches!(s.display, Display::Flex | Display::Grid | Display::Table)
-                });
-                widths.push(if beside { left + right + w } else { w });
-                (left, right, line) = (0.0, 0.0, 0.0);
-            }
-            BuildChild::Inline(items) => {
-                let w = inline_max_width(ctx, items, b.node);
-                if st.display == Display::Flex {
-                    widths.push(w);
-                } else {
-                    line = line.max(w);
-                }
-            }
-        }
-    }
-    if st.display != Display::Flex {
-        widths.push(left + right + line);
-    }
-    let w = if row {
-        let gaps = st.gaps(0.0, None).1 * widths.len().saturating_sub(1) as f32;
-        widths.iter().sum::<f32>() + gaps
-    } else {
-        widths.into_iter().fold(0.0, f32::max)
-    };
-    super::clamp_px(st, w)
 }
 
 fn ratio_text(grows: &[f32]) -> String {
@@ -236,6 +124,7 @@ fn ratio_text(grows: &[f32]) -> String {
 struct Item<'a> {
     child: &'a BuildChild,
     st: Option<&'a ComputedStyle>,
+    sz: Option<Sizes>,
     /// Resolved margins (top, right, bottom, left); `None` is `auto`.
     margin: [Option<f32>; 4],
     main_extras: f32,
@@ -249,6 +138,7 @@ struct Item<'a> {
     grow: f32,
     shrink: f32,
     align: ItemAlign,
+    safety: Safety,
     lb: Option<LayoutBox>,
     main: f32,
     clamp_note: Option<String>,
@@ -258,8 +148,33 @@ impl Item<'_> {
     fn auto(&self, side: usize) -> bool {
         self.margin[side].is_none()
     }
-    fn overflow_visible(&self) -> bool {
-        self.st.is_none_or(|s| s.overflow == Overflow::Visible)
+
+    /// It is made as large as its line across the main axis.
+    fn stretches(&self, ctx: &Ctx, row: bool) -> bool {
+        let ((_, _), (cs, ce)) = sides(row);
+        let auto = self.sz.as_ref().is_none_or(|s| {
+            if !row {
+                return s.width == Size::Auto;
+            }
+            // `stretch` is `auto` while the container's height isn't known.
+            let around = || ctx.heights.borrow().last().copied().flatten();
+            s.height == Size::Auto || s.height == Size::Key(SizeKey::Stretch) && around().is_none()
+        });
+        let small = matches!(self.child, BuildChild::Block(b) if ctx.is_small_control(b.node));
+        matches!(self.align, ItemAlign::Stretch | ItemAlign::Normal)
+            && auto
+            && !small
+            && !self.auto(cs)
+            && !self.auto(ce)
+    }
+
+    /// How wide what is in it is, at least or at most.
+    fn own(&self, ctx: &Ctx, b: &BuildBlock, max: bool, depth: usize) -> f32 {
+        match self.child {
+            BuildChild::Block(cb) => size::own_width(ctx, cb, max, depth + 1),
+            BuildChild::Inline(i) if max => inline_max_width(ctx, i, b.node),
+            BuildChild::Inline(i) => inline::min_content_width(ctx, i),
+        }
     }
 }
 
@@ -280,21 +195,22 @@ pub(crate) fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> Layou
             content: Rect::new(0.0, 0.0, w, h),
             ..Default::default()
         },
-        children: Vec::new(),
+        children: Default::default(),
         lines,
         marker: None,
         notes: vec!["Anonymous flex item wrapping text".into()],
         flex_item: None,
         border_colors: None,
         layer: Layer::Normal,
-        stuck: 0.0,
+        stuck: (0.0, 0.0),
         moved: (0.0, 0.0),
         cut: (false, false),
         rules: Vec::new(),
-        order: 0,
+        whole: Default::default(),
         area: None,
         fit: super::Fit {
             own: h,
+            natural: h,
             done: h,
             ..Default::default()
         },
@@ -305,7 +221,8 @@ pub(crate) fn anonymous_box(lines: Vec<super::LineBox>, w: f32, h: f32) -> Layou
 pub(crate) fn inline_max_width(ctx: &Ctx, items: &[super::InlineItem], node: NodeId) -> f32 {
     ctx.width_of(super::WidthKey::run(items, true), || {
         let (lines, _) = inline::layout_lines(ctx, items, node, 0.0, 0.0, inline::MEASURING, true);
-        lines.iter().map(|l| l.rect.width).fold(0.0, f32::max)
+        let longest = lines.iter().map(|l| l.rect.width).fold(0.0, f32::max);
+        longest + inline::floats_width(ctx, items)
     })
 }
 
@@ -315,9 +232,10 @@ fn first_baseline(lb: &LayoutBox) -> Option<f32> {
         return Some(l.baseline);
     }
     lb.children
+        .kids()
         .iter()
-        .filter(|c| c.layer == Layer::Normal)
-        .find_map(first_baseline)
+        .filter(|k| k.arc().layer == Layer::Normal)
+        .find_map(|k| Some(first_baseline(k.arc())? + k.by().1))
 }
 
 fn outer_cross(lb: &LayoutBox, row: bool) -> f32 {
@@ -326,38 +244,6 @@ fn outer_cross(lb: &LayoutBox, row: bool) -> f32 {
         mb.height
     } else {
         mb.width
-    }
-}
-
-/// Offsets for `n` boxes sharing `free` pixels: (leading space, space
-/// between adjacent boxes).
-fn distribute_space(how: ContentAlign, free: f32, n: usize) -> (f32, f32) {
-    let n_f = n as f32;
-    match how {
-        ContentAlign::Start | ContentAlign::Stretch => (0.0, 0.0),
-        ContentAlign::End => (free, 0.0),
-        ContentAlign::Center => (free / 2.0, 0.0),
-        ContentAlign::SpaceBetween => {
-            if free > 0.0 && n > 1 {
-                (0.0, free / (n_f - 1.0))
-            } else {
-                (0.0, 0.0)
-            }
-        }
-        ContentAlign::SpaceAround => {
-            if free > 0.0 && n > 0 {
-                (free / n_f / 2.0, free / n_f)
-            } else {
-                (free / 2.0, 0.0)
-            }
-        }
-        ContentAlign::SpaceEvenly => {
-            if free > 0.0 && n > 0 {
-                (free / (n_f + 1.0), free / (n_f + 1.0))
-            } else {
-                (free / 2.0, 0.0)
-            }
-        }
     }
 }
 
@@ -370,7 +256,10 @@ struct LineInfo {
     total_grow: f32,
     total_scaled: f32,
     cross: f32,
-    max_ascent: f32,
+    /// How far the first and the last baselines of those aligned by them are
+    /// from the top and the bottom of their margin boxes.
+    first: (f32, f32),
+    last: (f32, f32),
 }
 
 /// Resolve the flexible lengths of one line (CSS Flexbox §9.7).
@@ -389,7 +278,8 @@ fn resolve_line(items: &mut [Item], idx: &[usize], avail: Option<f32>, gap: f32)
         total_grow: idx.iter().map(|&i| items[i].grow).sum(),
         total_scaled: idx.iter().map(|&i| items[i].shrink * items[i].base).sum(),
         cross: 0.0,
-        max_ascent: 0.0,
+        first: (0.0, 0.0),
+        last: (0.0, 0.0),
     };
     let Some(avail) = avail else {
         for &i in idx {
@@ -529,6 +419,84 @@ fn start_over(lb: &mut LayoutBox, auto_margins: [bool; 4]) {
 const STRETCHED: &str = "Stretched from";
 const BY_CONTAINER: &str = "set by the flex container (flex base";
 
+/// The sides of a flex container along its main and its cross axis, for an
+/// item with a direction of its own.
+fn axes(st: &ComputedStyle, own_rtl: bool) -> (Sides, Sides) {
+    let row = st.flex_direction.is_row();
+    let turn = |s: Sides, yes: bool| Sides {
+        flow: if yes { 1.0 - s.flow } else { s.flow },
+        ..s
+    };
+    let across = Sides::across(st.rtl, own_rtl);
+    let (main, cross) = if row {
+        (across, Sides::DOWN)
+    } else {
+        (Sides::DOWN, across)
+    };
+    (
+        turn(main, st.flex_direction.is_reverse()),
+        turn(cross, st.flex_wrap == FlexWrap::WrapReverse),
+    )
+}
+
+/// Where in the content box of a flex or grid container `st` an absolutely
+/// positioned child would be: as if it was there alone.
+pub(crate) fn static_place(_ctx: &Ctx, st: &ComputedStyle, child: &ComputedStyle) -> StaticAt {
+    let of = |own: Option<ItemAlign>, own_p, all: ItemAlign, all_p| match own {
+        Some(a) => (a, child.safeties.of(own_p)),
+        None => (all, st.safeties.of(all_p)),
+    };
+    let (a, safety) = of(
+        child.align_self,
+        Property::AlignSelf,
+        st.align_items,
+        Property::AlignItems,
+    );
+    let (across, down) = if st.display == crate::style::Display::Grid {
+        let (j, js) = of(
+            child.justify_self,
+            Property::JustifySelf,
+            st.justify_items,
+            Property::JustifyItems,
+        );
+        (
+            align::item(j, js, Sides::across(st.rtl, child.rtl)),
+            align::item(a, safety, Sides::DOWN),
+        )
+    } else {
+        let (main, cross) = axes(st, child.rtl);
+        let main = align::alone(
+            st.justify_content,
+            st.safeties.of(Property::JustifyContent),
+            main,
+        );
+        let cross = align::item(a, safety, cross);
+        if st.flex_direction.is_row() {
+            (main, cross)
+        } else {
+            (cross, main)
+        }
+    };
+    StaticAt {
+        across,
+        down,
+        ..StaticAt::point(NodeId(0), 0.0, 0.0)
+    }
+}
+
+/// How far the first (or last) baseline of a box is from the top of its
+/// margin box, and from its bottom. Without one, its bottom border stands
+/// in.
+pub(crate) fn baselines(lb: &LayoutBox, last: bool) -> (f32, f32) {
+    let mb = lb.dims.margin_box();
+    let at = match last {
+        true => inline::last_baseline(lb),
+        false => first_baseline(lb),
+    };
+    let at = at.unwrap_or(lb.dims.border_box().bottom());
+    (at - mb.y, mb.bottom() - at)
+}
+
 /// Lay out the items of flex container `b`, whose content box is `at` (its
 /// height doesn't count: `definite_height` is the one known, if any).
 /// `old` has the items' boxes when this is done again for another height;
@@ -548,7 +516,9 @@ pub(crate) fn layout_flex(
     let dir = st.flex_direction;
     let row = dir.is_row();
     let multi = st.flex_wrap != FlexWrap::NoWrap;
-    let (row_gap, column_gap) = st.gaps(width, definite_height);
+    // The height that percentages are of.
+    let around = ctx.heights.borrow().last().copied().flatten();
+    let (row_gap, column_gap) = st.gaps(width, around);
     let (main_gap, cross_gap) = if row {
         (column_gap, row_gap)
     } else {
@@ -559,8 +529,7 @@ pub(crate) fn layout_flex(
     let ((ms, me), (cs, ce)) = sides(row);
 
     // Absolutely positioned children are not flex items: they wait for
-    // their containing block, with the container's content box as their
-    // static position.
+    // their containing block.
     let mut order: Vec<(i32, usize)> = Vec::new();
     for (i, c) in b.children.iter().enumerate() {
         let mut ord = 0;
@@ -568,15 +537,12 @@ pub(crate) fn layout_flex(
             if !cb.anon_table {
                 let cst = ctx.style(cb.node);
                 if cst.is_out_of_flow() {
-                    if again {
-                        continue;
+                    if !again {
+                        ctx.wait(AbsPending {
+                            block: cb.clone(),
+                            at: StaticAt::point(cb.node, x, y),
+                        });
                     }
-                    let pending = AbsPending {
-                        block: cb.clone(),
-                        static_x: x,
-                        static_y: y,
-                    };
-                    ctx.wait(pending);
                     continue;
                 }
                 ord = cst.order;
@@ -599,23 +565,20 @@ pub(crate) fn layout_flex(
             Some(s) => std::array::from_fn(|k| s.margin[k].resolve(width)),
             None => [Some(0.0); 4],
         };
-        let pb: [f32; 4] = match ist {
-            Some(s) => {
-                let border = s.used_border();
-                std::array::from_fn(|k| s.padding[k].resolve_size(width).unwrap_or(0.0) + border[k])
-            }
-            None => [0.0; 4],
-        };
         let m = |k: usize| margin[k].unwrap_or(0.0);
-        let main_extras = m(ms) + m(me) + pb[ms] + pb[me];
-        let cross_extras = m(cs) + m(ce) + pb[cs] + pb[ce];
-        let align = ist.and_then(|s| s.align_self).unwrap_or(st.align_items);
+        let (across, down) = ist.map_or((0.0, 0.0), |s| s.inner_edges(width));
+        let (main_pb, cross_pb) = if row { (across, down) } else { (down, across) };
+        let (align, safety) = match ist.and_then(|s| Some((s, s.align_self?))) {
+            Some((s, a)) => (a, s.safeties.of(Property::AlignSelf)),
+            None => (st.align_items, st.safeties.of(Property::AlignItems)),
+        };
         let mut it = Item {
             child,
             st: ist,
+            sz: ist.map(|s| s.sizes(width)),
             margin,
-            main_extras,
-            cross_extras,
+            main_extras: m(ms) + m(me) + main_pb,
+            cross_extras: m(cs) + m(ce) + cross_pb,
             base: 0.0,
             basis_source: String::new(),
             min: 0.0,
@@ -625,216 +588,27 @@ pub(crate) fn layout_flex(
             grow: ist.map_or(0.0, |s| s.flex_grow),
             shrink: ist.map_or(1.0, |s| s.flex_shrink),
             align,
+            safety,
             lb: None,
             main: 0.0,
             clamp_note: None,
         };
-        let cross_auto_margins = it.auto(cs) || it.auto(ce);
+        let had = old.get_mut(items.len()).and_then(Option::take);
         if row {
-            let content_max = match child {
-                BuildChild::Block(cb) => max_content_width(ctx, cb, depth + 1),
-                BuildChild::Inline(inl) => inline_max_width(ctx, inl, b.node),
-            };
-            let (base, src) = match ist.map(|s| (&s.flex_basis, &s.width)) {
-                Some((Size::Px(v), _)) => (*v, format!("flex-basis: {}", px(*v))),
-                Some((s @ (Size::Percent(_) | Size::Calc(..) | Size::Math(_)), _)) => (
-                    s.resolve_size(width).unwrap_or(0.0),
-                    format!(
-                        "flex-basis: {} of the container's {} width",
-                        fmt_size(s, "auto"),
-                        px(width)
-                    ),
-                ),
-                Some((Size::Auto, w)) => match w.resolve_size(width) {
-                    Some(w) => (
-                        w,
-                        format!("flex-basis is auto, so the width property ({}) is used", px(w)),
-                    ),
-                    None if ist.is_some_and(|s| {
-                        s.width_keyword == Some(crate::style::ContentWidth::Min)
-                    }) =>
-                    {
-                        let min = match child {
-                            BuildChild::Block(cb) => super::min_content_width(ctx, cb, depth + 1),
-                            BuildChild::Inline(_) => content_max,
-                        };
-                        (min, format!("flex-basis is auto, so the width property (min-content, {}) is used", px(min)))
-                    }
-                    None => (
-                        content_max,
-                        format!(
-                            "flex-basis and width are auto, so the content's max-content width ({}) is used",
-                            px(content_max)
-                        ),
-                    ),
-                },
-                None => (
-                    content_max,
-                    format!("anonymous text item: max-content width ({})", px(content_max)),
-                ),
-            };
-            it.base = base;
-            it.basis_source = src;
-            if let Some(s) = ist {
-                if let Some(mx) = s.max_width.resolve_size(width) {
-                    it.max = mx;
-                }
-            }
-            match ist.map(|s| &s.min_width) {
-                Some(Size::Auto) | None if it.overflow_visible() => {
-                    let minc = match child {
-                        BuildChild::Block(cb) => super::min_content_width(ctx, cb, depth + 1),
-                        BuildChild::Inline(inl) => inline::min_content_width(ctx, inl),
-                    };
-                    let specified = ist.and_then(|s| s.width.resolve_size(width));
-                    let v = specified.map_or(minc, |w| w.min(minc)).min(it.max);
-                    it.min = v;
-                    it.min_source = format!(
-                        "min-width is auto, so the content's min-content width ({}) is the floor",
-                        px(v)
-                    );
-                }
-                Some(sz) => {
-                    if let Some(v) = sz.resolve_size(width) {
-                        it.min = v;
-                        it.min_source = format!("min-width: {}", px(v));
-                    }
-                }
-                None => {}
+            size_in_row(
+                ctx,
+                b,
+                &mut it,
+                (width, cross_def.filter(|_| !multi)),
+                depth,
+            );
+            if let Some(o) = had {
+                old[items.len()] = Some(o);
             }
         } else {
-            // Columns: the cross size (width) comes first, then the item
-            // is laid out at that width to find its content height.
-            let avail_cross = (width - cross_extras).max(0.0);
-            let explicit_w = ist.and_then(|s| s.width.resolve_size(width));
-            let (cw, why) = if let Some(w) = explicit_w {
-                (w, format!("set by the width property ({})", px(w)))
-            } else if let (Some(k), BuildChild::Block(cb)) =
-                (ist.and_then(|s| s.width_keyword), child)
-            {
-                (
-                    super::content_width(ctx, cb, width, depth + 1),
-                    format!("{} of its content", k.css()),
-                )
-            } else if align == ItemAlign::Stretch && !cross_auto_margins && !multi {
-                (
-                    avail_cross,
-                    "fills the column container (align-items: stretch)".to_string(),
-                )
-            } else {
-                let content_max = match child {
-                    BuildChild::Block(cb) => max_content_width(ctx, cb, depth + 1),
-                    BuildChild::Inline(inl) => inline_max_width(ctx, inl, b.node),
-                };
-                let w = content_max.min(avail_cross);
-                (
-                    w,
-                    format!(
-                        "fit-content: its max-content width ({}) within the {} available",
-                        px(content_max),
-                        px(avail_cross)
-                    ),
-                )
-            };
-            let cw = match ist {
-                Some(s) => {
-                    let mut w = cw;
-                    if let Some(mx) = s.max_width.resolve_size(width) {
-                        w = w.min(mx);
-                    }
-                    if let Some(mn) = s.min_width.resolve_size(width) {
-                        w = w.max(mn);
-                    }
-                    w
-                }
-                None => cw,
-            };
-            let lb = match child {
-                _ if old.get(items.len()).is_some_and(Option::is_some) => {
-                    let mut o = old[items.len()].take().expect("checked");
-                    start_over(&mut o, std::array::from_fn(|k| margin[k].is_none()));
-                    o
-                }
-                BuildChild::Block(cb) => layout_block(
-                    ctx,
-                    cb,
-                    0.0,
-                    width,
-                    0.0,
-                    depth + 1,
-                    Some((cw, format!("Width {why}"))),
-                ),
-                BuildChild::Inline(inl) => {
-                    let mark = ctx.inline_mark();
-                    let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, cw, true);
-                    let mut a = anonymous_box(lines, cw, h);
-                    a.children = ctx.take_inline_blocks(mark);
-                    a.fit.statics = ctx.marked.take();
-                    a
-                }
-            };
-            let content_h = lb.dims.content.height;
-            let (base, src) = match (ist.map(|s| (&s.flex_basis, &s.height)), definite_height) {
-                (Some((Size::Px(v), _)), _) => (*v, format!("flex-basis: {}", px(*v))),
-                (Some((s, _)), Some(h)) if s.is_relative() => (
-                    s.resolve_size(h).unwrap_or(0.0),
-                    format!("flex-basis: a percentage of the container's {} height", px(h)),
-                ),
-                (Some((s, _)), None) if s.is_relative() => (
-                    content_h,
-                    format!(
-                        "flex-basis: a percentage of an auto height cannot be resolved, so the content height ({}) is used",
-                        px(content_h)
-                    ),
-                ),
-                (Some((Size::Auto, Size::Px(h))), _) => (
-                    *h,
-                    format!("flex-basis is auto, so the height property ({}) is used", px(*h)),
-                ),
-                (Some(_), _) => (
-                    content_h,
-                    format!(
-                        "flex-basis and height are auto, so the content height ({}) is used",
-                        px(content_h)
-                    ),
-                ),
-                (None, _) => (
-                    content_h,
-                    format!("anonymous text item: content height ({})", px(content_h)),
-                ),
-            };
-            it.base = base;
-            it.basis_source = src;
-            if let Some(s) = ist {
-                if let Some(mx) = s
-                    .max_height
-                    .resolve_size(definite_height.unwrap_or(f32::INFINITY))
-                {
-                    if mx.is_finite() {
-                        it.max = mx;
-                    }
-                }
-            }
-            match ist.map(|s| &s.min_height) {
-                Some(Size::Auto) | None if it.overflow_visible() => {
-                    let v = content_h.min(it.max);
-                    it.min = v;
-                    it.min_source = format!(
-                        "min-height is auto, so the content height ({}) is the floor",
-                        px(v)
-                    );
-                }
-                Some(sz) => {
-                    if let Some(v) = sz.resolve_size(definite_height.unwrap_or(0.0)) {
-                        it.min = v;
-                        it.min_source = format!("min-height: {}", px(v));
-                    }
-                }
-                None => {}
-            }
-            it.lb = Some(lb);
+            size_in_column(ctx, b, &mut it, (width, multi), had, depth);
         }
-        it.hyp = it.base.min(it.max).max(it.min);
+        it.hyp = it.base.min(it.max).max(it.min).max(0.0);
         items.push(it);
     }
     let n = items.len();
@@ -874,9 +648,19 @@ pub(crate) fn layout_flex(
         if row {
             let same = |o: &LayoutBox| (o.dims.content.width - main).abs() < 0.01;
             let lb = match it.child {
-                _ if old.get(i).and_then(Option::as_ref).is_some_and(same) => {
+                _ if old.get(i).and_then(Option::as_ref).is_some_and(same)
+                    && !(it.st.is_some_and(super::by_height)
+                        && matches!(it.child, BuildChild::Block(b) if ctx.keeps_size(b.node))) =>
+                {
                     let mut o = old[i].take().expect("checked");
                     start_over(&mut o, std::array::from_fn(|k| it.margin[k].is_none()));
+                    // Parts of the container's height, now that it is known.
+                    if let (Some(s), BuildChild::Block(cb)) = (it.st, it.child) {
+                        if super::by_height(s) {
+                            let h = super::again_height(ctx, s, &o, width);
+                            super::fit_height(ctx, cb, &mut o, h, depth + 1);
+                        }
+                    }
                     o
                 }
                 BuildChild::Block(cb) => {
@@ -901,14 +685,7 @@ pub(crate) fn layout_flex(
                     };
                     layout_block(ctx, cb, 0.0, width, 0.0, depth + 1, Some((main, why)))
                 }
-                BuildChild::Inline(inl) => {
-                    let mark = ctx.inline_mark();
-                    let (lines, h) = inline::layout_lines(ctx, inl, b.node, 0.0, 0.0, main, true);
-                    let mut a = anonymous_box(lines, main, h);
-                    a.children = ctx.take_inline_blocks(mark);
-                    a.fit.statics = ctx.marked.take();
-                    a
-                }
+                BuildChild::Inline(inl) => text_item(ctx, inl, b.node, main),
             };
             it.lb = Some(lb);
         } else if let Some(lb) = it.lb.as_mut() {
@@ -924,60 +701,75 @@ pub(crate) fn layout_flex(
                     }
                 ));
             }
-            fit_item(ctx, it.child, lb, main, depth);
+            fit_item(ctx, it.child, lb, main, around.is_some(), depth);
         }
     }
 
     // Cross sizes of the lines.
-    let baseline_of = |it: &Item| -> Option<(f32, f32)> {
-        if !row || it.align != ItemAlign::Baseline || it.auto(cs) || it.auto(ce) {
-            return None;
-        }
-        let lb = it.lb.as_ref()?;
-        let mb = lb.dims.margin_box();
-        let asc = first_baseline(lb).map_or(mb.height, |bl| bl - mb.y);
-        Some((asc, mb.height - asc))
+    let by_baseline = |it: &Item| -> Option<bool> {
+        let last = match it.align {
+            ItemAlign::Baseline => false,
+            ItemAlign::LastBaseline => true,
+            _ => return None,
+        };
+        (row && !it.auto(cs) && !it.auto(ce)).then_some(last)
     };
     for line in lines.iter_mut() {
         let mut max_outer = 0.0f32;
-        let (mut max_asc, mut max_desc) = (0.0f32, 0.0f32);
         for &i in &line.items {
-            match baseline_of(&items[i]) {
-                Some((a, d)) => {
-                    max_asc = max_asc.max(a);
-                    max_desc = max_desc.max(d);
+            let Some(lb) = items[i].lb.as_ref() else {
+                continue;
+            };
+            match by_baseline(&items[i]) {
+                Some(last) => {
+                    let (a, d) = baselines(lb, last);
+                    let all = if last {
+                        &mut line.last
+                    } else {
+                        &mut line.first
+                    };
+                    *all = (all.0.max(a), all.1.max(d));
                 }
-                None => max_outer = max_outer.max(outer_cross(items[i].lb.as_ref().unwrap(), row)),
+                None => max_outer = max_outer.max(outer_cross(lb, row)),
             }
         }
-        line.cross = max_outer.max(max_asc + max_desc);
-        line.max_ascent = max_asc;
+        line.cross = max_outer
+            .max(line.first.0 + line.first.1)
+            .max(line.last.0 + line.last.1);
     }
+    let gaps_between = cross_gap * lines.len().saturating_sub(1) as f32;
+    let natural_cross: f32 = lines.iter().map(|l| l.cross).sum::<f32>() + gaps_between;
     if !multi {
         if let (Some(c), Some(line)) = (cross_def, lines.first_mut()) {
             line.cross = c;
         }
     }
-    let lines_total: f32 = lines.iter().map(|l| l.cross).sum::<f32>()
-        + cross_gap * lines.len().saturating_sub(1) as f32;
+    let lines_total: f32 = lines.iter().map(|l| l.cross).sum::<f32>() + gaps_between;
     let container_cross = cross_def.unwrap_or(lines_total);
 
     // align-content: share the container's spare cross space among lines.
+    let (main_sides, cross_sides) = axes(st, false);
     let mut line_pos = Vec::with_capacity(lines.len());
     {
-        let free = if multi {
+        let mut free = if multi {
             container_cross - lines_total
         } else {
             0.0
         };
-        if multi && st.align_content == ContentAlign::Stretch && free > 0.0 && !lines.is_empty() {
+        let stretch = matches!(
+            st.align_content,
+            ContentAlign::Stretch | ContentAlign::Normal
+        );
+        if multi && stretch && free > 0.0 && !lines.is_empty() {
             let add = free / lines.len() as f32;
             for l in lines.iter_mut() {
                 l.cross += add;
             }
+            free = 0.0;
         }
         let (lead, between) = if multi {
-            distribute_space(st.align_content, free, lines.len())
+            let safety = st.safeties.of(Property::AlignContent);
+            align::content(st.align_content, safety, cross_sides, free, lines.len())
         } else {
             (0.0, 0.0)
         };
@@ -987,71 +779,40 @@ pub(crate) fn layout_flex(
             p += l.cross + cross_gap + between;
         }
     }
-    let wrap_reverse = st.flex_wrap == FlexWrap::WrapReverse;
 
     // Stretch items whose cross size is auto.
     for line in &lines {
         for &i in &line.items {
             let it = &mut items[i];
-            if it.align != ItemAlign::Stretch || it.auto(cs) || it.auto(ce) {
-                continue;
-            }
-            let cross_size_auto = it.st.is_none_or(|s| {
-                if row {
-                    s.height == Size::Auto && !s.height_of_content
-                } else {
-                    s.width == Size::Auto && s.width_keyword.is_none()
-                }
-            });
-            if !cross_size_auto {
+            if !it.stretches(ctx, row) {
                 continue;
             }
             let mut target = (line.cross - it.cross_extras).max(0.0);
-            if let Some(s) = it.st {
-                let (mn, mx) = if row {
-                    (
-                        s.min_height.resolve_size(0.0),
-                        s.max_height.resolve_size(f32::INFINITY),
-                    )
-                } else {
-                    (
-                        s.min_width.resolve_size(width),
-                        s.max_width.resolve_size(width),
-                    )
-                };
-                if let Some(mx) = mx.filter(|m| m.is_finite()) {
-                    target = target.min(mx);
-                }
-                if let Some(mn) = mn {
-                    target = target.max(mn);
-                }
-            }
             let lb = it.lb.as_mut().unwrap();
+            if let (Some(s), Some(sz), BuildChild::Block(cb)) = (it.st, &it.sz, it.child) {
+                target = if row {
+                    ctx.clamp_height(s, sz, target, lb.fit.natural, width)
+                } else {
+                    let room = (width, width - it.cross_extras);
+                    size::clamp_width(ctx, cb, sz, target, room, false, depth + 1)
+                };
+            }
             if row {
                 let before = lb.dims.content.height;
                 if (target - before).abs() > 0.01 {
-                    lb.dims.content.height = target;
                     lb.notes.push(format!(
                         "{STRETCHED} {} to {} tall to fill the flex line (align-items: stretch)",
                         px(before),
                         px(target)
                     ));
                 }
+                fit_item(ctx, it.child, lb, target, true, depth);
             } else if (lb.dims.content.width - target).abs() > 0.01 {
                 if let BuildChild::Block(cb) = it.child {
-                    let mut nb = layout_block(
-                        ctx,
-                        cb,
-                        0.0,
-                        width,
-                        0.0,
-                        depth + 1,
-                        Some((
-                            target,
-                            "stretched to fill the flex line (align-items: stretch)".into(),
-                        )),
-                    );
-                    super::fit_height(ctx, cb, &mut nb, it.main, depth + 1);
+                    let why = "stretched to fill the flex line (align-items: stretch)".into();
+                    let mut nb =
+                        layout_block(ctx, cb, 0.0, width, 0.0, depth + 1, Some((target, why)));
+                    fit_item(ctx, it.child, &mut nb, it.main, around.is_some(), depth);
                     *lb = nb;
                 } else {
                     lb.dims.content.width = target;
@@ -1060,29 +821,17 @@ pub(crate) fn layout_flex(
         }
     }
 
-    if row {
-        // The items' heights are final: arrange what is in them.
-        for it in items.iter_mut() {
-            if let Some(lb) = it.lb.as_mut() {
-                let h = lb.dims.content.height;
-                fit_item(ctx, it.child, lb, h, depth);
-            }
-        }
-    }
-
     // Place the items: main axis by line, then cross axis.
-    let main_len = avail_main.unwrap_or_else(|| {
-        lines
-            .iter()
-            .map(|l| {
-                l.items
-                    .iter()
-                    .map(|&i| items[i].main + items[i].main_extras)
-                    .sum::<f32>()
-                    + l.gaps
-            })
-            .fold(0.0, f32::max)
-    });
+    let longest = |of: &dyn Fn(&Item) -> f32| {
+        let line = |l: &LineInfo| l.items.iter().map(|&i| of(&items[i])).sum::<f32>() + l.gaps;
+        lines.iter().map(line).fold(0.0, f32::max)
+    };
+    let main_len = avail_main.unwrap_or_else(|| longest(&|i| i.main + i.main_extras));
+    let natural = if row {
+        natural_cross
+    } else {
+        longest(&|i| i.hyp + i.main_extras)
+    };
     let mut children: Vec<Option<LayoutBox>> = (0..n).map(|_| None).collect();
     let line_count = lines.len();
     for (li, line) in lines.iter().enumerate() {
@@ -1102,19 +851,26 @@ pub(crate) fn layout_flex(
         } else {
             0.0
         };
-        let (lead, between) = if auto_count > 0 && free > 0.0 {
+        let (lead, between) = if auto_share > 0.0 {
             (0.0, 0.0)
         } else {
-            distribute_space(st.justify_content, free, line.items.len())
+            let safety = st.safeties.of(Property::JustifyContent);
+            align::content(
+                st.justify_content,
+                safety,
+                main_sides,
+                free,
+                line.items.len(),
+            )
         };
-        let line_phys = if wrap_reverse {
+        let line_phys = if cross_sides.flow > 0.5 {
             container_cross - line_pos[li] - line.cross
         } else {
             line_pos[li]
         };
         let mut pos = lead;
         for (k, &i) in line.items.iter().enumerate() {
-            let baseline = baseline_of(&items[i]);
+            let baseline = by_baseline(&items[i]);
             let it = &mut items[i];
             let mut lb = it.lb.take().unwrap();
             // Main axis.
@@ -1136,14 +892,14 @@ pub(crate) fn layout_flex(
                         px(auto_share)
                     ));
                 }
-            } else if free.abs() > 0.01 && st.justify_content != ContentAlign::Start {
+            } else if free.abs() > 0.01 && st.justify_content != ContentAlign::Normal {
                 main_note = Some(format!(
                     "Placed by justify-content: {} ({} of free space on its line)",
                     st.justify_content.css(),
                     px(free)
                 ));
             }
-            let main_phys = if dir.is_reverse() {
+            let main_phys = if main_sides.flow > 0.5 {
                 main_len - pos - outer
             } else {
                 pos
@@ -1155,6 +911,8 @@ pub(crate) fn layout_flex(
             let lf = line.cross - oc;
             let mut cross_note = None;
             let cross_auto = it.auto(cs) as usize + it.auto(ce) as usize;
+            let own_rtl = it.st.map_or(st.rtl, |s| s.rtl);
+            let own_sides = axes(st, own_rtl).1;
             let offset = if cross_auto > 0 && lf > 0.0 {
                 let share = lf / cross_auto as f32;
                 for side in [cs, ce] {
@@ -1167,29 +925,21 @@ pub(crate) fn layout_flex(
                     px(lf)
                 ));
                 0.0
+            } else if cross_auto > 0 {
+                Put::at(own_sides.start).offset(lf)
+            } else if let Some(last) = baseline {
+                let (asc, desc) = baselines(&lb, last);
+                let (a, d) = if last { line.last } else { line.first };
+                if last == (own_sides.flow > 0.5) {
+                    a - asc
+                } else {
+                    lf - (d - desc)
+                }
             } else {
-                let mut a = it.align;
-                if wrap_reverse {
-                    a = match a {
-                        ItemAlign::Start | ItemAlign::Stretch => ItemAlign::End,
-                        ItemAlign::End => ItemAlign::Start,
-                        other => other,
-                    };
-                    if it.align == ItemAlign::Stretch && lf.abs() < 0.01 {
-                        a = ItemAlign::Start;
-                    }
-                }
-                match a {
-                    ItemAlign::Start | ItemAlign::Stretch => 0.0,
-                    ItemAlign::End => lf,
-                    ItemAlign::Center => lf / 2.0,
-                    ItemAlign::Baseline => match baseline {
-                        Some((asc, _)) => line.max_ascent - asc,
-                        None => 0.0,
-                    },
-                }
+                align::item(it.align, it.safety, own_sides).offset(lf)
             };
-            if cross_note.is_none() && it.align != ItemAlign::Stretch && lf.abs() > 0.01 {
+            let stretch = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal);
+            if cross_note.is_none() && !stretch && lf.abs() > 0.01 {
                 cross_note = Some(format!(
                     "Aligned by {}: {}",
                     if it.st.and_then(|s| s.align_self).is_some() {
@@ -1199,7 +949,7 @@ pub(crate) fn layout_flex(
                     },
                     it.align.css()
                 ));
-            } else if it.align == ItemAlign::Stretch {
+            } else if stretch {
                 cross_note = cross_note.or_else(|| {
                     lb.notes
                         .iter()
@@ -1219,11 +969,6 @@ pub(crate) fn layout_flex(
                 (x + cross_phys, y + main_phys)
             };
             let mb = lb.dims.margin_box();
-            // From right to left, everything is the other way round.
-            let tx = match st.rtl {
-                true => x + width - (tx - x) - mb.width,
-                false => tx,
-            };
             lb.translate(tx - mb.x, ty - mb.y);
             let share = it.main - it.base;
             lb.flex_item = Some(Box::new(FlexItemInfo {
@@ -1320,20 +1065,251 @@ pub(crate) fn layout_flex(
             )),
         }
     }
-    if st.justify_content != ContentAlign::Start {
+    if st.justify_content != ContentAlign::Normal {
         notes.push(format!("justify-content: {}", st.justify_content.css()));
     }
-    if st.align_items != ItemAlign::Stretch {
+    if st.align_items != ItemAlign::Normal {
         notes.push(format!("align-items: {}", st.align_items.css()));
     }
-    if multi && st.align_content != ContentAlign::Stretch {
+    if multi && st.align_content != ContentAlign::Normal {
         notes.push(format!("align-content: {}", st.align_content.css()));
     }
     FlexOutput {
         children: children.into_iter().flatten().collect(),
         content_height,
+        natural,
         notes,
     }
+}
+
+/// The box around text that lies in a flex or grid container by itself.
+pub(crate) fn text_item(ctx: &Ctx, items: &[super::InlineItem], node: NodeId, w: f32) -> LayoutBox {
+    let mark = ctx.inline_mark();
+    let (lines, h) = inline::layout_lines(ctx, items, node, 0.0, 0.0, w, true);
+    let mut a = anonymous_box(lines, w, h);
+    a.children = ctx.take_inline_blocks(mark).into();
+    a.fit.statics = ctx.marked.take();
+    a
+}
+
+/// `flex-basis` for the content box, or what it stands for if it is `auto`.
+fn basis<'a>(it: &'a Item, main: &'a Size, inner: f32) -> (std::borrow::Cow<'a, Size>, bool) {
+    use std::borrow::Cow;
+    match it.st.map(|s| (&s.flex_basis, s.border_box)) {
+        None | Some((Size::Auto, _)) => (Cow::Borrowed(main), false),
+        Some((s, true)) => (Cow::Owned(s.within(inner)), true),
+        Some((s, false)) => (Cow::Borrowed(s), true),
+    }
+}
+
+/// The flex base size of an item in a row, and between what its width has to
+/// be. `cross`: the height of the container's only line, if it is known.
+fn size_in_row(
+    ctx: &Ctx,
+    b: &BuildBlock,
+    it: &mut Item,
+    (width, cross): (f32, Option<f32>),
+    depth: usize,
+) {
+    let (Some(s), Some(sz), BuildChild::Block(cb)) = (it.st, it.sz.clone(), it.child) else {
+        it.base = it.own(ctx, b, true, depth);
+        it.basis_source = format!("anonymous text item: max-content width ({})", px(it.base));
+        it.min = it.own(ctx, b, false, depth);
+        it.min_source = "the longest word of the text".into();
+        return;
+    };
+    let room = (width, width - it.main_extras);
+    let of = |s: &Size| size::width_for(ctx, cb, s, room, depth + 1);
+    // Its height, as far as it is known before the width.
+    let known_h = ctx.height_for(s, &sz.height, width).or_else(|| {
+        let h = cross.filter(|_| it.stretches(ctx, true))? - it.cross_extras;
+        Some(h.max(0.0))
+    });
+    let known_h = known_h.map(|h| ctx.clamp_height(s, &sz, h, h, width));
+    let shaped = known_h.and_then(|h| size::ratio_width(s, width, h));
+
+    let inner = s.inner_edges(width).0;
+    let (basis, by_basis) = basis(it, &sz.width, inner);
+    let name = match (by_basis, &*basis) {
+        (true, _) => "flex-basis".to_string(),
+        (false, Size::Auto) => "flex-basis and width are auto".into(),
+        _ => "flex-basis is auto, so the width property is used".into(),
+    };
+    let (base, why) = match &*basis {
+        Size::Auto | Size::Key(SizeKey::Content) => match shaped {
+            Some(w) => (
+                w,
+                format!("{name}: its height times the aspect-ratio ({})", px(w)),
+            ),
+            None => {
+                let w = it.own(ctx, b, true, depth);
+                (
+                    w,
+                    format!(
+                        "{name}, so the content's max-content width ({}) is used",
+                        px(w)
+                    ),
+                )
+            }
+        },
+        v => {
+            let w = of(v).unwrap_or(0.0);
+            let why = match v {
+                Size::Px(_) => format!("{name}: {}", px(w)),
+                v => format!(
+                    "{name}: {} with {} of room in the container",
+                    fmt_size(v, "auto"),
+                    px(width)
+                ),
+            };
+            (w, why)
+        }
+    };
+    it.max = of(&sz.max_width).unwrap_or(f32::INFINITY);
+    if sz.min_width != Size::Auto {
+        it.min = of(&sz.min_width).unwrap_or(0.0);
+        it.min_source = format!("min-width: {}", fmt_size(&s.min_width, "auto"));
+    } else if size::shows_all(s) {
+        let mut least = it.own(ctx, b, false, depth);
+        if s.aspect_ratio.is_some() {
+            let of = |v: &Size| ctx.height_for(s, v, width);
+            let of = |v: &Size| of(v).and_then(|h| size::ratio_width(s, width, h));
+            least = of(&sz.max_height).map_or(least, |m| least.min(m));
+            least = of(&sz.min_height).map_or(least, |m| least.max(m));
+        }
+        if let (false, Some(w)) = (sz.width.is_key(), of(&sz.width)) {
+            least = least.min(w);
+        }
+        it.min = least.min(it.max);
+        it.min_source = format!(
+            "min-width is auto, so the content's min-content width ({}) is the floor",
+            px(it.min)
+        );
+    }
+    (it.base, it.basis_source) = (base, why);
+}
+
+/// The same in a column. An item's width comes first there: it is laid out
+/// at it to find how high its content is. `had` is its box from before.
+fn size_in_column(
+    ctx: &Ctx,
+    b: &BuildBlock,
+    it: &mut Item,
+    (width, multi): (f32, bool),
+    had: Option<LayoutBox>,
+    depth: usize,
+) {
+    let free = width - it.cross_extras;
+    let room = (width, free);
+    let fills = it.stretches(ctx, false) && !multi;
+    let filled = || "fills the column container (align-items: stretch)".to_string();
+    let anew = |mut o: LayoutBox, margin: &[Option<f32>; 4]| {
+        start_over(&mut o, std::array::from_fn(|k| margin[k].is_none()));
+        o
+    };
+    let (Some(s), Some(sz), BuildChild::Block(cb)) = (it.st, it.sz.clone(), it.child) else {
+        let w = match fills {
+            true => free,
+            false => {
+                let (min, max) = (it.own(ctx, b, false, depth), it.own(ctx, b, true, depth));
+                free.max(min).min(max)
+            }
+        }
+        .max(0.0);
+        let lb = match (had, it.child) {
+            (Some(o), _) => anew(o, &it.margin),
+            (None, BuildChild::Inline(inl)) => text_item(ctx, inl, b.node, w),
+            (None, BuildChild::Block(cb)) => {
+                layout_block(ctx, cb, 0.0, width, 0.0, depth + 1, Some((w, filled())))
+            }
+        };
+        it.base = lb.dims.content.height;
+        it.min = it.base;
+        it.basis_source = format!("anonymous text item: content height ({})", px(it.base));
+        it.lb = Some(lb);
+        return;
+    };
+    let inner = s.inner_edges(width).1;
+    let (basis, by_basis) = basis(it, &sz.height, inner);
+    let known = |v: &Size| ctx.height_for(s, v, width);
+    let lb = match had {
+        Some(o) => anew(o, &it.margin),
+        None => {
+            let set = size::width_for(ctx, cb, &sz.width, room, depth + 1);
+            let shaped = || {
+                s.aspect_ratio?;
+                let h = known(&basis)?;
+                size::ratio_width(s, width, ctx.clamp_height(s, &sz, h, h, width))
+            };
+            let (w, why, by_ratio) = if let Some(w) = set {
+                let why = format!("width is {}", fmt_size(&s.width, "auto"));
+                (w, why, false)
+            } else if fills {
+                (free.max(0.0), filled(), false)
+            } else if let Some(w) = shaped() {
+                (w, "its height times the aspect-ratio".into(), true)
+            } else {
+                let fit = Size::Key(SizeKey::Fit);
+                let w = size::width_for(ctx, cb, &fit, room, depth + 1).unwrap_or(0.0);
+                let why = format!("fit-content: as its content within {} available", px(free));
+                (w, why, s.aspect_ratio.is_some())
+            };
+            let w = size::clamp_width(ctx, cb, &sz, w, room, by_ratio, depth + 1);
+            let forced = Some((w, format!("Width {why}")));
+            layout_block(ctx, cb, 0.0, width, 0.0, depth + 1, forced)
+        }
+    };
+    let own = lb.fit.natural;
+    let w = lb.dims.content.width;
+    let shaped = size::ratio_height(s, width, w);
+    let content = shaped.unwrap_or(own);
+    let name = if by_basis { "flex-basis" } else { "height" };
+    (it.base, it.basis_source) = match (&*basis, known(&basis)) {
+        (v, Some(h)) => (h, format!("{name}: {} ({})", fmt_size(v, "auto"), px(h))),
+        (v, None) if v.is_relative() => (
+            content,
+            format!(
+                "{name}: a percentage of an auto height cannot be resolved, so the content height ({}) is used",
+                px(content)
+            ),
+        ),
+        _ => (
+            content,
+            format!(
+                "flex-basis and height are auto, so the content height ({}) is used",
+                px(content)
+            ),
+        ),
+    };
+    let of = |v: &Size| match v {
+        Size::Key(SizeKey::Stretch) => known(v),
+        v if v.is_key() => Some(own),
+        v => known(v),
+    };
+    it.max = of(&sz.max_height).unwrap_or(f32::INFINITY);
+    if sz.min_height != Size::Auto {
+        it.min = of(&sz.min_height).unwrap_or(0.0);
+        it.min_source = format!("min-height: {}", fmt_size(&s.min_height, "auto"));
+    } else if size::shows_all(s) {
+        let mut least = own;
+        if shaped.is_some() {
+            let by = |v: &Size| {
+                v.resolve_size(width)
+                    .and_then(|w| size::ratio_height(s, width, w))
+            };
+            least = by(&sz.max_width).map_or(least, |m| least.min(m));
+            least = by(&sz.min_width).map_or(least, |m| least.max(m));
+        }
+        if let Some(h) = known(&sz.height) {
+            least = least.min(h);
+        }
+        it.min = least.min(it.max);
+        it.min_source = format!(
+            "min-height is auto, so the content height ({}) is the floor",
+            px(it.min)
+        );
+    }
+    it.lb = Some(lb);
 }
 
 fn side_name(side: usize) -> &'static str {
@@ -1341,11 +1317,14 @@ fn side_name(side: usize) -> &'static str {
 }
 
 /// Give an item its final height.
-fn fit_item(ctx: &Ctx, child: &BuildChild, lb: &mut LayoutBox, h: f32, depth: usize) {
+/// `known`: what is in the item can go by it.
+fn fit_item(ctx: &Ctx, child: &BuildChild, lb: &mut LayoutBox, h: f32, known: bool, depth: usize) {
+    ctx.soft.set(!known);
     match child {
         BuildChild::Block(cb) => super::fit_height(ctx, cb, lb, h, depth + 1),
         BuildChild::Inline(_) => lb.dims.content.height = h,
     }
+    ctx.soft.set(false);
 }
 
 fn set_margin(lb: &mut LayoutBox, side: usize, v: f32) {

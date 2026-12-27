@@ -1051,3 +1051,651 @@ fn ports_lead_from_one_room_to_another() {
     let want = title_is("B has it,8,worker of B: 7");
     assert!(wait(&mut app, &f, want), "{:?}", app.remote_page());
 }
+
+/// The room reads the film and shows it; another process, which the window
+/// starts for it, unpacks and plays it (3.6).
+#[test]
+fn a_film_plays_in_a_room() {
+    let dir = std::env::temp_dir().join(format!("coggg-film-room-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let film = include_bytes!("../../coggg-media/tests/data/film.mp4");
+    let sound = include_bytes!("../../coggg-media/tests/data/sound.wav");
+    std::fs::write(dir.join("film.mp4"), film).unwrap();
+    std::fs::write(dir.join("sound.wav"), sound).unwrap();
+    let page = dir.join("film.html");
+    // Plain sound can be played where the system has no decoders.
+    std::fs::write(
+        &page,
+        "<body style='margin:0'><video id=v muted autoplay width=320 height=180 style='display:block'></video><script>\
+         const film = v.canPlayType('video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"') === 'probably';\
+         v.src = film ? 'film.mp4' : 'sound.wav';\
+         v.onerror = () => document.title = 'error ' + v.error.message;\
+         v.onended = () => document.title = (film ? 'film' : 'sound') + ' ' + v.duration;</script></body>",
+    )
+    .unwrap();
+    let (mut app, f) = window();
+    app.navigate_to(Url::from_file_path(&page).unwrap());
+    let title = |a: &BrowserApp| a.remote_page().map_or(String::new(), |p| p.1.clone());
+    // coggg://processes lists the process that plays it, with its walls.
+    let rooms = app.rooms.clone().unwrap();
+    // Kept as it was then: on a busy computer it may be over a moment later.
+    let films = std::cell::RefCell::new(Vec::new());
+    let playing = |a: &BrowserApp| {
+        *films.borrow_mut() = rooms.films();
+        a.note_processes();
+        films.borrow().iter().any(|f| !f.2.is_empty())
+    };
+    assert!(wait(&mut app, &f, playing), "no process plays the film");
+    let films = films.into_inner();
+    if cfg!(target_os = "linux") && rooms.sandbox {
+        assert!(films[0].2.contains("self-test passed"), "{films:?}");
+    }
+    let rows = f.processes().unwrap_or_default();
+    let row = rows
+        .iter()
+        .find(|r| r.site == "films:file:")
+        .expect("a row");
+    assert_eq!(row.pid, films[0].1);
+    let over = |a: &BrowserApp| title(a).ends_with(" 2");
+    let done = wait(&mut app, &f, over);
+    assert!(done, "it came to {:?}", title(&app));
+    if title(&app).starts_with("film") {
+        // The last picture stays, in colours that no empty page has.
+        let seen = pixel(&app, 160, 90).unwrap();
+        assert_ne!(seen, [255, 255, 255]);
+        assert_ne!(pixel(&app, 20, 90).unwrap(), pixel(&app, 200, 90).unwrap());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_element_in_a_room_fills_the_screen() {
+    let (port, _) = serve(|_| {
+        html(
+            "<title>ready</title><body style='margin:0'><div id=box style='height:50px;background:blue'></div>\
+             <button id=go style='width:100px;height:40px'>Go</button><script>\
+             go.onclick = () => box.requestFullscreen().then(() => document.title = 'full ' + innerWidth);\
+             document.onfullscreenchange = () => { if (!document.fullscreenElement) document.title = 'out' };\
+             </script></body>",
+        )
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("ready")));
+    let top = app.chrome_height();
+    while app.take_host_command().is_some() {}
+    click(&mut app, 50.0, 70.0);
+    let full = |a: &BrowserApp| a.remote_page().is_some_and(|p| p.1 == "full 900");
+    assert!(wait(&mut app, &f, full), "{:?}", app.remote_page());
+    assert_eq!(app.chrome_height(), 0.0);
+    let said: Vec<String> = std::iter::from_fn(|| app.take_host_command())
+        .map(|c| format!("{c:?}"))
+        .collect();
+    assert_eq!(said, ["PageFullscreen(true)"]);
+    // Escape goes to the room, which ends it and tells the window.
+    app.key(coggg_shell::app::Key::Escape, Default::default());
+    assert!(
+        wait(&mut app, &f, title_is("out")),
+        "{:?}",
+        app.remote_page()
+    );
+    assert!(wait(&mut app, &f, |a| a.chrome_height() == top));
+    let said: Vec<String> = std::iter::from_fn(|| app.take_host_command())
+        .map(|c| format!("{c:?}"))
+        .collect();
+    assert_eq!(said, ["PageFullscreen(false)"]);
+}
+
+#[test]
+fn a_page_in_a_room_uploads_a_file_the_window_reads() {
+    let dir = std::env::temp_dir().join(format!("coggg-room-upload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "from disk").unwrap();
+    let posted = Arc::new(Mutex::new(String::new()));
+    let keep = posted.clone();
+    let (port, _) = serve_with_body(move |path, body| {
+        if path == "/sent" {
+            *keep.lock().unwrap() = body.to_string();
+            return html("<title>sent</title>");
+        }
+        html(
+            "<title>ready</title><body style='margin:0'>\
+             <form method=post enctype=multipart/form-data action=/sent>\
+             <input type=file name=f id=f style='position:absolute;top:20px;left:20px;width:200px;height:40px'></form><script>\
+             f.onclick = () => document.title = 'clicked'; f.onchange = () => f.files[0].text().then((t) => document.title = f.files[0].name + ' ' + t);\
+             </script></body>",
+        )
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("ready")));
+    while app.take_host_command().is_some() {}
+    click(&mut app, 40.0, 40.0);
+    assert!(
+        wait(&mut app, &f, title_is("clicked")),
+        "{:?}",
+        app.remote_page()
+    );
+    let asked = |a: &mut BrowserApp| {
+        let mut said = None;
+        while let Some(c) = a.take_host_command() {
+            if matches!(c, coggg_shell::app::HostCommand::PickFiles(_)) {
+                said = Some(c);
+            }
+        }
+        said
+    };
+    let mut got = None;
+    for _ in 0..200 {
+        app.room_news();
+        headless::settle(&mut app, &f);
+        got = asked(&mut app);
+        if got.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        got.is_some(),
+        "the room's click didn't ask for the dialog: {:?}",
+        app.remote_page()
+    );
+    app.files_chosen(vec![(file.clone(), String::new())]);
+    assert!(
+        wait(&mut app, &f, title_is("note.txt from disk")),
+        "{:?}",
+        app.remote_page()
+    );
+    // The form sends it: the window puts the file in.
+    app.eval_remote("document.forms[0].submit()");
+    assert!(
+        wait(&mut app, &f, title_is("sent")),
+        "{:?}",
+        app.remote_page()
+    );
+    let body = posted.lock().unwrap().clone();
+    assert!(
+        body.contains("filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nfrom disk\r\n"),
+        "{body}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_page_in_a_room_is_printed_and_the_window_gets_the_pdf() {
+    let (port, _) = serve(|_| {
+        html(
+            "<title>To print</title><body style='margin:0'><h1>On paper</h1>\
+             <button id=b style='position:absolute;top:60px;left:20px;width:120px;height:40px' \
+             onclick='print()'>Print</button>\
+             <script>addEventListener('afterprint', () => document.title = 'printed')</script>",
+        )
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("To print")));
+    while app.take_host_command().is_some() {}
+    let printed = |a: &mut BrowserApp, f: &Fetcher| {
+        for _ in 0..200 {
+            a.room_news();
+            headless::settle(a, f);
+            while let Some(c) = a.take_host_command() {
+                if let coggg_shell::app::HostCommand::Printed(pdf, name, save) = c {
+                    return Some((pdf, name, save));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    };
+    // Ctrl+P: the room writes the PDF and the window saves it.
+    let ctrl = coggg_shell::app::Mods {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    };
+    app.key(coggg_shell::app::Key::Char("P".into()), ctrl);
+    let (pdf, name, save) = printed(&mut app, &f).expect("no PDF from the room");
+    assert!(pdf.starts_with(b"%PDF-") && save);
+    assert_eq!(name, "To print.pdf");
+    assert!(wait(&mut app, &f, title_is("printed")));
+    // window.print() after a click in the page.
+    app.eval_remote("document.title = 'again'");
+    assert!(wait(&mut app, &f, title_is("again")));
+    click(&mut app, 60.0, 80.0);
+    let (pdf, _, save) = printed(&mut app, &f).expect("no PDF after the click");
+    assert!(pdf.starts_with(b"%PDF-") && !save);
+}
+
+#[test]
+fn a_page_in_a_room_is_read_to_a_screen_reader() {
+    use accesskit::{Action, ActionRequest, Role, TreeId};
+    let (port, _) = serve(|_| {
+        html(
+            "<title>Spoken</title><body style='margin:0'><h1>Hello</h1>\
+             <button id=b onclick=\"document.title = 'pressed'\">Press me</button>\
+             <p id=s role=status>Idle</p>",
+        )
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("Spoken")));
+    app.set_accessibility(true);
+    // The room sends the page's parts; the window tells them with its own.
+    let mut all: Vec<(accesskit::NodeId, accesskit::Node)> = Vec::new();
+    let has = |all: &[(accesskit::NodeId, accesskit::Node)], role: Role, name: &str| {
+        all.iter()
+            .find(|(_, n)| n.role() == role && (n.label() == Some(name) || n.value() == Some(name)))
+            .map(|(id, _)| *id)
+    };
+    for _ in 0..200 {
+        app.room_news();
+        headless::settle(&mut app, &f);
+        if let Some(u) = app.access_update() {
+            all.extend(u.nodes);
+        }
+        if has(&all, Role::Heading, "Hello").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(has(&all, Role::Button, "Reload").is_some());
+    let button = has(&all, Role::Button, "Press me").expect("the page's parts");
+    // Only what changes comes again.
+    app.eval_remote("s.textContent = 'Busy'");
+    let mut news = None;
+    for _ in 0..200 {
+        app.room_news();
+        headless::settle(&mut app, &f);
+        if let Some(u) = app.access_update() {
+            news = Some(u);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let news = news.expect("the change");
+    assert!(news.nodes.iter().any(|(_, n)| n.value() == Some("Busy")));
+    assert!(news.nodes.len() <= 3, "{:?}", news.nodes);
+    // A click asked for by the screen reader reaches the page in its room.
+    app.access_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: button,
+        data: None,
+    });
+    assert!(wait(&mut app, &f, title_is("pressed")));
+}
+
+#[test]
+fn files_dropped_on_a_page_in_a_room_reach_it() {
+    let dir = std::env::temp_dir().join(format!("coggg-room-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("drop.txt");
+    std::fs::write(&file, "dropped here").unwrap();
+    let (port, _) = serve(|_| {
+        html(
+            "<title>zone</title><body style='margin:0'>\
+             <div id=z style='position:absolute;top:0;left:0;width:400px;height:300px'></div><script>\
+             z.ondragover = (e) => e.preventDefault();\
+             z.ondrop = (e) => e.dataTransfer.files[0].text().then((t) => document.title = t);\
+             </script>",
+        )
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("zone")));
+    let top = app.chrome_height();
+    app.mouse_move(100.0, top + 100.0);
+    assert!(app.files_dropped(vec![file.clone()]));
+    assert!(
+        wait(&mut app, &f, title_is("dropped here")),
+        "{:?}",
+        app.remote_page()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scrolling sideways, copying and a page's own rules (3.9), through the
+/// window and the room.
+#[test]
+fn ordinary_pages_work_in_rooms_too() {
+    use coggg_shell::app::{Key, Mods};
+    use coggg_shell::clipboard::{Clipboard, MemoryClipboard};
+    use std::cell::RefCell;
+    #[derive(Clone, Default)]
+    struct Clip(Rc<RefCell<MemoryClipboard>>);
+    impl Clipboard for Clip {
+        fn get_text(&mut self) -> Option<String> {
+            self.0.borrow_mut().get_text()
+        }
+        fn set_text(&mut self, text: &str) -> bool {
+            self.0.borrow_mut().set_text(text)
+        }
+    }
+    let (port, asked) = serve(|path| {
+        match path {
+        "/" => html(
+            "<head><title>-</title><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'; img-src 'none'\"></head>
+             <style>body{margin:0} #w{width:3000px;height:100px;background:linear-gradient(90deg,red 1000px,blue 1000px)} button{display:block;height:100px;width:200px}</style>
+             <div id=w></div><button id=b>copy</button><img src=/no.png><script>document.title = 'slipped'</script>
+             <script nonce=n>
+               document.getElementById('b').onclick = () => navigator.clipboard.writeText('from a room').then(() => document.title = 'copied', (e) => document.title = e.name);
+               addEventListener('paste', (e) => document.title = 'pasted ' + e.clipboardData.getData('text/plain'));
+             </script>",
+        ),
+        _ => html(""),
+    }
+    });
+    let (mut app, f) = window();
+    let clip = Clip::default();
+    app.set_clipboard(Box::new(clip.clone()));
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    let top = app.chrome_height();
+    let red = |a: &BrowserApp| pixel(a, 50, 50) == Some([255, 0, 0]);
+    assert!(wait(&mut app, &f, red));
+    let titled = |t: &'static str| move |a: &BrowserApp| a.remote_page().is_some_and(|p| p.1 == t);
+    assert!(titled("-")(&app), "{:?}", app.remote_page());
+    app.mouse_move(50.0, top + 150.0);
+    app.mouse_down(50.0, top + 150.0);
+    app.mouse_up();
+    assert!(
+        wait(&mut app, &f, titled("copied")),
+        "{:?}",
+        app.remote_page()
+    );
+    assert_eq!(clip.0.borrow().text.as_deref(), Some("from a room"));
+    clip.clone().set_text("out there");
+    let paste = Mods {
+        ctrl: cfg!(not(target_os = "macos")),
+        meta: cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    app.key(Key::Char("v".into()), paste);
+    assert!(
+        wait(&mut app, &f, titled("pasted out there")),
+        "{:?}",
+        app.remote_page()
+    );
+    app.mouse_move(50.0, top + 50.0);
+    app.wheel_both(1200.0, 0.0);
+    let blue = |a: &BrowserApp| pixel(a, 50, 50) == Some([0, 0, 255]);
+    assert!(wait(&mut app, &f, blue), "{:?}", pixel(&app, 50, 50));
+    assert!(!asked.lock().unwrap().iter().any(|p| p.contains("no.png")));
+}
+
+/// 4.0: what there is of a slow page is shown, in its room.
+#[test]
+fn a_page_in_a_room_is_shown_while_it_is_arriving() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut b = [0u8; 4096];
+        let _ = s.read(&mut b);
+        let first = "<title>One</title><style>body{margin:0} div{height:200px}</style>\
+                     <div style='background:#00ff00'>Text</div>\n";
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{first}"
+        );
+        let _ = gone.recv();
+        let _ = write!(
+            s,
+            "<div style='background:#0000ff'></div><script>document.title = 'Two'</script>"
+        );
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    let green = |a: &BrowserApp| pixel(a, 400, 100) == Some([0, 255, 0]);
+    assert!(wait(&mut app, &f, green), "{:?}", app.remote_page());
+    assert_ne!(pixel(&app, 400, 300), Some([0, 0, 255]));
+    let (_, title, loading) = app.remote_page().unwrap();
+    assert_eq!((title.as_str(), loading), ("One", true));
+    go.send(()).unwrap();
+    assert!(
+        wait(&mut app, &f, |a| green(a)
+            && pixel(a, 400, 300) == Some([0, 0, 255])
+            && a.remote_page().is_some_and(|p| p.1 == "Two" && !p.2)),
+        "{:?}",
+        app.remote_page()
+    );
+}
+
+#[test]
+fn text_is_edited_in_a_room() {
+    use coggg_shell::app::{Key, Mods};
+    use coggg_shell::clipboard::{Clipboard, MemoryClipboard};
+    use std::cell::RefCell;
+    #[derive(Clone, Default)]
+    struct Shared(Rc<RefCell<MemoryClipboard>>);
+    impl Clipboard for Shared {
+        fn get_text(&mut self) -> Option<String> {
+            self.0.borrow_mut().get_text()
+        }
+        fn set_text(&mut self, t: &str) -> bool {
+            self.0.borrow_mut().set_text(t)
+        }
+        fn get_html(&mut self) -> Option<String> {
+            self.0.borrow_mut().get_html()
+        }
+        fn set_html(&mut self, h: &str, t: &str) -> bool {
+            self.0.borrow_mut().set_html(h, t)
+        }
+    }
+    let (port, _) = serve(|_| {
+        html(
+            "<title>x</title><body style='margin:0'><div id=e contenteditable style='height:200px'>one <b>two</b></div>
+             <script>const say = () => document.title = e.innerHTML; e.addEventListener('input', say); e.addEventListener('compositionupdate', () => setTimeout(say)); document.title = 'ready'</script>",
+        )
+    });
+    let (mut app, f) = window();
+    let mut clip = Shared::default();
+    app.set_clipboard(Box::new(clip.clone()));
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("ready")));
+    let top = app.page_rect().y;
+    click(&mut app, 300.0, top + 10.0);
+    assert!(wait(&mut app, &f, |a| a.page_takes_text()));
+    let at = app.text_area().unwrap();
+    assert!(at.x > 20.0 && at.y >= top && at.y < top + 20.0, "{at:?}");
+    app.key(Key::Char("!".into()), Mods::default());
+    assert!(wait(&mut app, &f, title_is("one <b>two!</b>")));
+    app.set_preedit(Some("नम".into()));
+    assert!(wait(&mut app, &f, title_is("one <b>two!नम</b>")));
+    app.set_preedit(Some(String::new()));
+    app.text_input("नमस्ते");
+    assert!(wait(&mut app, &f, title_is("one <b>two!नमस्ते</b>")));
+    let main = |k: &str| {
+        let mods = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        (Key::Char(k.into()), mods)
+    };
+    let (k, m) = main("a");
+    app.key(k, m);
+    let (k, m) = main("c");
+    app.key(k, m);
+    let copied = clip.clone();
+    assert!(wait(&mut app, &f, move |_| {
+        copied.clone().get_html().as_deref() == Some("one <b>two!नमस्ते</b>")
+    }));
+    clip.set_html("<i>three</i>", "three");
+    let (k, m) = main("v");
+    app.key(k, m);
+    assert!(
+        wait(&mut app, &f, title_is("<i>three</i>")),
+        "{:?}",
+        app.remote_page()
+    );
+}
+
+/// A 3D canvas in a room is drawn by `coggg --graphics`, where there is a
+/// card (or `COGGG_GPU_SOFTWARE=1` and a driver that draws with the
+/// processor); and by the room itself where there is none, or where that
+/// process ends.
+#[test]
+fn a_3d_canvas_in_a_room_is_drawn_by_a_process_of_its_own() {
+    let (port, _) = serve(|_| {
+        html(
+            "<body style='margin:0'><canvas id=c width=200 height=100></canvas><script>\
+             const gl = c.getContext('webgl', { preserveDrawingBuffer: true }), p = gl.createProgram();\
+             for (const [k, t] of [[gl.VERTEX_SHADER, 'attribute vec2 a;varying vec2 v;void main(){v=a;gl_Position=vec4(a*2.-1.,0.,1.);}'],\
+               [gl.FRAGMENT_SHADER, 'precision highp float;varying vec2 v;uniform float t;void main(){gl_FragColor=v.x<.5?vec4(t,0.,0.,1.):vec4(0.,v.y,1.,1.);}']]) {\
+               const s = gl.createShader(k); gl.shaderSource(s, t); gl.compileShader(s); gl.attachShader(p, s); }\
+             gl.linkProgram(p); gl.useProgram(p); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());\
+             gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 2, 0, 0, 2]), gl.STATIC_DRAW);\
+             gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);\
+             let n = 0; const draw = () => { n++; gl.uniform1f(gl.getUniformLocation(p, 't'), 1); gl.drawArrays(gl.TRIANGLES, 0, 3);\
+               const b = new Uint8Array(4); gl.readPixels(150, 75, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, b);\
+               document.title = 'drawn ' + n + ' ' + b.join(); };\
+             draw(); addEventListener('click', draw);</script></body>",
+        )
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    let title = |a: &BrowserApp| a.remote_page().map_or(String::new(), |p| p.1.clone());
+    let good = |t: &str| {
+        let b: Vec<i32> = t
+            .rsplit(' ')
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .flat_map(|v| v.parse())
+            .collect();
+        b.len() == 4 && b[0] == 0 && (b[1] - 192).abs() < 4 && b[2] == 255 && b[3] == 255
+    };
+    assert!(
+        wait(&mut app, &f, |a| title(a).starts_with("drawn 1")),
+        "{}",
+        title(&app)
+    );
+    assert!(good(&title(&app)), "{}", title(&app));
+    let red = |a: &BrowserApp| pixel(a, 50, 50) == Some([255, 0, 0]);
+    assert!(wait(&mut app, &f, red), "{:?}", pixel(&app, 50, 50));
+    let pictures = app.rooms.clone().unwrap().pictures();
+    let Some((_, pid, walls)) = pictures.first().cloned() else {
+        eprintln!("no graphics card here: the room drew");
+        return;
+    };
+    eprintln!("drawn by {walls}");
+    if cfg!(target_os = "linux") && app.rooms.as_ref().unwrap().sandbox {
+        assert!(walls.contains("self-test passed"), "{walls}");
+    }
+    app.note_processes();
+    let rows = f.processes().unwrap_or_default();
+    assert!(rows
+        .iter()
+        .any(|r| r.site.starts_with("graphics:") && r.pid == pid));
+    // It ends in the middle: what was being drawn is lost, and the room
+    // draws the next picture itself.
+    #[cfg(unix)]
+    {
+        let killed = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+        assert!(killed.unwrap().success());
+        let top = app.chrome_height();
+        for n in 2..4 {
+            app.mouse_down(150.0, top + 50.0);
+            app.mouse_up();
+            let next = format!("drawn {n}");
+            assert!(
+                wait(&mut app, &f, |a| title(a).starts_with(&next)),
+                "{}",
+                title(&app)
+            );
+        }
+        assert!(good(&title(&app)), "{}", title(&app));
+        assert!(wait(&mut app, &f, red));
+    }
+}
+
+/// How long pictures of a 3D scene take, for measuring by hand:
+/// `COGGG_GPU_SOFTWARE=1 SPHERES=25 cargo test --release --test rooms -- --ignored 3d_pictures --nocapture`
+#[test]
+#[ignore = "only measures"]
+fn how_long_3d_pictures_take() {
+    let page = include_str!("data/pages/3d-time.html");
+    let (port, _) = serve(move |_| html(page));
+    let (mut app, f) = window();
+    let n = std::env::var("SPHERES").unwrap_or("25".into());
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/?n={n}")).unwrap());
+    let title = |a: &BrowserApp| a.remote_page().map_or(String::new(), |p| p.1.clone());
+    let start = std::time::Instant::now();
+    while !title(&app).starts_with("done") && start.elapsed().as_secs() < 55 {
+        wait(&mut app, &f, |a| title(a).starts_with("done"));
+    }
+    let by = app.rooms.clone().unwrap().pictures();
+    eprintln!("{n} spheres: {}; {by:?}", title(&app));
+}
+
+/// How long it takes until the window has a picture after each turn of the
+/// wheel, on a large window: for measuring by hand.
+#[test]
+#[ignore = "only measures"]
+fn how_long_a_picture_travels() {
+    let (port, _) = serve(|_| {
+        html(&format!(
+            "<style>p{{margin:0;height:40px}}</style>{}",
+            (0..3000)
+                .map(|i| format!(
+                    "<p style='background:#{:03x}'>Line {i} of a long page</p>",
+                    i * 37 % 4096
+                ))
+                .collect::<String>()
+        ))
+    });
+    let (mut app, f) = window();
+    app.set_size(2560.0, 1600.0);
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    let count = |a: &BrowserApp| a.remote_counts().map_or(0, |p| p.0);
+    wait(&mut app, &f, |a| count(a) > 0);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    wait(&mut app, &f, |_| true);
+    let mut all = Vec::new();
+    let mut canvas = coggg_shell::canvas::Canvas::new(2560, 1600, 1.0);
+    for _ in 0..40 {
+        let before = count(&app);
+        let start = std::time::Instant::now();
+        app.mouse_move(700.0, 700.0);
+        app.wheel(300.0);
+        while count(&app) == before && start.elapsed().as_secs() < 3 {
+            app.room_news();
+            app.draw(&mut canvas);
+        }
+        all.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    all.sort_by(f64::total_cmp);
+    eprintln!("wheel to picture: {:.1} ms", all[20]);
+}
+
+/// The top of a page in a room is where the window has its toolbar: up to
+/// 4.3 a press there was one on Back, Reload, the address bar or the menu.
+#[test]
+fn the_top_of_a_page_in_a_room_is_the_pages() {
+    let (port, seen) = serve(|_| {
+        html("<title>0</title><body style=margin:0><div style=height:48px;background:#ccc onmousedown='document.title = +document.title + 1' oncontextmenu='document.title = \"menu\"'></div>")
+    });
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://localhost:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("0")));
+    // Where the buttons would be, and the address.
+    for (i, x) in [24.0, 60.0, 96.0, 300.0, 706.0, 742.0, 806.0, 880.0]
+        .into_iter()
+        .enumerate()
+    {
+        click(&mut app, x, 24.0);
+        let want = (i + 1).to_string();
+        assert!(
+            wait(&mut app, &f, title_is(&want)),
+            "at {x}: {:?}",
+            app.remote_page()
+        );
+    }
+    app.context_menu(300.0, 72.0);
+    assert!(wait(&mut app, &f, title_is("menu")));
+    assert_eq!((app.tab_count(), seen.lock().unwrap().len()), (1, 1));
+}

@@ -33,6 +33,13 @@ struct Corner {
 /// tan(14°): the slant of synthesized oblique text (CSS Fonts 4 default).
 const OBLIQUE_SLANT: f32 = 0.2493;
 
+/// The edge between two pixels that `v` is nearest to. Halfway it is the
+/// next one, also where the sums that lead there are rounded a little
+/// differently: a part of the page that is drawn again meets the rest.
+pub(crate) fn snap(v: f32) -> f32 {
+    (v + 0.51).floor()
+}
+
 fn sk_color(c: Color) -> tiny_skia::Color {
     tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)
 }
@@ -188,10 +195,10 @@ impl Canvas {
         }
         let Some(r) = intersect(r, clip) else { return };
         let s = self.scale;
-        let x0 = (r.x * s).round();
-        let y0 = (r.y * s).round();
-        let x1 = (r.right() * s).round();
-        let y1 = (r.bottom() * s).round();
+        let x0 = snap(r.x * s);
+        let y0 = snap(r.y * s);
+        let x1 = snap(r.right() * s);
+        let y1 = snap(r.bottom() * s);
         if let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1.max(x0 + 1.0), y1.max(y0 + 1.0)) {
             self.pixmap
                 .fill_rect(rect, &Self::paint(c), Transform::identity(), None);
@@ -572,7 +579,7 @@ impl Canvas {
         let s = self.scale;
         let mut pb = PathBuilder::new();
         for (i, &(x, y)) in points.iter().enumerate() {
-            let (x, y) = ((x * s).round(), (y * s).round());
+            let (x, y) = (snap(x * s), snap(y * s));
             if i == 0 {
                 pb.move_to(x, y);
             } else {
@@ -742,10 +749,10 @@ impl Canvas {
         let px = font.size * s;
         let key_size = (px * 4.0).round() as u32;
         let raster_px = key_size as f32 / 4.0;
-        let clip_x0 = (clip.x * s).floor().max(0.0) as i32;
-        let clip_y0 = (clip.y * s).floor().max(0.0) as i32;
-        let clip_x1 = ((clip.right() * s).ceil() as i32).min(self.pixmap.width() as i32);
-        let clip_y1 = ((clip.bottom() * s).ceil() as i32).min(self.pixmap.height() as i32);
+        let clip_x0 = (clip.x * s + 0.01).floor().max(0.0) as i32;
+        let clip_y0 = (clip.y * s + 0.01).floor().max(0.0) as i32;
+        let clip_x1 = ((clip.right() * s - 0.01).ceil() as i32).min(self.pixmap.width() as i32);
+        let clip_y1 = ((clip.bottom() * s - 0.01).ceil() as i32).min(self.pixmap.height() as i32);
         let base_y = baseline * s;
         if self.glyphs.len() > 30_000 {
             self.glyphs.clear();
@@ -759,8 +766,8 @@ impl Canvas {
                 .glyphs
                 .entry(key)
                 .or_insert_with(|| fonts.draw(face, l.glyph, raster_px));
-            let gx = ((x + off) * s + m.x as f32).round() as i32;
-            let gy = (base_y - l.y * s - m.y as f32 - m.height as f32).round() as i32;
+            let gx = snap((x + off) * s + m.x as f32) as i32;
+            let gy = snap(base_y - l.y * s - m.y as f32 - m.height as f32) as i32;
             if gx >= clip_x1
                 || gy >= clip_y1
                 || gx + m.width as i32 <= clip_x0
@@ -843,10 +850,10 @@ impl Canvas {
         let s = self.scale;
         let pw = self.pixmap.width() as i32;
         let ph = self.pixmap.height() as i32;
-        let x0 = ((vis.x * s).round() as i32).max(0);
-        let y0 = ((vis.y * s).round() as i32).max(0);
-        let x1 = ((vis.right() * s).round() as i32).min(pw);
-        let y1 = ((vis.bottom() * s).round() as i32).min(ph);
+        let x0 = (snap(vis.x * s) as i32).max(0);
+        let y0 = (snap(vis.y * s) as i32).max(0);
+        let x1 = (snap(vis.right() * s) as i32).min(pw);
+        let y1 = (snap(vis.bottom() * s) as i32).min(ph);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -916,10 +923,10 @@ impl Canvas {
         let s = self.scale;
         let pw = self.pixmap.width() as i32;
         let ph = self.pixmap.height() as i32;
-        let x0 = ((vis.x * s).round() as i32).max(0);
-        let y0 = ((vis.y * s).round() as i32).max(0);
-        let x1 = ((vis.right() * s).round() as i32).min(pw);
-        let y1 = ((vis.bottom() * s).round() as i32).min(ph);
+        let x0 = (snap(vis.x * s) as i32).max(0);
+        let y0 = (snap(vis.y * s) as i32).max(0);
+        let x1 = (snap(vis.right() * s) as i32).min(pw);
+        let y1 = (snap(vis.bottom() * s) as i32).min(ph);
         if x1 <= x0 || y1 <= y0 {
             return;
         }

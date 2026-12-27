@@ -44,7 +44,7 @@ Architecture: amd64
 Maintainer: The CoGgg authors <noreply@github.com>
 Installed-Size: $size
 Depends: libc6 (>= 2.39), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0
-Recommends: libwayland-client0, xdg-utils, fonts-noto-core
+Recommends: libwayland-client0, xdg-utils, fonts-noto-core, libvulkan1, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, gstreamer1.0-plugins-good, gstreamer1.0-libav, gstreamer1.0-pulseaudio | gstreamer1.0-pipewire
 Replaces: cognet
 Breaks: cognet
 Section: web

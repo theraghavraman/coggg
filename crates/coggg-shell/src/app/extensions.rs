@@ -903,7 +903,9 @@ impl BrowserApp {
         for i in &wide.display.items {
             let right = match &i.paint {
                 Paint::Text { x, text, font, .. } => x + fonts.width(text, font),
-                Paint::Image { rect, .. } | Paint::Frame { rect } => rect.right(),
+                Paint::Image { rect, .. } | Paint::Frame { rect } | Paint::Controls { rect } => {
+                    rect.right()
+                }
                 Paint::Rect { rect, .. }
                 | Paint::RoundedRect { rect, .. }
                 | Paint::RoundedBorder { rect, .. } => {
@@ -1044,8 +1046,8 @@ impl BrowserApp {
         let selected = self.page_selection_text().filter(|t| !t.trim().is_empty());
         let link = node.and_then(|n| p.link_target(n)).and_then(Result::ok);
         let picture = node.and_then(|n| {
-            let e = p.styled.doc.element(n).filter(|e| e.tag == "img")?;
-            p.resolve(e.attr("src")?).ok()
+            p.styled.doc.element(n).filter(|e| e.tag == "img")?;
+            url::Url::parse(p.images.get(n)?.url.as_deref()?).ok()
         });
         if selected.is_some() {
             kinds.push("selection");

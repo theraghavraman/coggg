@@ -100,7 +100,7 @@ impl Mover<'_> {
         );
     }
 
-    fn go(&mut self, b: &mut LayoutBox, above: Above) {
+    fn go(&mut self, b: &mut LayoutBox, above: Above, around: super::Around) {
         let mut below = Above::default();
         if let Some(n) = b.node {
             let mut at = b.dims.border_box();
@@ -166,9 +166,15 @@ impl Mover<'_> {
                 }
             }
         }
-        for c in &mut b.children {
+        // What is seen in perspective is turned, too.
+        let all = below.view.is_some() || below.deep;
+        let which = match all {
+            true => (0..b.children.len()).collect(),
+            false => around.of(b),
+        };
+        for i in which {
             // Boxes without an element pass on what they are in.
-            self.go(c, below);
+            self.go(b.children.edit(i), below, around);
         }
     }
 }
@@ -190,6 +196,7 @@ const NOTE: &str = "transform moves";
 pub(super) fn apply(
     styles: &Styles,
     root: &mut LayoutBox,
+    around: super::Around,
 ) -> (HashMap<NodeId, Turned>, HashMap<NodeId, Outline>) {
     let mut m = Mover {
         styles,
@@ -197,11 +204,24 @@ pub(super) fn apply(
         outlines: HashMap::new(),
         moved: Vec::new(),
     };
-    m.go(root, Above::default());
+    m.go(root, Above::default(), around);
     (m.turned, m.outlines)
 }
 
 impl LayoutTree {
+    /// These have to be looked at from now on when something moves.
+    pub(crate) fn look_at(&mut self, doc: &Document, nodes: &std::collections::HashSet<NodeId>) {
+        if nodes.iter().any(|n| !self.around.contains(n)) {
+            let all = std::sync::Arc::make_mut(&mut self.around);
+            for n in nodes {
+                let mut at = Some(*n);
+                while let Some(n) = at.filter(|n| all.insert(*n)) {
+                    at = doc.flat_parent(n);
+                }
+            }
+        }
+    }
+
     /// Animations have changed how boxes are moved, and nothing else.
     pub(crate) fn move_again(&mut self, styles: &Styles) {
         let Some(root) = &mut self.root else { return };
@@ -211,7 +231,7 @@ impl LayoutTree {
             outlines: HashMap::new(),
             moved: Vec::new(),
         };
-        m.go(root, Above::default());
+        m.go(root, Above::default(), super::Around(&self.around));
         let (moved, turned) = (m.moved, m.turned);
         self.outlines = m.outlines;
         self.turned = turned;

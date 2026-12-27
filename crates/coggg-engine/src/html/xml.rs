@@ -2,7 +2,7 @@
 //! drawings, answers of older services. Names keep their capitals beside
 //! the tree, whose tags are all small.
 
-use crate::dom::{Document, ElementData, NodeData, NodeId};
+use crate::dom::{Document, ElementData, NodeData, NodeId, Ns};
 use std::borrow::Cow;
 
 /// Deepest nesting read.
@@ -72,6 +72,17 @@ fn name(s: &str) -> Result<(&str, &str), String> {
     }
 }
 
+/// Whether an element is of a drawing or a formula: it says so, or it is in
+/// one that does.
+fn space_of(doc: &Document, parent: Option<NodeId>, attrs: &[(String, String)]) -> Ns {
+    match attrs.iter().find(|a| a.0 == "xmlns") {
+        Some((_, v)) if v == "http://www.w3.org/2000/svg" => Ns::Svg,
+        Some((_, v)) if v == "http://www.w3.org/1998/Math/MathML" => Ns::MathMl,
+        Some(_) => Ns::Html,
+        None => (parent.and_then(|p| doc.element(p))).map_or(Ns::Html, |e| e.ns),
+    }
+}
+
 /// Read an XML document; `Err` says what is wrong with it.
 pub fn parse(text: &str) -> Result<Xml, String> {
     let mut xml = Xml {
@@ -97,11 +108,8 @@ pub fn parse(text: &str) -> Result<Xml, String> {
                 let into = open.last().map(|o| o.0).unwrap_or(doc.root());
                 // Next to a CDATA section it is all one text.
                 let last = doc.node(into).children.last().copied();
-                match last.map(|l| (l, &mut doc.nodes[l.0].data)) {
-                    Some((_, NodeData::Text(before))) => before.push_str(&t),
-                    _ => {
-                        add(doc, &open, NodeData::Text(t));
-                    }
+                if !last.is_some_and(|l| doc.add_text(l, &t)) {
+                    add(doc, &open, NodeData::Text(t));
                 }
             } else if !t.chars().all(space) {
                 return Err("there is text outside of the document's element".into());
@@ -120,11 +128,8 @@ pub fn parse(text: &str) -> Result<Xml, String> {
             }
             let into = open.last().map(|o| o.0).unwrap_or(doc.root());
             let last = doc.node(into).children.last().copied();
-            match last.map(|l| &mut doc.nodes[l.0].data) {
-                Some(NodeData::Text(before)) => before.push_str(t),
-                _ => {
-                    add(doc, &open, NodeData::Text(t.into()));
-                }
+            if !last.is_some_and(|l| doc.add_text(l, t)) {
+                add(doc, &open, NodeData::Text(t.into()));
             }
             s = rest;
         } else if let Some(rest) = tag.strip_prefix('?') {
@@ -180,7 +185,12 @@ pub fn parse(text: &str) -> Result<Xml, String> {
                 return Err("there is more after the document's element".into());
             }
             let tag = n.to_ascii_lowercase();
-            let id = add(doc, &open, NodeData::Element(ElementData { tag, attrs }));
+            let ns = space_of(doc, open.last().map(|o| o.0), &attrs);
+            let id = add(
+                doc,
+                &open,
+                NodeData::Element(ElementData { tag, attrs, ns }),
+            );
             xml.names.push((id, n.into()));
             if !closed {
                 if open.len() >= DEEPEST {

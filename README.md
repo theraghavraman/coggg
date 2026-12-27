@@ -42,15 +42,21 @@ what is listed below, and anyone learning or debugging CSS.
 
 It isn't a replacement for your main browser yet. These don't work:
 
-- video, audio and calls
-- 3D graphics at the speed of a graphics card: CoGgg draws WebGL with the
-  processor
+- video calls (the camera; voice calls work since 5.1), `AudioWorklet`, picture in
+  picture
+- some films: which formats play depends on the decoders of the system. On
+  Linux CoGgg needs GStreamer with its `good` and `libav` plugins; VP8 doesn't
+  play on macOS and Windows, AV1 only where the system has a decoder for it
 - long calculations at Chrome's speed: since 3.1 CoGgg turns busy scripts into
-  machine code, but in the Octane tests it is still 3 to 20 times slower than
-  Chrome's engine
-- uploading files, printing
+  machine code, but in the Octane tests it is still about 5 times slower than
+  Chrome's engine on average
 - sync between computers
-- screen readers: CoGgg doesn't describe its window to them yet
+- printing goes through a PDF: CoGgg writes the page as a PDF and the
+  system's PDF viewer prints it; there is no preview with paper settings in
+  the window yet
+- screen readers read the window and pages in its own frames, but not yet
+  frames of other sites; this was tested with Linux's screen reader interface
+  only
 
 Please keep using your usual browser for banking and anything important.
 
@@ -60,11 +66,23 @@ Please keep using your usual browser for banking and anything important.
   your last session back
 - Extensions made for Chrome, from a file or folder (menu > **Extensions**)
 - Search or type an address in one bar, with suggestions from your own history
+- Voice calls: a site hears you only after you allow it, and the toolbar shows it
+- Passkeys, cookies that are kept encrypted, and warnings about sites that only look
+  like ones you know
+- Bookmarks from Chrome, Firefox and others
 - Third-party cookies always blocked, no tracking, nothing sent to us:
   see [PRIVACY.md](PRIVACY.md)
 - A crash or a runaway script stops one page, not the browser
+- The window and 3D pictures (WebGL) drawn with the graphics card where there is
+  one, otherwise with the processor (`--no-gpu` asks for the processor)
+- Dates, numbers and sorting as in 449 languages and regions, Hindi among them
+- Uploading files and folders, by the system's dialog or by dropping them
+- Printing to PDF (Ctrl+P or Cmd+P), with `@media print` and `@page`
+- Screen readers, through AccessKit, and the keyboard alone: Tab, and F6 for
+  the address field and the toolbar
 - Commands for scripts and tests: `coggg --screenshot page.png ADDRESS`,
-  `coggg --explain ELEMENT_ID ADDRESS`, `coggg --help`
+  `coggg --print-to-pdf page.pdf ADDRESS`, `coggg --explain ELEMENT_ID
+  ADDRESS`, `coggg --help`
 
 Press the menu button and choose **Keyboard shortcuts** for the keys.
 
@@ -79,7 +97,9 @@ cargo run --release
 ```
 
 On Debian or Ubuntu, first:
-`sudo apt install libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6`
+`sudo apt install libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6`.
+For films and sounds also `gstreamer1.0-plugins-good gstreamer1.0-libav
+gstreamer1.0-pulseaudio`; CoGgg builds and runs without them.
 
 `cargo test --workspace` runs the tests.
 [CONTRIBUTING.md](CONTRIBUTING.md) has the layout of the code and the house

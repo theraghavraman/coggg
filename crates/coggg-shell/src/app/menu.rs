@@ -23,6 +23,8 @@ pub enum Command {
     /// Copy, cut, paste or select all in whatever has the keyboard.
     Edit(&'static str),
     Find,
+    Print,
+    SavePdf,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -287,6 +289,13 @@ impl BrowserApp {
                 self.page.is_some(),
                 Command::Find,
             ),
+            item("Print…", &key("P"), self.page.is_some(), Command::Print),
+            item(
+                "Save as PDF…",
+                &key("Shift+P"),
+                self.page.is_some(),
+                Command::SavePdf,
+            ),
             item("Zoom in", &key("Plus"), true, Command::ZoomIn),
             item("Zoom out", &key("Minus"), true, Command::ZoomOut),
             item(
@@ -361,7 +370,7 @@ impl BrowserApp {
             ];
             return self.show_menu(items, (x, y), false);
         }
-        if self.address_rect().contains(x, y) {
+        if self.over_address((x, y)) {
             if !self.address.focused {
                 self.focus_address();
             }
@@ -387,6 +396,14 @@ impl BrowserApp {
             if self.other_button(n, 2, "contextmenu") || self.page.is_none() {
                 return;
             }
+            if let Some(host) = self.edited_at(n) {
+                // The caret goes there, unless something is marked.
+                if self.edited() != Some(host) || !self.has_field_selection() {
+                    self.focus_pressed(Some(n));
+                    self.mark_at((x, y), super::editing::How::Put, Some(host));
+                }
+                return self.show_edit_menu((x, y), false);
+            }
             if let Some(password) = self.focus_text_control_at(n) {
                 return self.show_edit_menu((x, y), password);
             }
@@ -395,11 +412,8 @@ impl BrowserApp {
         let link = node.and_then(|n| page.link_target(n)).and_then(Result::ok);
         let image = node.and_then(|n| {
             let doc = &page.styled.doc;
-            let src = doc
-                .element(n)
-                .filter(|e| e.tag == "img")
-                .and_then(|e| e.attr("src"))?;
-            page.resolve(src).ok()
+            doc.element(n).filter(|e| e.tag == "img")?;
+            url::Url::parse(page.images.get(n)?.url.as_deref()?).ok()
         });
         let mut items = Vec::new();
         if let Some(u) = link {
@@ -533,10 +547,12 @@ impl BrowserApp {
                 },
             ),
             Command::Find => self.open_find(),
+            Command::Print => self.print_page(false),
+            Command::SavePdf => self.print_page(true),
             Command::ZoomIn => self.zoom_step(1),
             Command::ZoomOut => self.zoom_step(-1),
             Command::ZoomReset => self.set_zoom_percent(100),
-            Command::Fullscreen => self.host_commands.push(HostCommand::ToggleFullscreen),
+            Command::Fullscreen => self.toggle_fullscreen(),
             Command::Inspect => self.press(Button::Inspect),
             Command::InspectNode(n) => {
                 if !self.inspect {

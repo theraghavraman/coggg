@@ -6,6 +6,7 @@
 //! and decides by that whom it talks to.
 
 use crate::cookies::same_site;
+use crate::http::{HttpError, Kind};
 use crate::net::{Fetcher, USER_AGENT};
 use crate::place::Place;
 use crate::scriptnet::is_private_host;
@@ -59,9 +60,31 @@ pub enum SocketPart {
     },
 }
 
+/// Where a WebSocket goes, and what is said first.
+#[derive(Clone, Debug)]
+pub struct Dial {
+    pub secure: bool,
+    pub host: String,
+    pub port: u16,
+    /// Whether a proxy from the environment is used.
+    pub proxied: bool,
+    /// The request, up to the empty line.
+    pub ask: String,
+    /// The server's addresses, if they are known already.
+    pub known: Vec<String>,
+}
+crate::wire_struct!(Dial {
+    secure,
+    host,
+    port,
+    proxied,
+    ask,
+    known
+});
+
 /// One connection, encrypted or not. Reading and writing go on at the same
 /// time on two threads.
-struct Link {
+pub(crate) struct Link {
     tcp: TcpStream,
     tls: Option<Mutex<rustls::ClientConnection>>,
 }
@@ -123,6 +146,13 @@ impl Link {
         }
         Ok(())
     }
+}
+
+/// A connection that a server has agreed to: in this process, with what
+/// came after its answer, or in the network's.
+enum Way {
+    Here(Box<Link>, Vec<u8>),
+    Far(crate::http::far::FarSocket),
 }
 
 /// The head of an answer: its first line and its headers, and what came
@@ -259,7 +289,7 @@ fn parse(b: &[u8]) -> Result<Option<Frame>, String> {
 }
 
 /// A connection that could not be made, or broke.
-fn broken(why: String) -> SocketPart {
+pub(crate) fn broken(why: String) -> SocketPart {
     SocketPart::Closed {
         code: 1006,
         reason: String::new(),
@@ -279,6 +309,18 @@ impl Fetcher {
         orders: Receiver<SocketOrder>,
         on: &(dyn Fn(SocketPart) + Sync),
     ) {
+        let mut call = std::borrow::Cow::Borrowed(call);
+        if let (Some(csp), Ok(mut u)) = (self.csp(), Url::parse(&call.url)) {
+            if csp.upgrades() && u.scheme() == "ws" && !is_private_host(&u) {
+                u = crate::hsts::secured(&u);
+                call.to_mut().url = u.to_string();
+            }
+            let own = Default::default();
+            if !csp.allows(crate::csp::Kind::Connect, &u, false, &own) {
+                return on(broken(crate::net::AGAINST_POLICY.into()));
+            }
+        }
+        let call = &*call;
         if let Some(broker) = self.link() {
             let ask = crate::broker::Ask::Socket {
                 page: page.clone(),
@@ -288,21 +330,22 @@ impl Fetcher {
             };
             return broker.socket(ask, orders, &|a| on(a.socket_part()));
         }
-        let (link, protocol, rest) = match self.socket_open(page, call) {
+        let (way, protocol) = match self.socket_open(page, call) {
             Ok(v) => v,
             Err(why) => return on(broken(why)),
         };
         on(SocketPart::Open { protocol });
-        converse(&link, rest, orders, on);
-        let _ = link.tcp.shutdown(Shutdown::Both);
+        match way {
+            Way::Here(link, rest) => link.converse(rest, orders, on),
+            Way::Far(far) => far.converse(orders, on),
+        }
     }
 
-    fn socket_open(
-        &self,
-        page: &Url,
-        call: &SocketCall,
-    ) -> Result<(Link, String, Vec<u8>), String> {
-        let url = Url::parse(&call.url).map_err(|_| "the address is not valid".to_string())?;
+    fn socket_open(&self, page: &Url, call: &SocketCall) -> Result<(Way, String), String> {
+        let mut url = Url::parse(&call.url).map_err(|_| "the address is not valid".to_string())?;
+        if self.only_secure(&url) {
+            url = crate::hsts::secured(&url);
+        }
         let secure = match url.scheme() {
             "wss" => true,
             "ws" => false,
@@ -330,31 +373,8 @@ impl Fetcher {
         }
         let host = url.host_str().ok_or("the address has no host")?.to_string();
         let port = url.port_or_known_default().unwrap_or(80);
-        let tcp = match (!is_private_host(&web) && !crate::net::is_test_name(&host))
-            .then(|| crate::http::proxy(url.scheme() == "wss", &host))
-            .flatten()
-        {
-            Some(p) => through(&p, &host, port)?,
-            None => crate::http::dial(&host, port, PATIENCE).map_err(|e| e.text)?,
-        };
-        let _ = tcp.set_read_timeout(Some(PATIENCE));
-        let tls = if secure {
-            let bare = host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_string();
-            let name = rustls::pki_types::ServerName::try_from(bare).map_err(|e| e.to_string())?;
-            let c = rustls::ClientConnection::new(crate::http::tls(false)?, name);
-            let mut c = c.map_err(|e| e.to_string())?;
-            while c.is_handshaking() {
-                c.complete_io(&mut &tcp).map_err(|e| e.to_string())?;
-            }
-            Some(Mutex::new(c))
-        } else {
-            None
-        };
-        let link = Link { tcp, tls };
-
+        let proxied = !is_private_host(&web) && !crate::net::is_test_name(&host);
+        let bare = host.clone();
         let key = base64(&random::<16>());
         let mut path = url.path().to_string();
         if let Some(q) = url.query() {
@@ -381,8 +401,24 @@ impl Fetcher {
             }
         }
         ask += "\r\n";
-        link.write(ask.as_bytes()).map_err(|e| e.to_string())?;
-        let (first, headers, rest) = read_head(&link)?;
+        let to = Dial {
+            secure,
+            host: bare,
+            port,
+            proxied,
+            ask,
+            known: Vec::new(),
+        };
+        let (way, first, headers) = match crate::http::far::socket(&to) {
+            Some(far) => {
+                let (far, first, headers) = far.map_err(|e| e.text)?;
+                (Way::Far(far), first, headers)
+            }
+            None => {
+                let (link, first, headers, rest) = Link::open(&to).map_err(|e| e.text)?;
+                (Way::Here(Box::new(link), rest), first, headers)
+            }
+        };
         let header = |k: &str| headers.iter().find(|h| h.0 == k).map(|h| h.1.as_str());
         if first.split(' ').nth(1) != Some("101") {
             return Err(format!("the server answered \"{first}\""));
@@ -417,9 +453,61 @@ impl Fetcher {
                 self.save_cookies();
             }
         }
+        Ok((way, protocol))
+    }
+}
+
+impl Link {
+    /// Connect, ask, and wait for the head of the answer: its first line,
+    /// its headers, and what came after it.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn open(
+        to: &Dial,
+    ) -> Result<(Link, String, Vec<(String, String)>, Vec<u8>), HttpError> {
+        let wrong = |k: Kind| move |e: String| HttpError::new(k, e);
+        let known: Vec<_> = to.known.iter().filter_map(|a| a.parse().ok()).collect();
+        let proxy = to
+            .proxied
+            .then(|| crate::http::proxy(to.secure, &to.host))
+            .flatten();
+        let tcp = match proxy {
+            Some(p) => through(&p, &to.host, to.port).map_err(wrong(Kind::Proxy))?,
+            None => crate::http::dial(&to.host, to.port, PATIENCE, &known)?,
+        };
+        let _ = tcp.set_read_timeout(Some(PATIENCE));
+        let tls = if to.secure {
+            let bare = to.host.trim_start_matches('[').trim_end_matches(']');
+            let name = rustls::pki_types::ServerName::try_from(bare.to_string())
+                .map_err(|e| wrong(Kind::Tls)(e.to_string()))?;
+            let config = crate::http::tls(false).map_err(wrong(Kind::Tls))?;
+            let mut c = rustls::ClientConnection::new(config, name)
+                .map_err(|e| wrong(Kind::Tls)(e.to_string()))?;
+            while c.is_handshaking() {
+                c.complete_io(&mut &tcp)
+                    .map_err(|e| wrong(Kind::Tls)(e.to_string()))?;
+            }
+            Some(Mutex::new(c))
+        } else {
+            None
+        };
+        let link = Link { tcp, tls };
+        link.write(to.ask.as_bytes())
+            .map_err(|e| wrong(Kind::Broken)(e.to_string()))?;
+        let (first, headers, rest) = read_head(&link).map_err(wrong(Kind::Broken))?;
         let _ = link.tcp.set_read_timeout(None);
         let _ = link.tcp.set_write_timeout(Some(PATIENCE * 4));
-        Ok((link, protocol, rest))
+        Ok((link, first, headers, rest))
+    }
+
+    /// Send what `orders` say and tell `on` what happens, until it is closed.
+    pub(crate) fn converse(
+        self,
+        rest: Vec<u8>,
+        orders: Receiver<SocketOrder>,
+        on: &(dyn Fn(SocketPart) + Sync),
+    ) {
+        converse(&self, rest, orders, on);
+        let _ = self.tcp.shutdown(Shutdown::Both);
     }
 }
 
@@ -427,7 +515,7 @@ impl Fetcher {
 fn through(p: &Url, host: &str, port: u16) -> Result<TcpStream, String> {
     let at = p.host_str().ok_or("the proxy has no host")?;
     let its_port = p.port_or_known_default().unwrap_or(80);
-    let tcp = crate::http::dial(at, its_port, PATIENCE).map_err(|e| e.text)?;
+    let tcp = crate::http::dial(at, its_port, PATIENCE, &[]).map_err(|e| e.text)?;
     let mut ask = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
     if !p.username().is_empty() {
         let bytes = |s: &str| {

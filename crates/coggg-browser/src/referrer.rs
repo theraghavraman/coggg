@@ -150,7 +150,7 @@ impl Wire for Asker {
 
 /// The policy a page's own `<meta>` elements ask for: the last one's.
 pub fn of_document(doc: &coggg_engine::Document) -> Option<Policy> {
-    let metas = doc.live_nodes().into_iter().filter_map(|n| {
+    let metas = doc.find_shown("meta").into_iter().filter_map(|n| {
         let e = doc.element(n).filter(|e| e.tag == "meta")?;
         let name = e.attr("name")?;
         name.trim()

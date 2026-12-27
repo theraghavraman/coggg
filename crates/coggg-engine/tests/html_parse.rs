@@ -189,6 +189,106 @@ fn deep_nesting_is_capped() {
     assert!(doc.element_path(text).len() <= coggg_engine::html::MAX_DEPTH + 1);
 }
 
+/// How deep the deepest node of a document is.
+fn depth(doc: &coggg_engine::Document) -> usize {
+    let mut deepest = 0;
+    let mut todo = vec![(doc.root(), 0)];
+    while let Some((n, d)) = todo.pop() {
+        deepest = deepest.max(d);
+        todo.extend(doc.node(n).children.iter().map(|c| (*c, d + 1)));
+    }
+    deepest
+}
+
+/// Pages made to be too deep, or to take a time that grows with the square
+/// of their length.
+#[test]
+fn hostile_markup_stays_shallow_and_quick() {
+    let numbered = |s: &str, n: usize| -> String {
+        let one = |i: usize| s.replace('#', &i.to_string());
+        (0..n).map(one).collect()
+    };
+    let pages = [
+        "<svg><g>".repeat(50_000),
+        "<table><td>".repeat(50_000),
+        "<table><td><object></table>".repeat(20_000),
+        "<form><div></form>".repeat(50_000),
+        "<b><i><a><div></b></i></a>".repeat(20_000),
+        "<select><option><div>".repeat(30_000),
+        "<template>".repeat(50_000),
+        numbered("<p><b id=#>", 50_000),
+        numbered("<b id=#>", 150) + "<div>".repeat(40).as_str() + &"</b>".repeat(200),
+        numbered("<body a#>", 50_000),
+        format!("<p {}>", numbered("a# ", 50_000)),
+        "<table>".to_string() + &"<tr>x<b>y".repeat(50_000),
+        "<b><div>".to_string() + &"<i></i>".repeat(100_000) + "</b>",
+        "<template>".to_string() + &"<i></i>".repeat(100_000) + "</template>",
+        "<script>".to_string() + &"<!--<script>".repeat(50_000),
+    ];
+    for p in pages {
+        let start = std::time::Instant::now();
+        let doc = parse(&p);
+        let what = &p[..p.len().min(40)];
+        assert!(depth(&doc) <= coggg_engine::html::MAX_DEPTH + 2, "{what}");
+        // Each takes about 50 ms where nothing is checked twice.
+        assert!(start.elapsed().as_secs() < 10, "{what}");
+        assert!(doc.nodes.len() < p.len() + 20_000, "{what}");
+    }
+}
+
+#[test]
+fn html_is_read_as_the_content_of_its_element() {
+    use coggg_engine::dom::{ElementData, Ns};
+    use coggg_engine::html::{parse_fragment, parse_inside, Context};
+    let inside = |tag: &str, ns, html: &str| {
+        let element = ElementData {
+            tag: tag.into(),
+            attrs: Vec::new(),
+            ns,
+        };
+        let context = Context {
+            element,
+            quirks: false,
+            in_form: false,
+        };
+        let (doc, nodes) = parse_inside(html, context);
+        nodes.iter().map(|n| doc.outer_html(*n)).collect::<String>()
+    };
+    let cell = "<td>x</td>";
+    assert_eq!(inside("tr", Ns::Html, cell), cell);
+    assert_eq!(inside("div", Ns::Html, cell), "x");
+    let row = "<tbody><tr><td>x</td></tr></tbody>";
+    assert_eq!(inside("table", Ns::Html, cell), row);
+    assert_eq!(inside("textarea", Ns::Html, "<b>"), "&lt;b&gt;");
+    // Names are written as SVG has them, and `/>` ends an element there.
+    let drawing = "<g viewBox=\"0\"></g><linearGradient></linearGradient>";
+    let written = "<g VIEWBOX=0 /><LINEARGRADIENT />";
+    assert_eq!(inside("svg", Ns::Svg, written), drawing);
+    assert_eq!(parse_fragment("<p>a<p>b").1.len(), 2);
+}
+
+#[test]
+fn broken_document_types_mean_the_old_rules() {
+    for (html, quirks) in [
+        ("<!DOCTYPE html>", false),
+        ("<!doctype HTML system 'about:legacy-compat'>", false),
+        ("<!DOCTYPE html nonsense>", true),
+        ("<!DOCTYPE", true),
+        ("<!DOCTYPE svg>", true),
+        ("<p>", true),
+        (
+            "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">",
+            true,
+        ),
+        (
+            "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"a.dtd\">",
+            false,
+        ),
+    ] {
+        assert_eq!(parse(html).quirks_mode(), quirks, "{html}");
+    }
+}
+
 #[test]
 fn bundled_malformed_demo_parses() {
     let html = include_str!("../../../demo/malformed.html");

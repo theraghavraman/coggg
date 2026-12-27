@@ -52,8 +52,15 @@ pub struct ImageLayoutInfo {
     pub pixels: Option<Arc<RgbaImage>>,
     /// An `<iframe>`: a page of its own is shown there.
     pub frame: bool,
+    /// A film or sound: its captions and controls are drawn over it.
+    pub controls: bool,
     /// For a form control: what to draw in it.
     pub control: Option<Box<super::ControlPaint>>,
+}
+
+/// Elements in whose place something else is shown.
+pub fn is_replaced(tag: &str) -> bool {
+    matches!(tag, "img" | "svg" | "canvas" | "iframe" | "video" | "audio")
 }
 
 /// Parse an HTML dimension attribute (`120`, `120px`, `50%`).
@@ -97,7 +104,7 @@ pub fn canvas_size(doc: &crate::dom::Document, node: NodeId) -> (u32, u32) {
     (side("width", 300), side("height", 150))
 }
 
-/// A canvas or a frame: always there, whatever it shows.
+/// A canvas, a frame or a film: always there, whatever it shows.
 type Shown = (
     String,
     bool,
@@ -119,6 +126,25 @@ fn shows_itself(ctx: &Ctx, node: NodeId) -> Option<Shown> {
             Some((status, true, None, Some(size), pixels))
         }
         Some("iframe") => Some(("shows a page of its own".into(), true, None, None, None)),
+        Some("audio") => Some(("the controls of a sound".into(), true, None, None, None)),
+        Some("video") => {
+            let film = ctx.doc.films.get(&node);
+            let size = film.and_then(|f| f.size);
+            // The poster is there until the film begins.
+            if film.is_none_or(|f| !f.begun) {
+                if let Some(ImageStatus::Loaded(img)) = ctx.images.get(node).map(|e| &e.status) {
+                    let size = size.unwrap_or(img.css_size());
+                    let status = format!("shows its poster, {}×{} px", size.0, size.1);
+                    return Some((status, true, None, Some(size), Some(img.clone())));
+                }
+            }
+            let status = match size {
+                Some((w, h)) => format!("a film, {w}×{h} px"),
+                None => "a film that isn't loaded".to_string(),
+            };
+            let screen = film.map(|f| Arc::new(f.screen.image()));
+            Some((status, true, None, size, screen))
+        }
         _ => None,
     }
 }
@@ -133,6 +159,7 @@ pub(crate) fn size_image(
     forced_width: Option<f32>,
 ) -> ImageLayoutInfo {
     let st = ctx.style(node);
+    let sz = st.sizes(cb_width.unwrap_or(0.0));
     let el = ctx.doc.element(node);
     let attr = |n: &str| el.and_then(|e| e.attr(n)).map(str::to_string);
     // An inline <svg>: its width and height attributes already count as
@@ -140,6 +167,8 @@ pub(crate) fn size_image(
     let svg = ctx.doc.tag(node) == Some("svg");
     let canvas = ctx.doc.tag(node) == Some("canvas");
     let frame = ctx.doc.tag(node) == Some("iframe");
+    let sound = ctx.doc.tag(node) == Some("audio");
+    let film = sound || ctx.doc.tag(node) == Some("video");
     let src = if svg {
         "inline <svg>".to_string()
     } else if canvas {
@@ -147,14 +176,15 @@ pub(crate) fn size_image(
     } else {
         attr("src").unwrap_or_default()
     };
-    let alt = if svg || canvas || frame {
+    let alt = if svg || canvas || frame || film {
         Some(String::new())
     } else {
         attr("alt")
     };
     // A canvas's attributes say how many pixels it has, not how large it is.
-    let attr_width = attr("width").filter(|_| !svg && !canvas);
-    let attr_height = attr("height").filter(|_| !svg && !canvas);
+    let sized = !svg && !canvas && !sound;
+    let attr_width = attr("width").filter(|_| sized);
+    let attr_height = attr("height").filter(|_| sized);
     let entry = ctx.images.get(node);
     // An author `width: auto` or `height: auto` still beats the attribute,
     // as in browsers, so "declared" matters, not just the value.
@@ -168,7 +198,7 @@ pub(crate) fn size_image(
     let css_h = declared(Property::Height);
 
     let own = shows_itself(ctx, node);
-    let (status, loaded, failure, intrinsic, pixels) = match entry.map(|e| &e.status) {
+    let (status, loaded, failure, mut intrinsic, pixels) = match entry.map(|e| &e.status) {
         _ if own.is_some() => own.unwrap_or_default(),
         Some(ImageStatus::Loaded(img)) => (
             format!(
@@ -190,7 +220,7 @@ pub(crate) fn size_image(
             ),
             true,
             None,
-            Some(img.css_size()),
+            Some(ctx.images.natural_size(node, img)),
             Some(img.clone()),
         ),
         Some(ImageStatus::Pending) => (
@@ -215,6 +245,12 @@ pub(crate) fn size_image(
             None,
         ),
     };
+
+    let c = st.contained();
+    if c.width && c.height {
+        let own = |v: Option<f32>| v.unwrap_or(0.0).round() as u32;
+        intrinsic = Some((own(c.own.0), own(c.own.1)));
+    }
 
     let mut steps = Vec::new();
     let attr_w = attr_width.as_deref().and_then(parse_dimension_attr);
@@ -248,14 +284,14 @@ pub(crate) fn size_image(
     let (mut w, mut w_src): (Option<f32>, String) = if let Some(f) = forced_width {
         (Some(f), format!("set by the flex container ({})", px(f)))
     } else {
-        match st.width {
-            Size::Px(v) => (Some(v), format!("CSS width ({})", px(v))),
-            Size::Percent(p) => resolve_pct(p, "CSS width"),
+        match &sz.width {
+            Size::Px(v) => (Some(*v), format!("CSS width ({})", px(*v))),
+            Size::Percent(p) => resolve_pct(*p, "CSS width"),
             Size::Calc(..) | Size::Math(_) => {
-                let css = describe_size(&st.width);
+                let css = describe_size(&sz.width);
                 match cb_width {
                     Some(cb) => (
-                        st.width.resolve_size(cb),
+                        sz.width.resolve_size(cb),
                         format!("CSS width {css} of {}", px(cb)),
                     ),
                     None => (
@@ -264,6 +300,7 @@ pub(crate) fn size_image(
                     ),
                 }
             }
+            Size::Key(_) | Size::FitIn(_) => (None, String::new()),
             Size::Auto if css_w => (None, String::new()),
             Size::Auto => match attr_w {
                 Some(Size::Px(v)) => (Some(v), format!("HTML width attribute ({})", px(v))),
@@ -277,24 +314,24 @@ pub(crate) fn size_image(
     } else if css_w && attr_w.is_some() {
         steps.push(format!(
             "The CSS width ({}) overrides the HTML width attribute",
-            if st.width == Size::Auto {
+            if sz.width == Size::Auto {
                 "auto".to_string()
             } else {
-                describe_size(&st.width)
+                describe_size(&sz.width)
             }
         ));
     }
 
     // Height input. Percentage heights need a containing block whose height
     // doesn't depend on its content; otherwise they count as auto.
-    let (h_given, h_src_given): (Option<f32>, String) = match &st.height {
+    let (h_given, h_src_given): (Option<f32>, String) = match &sz.height {
         Size::Px(v) => (Some(*v), format!("CSS height ({})", px(*v))),
         s if ctx.known_height(s).is_some() => (
             ctx.known_height(s),
             format!("CSS height ({})", describe_size(s)),
         ),
         Size::Percent(_) | Size::Calc(..) | Size::Math(_) => {
-            let p = describe_size(&st.height);
+            let p = describe_size(&sz.height);
             steps.push(format!(
                 "CSS height {p} is ignored: the containing block's height is auto"
             ));
@@ -303,6 +340,7 @@ pub(crate) fn size_image(
                 _ => (None, String::new()),
             }
         }
+        Size::Key(_) | Size::FitIn(_) => (None, String::new()),
         Size::Auto if css_h => (None, String::new()),
         Size::Auto => match attr_h {
             Some(Size::Px(v)) => (Some(v), format!("HTML height attribute ({})", px(v))),
@@ -312,10 +350,10 @@ pub(crate) fn size_image(
     if css_h && attr_h.is_some() {
         steps.push(format!(
             "The CSS height ({}) overrides the HTML height attribute",
-            if st.height == Size::Auto {
+            if sz.height == Size::Auto {
                 "auto".to_string()
             } else {
-                describe_size(&st.height)
+                describe_size(&sz.height)
             }
         ));
     }
@@ -362,14 +400,23 @@ pub(crate) fn size_image(
     let mut h_src = h_src_given.clone();
     // Whether the width is set, rather than following from the image.
     let w_given = w.is_some();
-    let what = if svg { "drawings" } else { "frames" };
-    if (frame || svg) && w.is_none() && ratio.is_none() {
-        w = Some(300.0);
-        w_src = format!("auto: {what} are 300px wide");
+    let what = match ctx.doc.tag(node) {
+        Some("svg") => "drawings",
+        Some("video") => "films",
+        Some("audio") => "sounds",
+        _ => "frames",
+    };
+    let (usual_w, usual_h) = match sound {
+        true => crate::film::SOUND_SIZE,
+        false => (300.0, 150.0),
+    };
+    if (frame || svg || film) && w.is_none() && ratio.is_none() {
+        w = Some(usual_w);
+        w_src = format!("auto: {what} are {} wide", px(usual_w));
     }
-    if (frame || svg) && h.is_none() && ratio.is_none() {
-        h = Some(150.0);
-        h_src = format!("auto: {what} are 150px tall");
+    if (frame || svg || film) && h.is_none() && ratio.is_none() {
+        h = Some(usual_h);
+        h_src = format!("auto: {what} are {} tall", px(usual_h));
     }
     match (w, h, &ratio) {
         (Some(_), Some(_), _) => {
@@ -401,10 +448,10 @@ pub(crate) fn size_image(
     // max-width clamps the width; an auto height follows the ratio.
     if let (Some(wv), Some(mx)) = (
         w,
-        st.max_width.resolve_size(cb_width.unwrap_or(f32::INFINITY)),
+        sz.max_width.resolve_size(cb_width.unwrap_or(f32::INFINITY)),
     ) {
         if mx.is_finite() && wv > mx {
-            let why = match st.max_width {
+            let why = match sz.max_width {
                 Size::Percent(p) => format!("max-width {p}% ({})", px(mx)),
                 _ => format!("max-width ({})", px(mx)),
             };
@@ -432,10 +479,10 @@ pub(crate) fn size_image(
     // the ratio, within its own limits.
     let around = cb_width.unwrap_or(f32::INFINITY);
     let finite = |s: &Size| s.resolve_size(around).filter(|v| v.is_finite());
-    let (min_w, max_w) = (finite(&st.min_width), finite(&st.max_width));
+    let (min_w, max_w) = (finite(&sz.min_width), finite(&sz.max_width));
     let (min_h, max_h) = (
-        ctx.known_height(&st.min_height),
-        ctx.known_height(&st.max_height),
+        ctx.known_height(&sz.min_height),
+        ctx.known_height(&sz.max_height),
     );
     if let (Some(wv), Some(hv)) = (w, h) {
         let (mut nw, mut nh) = (wv, hv);
@@ -544,6 +591,7 @@ pub(crate) fn size_image(
         fallback_text,
         pixels,
         frame,
+        controls: film,
         control: None,
     }
 }

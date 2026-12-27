@@ -165,7 +165,9 @@ fn other(vm: &mut Vm, a: Args) -> Res<Value> {
                     Some(Item::Canvas(c)) => c.size(),
                     _ => return Err(type_err("not a canvas")),
                 };
-                h.store.gl.insert(id, Box::new(Context::new(w, hh, wishes)));
+                h.store
+                    .gl
+                    .insert(id, Box::new(Context::quick(w, hh, wishes)));
                 Ok(Value::Undefined)
             })
         }

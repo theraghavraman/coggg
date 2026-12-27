@@ -72,7 +72,7 @@ impl Page {
     fn text(&mut self, text: &str, look: Look) {
         let made;
         let text = match look.transform {
-            TextTransform::None => text,
+            t if t.is_none() => text,
             t => {
                 made = t.apply(text, self.space || !self.line);
                 &made

@@ -54,8 +54,9 @@ fn areas_as_longhands_and_an_unknown_name() {
         "<div id=g><div id=x>x</div><div id=y>y</div></div>",
     );
     assert_eq!(at(&p, "x").0, 200.0);
-    // An area that doesn't exist: the item takes the next free cell.
-    assert_eq!(at(&p, "y").0, 0.0);
+    // Lines past the grid have every name: an area that doesn't exist begins
+    // at the second of them.
+    assert_eq!(at(&p, "y").0, 600.0);
     // Rows of different lengths make the whole value invalid.
     let p = render(
         "#g { display: grid; grid-template-areas: 'a b' 'c' }",

@@ -189,7 +189,7 @@ fn inline_padding_margin_and_border_take_room_on_the_line() {
         .items
         .iter()
         .filter_map(|i| match &i.paint {
-            Paint::Text { text, x, .. } => Some((text.clone(), *x)),
+            Paint::Text { text, x, .. } => Some((text.to_string(), *x)),
             _ => None,
         })
         .collect();

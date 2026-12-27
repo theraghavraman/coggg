@@ -66,6 +66,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSFileQuarantineEnabled</key><true/>
   <key>NSHumanReadableCopyright</key><string>The CoGgg authors. MIT OR Apache-2.0.</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>A website you allow in CoGgg can hear you, for calls.</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>
@@ -73,7 +74,8 @@ PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 # Scripts become machine code while they run, which the hardened runtime only
-# allows to programs that say so. Without it they would be interpreted.
+# allows to programs that say so. Without it they would be interpreted. The
+# microphone, for calls, is the same.
 ENTITLEMENTS=$(mktemp)
 cat > "$ENTITLEMENTS" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -81,6 +83,7 @@ cat > "$ENTITLEMENTS" <<PLIST
 <plist version="1.0">
 <dict>
   <key>com.apple.security.cs.allow-jit</key><true/>
+  <key>com.apple.security.device.audio-input</key><true/>
 </dict>
 </plist>
 PLIST

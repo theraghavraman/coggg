@@ -2,7 +2,7 @@
 //! content is laid out as one long column first, and then cut into pieces
 //! that are put side by side.
 
-use super::{layout_block, px, BoxKind, BuildBlock, BuildChild, Ctx, Layer, LayoutBox, Rect};
+use super::{layout_block, px, BoxKind, BuildBlock, BuildChild, Ctx, Kids, Layer, LayoutBox, Rect};
 use crate::dom::NodeId;
 use crate::style::visual::{Breaks, Columns};
 use crate::style::{ComputedStyle, Display, Overflow};
@@ -52,7 +52,7 @@ impl Flow {
         let st = b.node.and_then(|n| ctx.styles.get(n));
         let one = st.is_some_and(|s| {
             ctx.is_image(b.node.unwrap_or(NodeId(0)))
-                || s.overflow == Overflow::Scroll
+                || s.overflow() == Overflow::Scroll
                 || (s.inline_level && s.display != Display::Table)
                 || s.is_floated()
                 || s.visual.as_ref().is_some_and(|v| v.breaks.avoid_inside)
@@ -120,7 +120,6 @@ impl Flow {
     /// that.
     fn cut(&self, from: f32, h: f32) -> (f32, f32, f32) {
         let mut end = from + h;
-        let mut short = f32::MAX;
         let forced = |end: f32| {
             let f = self.forced.iter().copied().filter(|f| *f > from + NEAR);
             f.filter(|f| *f <= end + NEAR).fold(f32::MAX, f32::min)
@@ -134,7 +133,6 @@ impl Flow {
             let mut moved = false;
             for (a, b) in &self.whole {
                 if *a < end - NEAR && *b > end + NEAR && *a > from + NEAR {
-                    short = short.min(b - end);
                     end = *a;
                     moved = true;
                 }
@@ -145,19 +143,16 @@ impl Flow {
         }
         let mut next = end;
         for (a, b) in &self.gaps {
-            if *a <= end + NEAR && *b > end {
+            if *a <= end + NEAR && *b > end - NEAR {
                 next = next.max(*b);
                 end = end.min(*a);
             }
         }
-        short = short.min(
-            self.whole
-                .iter()
-                .filter(|(a, b)| b > a && (*a >= end - NEAR || *a <= from + NEAR))
-                .map(|(_, b)| b - (from + h))
-                .filter(|s| *s > NEAR)
-                .fold(f32::MAX, f32::min),
-        );
+        let short = (self.whole.iter())
+            .filter(|(a, b)| b > a && (*a >= end - NEAR || *a <= from + NEAR))
+            .map(|(_, b)| b - (from + h))
+            .filter(|s| *s > NEAR)
+            .fold(f32::MAX, f32::min);
         if end <= from + NEAR {
             // It is taller than a column: then it sticks out.
             let tall = self.whole.iter().filter(|(a, _)| *a <= from + NEAR);
@@ -218,7 +213,7 @@ fn slice(
     if inside && !deep {
         return Some(b.clone());
     }
-    let children: Vec<LayoutBox> = b
+    let children: Kids = b
         .children
         .iter()
         .filter_map(|c| slice(c, from, to, whole))
@@ -255,7 +250,8 @@ fn slice(
     d.content.height = d.content.height.max(0.0);
     let n = p.children.len();
     p.fit.flow = n;
-    p.fit.statics.retain(|s| has(s.2));
+    p.fit.tag = 0;
+    p.fit.statics.retain(|s| has(s.y));
     p.rules.clear();
     Some(p)
 }
@@ -301,7 +297,7 @@ pub(super) fn layout_columns(
             px(gap)
         )],
     };
-    let most = ctx.known_height(&st.max_height);
+    let most = ctx.height_for(st, &st.sizes(at.width).max_height, at.width);
     let limit = match (definite_h, most) {
         (Some(h), Some(m)) => Some(h.min(m)),
         (h, m) => h.or(m),
@@ -383,7 +379,7 @@ pub(super) fn layout_columns(
             let st = b.node.and_then(|n| ctx.styles.get(n));
             st.is_some_and(|s| {
                 ctx.is_image(b.node.unwrap_or(NodeId(0)))
-                    || s.overflow == Overflow::Scroll
+                    || s.overflow() == Overflow::Scroll
                     || s.inline_level
                     || s.makes_layer()
             }) || b.kind == BoxKind::Button
@@ -395,25 +391,25 @@ pub(super) fn layout_columns(
             let dy = top - from;
             tallest = tallest.max(to - from);
             let end = if i + 1 == count { f32::MAX } else { *to };
+            // A negative margin can put something above all of it.
+            let start = if i == 0 { f32::MIN } else { *from };
             // The part itself is only a frame around its content.
             let mut piece = long.clone();
             piece.children = long
                 .children
                 .iter()
-                .filter_map(|c| slice(c, *from, end, &atomic))
+                .filter_map(|c| slice(c, start, end, &atomic))
                 .collect();
-            let has = |y: f32| y >= from - NEAR && y < end - NEAR;
+            let has = |y: f32| y >= start - NEAR && y < end - NEAR;
             piece.lines = long
                 .lines
                 .iter()
                 .filter(|l| has(l.rect.y))
                 .cloned()
                 .collect();
-            piece
-                .fit
-                .statics
-                .retain(|s| has(s.2) || i == 0 && s.2 < *from);
+            piece.fit.statics.retain(|s| has(s.y));
             piece.fit.flow = piece.children.len();
+            piece.fit.tag = 0;
             piece.dims.content.y = *from;
             piece.dims.content.height = to - from;
             piece.notes = vec![format!("Column {} of {count}", i + 1)];

@@ -7,6 +7,7 @@
 //! are used for, so that a server can't tell by them that two sites have the
 //! same visitor.
 
+pub mod far;
 mod h1;
 mod h2;
 mod hpack;
@@ -50,7 +51,7 @@ pub struct HttpError {
 }
 
 impl HttpError {
-    fn new(kind: Kind, text: impl Into<String>) -> HttpError {
+    pub(crate) fn new(kind: Kind, text: impl Into<String>) -> HttpError {
         HttpError {
             kind,
             text: text.into(),
@@ -97,6 +98,8 @@ pub struct Request<'a> {
     pub idle: Duration,
     /// Whether a proxy from the environment is used.
     pub proxied: bool,
+    /// The server's addresses, if they are known already.
+    pub known: &'a [SocketAddr],
 }
 
 pub struct Reply {
@@ -173,9 +176,18 @@ impl Pool {
     }
 }
 
-/// All connections of the browser. Copies share them.
-#[derive(Clone, Default)]
-pub struct Client(Arc<Pool>);
+/// All connections of the browser. Copies share them. If the network has a
+/// process of its own ([`far`]), they are there, under a number.
+#[derive(Clone)]
+pub struct Client(Arc<Pool>, Option<u64>);
+
+impl Default for Client {
+    fn default() -> Client {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Client(Arc::default(), Some(n))
+    }
+}
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -189,6 +201,11 @@ enum Way {
 }
 
 impl Client {
+    /// One that makes its connections itself in any case.
+    fn here() -> Client {
+        Client(Arc::default(), None)
+    }
+
     fn way(&self, key: &Key, r: &Request) -> Result<Way, HttpError> {
         let begun = Instant::now();
         let mut all = self.0.lock();
@@ -257,6 +274,9 @@ impl Client {
     /// Send a request and wait for the head of the answer. Redirects are the
     /// caller's.
     pub fn send(&self, r: &Request) -> Result<Reply, HttpError> {
+        if let Some(sent) = self.1.and_then(|n| far::send(n, r)) {
+            return sent;
+        }
         let host = r.url.host_str().unwrap_or("").to_string();
         let secure = r.url.scheme() == "https";
         let key = Key {
@@ -438,6 +458,11 @@ fn send_new(c: &h2::Conn, r: &Request) -> Result<NewAnswer, h2::Fail> {
     c.request(&h, r.body, r.idle)
 }
 
+/// Read the system's certificates now, not with the first connection.
+pub fn load_certificates() {
+    let _ = tls(true);
+}
+
 /// How a server proves who it is, the same for every connection.
 pub(crate) fn tls(new: bool) -> Result<Arc<rustls::ClientConfig>, String> {
     type Both = [Arc<rustls::ClientConfig>; 2];
@@ -488,15 +513,23 @@ pub(crate) fn proxy(secure: bool, host: &str) -> Option<Url> {
 
 /// Connect to a name, trying its addresses one after the other but not
 /// waiting long for any while there are others.
-pub(crate) fn dial(host: &str, port: u16, patience: Duration) -> Result<TcpStream, HttpError> {
+pub(crate) fn dial(
+    host: &str,
+    port: u16,
+    patience: Duration,
+    known: &[SocketAddr],
+) -> Result<TcpStream, HttpError> {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    let mut all = crate::net::resolve(&name)
-        .map_err(|e| HttpError::new(Kind::Dns, format!("no address for {host}: {e}")))?;
+    let mut all = match known {
+        [] => crate::net::resolve(&name)
+            .map_err(|e| HttpError::new(Kind::Dns, format!("no address for {host}: {e}")))?,
+        k => k.to_vec(),
+    };
     // One of each family in turn, beginning with the system's favourite.
     let first = all.first().is_some_and(SocketAddr::is_ipv6);
     let (mut a, mut b): (Vec<_>, Vec<_>) = all.drain(..).partition(|x| x.is_ipv6() == first);
@@ -571,14 +604,14 @@ fn open(key: &Key, r: &Request) -> Result<Way, HttpError> {
         Some(p) => {
             let host = p.host_str().unwrap_or("");
             let port = p.port_or_known_default().unwrap_or(80);
-            let tcp = dial(host, port, r.connect_timeout)
+            let tcp = dial(host, port, r.connect_timeout, &[])
                 .map_err(|e| HttpError::new(Kind::Proxy, e.text))?;
             if key.secure {
                 h1::tunnel(&tcp, p, &key.host, key.port, r.connect_timeout)?;
             }
             tcp
         }
-        None => dial(&key.host, key.port, r.connect_timeout)?,
+        None => dial(&key.host, key.port, r.connect_timeout, r.known)?,
     };
     let set = |t| {
         tcp.set_read_timeout(Some(t))

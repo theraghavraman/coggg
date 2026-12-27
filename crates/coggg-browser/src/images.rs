@@ -1,6 +1,6 @@
 //! Image loading for `<img>` and background images: URL resolution,
 //! fetching with the page's fetch and redirect policy, decoding (PNG, JPEG,
-//! GIF, WebP and SVG) and the limits that keep a page from
+//! GIF, WebP, AVIF and SVG) and the limits that keep a page from
 //! exhausting memory or time. The result is an engine
 //! [`ImageSet`](coggg_engine::image::ImageSet); sizing and painting are the
 //! engine's job.
@@ -56,7 +56,16 @@ pub struct ImageRequest {
     pub policy: Option<Policy>,
 }
 
-/// Find the page's `<img>` elements, resolve their `src` against the page's
+/// Whether what the page shows somewhere depends on the window (`srcset`).
+pub fn has_choices(page: &Page) -> bool {
+    let doc = &page.styled.doc;
+    let loose = doc.loose_images.iter().copied();
+    let mut all = doc.find_shown("img").into_iter().chain(loose);
+    all.any(|n| coggg_engine::choice::has_choices(doc, n))
+}
+
+/// Find the page's `<img>` elements and the posters of its films, resolve
+/// their `src` against the page's
 /// base URL (honouring `<base href>`) and build the initial image set:
 /// `Pending` for each image to load, `Failed` for those that can't be.
 pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
@@ -65,24 +74,37 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
     let mut requests = Vec::new();
     // Those a script holds without showing them count too.
     let loose = doc.loose_images.iter().copied();
-    let images = doc.live_nodes().into_iter().chain(loose);
-    for node in images.filter(|&n| doc.tag(n) == Some("img")) {
+    let index = doc.index();
+    let images = index.live.iter().copied().chain(loose);
+    let poster = |n: NodeId| {
+        let e = doc.element(n).filter(|e| e.tag == "video");
+        e.is_some_and(|e| e.attr("poster").is_some_and(|p| !p.trim().is_empty()))
+    };
+    for node in images.filter(|&n| doc.tag(n) == Some("img") || poster(n)) {
         if set.get(node).is_some() {
             continue;
         }
-        let src = doc
-            .element(node)
-            .and_then(|e| e.attr("src"))
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let src = if poster(node) {
+            let e = doc.element(node);
+            e.and_then(|e| e.attr("poster"))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        } else {
+            let now = page.images.get(node).map(|e| e.src.as_str());
+            let c = coggg_engine::choice::choose(doc, node, &page.view, now);
+            if let Some(d) = c.as_ref().map(|c| c.density).filter(|d| *d != 1.0) {
+                set.density.insert(node, d);
+            }
+            c.map_or(String::new(), |c| c.src)
+        };
         if src.is_empty() {
             set.insert(
                 node,
                 ImageEntry {
                     src,
                     url: None,
-                    status: ImageStatus::Failed("the img element has no src attribute".into()),
+                    status: ImageStatus::Failed("the img element has no src or srcset".into()),
                 },
             );
             continue;
@@ -115,7 +137,7 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
     let styles = page
         .styled
         .styles_at(coggg_engine::style::DEFAULT_VIEWPORT_WIDTH);
-    for node in doc.live_nodes() {
+    for &node in &index.live {
         let Some(bg) = styles
             .get(node)
             .and_then(|s| s.background_image.as_ref().or(s.background_mask()).cloned())
@@ -196,6 +218,8 @@ fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Gif)
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         Some(ImageFormat::WebP)
+    } else if crate::avif::is_avif(bytes) {
+        Some(ImageFormat::Avif)
     } else if looks_like_svg(bytes) {
         Some(ImageFormat::Svg)
     } else {
@@ -245,9 +269,18 @@ pub fn decode(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
         Some(ImageFormat::Gif) => decode_gif(bytes, limits),
         Some(ImageFormat::WebP) => decode_webp(bytes, limits),
         Some(ImageFormat::Svg) => decode_svg(bytes, limits),
-        Some(ImageFormat::Canvas) | None => {
-            Err("the data is not an image CoGgg can decode (PNG, JPEG, GIF, WebP or SVG)".into())
+        Some(ImageFormat::Avif) => {
+            let s = crate::avif::decode(bytes, limits, &|w, h| check_dims(w, h, limits))?;
+            let frame = AnimFrame {
+                pixels: s.rgba,
+                delay_ms: 0,
+            };
+            let format = ImageFormat::Avif;
+            finish_animation(s.width, s.height, vec![frame], format, bytes.len())
         }
+        Some(ImageFormat::Canvas) | None => Err(
+            "the data is not an image CoGgg can decode (PNG, JPEG, GIF, WebP, AVIF or SVG)".into(),
+        ),
     }
 }
 

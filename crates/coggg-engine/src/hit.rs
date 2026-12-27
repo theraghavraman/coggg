@@ -18,22 +18,67 @@ pub fn hit_test(layout: &LayoutTree, x: f32, y: f32) -> Option<NodeId> {
 /// Like [`hit_test`] for a page scrolled by `scroll` px: `position: fixed`
 /// boxes stay in the window, so they are tested at `y - scroll`, first.
 pub fn hit_test_scrolled(layout: &LayoutTree, x: f32, y: f32, scroll: f32) -> Option<NodeId> {
-    let root = layout.root.as_ref()?;
+    hit_test_at(layout, (x, y), (0.0, scroll))
+}
+
+/// The same for a page scrolled across and down.
+pub fn hit_test_at(layout: &LayoutTree, at: (f32, f32), scroll: (f32, f32)) -> Option<NodeId> {
+    let hit = look(layout, at, scroll, false);
+    if crate::checks_quick() {
+        let whole = look(layout, at, scroll, true);
+        assert_eq!(hit, whole, "quick look at {at:?} differs");
+    }
+    hit
+}
+
+/// All elements there that can be hit, the one on top first.
+pub fn hit_all(layout: &LayoutTree, (x, y): (f32, f32), scroll: (f32, f32)) -> Vec<NodeId> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let Some(root) = layout.root.as_ref() else {
+        return Vec::new();
+    };
     let mut fixed = Vec::new();
     collect_fixed(root, &mut fixed);
     fixed.sort_by_key(|(z, _)| *z);
-    let at = |y| Hit {
+    let at = |x, y| Hit {
+        all: false,
+        found: Some(&found),
         layout,
         x,
         y,
         space: None,
     };
     for (_, f) in fixed.iter().rev() {
-        if let Some(n) = at(y - scroll).stack(f) {
+        at(x - scroll.0, y - scroll.1).stack(f);
+    }
+    at(x, y).stack(root);
+    let mut found = found.into_inner();
+    // The page itself is everywhere.
+    if let Some(n) = root.node.filter(|n| !found.contains(n)) {
+        found.push(n);
+    }
+    found
+}
+
+fn look(layout: &LayoutTree, (x, y): (f32, f32), scroll: (f32, f32), all: bool) -> Option<NodeId> {
+    let root = layout.root.as_ref()?;
+    let mut fixed = Vec::new();
+    collect_fixed(root, &mut fixed);
+    fixed.sort_by_key(|(z, _)| *z);
+    let at = |x, y| Hit {
+        all,
+        found: None,
+        layout,
+        x,
+        y,
+        space: None,
+    };
+    for (_, f) in fixed.iter().rev() {
+        if let Some(n) = at(x - scroll.0, y - scroll.1).stack(f) {
             return Some(n);
         }
     }
-    at(y).stack(root).or(root.node)
+    at(x, y).stack(root).or(root.node)
 }
 
 /// The innermost scrolling box at (`x`, `y`) that can still scroll by `dy`
@@ -44,14 +89,27 @@ pub fn scroller_at(layout: &LayoutTree, x: f32, y: f32, dy: f32) -> Option<NodeI
         .iter()
         .rev()
         .find(|s| {
-            s.rect.contains(x, y)
+            s.by_hand.1
+                && s.rect.contains(x, y)
                 && ((dy > 0.0 && s.offset < s.max - 0.5) || (dy < 0.0 && s.offset > 0.5))
         })
         .map(|s| s.node)
 }
 
+/// The innermost box there that can still scroll by `dx` (to the right when
+/// positive).
+pub fn scroller_across(layout: &LayoutTree, x: f32, y: f32, dx: f32) -> Option<NodeId> {
+    let can = |s: &crate::layout::Scroller| {
+        (dx > 0.0 && s.offset_x < s.max_x - 0.5) || (dx < 0.0 && s.offset_x > s.min_x + 0.5)
+    };
+    let mut all = layout.scrollers.iter().rev();
+    all.find(|s| s.by_hand.0 && s.rect.contains(x, y) && can(s))
+        .map(|s| s.node)
+}
+
 fn collect_fixed<'a>(b: &'a LayoutBox, out: &mut Vec<(i32, &'a LayoutBox)>) {
-    for c in &b.children {
+    let layered = b.children.kids().iter().filter(|k| k.is_layered());
+    for c in layered.map(|k| &**k.there()) {
         if let Layer::Fixed { z } = c.layer {
             out.push((z, c));
         }
@@ -62,6 +120,10 @@ fn collect_fixed<'a>(b: &'a LayoutBox, out: &mut Vec<(i32, &'a LayoutBox)>) {
 /// Looks for what is on top at a point, in the reverse of the order things
 /// are painted in (see `paint_stack` in `display.rs`).
 struct Hit<'a> {
+    /// Look into every box, to check that nothing is passed over.
+    all: bool,
+    /// All that is hit goes here, and the search goes on.
+    found: Option<&'a std::cell::RefCell<Vec<NodeId>>>,
     layout: &'a LayoutTree,
     x: f32,
     y: f32,
@@ -94,6 +156,8 @@ impl<'a> Hit<'a> {
         let back = m.back().and_then(|b| back_at(&b, at.0, at.1));
         match back {
             Some((x, y)) => Inner::Turned(Hit {
+                all: self.all,
+                found: self.found,
                 layout: self.layout,
                 x,
                 y,
@@ -128,7 +192,7 @@ impl<'a> Hit<'a> {
         }
         let (mut floats, mut positioned) = (Vec::new(), Vec::new());
         self.collect(b, &mut floats, &mut positioned);
-        positioned.sort_by_key(|(z, b)| (*z, b.order));
+        positioned.sort_by_key(|(z, b)| (*z, self.layout.place(b)));
         let below = positioned.partition_point(|(z, _)| *z < 0);
         let (below, above) = positioned.split_at(below);
         let boxes =
@@ -156,7 +220,8 @@ impl<'a> Hit<'a> {
         if self.cut_off(b) {
             return;
         }
-        for c in &b.children {
+        let layered = b.children.kids().iter().filter(|k| k.is_layered());
+        for c in layered.map(|k| &**k.there()) {
             match c.layer {
                 Layer::Normal => self.collect(c, floats, positioned),
                 Layer::Float => floats.push(c),
@@ -168,7 +233,15 @@ impl<'a> Hit<'a> {
 
     /// `n`, unless clicks go through it.
     fn solid(&self, n: NodeId) -> Option<NodeId> {
-        (!self.layout.intangible.contains(&n)).then_some(n)
+        let n = (!self.layout.intangible.contains(&n)).then_some(n)?;
+        let Some(found) = self.found else {
+            return Some(n);
+        };
+        let mut found = found.borrow_mut();
+        if !found.contains(&n) {
+            found.push(n);
+        }
+        None
     }
 
     /// The ordinary content of `b`, and `b` itself.
@@ -182,8 +255,14 @@ impl<'a> Hit<'a> {
         if self.cut_off(b) {
             return own();
         }
-        let ordinary = b.children.iter().filter(|c| c.layer == Layer::Normal);
-        if let Some(n) = ordinary.rev().find_map(|c| self.flow(c)) {
+        // What is turned, or cut off, can be elsewhere.
+        let turns = |n: Option<NodeId>| n.is_some_and(|n| self.layout.around.contains(&n));
+        let ordinary = b.children.kids().iter().rev().filter(|k| {
+            let c = k.arc();
+            c.layer == Layer::Normal
+                && (turns(c.node) || c.node.is_none() || k.is_at(y) || self.all)
+        });
+        if let Some(n) = ordinary.map(|k| k.there()).find_map(|c| self.flow(c)) {
             return Some(n);
         }
         for line in b.lines.iter().rev() {
@@ -207,6 +286,13 @@ impl<'a> Hit<'a> {
                 let hit = line.fragments.iter().rev().filter(at);
                 if let Some(n) = hit.filter_map(|f| self.solid(f.owner)).next() {
                     return Some(n);
+                }
+                if self.found.is_some() {
+                    // The elements in lines around those, from inside out.
+                    let inner = line.inline_boxes.iter().rev();
+                    for i in inner.filter(|i| i.rect.contains(x, y)) {
+                        self.solid(i.node);
+                    }
                 }
             }
         }

@@ -189,13 +189,10 @@ fn the_inspector_explains_functions_with_percentages() {
     );
     has(
         "b",
-        "Width 460px: width is calc(min(600px, 50%) - 40px), where 100% is the containing block's 1000px",
+        "Width 460px: width is min(600px, 50%), where 100% is the containing block's 1000px",
     );
     has("c", "max-width clamps the width from 1000px to 600px");
-    has(
-        "d",
-        "Width 540px: width is calc(min(600px, 100% - 40px) - 2 * max(20px, 3%)), where",
-    );
+    has("d", "Width 540px: width is min(600px, 100% - 40px), where");
     assert_eq!(text(&s, "a", Property::Width), "min(600px, 100% - 40px)");
     assert_eq!(text(&s, "c", Property::MaxWidth), "min(600px, 100%)");
 }

@@ -13,6 +13,7 @@ pub enum ImageFormat {
     Jpeg,
     Gif,
     WebP,
+    Avif,
     Svg,
     /// What a script draws.
     Canvas,
@@ -25,6 +26,7 @@ impl ImageFormat {
             ImageFormat::Jpeg => "JPEG",
             ImageFormat::Gif => "GIF",
             ImageFormat::WebP => "WebP",
+            ImageFormat::Avif => "AVIF",
             ImageFormat::Svg => "SVG",
             ImageFormat::Canvas => "canvas",
         }
@@ -244,6 +246,9 @@ pub struct ImageSet {
     /// How large the layout has made each inline `<svg>`, where its style
     /// alone doesn't say (3.3).
     pub laid: HashMap<NodeId, (f32, f32)>,
+    /// How many pixels make a CSS pixel in those whose `srcset` says so
+    /// (3.9).
+    pub density: HashMap<NodeId, f32>,
 }
 
 impl ImageSet {
@@ -252,6 +257,18 @@ impl ImageSet {
     }
 
     /// Whether each element shows the very same pictures in both.
+    /// The size of the picture `node` shows, in CSS pixels.
+    pub fn natural_size(&self, node: NodeId, img: &RgbaImage) -> (u32, u32) {
+        let (w, h) = img.css_size();
+        match self.density.get(&node) {
+            Some(d) => (
+                (w as f32 / d).round().max(1.0) as u32,
+                (h as f32 / d).round().max(1.0) as u32,
+            ),
+            None => (w, h),
+        }
+    }
+
     pub fn shows_the_same(&self, other: &ImageSet) -> bool {
         let same = |a: &ImageEntry, b: &ImageEntry| match (&a.status, &b.status) {
             (ImageStatus::Loaded(a), ImageStatus::Loaded(b)) => Arc::ptr_eq(a, b),
@@ -260,7 +277,9 @@ impl ImageSet {
         let all = |a: &HashMap<NodeId, ImageEntry>, b: &HashMap<NodeId, ImageEntry>| {
             a.len() == b.len() && a.iter().all(|(n, e)| b.get(n).is_some_and(|o| same(e, o)))
         };
-        all(&self.entries, &other.entries) && all(&self.backgrounds, &other.backgrounds)
+        self.density == other.density
+            && all(&self.entries, &other.entries)
+            && all(&self.backgrounds, &other.backgrounds)
     }
 
     pub fn insert(&mut self, node: NodeId, entry: ImageEntry) {

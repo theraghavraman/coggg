@@ -9,21 +9,58 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// The outcome of a layout, as scripts see it.
+/// Something about elements, by their numbers.
 #[derive(Clone, Debug)]
-pub struct Geometry {
+pub struct ByNode<T>(Vec<Option<T>>);
+
+impl<T> Default for ByNode<T> {
+    fn default() -> ByNode<T> {
+        ByNode(Vec::new())
+    }
+}
+
+impl<T> ByNode<T> {
+    pub fn get(&self, n: &NodeId) -> Option<&T> {
+        self.0.get(n.0)?.as_ref()
+    }
+
+    fn get_mut(&mut self, n: &NodeId) -> Option<&mut T> {
+        self.0.get_mut(n.0)?.as_mut()
+    }
+
+    fn insert(&mut self, n: NodeId, t: T) {
+        if self.0.len() <= n.0 {
+            self.0.resize_with(n.0 + 1, || None);
+        }
+        self.0[n.0] = Some(t);
+    }
+}
+
+/// Where each element is.
+#[derive(Clone, Debug, Default)]
+pub struct Places {
     /// Border boxes, in document coordinates: x, y, width, height. An
     /// element inside lines of text has the box around all its parts.
     /// `transform` has been applied: it is the box around what is seen.
-    pub rects: HashMap<NodeId, [f32; 4]>,
+    pub rects: ByNode<[f32; 4]>,
     /// The same without `transform`, where that is something else.
-    pub laid: HashMap<NodeId, [f32; 4]>,
+    pub laid: ByNode<[f32; 4]>,
     /// Elements in a `position: fixed` box, whose place is in the window.
     pub fixed: HashSet<NodeId>,
+}
+
+/// The outcome of a layout, as scripts see it. The [`Places`] are looked up
+/// in the layout when the first of them is asked for (4.0).
+#[derive(Clone, Debug)]
+pub struct Geometry {
+    places: std::cell::OnceCell<Places>,
     /// How far boxes that scroll can.
     pub scroll_max: HashMap<NodeId, f32>,
-    /// The page's height.
+    /// How far to the left (0 or less) and to the right.
+    pub scroll_across: HashMap<NodeId, (f32, f32)>,
+    /// The page's height and width.
     pub height: f32,
+    pub width: f32,
     pub styles: Arc<Styles>,
     pub layout: Arc<LayoutTree>,
 }
@@ -42,27 +79,47 @@ impl std::fmt::Debug for Measure {
 
 impl Geometry {
     pub fn of(r: &Rendering) -> Geometry {
-        let mut g = Geometry {
-            rects: HashMap::new(),
-            laid: HashMap::new(),
-            fixed: HashSet::new(),
+        Geometry {
+            places: Default::default(),
             scroll_max: r.layout.scrollers.iter().map(|s| (s.node, s.max)).collect(),
+            scroll_across: (r.layout.scrollers.iter())
+                .map(|s| (s.node, (s.min_x, s.max_x)))
+                .collect(),
             height: r.layout.height,
+            width: r.layout.width,
             styles: r.styles.clone(),
             layout: r.layout.clone(),
-        };
-        if let Some(root) = &r.layout.root {
-            g.add(root, false, None, (0.0, 0.0));
         }
-        g
     }
+}
 
-    /// `with`: what the boxes around this one are turned by; `moved`: how far
+impl std::ops::Deref for Geometry {
+    type Target = Places;
+    fn deref(&self) -> &Places {
+        self.places.get_or_init(|| {
+            let mut all = Places::default();
+            if let Some(root) = &self.layout.root {
+                all.add(&self.layout, (root, (0.0, 0.0)), false, None, (0.0, 0.0));
+            }
+            all
+        })
+    }
+}
+
+impl Places {
+    /// `by`: how far the box is from where it says it is; `with`: what the
+    /// boxes around this one are turned by; `moved`: how far
     /// they have been moved.
-    fn add(&mut self, b: &LayoutBox, fixed: bool, with: Option<Matrix>, moved: (f32, f32)) {
+    fn add(
+        &mut self,
+        layout: &LayoutTree,
+        (b, by): (&LayoutBox, (f32, f32)),
+        fixed: bool,
+        with: Option<Matrix>,
+        moved: (f32, f32),
+    ) {
         let fixed = fixed || matches!(b.layer, Layer::Fixed { .. });
         let moved = (moved.0 + b.moved.0, moved.1 + b.moved.1);
-        let layout = self.layout.clone();
         let turned = |n: NodeId, with: Option<Matrix>| match (layout.turned.get(&n), with) {
             (None, with) => with,
             (Some(t), None) => Some(t.matrix),
@@ -74,6 +131,8 @@ impl Geometry {
         if let Some(n) = b.node {
             nodes.push(n);
             let mut r = b.dims.border_box();
+            r.x += by.0;
+            r.y += by.1;
             // A box in several columns is there more than once.
             if let Some(o) = self
                 .rects
@@ -89,13 +148,16 @@ impl Geometry {
         }
         for part in b.lines.iter().flat_map(|l| &l.inline_boxes) {
             let r = part.rect;
+            let r = Rect::new(r.x + by.0, r.y + by.1, r.width, r.height);
             if !nodes.contains(&part.node) {
                 nodes.push(part.node);
             }
-            let all = self
-                .rects
-                .entry(part.node)
-                .or_insert([r.x, r.y, r.width, r.height]);
+            if self.rects.get(&part.node).is_none() {
+                self.rects.insert(part.node, [r.x, r.y, r.width, r.height]);
+            }
+            let Some(all) = self.rects.get_mut(&part.node) else {
+                continue;
+            };
             let (right, bottom) = (all[0] + all[2], all[1] + all[3]);
             all[0] = all[0].min(r.x);
             all[1] = all[1].min(r.y);
@@ -121,8 +183,9 @@ impl Geometry {
                 *r = [s.x, s.y, s.width, s.height];
             }
         }
-        for c in &b.children {
-            self.add(c, fixed, with, moved);
+        for k in b.children.kids() {
+            let by = (by.0 + k.by().0, by.1 + k.by().1);
+            self.add(layout, (k.arc(), by), fixed, with, moved);
         }
     }
 }

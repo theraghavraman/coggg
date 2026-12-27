@@ -54,6 +54,14 @@ impl Track {
         matches!(self.max, Max::Fr(_))
     }
 
+    /// Its size, if that doesn't go by anything else.
+    pub fn fixed(&self) -> Option<f32> {
+        match (self.min, self.max) {
+            (Min::Px(a), Max::Px(b)) if b <= a => Some(a),
+            _ => None,
+        }
+    }
+
     /// The size it has for `auto-fill` to count with.
     pub fn known(&self) -> f32 {
         let least = match self.min {
@@ -73,6 +81,9 @@ pub(super) struct Units {
     /// The container's size along the axis; percentages of an unknown one
     /// are `auto`.
     pub size: Option<f32>,
+    /// The size `auto-fill` fills, or else the least it has to reach.
+    pub fill: Option<f32>,
+    pub least: f32,
     pub em: f32,
     pub rem: f32,
 }
@@ -186,6 +197,9 @@ pub(super) struct Need {
     /// That is only what its content asks for, so tracks of a fixed size
     /// may overrule it.
     pub soft: bool,
+    /// What sticks out of the item is cut off, so `auto` tracks can always be
+    /// smaller than its content.
+    pub cut: bool,
     pub min: f32,
     pub max: f32,
 }
@@ -194,7 +208,11 @@ pub(super) struct Need {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Room {
     Px(f32),
+    /// As much as they need (a grid's rows when it has no height).
+    Open,
+    /// As little as they need, to know how narrow the grid can be.
     MinContent,
+    /// Room for everything, to know how wide the grid gets.
     MaxContent,
 }
 
@@ -209,7 +227,11 @@ struct Sizer<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Which {
     Least,
+    /// Its min-content size, up to what fixed tracks allow.
+    Limited,
     Min,
+    /// Its max-content size, up to what fixed tracks allow.
+    LimitedMax,
     Max,
 }
 
@@ -253,7 +275,7 @@ impl Sizer<'_> {
         items: &[Need],
         which: Which,
         limits: bool,
-        flexible: bool,
+        (flexible, asked): (bool, bool),
         on: &dyn Fn(&Track) -> bool,
     ) {
         let n = self.tracks.len();
@@ -274,10 +296,14 @@ impl Sizer<'_> {
             let have: f32 = span.clone().map(now).sum::<f32>() + self.gap * (it.span - 1) as f32;
             let mut want = match which {
                 Which::Least => it.least,
-                Which::Min => it.min,
-                Which::Max => it.max,
+                Which::Limited if it.cut => it.least,
+                Which::Limited | Which::Min => it.min,
+                Which::Max | Which::LimitedMax => it.max,
             };
-            if which == Which::Least && it.soft {
+            if which == Which::Least && it.soft
+                || which == Which::Limited
+                || which == Which::LimitedMax
+            {
                 // No more than fixed tracks can be.
                 let most: Option<f32> = span
                     .clone()
@@ -289,6 +315,22 @@ impl Sizer<'_> {
                 if let Some(m) = most {
                     want = want.min(m + self.gap * (it.span - 1) as f32);
                 }
+                if which == Which::Limited {
+                    want = want.max(it.least.min(it.min));
+                }
+            }
+            if flexible && asked && which != Which::Least {
+                // A sum of `fr` below one takes that part of it.
+                let part = |i: usize| self.tracks[i].fr();
+                let sum: f32 = span.clone().map(part).sum();
+                let stiff = |i: &usize| !self.tracks[*i].flexes();
+                let fixed: f32 = span.clone().filter(stiff).map(now).sum();
+                let least = if which == Which::Limited {
+                    it.least
+                } else {
+                    0.0
+                };
+                want = least.max(fixed + (want - fixed).max(0.0) * sum.min(1.0));
             }
             let extra = want - have;
             if extra <= 0.0 {
@@ -313,7 +355,9 @@ impl Sizer<'_> {
                     // Beyond the most they should be, those whose most goes
                     // by their content first.
                     let soft = |t: &Track| match which {
-                        Which::Max => matches!(t.max, Max::Auto | Max::MaxContent | Max::Fit(_)),
+                        Which::Max | Which::LimitedMax => {
+                            matches!(t.max, Max::Auto | Max::MaxContent | Max::Fit(_))
+                        }
                         _ => !matches!(t.max, Max::Px(_)),
                     };
                     let some: Vec<usize> = to
@@ -355,28 +399,34 @@ impl Sizer<'_> {
 
     fn step(&mut self, items: &[Need], room: Room, flexible: bool) {
         let content = |t: &Track| !matches!(t.min, Min::Px(_));
-        let least = if matches!(room, Room::Px(_)) {
-            Which::Least
-        } else {
-            Which::Min
-        };
+        let asked = matches!(room, Room::MinContent | Room::MaxContent);
+        let least = if asked { Which::Limited } else { Which::Least };
+        let flexible = (flexible, asked);
         self.grow(items, least, false, flexible, &content);
         let by_content = |t: &Track| matches!(t.min, Min::MinContent | Min::MaxContent);
         self.grow(items, Which::Min, false, flexible, &by_content);
-        let widest = |t: &Track| {
-            matches!(t.min, Min::MaxContent) || room == Room::MaxContent && t.min == Min::Auto
-        };
+        if room == Room::MaxContent {
+            // Tracks that ask for it come before those that merely let it.
+            let asks = |it: &Need| {
+                let over = &self.tracks[it.start..it.start + it.span];
+                over.iter().any(|t| t.min == Min::MaxContent)
+            };
+            let rest: Vec<Need> = items.iter().filter(|i| !asks(i)).cloned().collect();
+            let open = |t: &Track| t.min == Min::Auto && t.max != Max::MinContent;
+            self.grow(&rest, Which::LimitedMax, false, flexible, &open);
+        }
+        let widest = |t: &Track| t.min == Min::MaxContent;
         self.grow(items, Which::Max, false, flexible, &widest);
         for i in 0..self.tracks.len() {
             self.limit[i] = self.limit[i].max(self.base[i]);
         }
-        if flexible {
+        if flexible.0 {
             return;
         }
         let soft = |t: &Track| !matches!(t.max, Max::Px(_) | Max::Fr(_));
-        self.grow(items, Which::Min, true, false, &soft);
+        self.grow(items, Which::Min, true, (false, asked), &soft);
         let soft = |t: &Track| matches!(t.max, Max::Auto | Max::MaxContent | Max::Fit(_));
-        self.grow(items, Which::Max, true, false, &soft);
+        self.grow(items, Which::Max, true, (false, asked), &soft);
         for i in 0..self.tracks.len() {
             self.limit[i] = self.limit[i].max(self.base[i]);
         }
@@ -484,14 +534,14 @@ pub(super) fn size(
                 }
             }
         }
-        Room::MaxContent => s.base.clone_from(&s.limit),
+        Room::MaxContent | Room::Open => s.base.clone_from(&s.limit),
         Room::MinContent => {}
     }
     if tracks.iter().any(Track::flexes) {
         let one = match room {
             Room::Px(w) => s.one_fr(0..n, w),
             Room::MinContent => 0.0,
-            Room::MaxContent => {
+            Room::MaxContent | Room::Open => {
                 let own = (0..n)
                     .filter(|&i| tracks[i].flexes())
                     .map(|i| s.base[i] / tracks[i].fr().max(1.0))
@@ -525,6 +575,8 @@ mod tests {
 
     const U: Units = Units {
         size: Some(600.0),
+        fill: Some(600.0),
+        least: 0.0,
         em: 10.0,
         rem: 16.0,
     };
@@ -541,6 +593,7 @@ mod tests {
                 span,
                 least: min,
                 soft: true,
+                cut: false,
                 min,
                 max,
             })

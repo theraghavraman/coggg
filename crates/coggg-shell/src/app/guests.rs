@@ -44,6 +44,8 @@ pub(crate) struct Guest {
     pub cursor: u8,
     pub up: bool,
     pub down: bool,
+    pub left: bool,
+    pub right: bool,
     pub back: bool,
     pub forward: bool,
     told: Spot,
@@ -127,15 +129,12 @@ impl May {
     }
 }
 
-fn wired(p: Option<PostData>) -> Option<(String, Bytes)> {
-    p.map(|p| (p.content_type, Bytes(p.body)))
+fn wired(p: Option<PostData>) -> Option<coggg_browser::net::WirePost> {
+    p.map(PostData::wire)
 }
 
-fn unwired(p: Option<(String, Bytes)>) -> Option<PostData> {
-    p.map(|(content_type, b)| PostData {
-        content_type,
-        body: b.0,
-    })
+fn unwired(p: Option<coggg_browser::net::WirePost>) -> Option<PostData> {
+    p.map(PostData::unwire)
 }
 
 // ------------------------------------------------- in the room of the page around
@@ -236,6 +235,8 @@ impl BrowserApp {
                 cursor: 0,
                 up: false,
                 down: false,
+                left: false,
+                right: false,
                 back: false,
                 forward: false,
                 told: self.spot(),
@@ -362,11 +363,14 @@ impl BrowserApp {
     }
 
     /// The wheel over the frame: whether the page there took it.
-    pub(crate) fn guest_wheel(&mut self, dy: f32) -> Option<bool> {
+    pub(crate) fn guest_wheel(&mut self, dx: f32, dy: f32) -> Option<bool> {
         let g = self.guest.as_ref()?;
-        let can = if dy < 0.0 { g.up } else { g.down };
+        let can = (dy < 0.0 && g.up)
+            || (dy > 0.0 && g.down)
+            || (dx < 0.0 && g.left)
+            || (dx > 0.0 && g.right);
         if can {
-            g.input(&ToRoom::Wheel { dy });
+            g.input(&ToRoom::Wheel { dx, dy });
         }
         Some(can)
     }
@@ -448,6 +452,8 @@ impl BrowserApp {
                 cursor,
                 up,
                 down,
+                left,
+                right,
                 back,
                 forward,
                 typing,
@@ -457,6 +463,7 @@ impl BrowserApp {
                 let again = loading && !g.loading;
                 g.loading = loading;
                 (g.cursor, g.up, g.down) = (cursor, up, down);
+                (g.left, g.right) = (left, right);
                 (g.back, g.forward, g.typing) = (back, forward, typing);
                 self.hover_link = Some(link).filter(|l| !l.is_empty());
                 if again {
@@ -691,7 +698,7 @@ impl BrowserApp {
 
     /// Input for a page in a frame, whose place is the whole picture.
     pub fn guest_event(&mut self, m: ToRoom) {
-        self.touched_at = Some(Instant::now());
+        self.touch();
         match m {
             ToRoom::Mouse { what, x, y, mods } => {
                 self.set_modifiers(mods.into());
@@ -715,7 +722,7 @@ impl BrowserApp {
                     _ => {}
                 }
             }
-            ToRoom::Wheel { dy } => drop(self.wheel_page(dy)),
+            ToRoom::Wheel { dx, dy } => drop(self.wheel_page((dx, dy))),
             ToRoom::Key {
                 key,
                 mods,
@@ -755,7 +762,7 @@ impl BrowserApp {
 
     /// How the page is doing, for the page around it.
     pub fn guest_is(&mut self) -> (u64, FrameNews) {
-        let max = self.max_scroll();
+        let (max, max_x) = (self.max_scroll(), self.max_scroll_x());
         let url = self.page.as_ref().map(|p| p.url.clone());
         let framed = self.framed();
         let origin = match url {
@@ -772,6 +779,8 @@ impl BrowserApp {
             },
             up: self.scroll_y > 0.5,
             down: self.scroll_y < max - 0.5,
+            left: self.scroll_x > 0.5,
+            right: self.scroll_x < max_x - 0.5,
             back: history.can_go_back() || self.frame_to_go(true).is_some(),
             forward: history.can_go_forward() || self.frame_to_go(false).is_some(),
             typing: self.focused_app().control_has_text_focus(),
@@ -826,7 +835,7 @@ impl BrowserApp {
         window: u64,
         url: Url,
         replace: bool,
-        post: Option<(String, Bytes)>,
+        post: Option<coggg_browser::net::WirePost>,
         from: Option<Asker>,
     ) {
         self.go_window(Going {
@@ -1153,6 +1162,8 @@ impl BrowserApp {
                         cursor,
                         up,
                         down,
+                        left,
+                        right,
                         back,
                         forward,
                         typing,
@@ -1167,6 +1178,8 @@ impl BrowserApp {
                             cursor,
                             up,
                             down,
+                            left,
+                            right,
                             back,
                             forward,
                             typing,
@@ -1227,7 +1240,7 @@ impl BrowserApp {
         far: u64,
         url: Url,
         replace: bool,
-        post: Option<(String, Bytes)>,
+        post: Option<coggg_browser::net::WirePost>,
         initiator: Option<Asker>,
     ) {
         let Some(target) = rooms.far_target(room, far) else {
@@ -1323,7 +1336,7 @@ impl BrowserApp {
 struct Load {
     url: Url,
     replace: bool,
-    post: Option<(String, Bytes)>,
+    post: Option<coggg_browser::net::WirePost>,
     initiator: Option<Asker>,
     may: u8,
     bars: bool,

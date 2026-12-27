@@ -228,7 +228,7 @@ fn inspector_names_the_winning_layer() {
         panic!("declared");
     };
     assert_eq!(
-        st.location(&ns.matched[i]),
+        st.location(ns, &ns.matched[i]),
         "<style> block #1, line 1, @layer components"
     );
 }

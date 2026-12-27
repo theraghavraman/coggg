@@ -24,6 +24,8 @@ macro_rules! native {
 mod agent;
 mod bytes;
 mod canvas;
+mod carets;
+mod film;
 mod geometry;
 mod keys;
 mod modules;
@@ -35,7 +37,8 @@ mod worlds;
 
 use coggg_engine::css::selector::{parse_selector_list, Selector};
 use coggg_engine::css::supports_condition;
-use coggg_engine::dom::{Document, ElementData, NodeData, NodeId};
+use coggg_engine::dom::{Document, ElementData, Inline, NodeData, NodeId, Ns, FRAGMENT_TAG};
+use coggg_engine::html::Context;
 use coggg_engine::style::{accepts, computed_by_name, format_px, knows_property, Probe, Styles};
 use coggg_engine::top::Change;
 use coggg_js::heap::{Args, State, P};
@@ -52,6 +55,7 @@ use std::time::{Duration, Instant};
 
 pub use agent::{Agent, Lent, Near, NearBy};
 pub use canvas::Looks;
+pub use carets::{Letters, Marked};
 pub use coggg_canvas::png;
 pub use coggg_js::vm::Vm;
 pub use geometry::{Geometry, Measure};
@@ -61,7 +65,7 @@ pub use worlds::is_world;
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 15] = [
+const PARTS: [&str; 23] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
@@ -71,14 +75,25 @@ const PARTS: [&str; 15] = [
     include_str!("shadow.js"),
     include_str!("motion.js"),
     include_str!("canvas.js"),
+    include_str!("media.js"),
+    include_str!("captions.js"),
+    include_str!("pieces.js"),
+    include_str!("edit.js"),
     include_str!("workers.js"),
     include_str!("idb.js"),
+    include_str!("credentials.js"),
+    include_str!("webaudio.js"),
+    include_str!("webrtc.js"),
     include_str!("windows.js"),
     include_str!("service.js"),
     include_str!("webgl.js"),
     include_str!("extension.js"),
+    include_str!("measure.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
+
+const REFUSED: &str =
+    "warning: a script was not run: the site's security policy (CSP) doesn't allow it";
 
 const STOPPED: &str = "The page's scripts took too long or too much memory and were stopped";
 
@@ -200,6 +215,13 @@ pub struct Env {
     pub origin: String,
     /// The user has just done something here, so the page may open a tab.
     pub by_hand: bool,
+    /// The page's own scripts don't run: only the browser's do.
+    pub mute: bool,
+    /// They have done something in a page of its site before, so it may make
+    /// a sound.
+    pub touched: bool,
+    /// It is in a frame that may not fill the screen (no `allowfullscreen`).
+    pub no_full: bool,
     pub url: String,
     /// What addresses are counted from, if not `url`.
     pub base: Option<String>,
@@ -208,6 +230,7 @@ pub struct Env {
     /// Pixels of the screen to one of the page; 0 for not known.
     pub ratio: f64,
     pub scroll_y: f32,
+    pub scroll_x: f32,
     /// Where everything was in the last layout.
     pub geometry: Option<Rc<Geometry>>,
     /// Whether the page is still as it was then.
@@ -220,6 +243,8 @@ pub struct Env {
     pub measure: Option<Measure>,
     /// The page's pictures and fonts, for its canvases.
     pub looks: Option<LooksOf>,
+    /// How wide its letters are.
+    pub letters: Option<Letters>,
     /// The pages around, which its scripts may want to use.
     pub near: Option<NearBy>,
     /// Reads a script at once, for `importScripts`.
@@ -299,6 +324,11 @@ impl std::fmt::Debug for Db {
 pub fn unique() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(1 << 40);
     LAST.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Where the pictures of a film go that a page opened by this number.
+pub fn screen_of(film: u64) -> Option<coggg_engine::image::Live> {
+    canvas::borrow(film)
 }
 
 /// Names and values a site keeps, as `localStorage` has them.
@@ -470,6 +500,8 @@ pub struct Outcome {
     pub modules_done: Vec<(NodeId, bool)>,
     /// `window.scrollTo` / `scrollIntoView`: document y to scroll to.
     pub scroll_to: Option<f32>,
+    /// And the document x.
+    pub scroll_to_x: Option<f32>,
     /// `element.focus()`; `Some(None)` for `blur()`.
     pub focus: Option<Option<NodeId>>,
     /// `element.click()` on a link or submit button: run its default action.
@@ -477,6 +509,23 @@ pub struct Outcome {
     /// Where a script put the caret of a field, or what it selected there,
     /// in UTF-16 units.
     pub caret: Option<(NodeId, usize, usize)>,
+    /// What is marked in the page now, if that is something else (4.1).
+    pub marked: Option<Marked>,
+    /// HTML that goes to the clipboard along with `copy`.
+    pub copy_html: Option<String>,
+    /// The text that is marked, asked for by a copy (4.1).
+    pub copy_text: Option<String>,
+    /// The text of an input method that isn't finished: from where to where.
+    pub composing: Option<Marked>,
+    /// An element began to fill the screen (`true`), or none does any more.
+    pub fullscreen: Option<bool>,
+    /// `window.print()` was called while somebody clicked or pressed a key.
+    pub print: bool,
+    /// Text the page put on the clipboard while somebody clicked or pressed
+    /// a key.
+    pub copy: Option<String>,
+    /// A file input wants the dialog for choosing files (`showPicker`).
+    pub pick_files: Option<NodeId>,
 }
 
 impl Outcome {
@@ -513,12 +562,32 @@ impl Outcome {
         if o.scroll_to.is_some() {
             self.scroll_to = o.scroll_to;
         }
+        if o.scroll_to_x.is_some() {
+            self.scroll_to_x = o.scroll_to_x;
+        }
         if o.focus.is_some() {
             self.focus = o.focus;
         }
         self.activate.extend(o.activate);
         if o.caret.is_some() {
             self.caret = o.caret;
+        }
+        if o.pick_files.is_some() {
+            self.pick_files = o.pick_files;
+        }
+        if o.fullscreen.is_some() {
+            self.fullscreen = o.fullscreen;
+        }
+        self.print |= o.print;
+        if o.copy.is_some() {
+            self.copy = o.copy;
+            self.copy_html = o.copy_html;
+        }
+        if o.composing.is_some() {
+            self.composing = o.composing;
+        }
+        if o.marked.is_some() {
+            self.marked = o.marked;
         }
     }
 }
@@ -586,6 +655,8 @@ struct Host {
     store: canvas::Store,
     /// How long scripts have waited for layouts, and may.
     measuring: (Duration, Duration),
+    /// The lines of text looked at last.
+    lines: carets::Kept,
 }
 
 impl Host {
@@ -688,6 +759,34 @@ fn never_run(doc: &mut Document, before: usize) {
     }
 }
 
+/// The languages of elements, by the numbers that `__c_space` has for them.
+const SPACES: [Ns; 3] = [Ns::Html, Ns::Svg, Ns::MathMl];
+
+/// What HTML that a script puts into `id` is read as the content of. The
+/// top of a tree of its own takes anything, as a `<template>` does.
+fn context_in(doc: &Document, id: NodeId) -> Context {
+    let id = doc.host_of(id).unwrap_or(id);
+    let name = |tag: &str| ElementData {
+        tag: tag.into(),
+        attrs: Vec::new(),
+        ns: Ns::Html,
+    };
+    let element = match doc.element(id) {
+        Some(e) if e.tag == FRAGMENT_TAG => name("template"),
+        Some(e) => e.clone(),
+        None => name("body"),
+    };
+    let mut up = Some(id);
+    while up.is_some_and(|n| doc.tag(n) != Some("form")) {
+        up = up.and_then(|n| doc.parent(n));
+    }
+    Context {
+        element,
+        quirks: doc.quirks_mode(),
+        in_form: up.is_some(),
+    }
+}
+
 fn arg_id(h: &Host, n: [f64; 3], i: usize) -> Does<NodeId> {
     let v = n[i];
     if v < 0.0 || v.fract() != 0.0 || (v as usize) >= h.doc.nodes.len() {
@@ -785,6 +884,10 @@ fn note_inserted_scripts(h: &mut Host, id: NodeId) {
             continue;
         }
         h.doc.scripts_run.insert(n);
+        if src.is_none() && !h.doc.may_use(Inline::Script, n, &h.doc.text_content(n)) {
+            h.out.console.push(REFUSED.into());
+            continue;
+        }
         if module {
             let text = h.doc.text_content(n);
             h.pending_modules.push(ModuleSource { node: n, src, text });
@@ -843,6 +946,21 @@ fn register_natives(vm: &mut Vm) {
                 Some(t) => s(t),
                 None => Value::Null,
             })
+        })
+    });
+    native!(vm, "__c_space", 2, |vm, a| {
+        // space(node): 0 for HTML, 1 for SVG, 2 for MathML.
+        // space(node, one of these): that's what it is.
+        let n = numbers(vm, a);
+        let new = vm.arg(a, 1).num();
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            if let Some(new) = new {
+                h.doc.set_ns(id, SPACES[(new as usize).min(2)]);
+            }
+            let ns = h.doc.element(id).map(|e| e.ns);
+            let place = SPACES.iter().position(|s| Some(*s) == ns);
+            Ok(Value::from(place.unwrap_or(0) as f64))
         })
     });
     native!(vm, "__c_parent", 1, |vm, a| {
@@ -931,10 +1049,9 @@ fn register_natives(vm: &mut Vm) {
         let text = arg_str(vm, a, 1)?;
         host(vm, |h| {
             let id = arg_id(h, n, 0)?;
-            match &mut h.doc.nodes[id.0].data {
-                NodeData::Text(t) | NodeData::Comment(t) => *t = text,
-                NodeData::Element(_) => h.doc.set_text_children(id, &text),
-                _ => {}
+            match h.doc.element(id).is_some() {
+                true => h.doc.set_text_children(id, &text),
+                false => h.doc.set_text(id, &text),
             }
             let up = h.doc.parent(id).filter(|_| h.doc.element(id).is_none());
             if h.doc.tag(up.unwrap_or(id)) == Some("style") {
@@ -969,7 +1086,11 @@ fn register_natives(vm: &mut Vm) {
                 .element(id)
                 .and_then(|e| e.attr(&name))
                 .map(str::to_string);
-            if name == "src" && h.doc.tag(id) == Some("img") {
+            let poster = name == "poster" && h.doc.tag(id) == Some("video");
+            if poster && connected(&h.doc, id) {
+                h.out.images.push(id);
+            }
+            if matches!(name.as_str(), "src" | "srcset") && h.doc.tag(id) == Some("img") {
                 h.out.images.push(id);
                 if !connected(&h.doc, id) {
                     // Nothing the page shows changes.
@@ -1026,6 +1147,7 @@ fn register_natives(vm: &mut Vm) {
             let id = h.doc.create(NodeData::Element(ElementData {
                 tag,
                 attrs: Vec::new(),
+                ns: Ns::Html,
             }));
             Ok(Value::from(id.0 as f64))
         })
@@ -1118,14 +1240,6 @@ fn register_natives(vm: &mut Vm) {
             ))
         })
     });
-    native!(vm, "__c_scrollMax", 1, |vm, a| {
-        let n = numbers(vm, a);
-        host(vm, |h| {
-            let id = arg_id(h, n, 0)?;
-            let max = h.geometry().and_then(|g| g.scroll_max.get(&id).copied());
-            Ok(Value::from(max.unwrap_or(0.0) as f64))
-        })
-    });
     native!(vm, "__c_setScrollTop", 2, |vm, a| {
         let n = numbers(vm, a);
         let v = vm.arg(a, 1);
@@ -1136,6 +1250,135 @@ fn register_natives(vm: &mut Vm) {
             let to = if v.is_nan() { 0.0 } else { v.max(0.0) as f32 };
             // Without a layout it reads back as set, until there is one.
             h.doc.scroll.insert(id, to.min(most.unwrap_or(f32::MAX)));
+            h.changed();
+            Ok(Value::Undefined)
+        })
+    });
+    native!(vm, "__c_scrollLeft", 1, |vm, a| {
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            Ok(Value::from(
+                h.doc.scroll_x.get(&id).copied().unwrap_or(0.0) as f64
+            ))
+        })
+    });
+    native!(vm, "__c_scrollRange", 1, |vm, a| {
+        // How far it scrolls to the left (0 or less), to the right and down.
+        let n = numbers(vm, a);
+        let r = host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            // Without a layout nobody knows.
+            let Some(g) = h.geometry() else {
+                return Ok([f32::NAN; 3]);
+            };
+            let (min, max) = g.scroll_across.get(&id).copied().unwrap_or_default();
+            let down = g.scroll_max.get(&id).copied().unwrap_or_default();
+            Ok([min, max, down])
+        })?;
+        Ok(array(vm, r.map(|v| Value::from(v as f64)).to_vec()))
+    });
+    native!(vm, "__c_holder", 2, |vm, a| {
+        // The next element around this one that boxes are placed against:
+        // absolutely positioned ones, or (2) fixed ones. The body counts
+        // unless it is for fixed ones, and (1) tables and their cells do.
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let Some(g) = h.geometry() else {
+                return Ok(Value::from(-1.0));
+            };
+            let styles = g.styles.clone();
+            let mut at = h.doc.flat_parent(id);
+            while let Some(p) = at {
+                let holds = styles
+                    .get(p)
+                    .is_some_and(|s| s.holds_fixed() || n[1] != 2.0 && s.is_positioned());
+                let tag = h.doc.tag(p);
+                let named = n[1] != 2.0 && tag == Some("body")
+                    || n[1] == 1.0 && matches!(tag, Some("td" | "th" | "table"));
+                if holds || named {
+                    return Ok(Value::from(p.0 as f64));
+                }
+                at = h.doc.flat_parent(p);
+            }
+            Ok(Value::from(-1.0))
+        })
+    });
+    native!(vm, "__c_scrolledIn", 2, |vm, a| {
+        // How far an element is moved by boxes that are scrolled around it,
+        // up to another element.
+        let n = numbers(vm, a);
+        let by = host(vm, |h| {
+            let (id, last) = (arg_id(h, n, 0)?, n[1]);
+            let mut by = (0.0, 0.0);
+            let still = |m: &std::collections::HashMap<_, f32>| m.values().all(|v| *v == 0.0);
+            if still(&h.doc.scroll) && still(&h.doc.scroll_x) {
+                return Ok(by);
+            }
+            let Some(styles) = h.geometry().map(|g| g.styles.clone()) else {
+                return Ok(by);
+            };
+            let mut inner = styles.get(id).map(|s| s.position);
+            let mut at = h.doc.flat_parent(id);
+            while let Some(p) = at {
+                use coggg_engine::style::Position;
+                let st = styles.get(p);
+                let holds = |s: &coggg_engine::style::ComputedStyle| match inner {
+                    Some(Position::Fixed) => s.holds_fixed(),
+                    Some(Position::Absolute) => s.is_positioned() || s.holds_fixed(),
+                    _ => true,
+                };
+                if st.is_some_and(holds) {
+                    let of = |m: &std::collections::HashMap<_, f32>| m.get(&p).copied();
+                    by.0 += of(&h.doc.scroll_x).unwrap_or(0.0);
+                    by.1 += of(&h.doc.scroll).unwrap_or(0.0);
+                    inner = st.map(|s| s.position);
+                }
+                if p.0 as f64 == last {
+                    break;
+                }
+                at = h.doc.flat_parent(p);
+            }
+            Ok(by)
+        })?;
+        let by = [by.0, by.1].map(|v: f32| Value::from(v as f64));
+        Ok(array(vm, by.to_vec()))
+    });
+    native!(vm, "__c_hits", 2, |vm, a| {
+        // All elements at a point of the window, the one on top first.
+        let n = numbers(vm, a);
+        let all = host(vm, |h| {
+            let (x, y) = (n[0] as f32, n[1] as f32);
+            let (w, height) = h.env.viewport;
+            if !(0.0..=w).contains(&x) || !(0.0..=height).contains(&y) {
+                return Ok(Vec::new());
+            }
+            let scroll = (h.env.scroll_x, h.env.scroll_y);
+            let Some(l) = h.geometry().map(|g| g.layout.clone()) else {
+                return Ok(Vec::new());
+            };
+            let hits = coggg_engine::hit::hit_all(&l, (x + scroll.0, y + scroll.1), scroll);
+            Ok(hits
+                .into_iter()
+                .map(|id| h.doc.reachable(id).0 as f64)
+                .collect())
+        })?;
+        Ok(array(vm, all.into_iter().map(Value::from).collect()))
+    });
+    native!(vm, "__c_setScrollLeft", 2, |vm, a| {
+        let n = numbers(vm, a);
+        let v = vm.arg(a, 1);
+        let v = vm.to_number(&v)?;
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let across = h.geometry().and_then(|g| g.scroll_across.get(&id).copied());
+            let to = if v.is_nan() { 0.0 } else { v as f32 };
+            let to = match across {
+                Some((min, max)) => to.clamp(min, max),
+                None => to,
+            };
+            h.doc.scroll_x.insert(id, to);
             h.changed();
             Ok(Value::Undefined)
         })
@@ -1223,15 +1466,7 @@ fn register_natives(vm: &mut Vm) {
             // In the same order, after all there are: each number goes up
             // by as much.
             let first = h.doc.nodes.len();
-            let up = |n: NodeId| NodeId(n.0 + first);
-            h.doc.framed |= doc.framed;
-            for mut n in doc.nodes {
-                n.parent = n.parent.map(up);
-                n.children.iter_mut().for_each(|c| *c = up(*c));
-                h.doc.nodes.push(n);
-            }
-            let contents = doc.contents.iter().map(|(t, f)| (up(*t), up(*f)));
-            h.doc.contents.extend(contents);
+            h.doc.absorb(doc);
             never_run(&mut h.doc, first);
             Ok(first)
         })?;
@@ -1271,7 +1506,8 @@ fn register_natives(vm: &mut Vm) {
             for c in visible_children(&h.doc, id) {
                 h.doc.detach(c);
             }
-            let (frag, kids) = coggg_engine::html::parse_fragment(&html);
+            let context = context_in(&h.doc, id);
+            let (frag, kids) = coggg_engine::html::parse_inside(&html, context);
             let before = h.doc.nodes.len();
             for k in kids {
                 let copy = h.doc.import(&frag, k);
@@ -1293,7 +1529,6 @@ fn register_natives(vm: &mut Vm) {
         host(vm, |h| {
             let id = arg_id(h, n, 0)?;
             let wh = n[1] as i32;
-            let (frag, kids) = coggg_engine::html::parse_fragment(&html);
             let parent = match wh {
                 0 | 3 => match h.doc.parent(id) {
                     Some(p) => p,
@@ -1301,6 +1536,10 @@ fn register_natives(vm: &mut Vm) {
                 },
                 _ => id,
             };
+            // Next to the head or the body it is as in the body.
+            let whole = h.doc.tag(parent) == Some("html");
+            let context = context_in(&h.doc, if whole { h.doc.root() } else { parent });
+            let (frag, kids) = coggg_engine::html::parse_inside(&html, context);
             let reference: Option<NodeId> = match wh {
                 0 => Some(id),
                 1 => visible_children(&h.doc, id).first().copied(),
@@ -1351,22 +1590,30 @@ fn register_natives(vm: &mut Vm) {
         let n = numbers(vm, a);
         let r = host(vm, |h| {
             let id = arg_id(h, n, 0)?;
-            let sy = h.env.scroll_y;
+            let (sx, sy) = (h.env.scroll_x, h.env.scroll_y);
             let Some(g) = h.geometry() else {
                 return Ok(None);
             };
             // What is fixed to the window is at home there, the rest on the
             // page.
-            let (up, down) = match g.fixed.contains(&id) {
-                true => (0.0, sy),
-                false => (sy, 0.0),
+            let (up, down, left, right) = match g.fixed.contains(&id) {
+                true => (0.0, sy, 0.0, sx),
+                false => (sy, 0.0, sx, 0.0),
             };
             // Then where it was laid out, on the page.
-            let laid = g.laid.get(&id).or(g.rects.get(&id)).copied();
-            Ok(g.rects
-                .get(&id)
-                .zip(laid)
-                .map(|(r, l)| [r[0], r[1] - up, r[2], r[3], l[1] + down, l[0], l[2], l[3]]))
+            let there = g.rects.get(&id).copied();
+            let laid = g.laid.get(&id).copied().or(there);
+            let (styles, layout) = (g.styles.clone(), g.layout.clone());
+            // One with nothing in it has no box, but a place.
+            let there = there.or_else(|| {
+                let r = layout.empty_rect(&h.doc, &styles, id)?;
+                Some([r.x, r.y, r.width, r.height])
+            });
+            Ok(there.zip(laid.or(there)).map(|(r, l)| {
+                let seen = [r[0] - left, r[1] - up, r[2], r[3]];
+                let laid = [l[1] + down, l[0] + right, l[2], l[3]];
+                [seen, laid].concat()
+            }))
         })?;
         Ok(match r {
             Some(r) => array(vm, r.into_iter().map(|v| Value::from(v as f64)).collect()),
@@ -1378,17 +1625,20 @@ fn register_natives(vm: &mut Vm) {
         let n = numbers(vm, a);
         let r = host(vm, |h| {
             let id = arg_id(h, n, 0)?;
-            let sy = h.env.scroll_y;
+            let (sx, sy) = (h.env.scroll_x, h.env.scroll_y);
             let Some(g) = h.geometry() else {
                 return Ok(Vec::new());
             };
-            let up = if g.fixed.contains(&id) { 0.0 } else { sy };
+            let (left, up) = match g.fixed.contains(&id) {
+                true => (0.0, 0.0),
+                false => (sx, sy),
+            };
             let layout = g.layout.clone();
             let mut all = Vec::new();
             if layout.find(id).is_none() {
                 for r in layout.inline_rects(id) {
                     let r = layout.seen(&h.doc, id, r);
-                    all.extend([r.x, r.y - up, r.width, r.height]);
+                    all.extend([r.x - left, r.y - up, r.width, r.height]);
                 }
             }
             Ok(all)
@@ -1407,10 +1657,12 @@ fn register_natives(vm: &mut Vm) {
             if !(0.0..=w).contains(&x) || !(0.0..=height).contains(&y) {
                 return Ok(Value::from(-1.0));
             }
-            let scroll = h.env.scroll_y;
+            let scroll = (h.env.scroll_x, h.env.scroll_y);
             let layout = h.geometry().map(|g| g.layout.clone());
-            let hit = layout
-                .and_then(|l| coggg_engine::hit::hit_test_scrolled(&l, x, y + scroll, scroll));
+            let hit = layout.and_then(|l| {
+                let at = (x + scroll.0, y + scroll.1);
+                coggg_engine::hit::hit_test_at(&l, at, scroll)
+            });
             Ok(Value::from(
                 hit.map_or(-1.0, |id| h.doc.reachable(id).0 as f64),
             ))
@@ -1450,6 +1702,52 @@ fn register_natives(vm: &mut Vm) {
         Ok(match changes {
             Some(c) => changes_array(vm, &c),
             None => Value::Null,
+        })
+    });
+    native!(vm, "__c_full", 1, |vm, a| {
+        // full(element): it fills the screen; full(-1): nothing does.
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            let node = if n[0] < 0.0 {
+                None
+            } else {
+                Some(arg_id(h, n, 0)?)
+            };
+            if h.doc.set_full(node) {
+                h.changed();
+                h.out.fullscreen = Some(node.is_some());
+            }
+            Ok(Value::Undefined)
+        })
+    });
+    native!(vm, "__c_files", 1, |vm, a| {
+        // The files chosen for a file input: token, name, size, type, when
+        // changed and path in a folder, for each.
+        let n = numbers(vm, a);
+        let files = host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            Ok(h.doc.picked.get(&id).cloned().unwrap_or_default())
+        })?;
+        let values = files
+            .iter()
+            .flat_map(|f| {
+                [
+                    Value::from(f.token as f64),
+                    s(&f.name),
+                    Value::from(f.size as f64),
+                    s(&f.mime),
+                    Value::from(f.modified as f64),
+                    s(&f.relative),
+                ]
+            })
+            .collect();
+        Ok(array(vm, values))
+    });
+    native!(vm, "__c_pick", 1, |vm, a| {
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            h.out.pick_files = Some(arg_id(h, n, 0)?);
+            Ok(Value::Undefined)
         })
     });
     native!(vm, "__c_validity", 1, |vm, a| {
@@ -1493,6 +1791,24 @@ fn register_natives(vm: &mut Vm) {
                 h.changed();
             }
             Ok(Value::Undefined)
+        })
+    });
+    native!(vm, "__c_switched", 3, |vm, a| {
+        // switched(tick box or choice, "checked" or "selected"): is it on?
+        // switched(it, …, whether) turns it on or off.
+        let n = numbers(vm, a);
+        let name = arg_str(vm, a, 1)?;
+        let set = vm.arg(a, 2);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let was = h.doc.is_on(id, &name);
+            if !matches!(set, Value::Undefined) {
+                h.doc.switch(id, &name, set.truthy());
+                if set.truthy() != was {
+                    h.changed();
+                }
+            }
+            Ok(Value::from(was))
         })
     });
     native!(vm, "__c_mixed", 2, |vm, a| {
@@ -1545,6 +1861,28 @@ fn register_natives(vm: &mut Vm) {
         };
         Ok(n.map_or(Value::Null, Value::from))
     });
+    // Whether the page's policy lets a script be made of a text: of an
+    // attribute's, or of any.
+    native!(vm, "__c_allowed", 1, |vm, a| {
+        let text = vm.arg(a, 0);
+        let text = match text {
+            Value::Undefined => None,
+            _ => Some(arg_str(vm, a, 0)?),
+        };
+        host(vm, |h| {
+            let Some(g) = &h.doc.guard else {
+                return Ok(Value::from(true));
+            };
+            let may = match &text {
+                Some(t) => g.inline(Inline::ScriptAttribute, "", t),
+                None => g.eval(),
+            };
+            if !may && h.out.console.len() < 500 {
+                h.out.console.push(REFUSED.into());
+            }
+            Ok(Value::from(may))
+        })
+    });
     native!(vm, "__c_env", 1, |vm, a| {
         let key = arg_str(vm, a, 0)?;
         host(vm, |h| {
@@ -1552,13 +1890,21 @@ fn register_natives(vm: &mut Vm) {
                 "url" => s(&h.env.url),
                 "origin" => s(&h.env.origin),
                 "byHand" => Value::from(h.env.by_hand),
+                "mute" => Value::from(h.env.mute),
+                "agent" => s(coggg_engine::identity::USER_AGENT),
+                "platform" => s(coggg_engine::identity::PLATFORM),
+                "touched" => Value::from(h.env.touched),
+                "noFull" => Value::from(h.env.no_full),
                 "framed" => Value::from(h.doc.framed),
+                "filmed" => Value::from(h.doc.filmed),
                 "base" => h.env.base.as_deref().map_or(Value::Null, s),
                 "script" => Value::from(h.current.map_or(-1.0, |n| n.0 as f64)),
                 "width" => Value::from(h.env.viewport.0 as f64),
                 "height" => Value::from(h.env.viewport.1 as f64),
                 "ratio" => Value::from(if h.env.ratio > 0.0 { h.env.ratio } else { 1.0 }),
                 "scrollY" => Value::from(h.env.scroll_y as f64),
+                "scrollX" => Value::from(h.env.scroll_x as f64),
+                "pageWidth" => Value::from(h.geometry().map_or(0.0, |g| g.width as f64)),
                 "cookie" => s(&h.env.cookie),
                 "referrer" => s(&h.env.referrer),
                 "quirks" => Value::from(h.doc.quirks_mode()),
@@ -1865,8 +2211,10 @@ fn register_natives(vm: &mut Vm) {
     });
     bytes::install(vm);
     canvas::install(vm);
+    film::install(vm);
     motion::install(vm);
     shadows::install(vm);
+    carets::install(vm);
     webgl::install(vm);
     worlds::install(vm);
     keys::install(vm);
@@ -1889,6 +2237,17 @@ fn register_natives(vm: &mut Vm) {
                     }
                 }
                 "alert" => h.out.alerts.push(v.chars().take(500).collect()),
+                "print" => h.out.print = true,
+                // The shell looks again whether somebody did something.
+                "copy" => (h.out.copy, h.out.copy_html) = (Some(v), None),
+                "copyText" => h.out.copy_text = Some(v),
+                "composing" => h.out.composing = Some(carets::read_marked(&v)),
+                "copyHtml" => h.out.copy_html = Some(v),
+                "marked" => h.out.marked = Some(carets::read_marked(&v)),
+                "design" => {
+                    h.doc.set_design(v == "on");
+                    h.changed();
+                }
                 "navigate" => h.out.navigate = Some((v, flag)),
                 "reload" => h.out.reload = true,
                 "history" => h.out.history = num.map(|n| n as i32),
@@ -1930,6 +2289,15 @@ fn register_natives(vm: &mut Vm) {
                     let most = h.env.geometry.as_ref().map_or(f32::MAX, |g| g.height);
                     let most = (most - h.env.viewport.1).max(0.0);
                     h.env.scroll_y = (y as f32).clamp(0.0, most);
+                }
+                "scrollAcross" => {
+                    let Some(x) = num.filter(|n| n.is_finite()) else {
+                        return Ok(Value::Undefined);
+                    };
+                    h.out.scroll_to_x = Some(x as f32);
+                    let most = h.env.geometry.as_ref().map_or(f32::MAX, |g| g.width);
+                    let most = (most - h.env.viewport.0).max(0.0);
+                    h.env.scroll_x = (x as f32).clamp(0.0, most);
                 }
                 "focus" => {
                     let node = num.filter(|n| *n >= 0.0).map(|n| NodeId(n as usize));
@@ -1993,6 +2361,8 @@ pub struct PageScript {
     hold: bool,
     held: bool,
     storage: RefCell<[StorageArea; 2]>,
+    /// The lines of text looked at last.
+    lines: carets::Kept,
     store: canvas::Store,
 }
 
@@ -2086,6 +2456,7 @@ impl PageScript {
             held: false,
             storage: Default::default(),
             store: Default::default(),
+            lines: Default::default(),
         }
     }
 
@@ -2151,6 +2522,7 @@ impl PageScript {
         vm.limits.until = Some(until);
         vm.limits.wasm = WASM_TIME;
         vm.limits.memory = Some((allocated, allocated() + SCRIPT_MEMORY));
+        let no_eval = doc.guard.as_ref().is_some_and(|g| !g.eval());
         let host = self.at_work(std::mem::take(doc), env);
         agent.turn.set(agent.turn.get() + 1);
         agent::begin(Some(&agent), self.realm, host);
@@ -2158,11 +2530,18 @@ impl PageScript {
         let (value, mut errors) = vm.in_realm(self.realm, |vm| {
             run_to_the_end(vm, |vm| {
                 if first {
-                    call_global(vm, "__coggg_here", &[])?;
+                    call_global(vm, "__coggg_here", &[Value::from(!no_eval)])?;
                 }
                 f(vm)
             })
         });
+        // What is marked may have moved along with the page.
+        if vm.stopped.is_none() {
+            let told = vm.in_realm(self.realm, |vm| {
+                call_global(vm, "__coggg_marked", &[]).map_err(|e| describe(&e, vm))
+            });
+            errors.extend(told.err());
+        }
         vm.temps.clear();
         vm.limits.until = None;
         vm.limits.memory = None;
@@ -2210,6 +2589,7 @@ impl PageScript {
             probe: None,
             storage: self.storage.borrow().clone(),
             store: std::mem::take(&mut self.store),
+            lines: std::mem::take(&mut self.lines),
             measuring: (
                 Duration::ZERO,
                 until.saturating_duration_since(Instant::now()) / 5,
@@ -2226,6 +2606,7 @@ impl PageScript {
     ) -> (Document, Outcome) {
         let mut doc = std::mem::take(&mut host.doc);
         self.store = std::mem::take(&mut host.store);
+        self.lines = std::mem::take(&mut host.lines);
         host.out.painted |= self.store.show_all();
         if host.out.mutated && doc.limit_depth(MAX_SCRIPT_TREE_DEPTH) {
             errors.push(
@@ -2299,6 +2680,10 @@ impl PageScript {
             });
             total.merge(out);
             self.modules.set_import_map(&lines);
+        }
+        if doc.filmed {
+            let films = |vm: &mut Vm| call_global(vm, "__coggg_films", &[]);
+            total.merge(self.enter(doc, env.clone(), films).1);
         }
         total.merge(self.run_all(doc, env.clone(), scripts));
         if total.navigate.is_none() {
@@ -2708,6 +3093,29 @@ impl PageScript {
         .1
     }
 
+    /// The user does something with the controls of a film.
+    /// The element that fills the screen no longer does: Escape, or the
+    /// window left the full screen.
+    pub fn leave_fullscreen(&mut self, doc: &mut Document, env: Env) -> Outcome {
+        self.enter(doc, env, |vm| call_global(vm, "__coggg_unfull", &[]))
+            .1
+    }
+
+    pub fn film(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        node: NodeId,
+        what: &str,
+        value: f64,
+    ) -> Outcome {
+        self.enter(doc, env, |vm| {
+            let args = [Value::from(node.0 as f64), s(what), Value::from(value)];
+            call_global(vm, "__coggg_film", &args)
+        })
+        .1
+    }
+
     /// Ask the prelude something without lending it the page.
     fn ask(&mut self, name: &str, args: &[Value]) -> Res<Value> {
         let r = self.with_vm(|s, vm| {
@@ -2740,12 +3148,25 @@ impl PageScript {
 
     /// Whether the page wants to know when the window scrolls (`scroll`)
     /// or changes size (`resize`).
-    pub fn window_listens(&mut self, kind: &str) -> bool {
+    pub fn window_listens(&mut self, doc: &mut Document, env: Env, kind: &str) -> bool {
         if self.stopped() {
             return false;
         }
-        let v = self.ask("__coggg_windowListens", &[s(kind)]);
-        v.is_ok_and(|v| v.truthy())
+        let (v, _) = self.enter(doc, env, |vm| {
+            call_global(vm, "__coggg_windowListens", &[s(kind)])
+        });
+        v.is_some_and(|v| v.truthy())
+    }
+
+    /// Boxes in the page were scrolled.
+    pub fn scrolled(&mut self, doc: &mut Document, env: Env, boxes: &[NodeId]) -> Outcome {
+        self.enter(doc, env, |vm| {
+            let ids = boxes.iter().map(|n| Value::from(n.0 as f64)).collect();
+            let ids = array(vm, ids);
+            vm.keep(&ids);
+            call_global(vm, "__coggg_scrolled", &[ids])
+        })
+        .1
     }
 
     /// Dispatch `scroll` or `resize` to the window.

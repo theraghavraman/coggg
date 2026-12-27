@@ -1,6 +1,7 @@
 //! Pictures that shaders read and that can be drawn into: how they are kept,
 //! and how a colour is found between their pixels.
 
+pub use crate::carded::Mark;
 use crate::ir::N;
 use crate::ty::Dim;
 
@@ -47,6 +48,7 @@ pub struct Level {
     /// Kept as sRGB.
     pub srgb: bool,
     pub texels: Texels,
+    pub mark: Mark,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,7 +150,7 @@ pub fn to_srgb(v: f32) -> f32 {
 }
 
 impl Level {
-    fn color(&self, i: usize) -> [f32; 4] {
+    pub fn color(&self, i: usize) -> [f32; 4] {
         match &self.texels {
             Texels::Byte(v) if self.srgb => {
                 let [r, g, b, a] = v[i];
@@ -179,7 +181,8 @@ impl Texture {
     }
 
     /// Put a level in its place.
-    pub fn put(&mut self, side: usize, level: usize, l: Level) {
+    pub fn put(&mut self, side: usize, level: usize, mut l: Level) {
+        l.mark = Mark::new();
         let sides = if self.dim == Dim::Cube { 6 } else { 1 };
         while self.levels.len() <= level {
             self.levels.push(vec![None; sides]);
@@ -421,6 +424,11 @@ fn along(
 }
 
 impl<'a> Bound<'a> {
+    /// The first size that counts, and how many.
+    pub fn range(&self) -> (usize, usize) {
+        (self.first, self.count)
+    }
+
     pub fn dim(&self) -> Dim {
         self.texture.dim
     }
@@ -688,6 +696,9 @@ impl<'a> Bound<'a> {
             return;
         }
         flat.mix(&zs[0], out);
+        if dim == Dim::Cube {
+            self.over_edges(at, sides, which, compare, l.want, out);
+        }
         if dim == Dim::D3 {
             let mut more = [[0f32; N]; 4];
             flat.mix(&zs[1], &mut more);
@@ -703,6 +714,75 @@ impl<'a> Bound<'a> {
                 }
             }
         }
+    }
+
+    /// At the edges of a cube the neighbours are on other sides of it.
+    fn over_edges(
+        &self,
+        at: &[Floats; 3],
+        sides: &[u32; N],
+        which: &[u32; N],
+        compare: Option<(&Floats, u32)>,
+        want: [bool; 4],
+        out: &mut [Floats; 4],
+    ) {
+        for i in 0..N {
+            let first = which[i] as usize * 6;
+            let Some(l) = self.all.get(first + sides[i] as usize) else {
+                continue;
+            };
+            let n = l.width as f32;
+            let (x, y) = (at[0][i] * n - 0.5, at[1][i] * n - 0.5);
+            let inside = |v: f32| v >= 0.0 && v < n - 1.0;
+            if inside(x) && inside(y) || !(x + y).is_finite() {
+                continue;
+            }
+            let (fx, fy) = (x.floor(), y.floor());
+            let one = |x: f32, y: f32| -> Option<[f32; 4]> {
+                let out = |v: f32| v < 0.0 || v >= n;
+                if out(x) && out(y) {
+                    return None;
+                }
+                let go = |v: f32| (v + 0.5) / n * 2.0 - 1.0;
+                let d = from_side(sides[i], go(x), go(y));
+                let (s, u, v) = side(d[0], d[1], d[2]);
+                let l = self.all.get(first + s as usize)?;
+                let w = l.width as usize;
+                let cell = |v: f32| ((v * w as f32).max(0.0) as usize).min(w - 1);
+                let mut c = l.color(cell(v) * w + cell(u));
+                if let Some((r, how)) = compare {
+                    let yes = compares(how, r[i].max(0.0).min(1.0), c[0]);
+                    c = [yes as u32 as f32, 0.0, 0.0, 1.0];
+                }
+                Some(c)
+            };
+            let four = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+            let four = four.map(|[dx, dy]| one(fx + dx, fy + dy));
+            // Three sides meet at a corner: what would be the fourth is
+            // their mean.
+            let sum = |k: usize| four.iter().flatten().map(|c| c[k]).sum::<f32>();
+            let n = four.iter().flatten().count().max(1) as f32;
+            for k in (0..4).filter(|k| want[*k]) {
+                let c = four.map(|c| c.map_or_else(|| sum(k) / n, |c| c[k]));
+                let (tx, ty) = (x - fx, y - fy);
+                let top = c[0] + (c[1] - c[0]) * tx;
+                let low = c[2] + (c[3] - c[2]) * tx;
+                out[k][i] = top + (low - top) * ty;
+            }
+        }
+    }
+}
+
+/// The way to a place of a side, from -1 to 1 each way: the reverse of
+/// [`on_side`].
+fn from_side(s: u32, u: f32, v: f32) -> [f32; 3] {
+    match s {
+        0 => [1.0, -v, -u],
+        1 => [-1.0, -v, u],
+        2 => [u, 1.0, v],
+        3 => [u, -1.0, -v],
+        4 => [u, -v, 1.0],
+        _ => [-u, -v, -1.0],
     }
 }
 
@@ -949,6 +1029,7 @@ impl Texture {
     /// Put a picture into a level, if there is room for it there.
     pub fn paste(&mut self, side: usize, level: usize, at: [i32; 3], new: &Level) -> Option<()> {
         let l = self.levels.get_mut(level)?.get_mut(side)?.as_mut()?;
+        l.mark = Mark::new();
         let fits = |a: i32, n: u32, all: u32| a >= 0 && a as i64 + n as i64 <= all as i64;
         if !fits(at[0], new.width, l.width)
             || !fits(at[1], new.height, l.height)

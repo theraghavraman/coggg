@@ -60,6 +60,92 @@ Only the newest release gets fixes.
   shows every room with what is in place; a part the system doesn't offer
   (an older Linux without Landlock, for example) is named there, and the room
   runs without it.
+- **Films and sounds are unpacked in a process of their own** (since 3.6),
+  `coggg --media`, one for each site, not in the window or the room. It gets
+  the pieces of a file from the page's room and gives back pictures and
+  sound. It loads the system's decoders and opens the loudspeaker first, then
+  goes into a sandbox:
+  - Linux: no new privileges, Landlock, and the room's list of system calls
+    with about 30 more that GStreamer and the sound server need (pipes,
+    `ioctl`, `sendmsg` and the like on what is already open; no new files or
+    connections).
+  - macOS: `sandbox_init` with a profile that allows only Apple's decoder
+    process and the sound services.
+  - Windows: as a room's, but it may use win32k, which Media Foundation
+    needs.
+
+  `coggg://processes` shows it with what is in place.
+- **The network has a process of its own** (since 5.0), `coggg --network`. It
+  looks up names, makes the connections, checks certificates and reads what servers
+  answer; the window tells it what to ask for, and adds the cookies itself. It has no
+  profile and no files (it loads the system's certificates first), and can't start
+  programs: on Linux by Landlock and seccomp, on macOS by `sandbox_init`, on Windows by a job
+  and low integrity, which keeps it from writing, not from reading. If it stops, the
+  next request starts another.
+- **The microphone** (since 5.1) is opened only after the user allows it for a site, in
+  a question drawn over the toolbar that takes no answer in its first half second. Only the page in
+  front can ask, no frame can, and the window checks that the room asks for its own site. The
+  sound goes from a process of its own, `coggg --microphone`, through the window to
+  the rooms that were allowed, and to no other. The toolbar says **Mic is on** as long as a room gets it. That
+  process has no network and no files: on Linux by Landlock and seccomp once the sound system is
+  connected, on macOS by a profile, on Windows by a job.
+- **Calls** (since 5.1) are made in `coggg --network`; rooms only say to whom. A page can't
+  use them to reach servers in the local network that a page of the internet may not ask,
+  and isn't told the computer's addresses there unless it may hear the microphone. Who
+  is on the other side is proven by the key's fingerprint that the page was given: a call is
+  as private as the site that brought both together.
+- **Cookies and passkeys are encrypted on disk** (since 5.0) with AES-256-GCM. The
+  system keeps the key (keychain, DPAPI, secret service), or a file in the profile if there
+  is no such service or the profile was named with `--profile`; the settings say which. It
+  protects a copy of the files, such as a backup. It doesn't protect from a program
+  that runs as you: that one can ask for the key too.
+- **Passkeys** (since 5.0): the window makes and uses the private key; no page and no
+  room ever has it. The signature names the site as the window knows it, so a page
+  that looks like another can't use its passkeys. The question is drawn over the toolbar,
+  where no page can draw, and takes no answer in its first half second. Eight wrong
+  PINs shut the passkeys. Frames can't ask.
+- **Warnings** (since 5.0) about names made to look like another site's, and about
+  sites on a list, if the user has chosen one. Both are looked up on the computer. The list of
+  known names is short, so no warning doesn't mean that a site is good.
+- **Updates** (since 5.0), in builds that have a key for them: a new version is taken
+  only if a list signed with that key (Ed25519) names the file, its size and its
+  SHA-256, and only if it is newer. It is checked again before it is used, and has to
+  run once before it takes the old one's place.
+- An element fills the screen only after a click or a key in its page, never
+  in a frame, and Escape always leaves.
+- **Files you choose to upload** (since 3.8): a page shows the system's dialog
+  only after a click or a key in it. The window keeps the files' paths; a
+  page, and its room, get a number for each file and its name, size, type
+  and time, never the path. Reading a file, or sending it with a form,
+  goes through the window, which checks that the number was given to that
+  page's site. A room's sandbox stays as it is: it can't open the file
+  itself.
+- **Printing** (since 3.8): a page asks to print only after a click or a key.
+  A room writes the PDF; the window saves or opens it only when it asked or
+  the page was just clicked, and only if it begins as a PDF does.
+- **Screen readers** (since 3.8): what a room tells the window of its page for
+  a screen reader is checked like the rest of what it says, and what the
+  screen reader asks goes back only to the room of the page shown.
+- **A site's own rules** (since 3.9): a page's `Content-Security-Policy` decides
+  what it loads and runs. It is checked where the page is, in its room, also
+  after redirects. Three limits: a `style` attribute that a script writes is
+  not checked, a script written with `document.write()` counts as one that
+  the page's own script brought, and nothing is reported to the site.
+- **Only `https`** (since 3.9): a site that says so in
+  `Strict-Transport-Security` gets nothing in the open any more. Only sites
+  the user goes to are remembered, so that others can't use it to know the
+  user again.
+- **`integrity`** (since 3.9): a script or style sheet that isn't the one the
+  page expects isn't used.
+- **The clipboard** (since 3.9): a page may put text on it for five seconds
+  after a click or a key, and sees what is on it only when the user pastes.
+  The window gives a room the text only right after a paste, and a password
+  never leaves its field.
+  Since 4.1 that goes for HTML, too. What is pasted into a text of the page
+  is cleaned first: no scripts, event handlers, style sheets, frames or
+  `javascript:` links.
+- **AVIF pictures** (since 3.9) are decoded by `re_rav1d`, a Rust version of
+  `dav1d` that has unchecked parts, in the page's room.
 - A page's scripts are stopped when they take too long, use too much memory or
   nest too deeply. A crash while drawing a page stops that page only; a crash
   of a room's process stops only the pages of that room.
@@ -82,10 +168,31 @@ Know these before you rely on it:
   process, as its tabs do.
 - **A page of an extension** (what its button opens, a panel) is in the
   window's process, and so are the frames in it.
-- **The window itself has no sandbox.** It holds the profile and talks to the
-  network for the rooms, so a bug in the window, in how it checks the rooms'
-  requests or in an extension's background script runs with your user
-  account's rights. CoGgg's own pages and extensions' pages run there.
+- **3D pictures are drawn in a process of their own** (since 4.3). It gets checked
+  orders, never a page's own text, and has no files, no network and no other
+  process: on Linux by Landlock and seccomp, on macOS by a profile (not tried on a
+  Mac yet), on Windows by a job and a low level of trust,
+  which keep it from writing and from starting programs, but not from reading. It does reach the card's
+  driver, so a bug in one could be used to take that process over, and from there
+  what the driver lets it do. `--no-gpu` keeps the driver out.
+- **The graphics card's driver runs in the window** (since 3.7), when CoGgg
+  draws with the card. Rooms never reach it: they send rows of pixels, whose
+  size the window checks, and nothing else for the card. A bug in a driver
+  could still be reached through what the window sends, which comes from
+  pages. `--no-gpu` keeps the driver out.
+- **Screen readers see what the page shows**, as in other browsers: text,
+  values of fields (not passwords: those are dots), links and the like go to
+  the system's screen reader while one asks.
+- **Nobody from outside has reviewed it.** What is written here was built and tested
+  by the people who make CoGgg. Until others have looked, take it as untested.
+- **The window itself has no sandbox.** It holds the profile, so a bug in the window,
+  in how it checks what the rooms and the network's process say, or in an
+  extension's background script runs with your user account's rights. CoGgg's own pages and extensions' pages run there.
+- **The decoders of films are the system's**, not CoGgg's, and are large and
+  written in C; most dangerous mistakes in browsers' handling of films were
+  found in decoders. On Linux and Windows they run inside `coggg --media`,
+  whose sandbox has to allow more than a room's. On macOS VideoToolbox runs
+  in a process of Apple's.
 - `--one-process` (or `COGGG_ONE_PROCESS=1`) runs every page in the window
   again, without rooms or a sandbox; `--no-sandbox` keeps the rooms but leaves
   out their sandbox. The headless tools (`--screenshot` and the like) always
@@ -98,10 +205,11 @@ Know these before you rely on it:
 - **Extensions are not checked by anybody.** There is no shop that looks at
   them first, and one that may "read and change every page you open" can read
   what you type there. Add only those you trust.
-- No warnings about known dangerous sites, and no memory of which sites
-  insist on `https` (HSTS).
+- No list of dangerous sites comes with CoGgg, and no list of sites that insist
+  on `https` from the start: CoGgg learns it when it has been there once.
 - A public name that points at a private address (DNS rebinding) is not
   detected.
-- Profile files, cookies included, are not encrypted.
+- Profile files other than cookies and passkeys (history, bookmarks, what sites
+  keep with `localStorage` and the like) are not encrypted.
 
 For banking and other sensitive accounts, use a mainstream browser.

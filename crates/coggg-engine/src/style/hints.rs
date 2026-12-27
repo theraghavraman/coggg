@@ -23,7 +23,7 @@ fn dim(v: &str, ignore_zero: bool) -> Option<String> {
         Size::Px(p) => Some(format!("{p}px")),
         Size::Percent(p) if ignore_zero && p == 0.0 => None,
         Size::Percent(p) => Some(format!("{p}%")),
-        Size::Calc(..) | Size::Math(_) | Size::Auto => None,
+        _ => None,
     }
 }
 
@@ -145,6 +145,17 @@ pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
             declarations: decls,
         });
     };
+    if let Some(c) = el.attr("clear").filter(|_| tag == "br") {
+        let side = match c.trim().to_ascii_lowercase().as_str() {
+            "left" => "left",
+            "right" => "right",
+            "all" | "both" => "both",
+            _ => "",
+        };
+        if !side.is_empty() {
+            push("clear", "br", vec![("clear", side.into())]);
+        }
+    }
     let attr = |name: &str| el.attr(name);
     let shown = |name: &str, v: &str| format!("{name}=\"{v}\"");
 
@@ -471,7 +482,7 @@ pub fn hints_for(doc: &Document, id: NodeId) -> Vec<Hint> {
             }
         }
         if attr("nowrap").is_some() {
-            push("nowrap", tag, vec![("white-space", "nowrap".into())]);
+            push("nowrap", tag, vec![("text-wrap-mode", "nowrap".into())]);
         }
         if let Some(table) = owning_table(doc, id) {
             let tel = doc.element(table).expect("table is an element");

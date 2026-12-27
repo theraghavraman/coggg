@@ -1,0 +1,17 @@
+[package]
+name = "coggg-media"
+description = "CoGgg's films and sounds: reads the file formats, and has the system's decoders play what is in them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Packs and unpacks voices in calls (5.1): all of it Rust, with no C and no
+# other crates.
+opus-pure = "0.2"
+
+# Media Foundation decodes, WASAPI plays: both are COM, which the windows
+# crate has the interfaces of.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia"] }

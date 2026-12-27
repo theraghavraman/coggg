@@ -112,6 +112,8 @@ pub struct Behalf {
     pub client: Option<Arc<Client>>,
     /// What servers may know of the page.
     pub policy: Policy,
+    /// What the page may load (3.9).
+    pub csp: Option<Arc<crate::csp::Csp>>,
 }
 
 /// Sites that nobody on the way can put words into the mouth of. Only they
@@ -156,6 +158,7 @@ impl Fetcher {
         let mut f = self.framed(b.framed.clone());
         f.client = b.client.clone();
         f.policy = b.policy;
+        f.csp = b.csp.clone();
         f
     }
 

@@ -361,11 +361,16 @@ fn decl_report(
     idx: usize,
     status: DeclStatus,
 ) -> DeclReport {
-    matched_report(styles, &node.matched[idx], status)
+    matched_report(styles, node, &node.matched[idx], status)
 }
 
-fn matched_report(styles: &Styles, m: &crate::style::Matched, status: DeclStatus) -> DeclReport {
-    let d = styles.declaration(m);
+fn matched_report(
+    styles: &Styles,
+    node: &crate::style::NodeStyle,
+    m: &crate::style::Matched,
+    status: DeclStatus,
+) -> DeclReport {
+    let d = styles.declaration(node, m);
     DeclReport {
         declaration: format!(
             "{}: {}{}",
@@ -373,15 +378,15 @@ fn matched_report(styles: &Styles, m: &crate::style::Matched, status: DeclStatus
             d.value,
             if d.important { " !important" } else { "" }
         ),
-        selector: styles.selector_text(m),
+        selector: styles.selector_text(node, m),
         specificity: m.specificity.to_string(),
-        location: styles.location(m),
-        origin: styles.sheets[m.sheet].origin,
+        location: styles.location(node, m),
+        origin: styles.sheet(node, m).origin,
         status,
         shorthand: d.shorthand.clone(),
-        media: styles.media_text(m),
-        media_line: styles.media_line(m),
-        media_unsupported: styles.media_unsupported(m),
+        media: styles.media_text(node, m),
+        media_line: styles.media_line(node, m),
+        media_unsupported: styles.media_unsupported(node, m),
     }
 }
 
@@ -502,7 +507,7 @@ pub fn explain(
         for m in styles.inactive_candidates(ns, prop) {
             report
                 .others
-                .push(matched_report(styles, &m, DeclStatus::MediaInactive));
+                .push(matched_report(styles, ns, &m, DeclStatus::MediaInactive));
         }
         match source {
             Source::Declared(_) => report.kind = ValueKind::Declared,
@@ -533,6 +538,6 @@ pub fn explain(
         paint_items: display.items_for(node),
         viewport_width: styles.viewport_width,
         flex_item,
-        image: layout.images.get(&node).cloned(),
+        image: layout.images.get(&node).map(|i| (**i).clone()),
     })
 }

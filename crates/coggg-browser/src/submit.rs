@@ -36,13 +36,12 @@ pub fn query(sub: &Submission, page: &'static Encoding) -> String {
 /// The body of a POST form.
 pub fn body(sub: &Submission, page: &'static Encoding) -> PostData {
     let fields = fields(sub, page);
+    let mut uploads = Vec::new();
     let (content_type, body) = match sub.enctype.as_str() {
         "multipart/form-data" => {
             let boundary = boundary(&fields);
-            (
-                format!("multipart/form-data; boundary={boundary}"),
-                multipart(&fields, &sub.files, &boundary),
-            )
+            let body = multipart(&fields, sub, &boundary, &mut uploads);
+            (format!("multipart/form-data; boundary={boundary}"), body)
         }
         "text/plain" => {
             let mut out = Vec::new();
@@ -59,7 +58,11 @@ pub fn body(sub: &Submission, page: &'static Encoding) -> PostData {
             forms::urlencode(&fields).into_bytes(),
         ),
     };
-    PostData { content_type, body }
+    PostData {
+        content_type,
+        body,
+        uploads,
+    }
 }
 
 /// A separator that isn't in any field.
@@ -80,13 +83,18 @@ fn boundary(fields: &[(Vec<u8>, Vec<u8>)]) -> String {
     }
 }
 
-fn multipart(fields: &[(Vec<u8>, Vec<u8>)], files: &[usize], boundary: &str) -> Vec<u8> {
+/// The body without the files' contents: `uploads` says where each goes
+/// (where in the body, and the window's number for the file), so that the
+/// window, which knows where the files are, can send them as it reads them.
+fn multipart(
+    fields: &[(Vec<u8>, Vec<u8>)],
+    sub: &Submission,
+    boundary: &str,
+    uploads: &mut Vec<(u64, u64)>,
+) -> Vec<u8> {
     let mut out = Vec::new();
-    for (i, (k, v)) in fields.iter().enumerate() {
-        out.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"").as_bytes(),
-        );
-        for &b in k {
+    let escaped = |out: &mut Vec<u8>, s: &[u8]| {
+        for &b in s {
             match b {
                 b'"' => out.extend_from_slice(b"%22"),
                 b'\r' => out.extend_from_slice(b"%0D"),
@@ -94,10 +102,28 @@ fn multipart(fields: &[(Vec<u8>, Vec<u8>)], files: &[usize], boundary: &str) -> 
                 _ => out.push(b),
             }
         }
+    };
+    for (i, (k, v)) in fields.iter().enumerate() {
+        out.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"").as_bytes(),
+        );
+        escaped(&mut out, k);
         out.push(b'"');
-        if files.contains(&i) {
-            // A file field with nothing chosen.
-            out.extend_from_slice(b"; filename=\"\"\r\nContent-Type: application/octet-stream");
+        if sub.files.contains(&i) {
+            let file = sub.uploads.iter().find(|u| u.0 == i);
+            out.extend_from_slice(b"; filename=\"");
+            escaped(&mut out, v);
+            out.extend_from_slice(b"\"\r\nContent-Type: ");
+            match file {
+                Some((_, _, mime)) if !mime.is_empty() => out.extend_from_slice(mime.as_bytes()),
+                _ => out.extend_from_slice(b"application/octet-stream"),
+            }
+            out.extend_from_slice(b"\r\n\r\n");
+            if let Some((_, token, _)) = file {
+                uploads.push((out.len() as u64, *token));
+            }
+            out.extend_from_slice(b"\r\n");
+            continue;
         }
         out.extend_from_slice(b"\r\n\r\n");
         out.extend_from_slice(v);

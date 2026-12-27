@@ -1,6 +1,7 @@
 //! Drawing a page's display list.
 
 use super::*;
+use crate::canvas::snap;
 use crate::compose;
 use coggg_engine::display::{DisplayItem, DisplayList, Group};
 use coggg_engine::style::visual::Matrix;
@@ -47,7 +48,7 @@ impl BrowserApp {
                 inside = &items[i..end];
                 i = (end + 1).min(items.len());
             }
-            if !item.bounds().intersects(&visible) {
+            if !item.reach().intersects(&visible) {
                 continue;
             }
             // Clip from `overflow` (document coordinates) within the page.
@@ -140,6 +141,11 @@ impl BrowserApp {
                     });
                     self.draw_frame(n, canvas, at);
                 }
+                Paint::Controls { rect } => {
+                    let Some(n) = item.node else { continue };
+                    let r = Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height);
+                    self.draw_film_controls(n, canvas, r, pr);
+                }
                 Paint::Begin(_) | Paint::End => {}
                 Paint::Image { rect, image } => {
                     let dst = Rect::new(rect.x + ox, rect.y + oy, rect.width, rect.height);
@@ -148,6 +154,10 @@ impl BrowserApp {
                         if dst.intersection(&pr).is_some() {
                             b.next_frame = Some(b.next_frame.map_or(n, |m: u64| m.min(n)));
                         }
+                    }
+                    if let (Some(_), Some(n)) = (&image.live, item.node) {
+                        let s = canvas.scale;
+                        self.film_drawn(n, dst.width * s, dst.height * s);
                     }
                     canvas.draw_image_pixels(image, pixels, dst, pr)
                 }
@@ -319,10 +329,10 @@ impl BrowserApp {
         let on = clip.intersection(&m.around(grown(area, 1.0 / own)));
         if let Some(on) = on {
             let on = (
-                (on.x * s).round() as i32,
-                (on.y * s).round() as i32,
-                (on.right() * s).round() as i32,
-                (on.bottom() * s).round() as i32,
+                snap(on.x * s) as i32,
+                snap(on.y * s) as i32,
+                snap(on.right() * s) as i32,
+                snap(on.bottom() * s) as i32,
             );
             let back = to(back);
             compose::put(
@@ -366,10 +376,10 @@ impl BrowserApp {
         }
         let corners = canvas.corners(rect, radii);
         let on = (
-            (seen.x * s).round() as i32,
-            (seen.y * s).round() as i32,
-            (seen.right() * s).round() as i32,
-            (seen.bottom() * s).round() as i32,
+            snap(seen.x * s) as i32,
+            snap(seen.y * s) as i32,
+            snap(seen.right() * s) as i32,
+            snap(seen.bottom() * s) as i32,
         );
         let back = [1.0, 0.0, -x0, 0.0, 1.0, -y0, 0.0, 0.0, 1.0];
         compose::put(&mut canvas.pixmap, &own, &back, on, g.opacity, 0);
@@ -378,7 +388,7 @@ impl BrowserApp {
 }
 
 /// Where the group whose first item is at `from` ends.
-fn end_of(items: &[DisplayItem], from: usize) -> usize {
+pub(crate) fn end_of(items: &[DisplayItem], from: usize) -> usize {
     let mut depth = 0;
     for (i, item) in items.iter().enumerate().skip(from) {
         match item.paint {
@@ -397,10 +407,10 @@ fn stretch(m: &Matrix, area: Rect) -> f32 {
     let o = m.point(x, y);
     let far = |p: (f32, f32)| ((p.0 - o.0).powi(2) + (p.1 - o.1).powi(2)).sqrt();
     let k = far(m.point(x + 1.0, y)).max(far(m.point(x, y + 1.0)));
-    // Whole numbers stay exact.
+    // The same in every part of the area, and whole numbers stay exact.
     if (k - k.round()).abs() < 1e-3 {
         k.round()
     } else {
-        k
+        (k * 2048.0).round() / 2048.0
     }
 }

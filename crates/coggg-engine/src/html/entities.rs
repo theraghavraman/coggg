@@ -1,117 +1,69 @@
-//! Named character references. CoGgg ships the common subset rather than the
-//! full 2,000-entry table; unknown names are left as literal text.
+//! Character references: `&amp;`, `&eacute`, `&#8217;`.
 
-const TABLE: &[(&str, &str)] = &[
-    ("amp", "&"),
-    ("lt", "<"),
-    ("gt", ">"),
-    ("quot", "\""),
-    ("apos", "'"),
-    ("nbsp", "\u{A0}"),
-    ("copy", "©"),
-    ("reg", "®"),
-    ("trade", "™"),
-    ("mdash", "—"),
-    ("ndash", "–"),
-    ("hellip", "…"),
-    ("middot", "·"),
-    ("bull", "•"),
-    ("times", "×"),
-    ("divide", "÷"),
-    ("laquo", "«"),
-    ("raquo", "»"),
-    ("lsquo", "‘"),
-    ("rsquo", "’"),
-    ("ldquo", "“"),
-    ("rdquo", "”"),
-    ("larr", "←"),
-    ("rarr", "→"),
-    ("uarr", "↑"),
-    ("darr", "↓"),
-    ("harr", "↔"),
-    ("deg", "°"),
-    ("plusmn", "±"),
-    ("para", "¶"),
-    ("sect", "§"),
-    ("euro", "€"),
-    ("pound", "£"),
-    ("yen", "¥"),
-    ("cent", "¢"),
-    ("frac12", "½"),
-    ("frac14", "¼"),
-    ("frac34", "¾"),
-    ("eacute", "é"),
-    ("egrave", "è"),
-    ("aacute", "á"),
-    ("agrave", "à"),
-    ("ouml", "ö"),
-    ("uuml", "ü"),
-    ("auml", "ä"),
-    ("szlig", "ß"),
-    ("check", "✓"),
-    ("hearts", "♥"),
-    ("star", "☆"),
-    ("ensp", "\u{2002}"),
-    ("emsp", "\u{2003}"),
-    ("thinsp", "\u{2009}"),
-    ("zwnj", "\u{200C}"),
-    ("zwj", "\u{200D}"),
-    ("shy", "\u{AD}"),
-];
+use super::entity_table::TABLE;
 
-pub fn lookup(name: &str) -> Option<&'static str> {
-    TABLE.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
-}
-
-/// Names that browsers also accept without the trailing semicolon.
-pub fn legacy_without_semicolon(name: &str) -> bool {
-    matches!(
-        name,
-        "amp"
-            | "lt"
-            | "gt"
-            | "quot"
-            | "nbsp"
-            | "copy"
-            | "reg"
-            | "laquo"
-            | "raquo"
-            | "middot"
-            | "deg"
-    )
-}
-
-/// Numeric references in 0x80..=0x9F map to Windows-1252, per the spec.
-pub fn windows_1252(n: u32) -> Option<char> {
-    let c = match n {
-        0x80 => '€',
-        0x82 => '‚',
-        0x83 => 'ƒ',
-        0x84 => '„',
-        0x85 => '…',
-        0x86 => '†',
-        0x87 => '‡',
-        0x88 => 'ˆ',
-        0x89 => '‰',
-        0x8A => 'Š',
-        0x8B => '‹',
-        0x8C => 'Œ',
-        0x8E => 'Ž',
-        0x91 => '‘',
-        0x92 => '’',
-        0x93 => '“',
-        0x94 => '”',
-        0x95 => '•',
-        0x96 => '–',
-        0x97 => '—',
-        0x98 => '˜',
-        0x99 => '™',
-        0x9A => 'š',
-        0x9B => '›',
-        0x9C => 'œ',
-        0x9E => 'ž',
-        0x9F => 'Ÿ',
-        _ => return None,
+/// The longest name that `text` begins with, and what it stands for. The
+/// name has its semicolon if it was written with one.
+pub fn longest(text: &str) -> Option<(&'static str, &'static str)> {
+    let ends = |c: char| !c.is_ascii_alphanumeric();
+    let end = match text.find(ends) {
+        Some(i) if text[i..].starts_with(';') => i + 1,
+        Some(i) => i,
+        None => text.len(),
     };
-    Some(c)
+    let mut run = &text[..end];
+    // What `run` begins with comes before it in the table. If the nearest
+    // one before it isn't that, only what the two share can still fit.
+    loop {
+        let after = TABLE.partition_point(|(n, _)| *n <= run);
+        let found = TABLE[..after].last()?;
+        let same = shared(found.0, run);
+        if same == found.0.len() {
+            return Some(*found);
+        }
+        run = &run[..same];
+    }
+}
+
+/// How many letters two names begin with that are the same.
+fn shared(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count()
+}
+
+/// The character with this number, as the standard mends wrong ones.
+pub fn numbered(n: u32) -> char {
+    match n {
+        0 => '\u{FFFD}',
+        0x80..=0x9F => windows_1252(n),
+        _ => char::from_u32(n).unwrap_or('\u{FFFD}'),
+    }
+}
+
+/// Old pages count the characters from 0x80 to 0x9F as Windows does.
+fn windows_1252(n: u32) -> char {
+    const LIST: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
+        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
+        'ž', 'Ÿ',
+    ];
+    LIST[(n - 0x80) as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_longest_name() {
+        assert!(TABLE.is_sorted_by_key(|e| e.0));
+        let name = |s| longest(s).map(|e| e.0);
+        assert_eq!(name("amp;x"), Some("amp;"));
+        assert_eq!(name("ampx"), Some("amp"));
+        assert_eq!(name("notit;"), Some("not"));
+        assert_eq!(name("notin;"), Some("notin;"));
+        assert_eq!(name("notinva;"), Some("notinva;"));
+        assert_eq!(name("nope"), None);
+        assert_eq!(name(""), None);
+        assert_eq!(name("é"), None);
+    }
 }

@@ -1,10 +1,14 @@
 //! Update check (CoGgg 2.0): `coggg://update`.
 //!
-//! CoGgg never checks by itself. Opening `coggg://update` shows the
-//! version you have; the "Check now" link (`coggg://update?check=1`) asks
-//! the project's GitHub Releases for the newest release, once, and says
-//! whether it is newer. CoGgg doesn't download or install anything: the
-//! page links to the release so you can get it yourself.
+//! Opening `coggg://update` shows the version you have; the "Check now" link
+//! (`coggg://update?check=1`) asks the project's GitHub Releases for the
+//! newest release, once, and says whether it is newer.
+//!
+//! A build that knows the key of whoever publishes it (`COGGG_UPDATE_KEY`,
+//! 5.0) also looks once a day, unless the user says no in the settings, gets
+//! the new version and uses it at the next start. It takes only what is
+//! signed with that key: see [`Manifest`], and `update.rs` in coggg-shell
+//! for the rest. Builds without a key do none of this.
 
 use std::cmp::Ordering;
 use std::io::Read;
@@ -18,6 +22,16 @@ pub const UPDATE_REPO: &str = match option_env!("COGGG_UPDATE_REPO") {
 
 /// The version of this build.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The public key that updates are signed with: 32 bytes of
+/// Ed25519, in hex. `coggg --update-key` makes one.
+pub const UPDATE_KEY: Option<&str> = match option_env!("COGGG_UPDATE_KEY") {
+    Some(k) if !k.is_empty() => Some(k),
+    _ => None,
+};
+
+/// The list of a release's files, which is one of them.
+pub const MANIFEST: &str = "coggg-update.txt";
 
 /// Largest reply read from the releases service.
 const MAX_REPLY: u64 = 1024 * 1024;
@@ -147,20 +161,34 @@ pub fn judge(current: &str, tag: &str) -> Check {
     }
 }
 
+/// Where a release's files are, but for its tag and their names.
+pub fn files_url() -> String {
+    std::env::var("COGGG_UPDATE_FILES")
+        .unwrap_or_else(|_| format!("https://github.com/{UPDATE_REPO}/releases/download"))
+}
+
 /// Ask the releases service once. Blocking; runs with the page load.
 pub fn check(fetcher: &crate::Fetcher, url: &url::Url) -> Check {
+    match newest(fetcher, url) {
+        Ok(tag) => judge(VERSION, &tag),
+        Err(why) => Check::Failed(why),
+    }
+}
+
+/// The tag of the newest release.
+pub fn newest(fetcher: &crate::Fetcher, url: &url::Url) -> Result<String, String> {
     let mut ask = fetcher.to_send("GET", url, url, 0);
     ask.idle = std::time::Duration::from_secs(15);
     let accept = ("Accept".into(), "application/vnd.github+json".into());
     ask.headers.push(accept);
     let reply = match fetcher.client_http().send(&ask) {
         Ok(r) => r,
-        Err(e) => return Check::Failed(format!("Couldn't reach the releases service ({e}).")),
+        Err(e) => return Err(format!("Couldn't reach the releases service ({e}).")),
     };
     match reply.status {
         200..=299 => {}
-        404 => return Check::Failed("No release has been published yet.".into()),
-        code => return Check::Failed(format!("The releases service answered with error {code}.")),
+        404 => return Err("No release has been published yet.".into()),
+        code => return Err(format!("The releases service answered with error {code}.")),
     }
     let mut body = String::new();
     if reply
@@ -169,12 +197,157 @@ pub fn check(fetcher: &crate::Fetcher, url: &url::Url) -> Check {
         .read_to_string(&mut body)
         .is_err()
     {
-        return Check::Failed("The releases service sent a reply CoGgg can't read.".into());
+        return Err("The releases service sent a reply CoGgg can't read.".into());
     }
-    match tag_from_reply(&body) {
-        Some(tag) => judge(VERSION, &tag),
-        None => Check::Failed("The releases service sent a reply without a version.".into()),
+    tag_from_reply(&body)
+        .ok_or_else(|| "The releases service sent a reply without a version.".into())
+}
+
+/// What a release has for updates, signed: the version, and for each system
+/// the file, its size and its SHA-256.
+///
+/// ```text
+/// coggg-update 1
+/// version 5.0.1
+/// file linux-x86_64 coggg-5.0.1-linux-x86_64.tar.gz 12345678 4f5e…
+/// signature 9a8b…
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub version: String,
+    pub files: Vec<UpdateFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateFile {
+    /// `linux-x86_64`, `windows-x64` or `macos-universal`.
+    pub system: String,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+fn hex(b: &[u8]) -> String {
+    crate::passkeys::hex(b)
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let one = |c: &[u8]| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok();
+    s.len()
+        .is_multiple_of(2)
+        .then(|| s.as_bytes().chunks(2).map(one).collect())?
+}
+
+pub fn sha256(b: &[u8]) -> String {
+    hex(ring::digest::digest(&ring::digest::SHA256, b).as_ref())
+}
+
+impl Manifest {
+    fn body(&self) -> String {
+        let mut t = format!("coggg-update 1\nversion {}\n", self.version);
+        for f in &self.files {
+            t += &format!("file {} {} {} {}\n", f.system, f.name, f.size, f.sha256);
+        }
+        t
     }
+
+    /// Written with the private key, as [`new_key`] gave it.
+    pub fn sign(&self, private: &str) -> Result<String, String> {
+        let bad = "that is not a key for updates";
+        let key = unhex(private.trim()).ok_or(bad)?;
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(&key).map_err(|_| bad)?;
+        let body = self.body();
+        let s = key.sign(body.as_bytes());
+        Ok(format!("{body}signature {}\n", hex(s.as_ref())))
+    }
+
+    /// Read it, if `public` signed it.
+    pub fn read(text: &str, public: &str) -> Result<Manifest, String> {
+        let bad = || "the list of the update's files isn't signed by whoever makes CoGgg";
+        let at = text.rfind("signature ").ok_or_else(bad)?;
+        let (body, signature) = text.split_at(at);
+        let signature = unhex(signature["signature ".len()..].trim()).ok_or_else(bad)?;
+        let key = unhex(public.trim()).ok_or_else(bad)?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+            .verify(body.as_bytes(), &signature)
+            .map_err(|_| bad())?;
+        let mut m = Manifest {
+            version: String::new(),
+            files: Vec::new(),
+        };
+        let plain = |s: &str| {
+            let fine = |c: char| c.is_ascii_alphanumeric() || "._-+".contains(c);
+            !s.is_empty() && !s.starts_with('.') && s.chars().all(fine)
+        };
+        for line in body.lines() {
+            let w: Vec<&str> = line.split(' ').collect();
+            match w[..] {
+                ["version", v] if Version::parse(v).is_some() => m.version = v.into(),
+                ["file", system, name, size, sum] if plain(name) => m.files.push(UpdateFile {
+                    system: system.into(),
+                    name: name.into(),
+                    size: size.parse().map_err(|_| bad())?,
+                    sha256: sum.into(),
+                }),
+                ["coggg-update", "1"] => {}
+                _ => return Err("the list of the update's files can't be read".into()),
+            }
+        }
+        match m.version.is_empty() {
+            true => Err("the list of the update's files has no version".into()),
+            false => Ok(m),
+        }
+    }
+}
+
+/// A new pair of keys: the private one, to be kept, and the public one.
+pub fn new_key() -> Option<(String, String)> {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let rng = ring::rand::SystemRandom::new();
+    let key = Ed25519KeyPair::generate_pkcs8(&rng).ok()?;
+    let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).ok()?;
+    Some((hex(key.as_ref()), hex(pair.public_key().as_ref())))
+}
+
+/// How far an update is, for the page.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Progress {
+    /// This build doesn't get updates by itself.
+    #[default]
+    ByHand,
+    /// It does; nothing newer was seen.
+    Looks,
+    /// The user doesn't want it.
+    Off,
+    Getting(String),
+    /// It is used at the next start.
+    Ready(String),
+    /// CoGgg may not write where it is installed.
+    CantReplace(String),
+    Failed(String),
+}
+
+static PROGRESS: std::sync::Mutex<Progress> = std::sync::Mutex::new(Progress::ByHand);
+
+pub fn progress() -> Progress {
+    PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn set_progress(p: Progress) {
+    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
+
+fn progress_html() -> String {
+    let t = match progress() {
+        Progress::ByHand => return String::new(),
+        Progress::Looks => "CoGgg looks for a new version once a day, and uses it at the next start. You can turn that off in the <a href=\"coggg://settings\">settings</a>.".into(),
+        Progress::Off => "CoGgg doesn't look for new versions by itself. You can change that in the <a href=\"coggg://settings\">settings</a>.".into(),
+        Progress::Getting(v) => format!("CoGgg {} is being downloaded.", escape(&v)),
+        Progress::Ready(v) => format!("<b>CoGgg {} is ready.</b> It is used the next time you start CoGgg, once all its windows are closed.", escape(&v)),
+        Progress::CantReplace(v) => format!("CoGgg {} is there, but CoGgg may not replace itself where it is installed. Get it in the way you installed this one.", escape(&v)),
+        Progress::Failed(why) => format!("The last automatic update didn't work: {}.", escape(&why)),
+    };
+    format!("<p id=\"progress\">{t}</p>")
 }
 
 fn escape(s: &str) -> String {
@@ -191,10 +364,14 @@ pub fn page_html(check: &Check) -> String {
         Check::NotChecked => (
             "Updates".to_string(),
             format!(
-                "<p>CoGgg checks only when you ask. Checking sends one request to \
+                "<p>{when}Checking sends one request to \
                  GitHub for the newest release of <span class=\"mono\">{repo}</span>.</p>\
                  <p><a class=\"btn\" href=\"coggg://update?check=1\">Check now</a></p>",
-                repo = escape(UPDATE_REPO)
+                repo = escape(UPDATE_REPO),
+                when = match progress() {
+                    Progress::ByHand => "CoGgg checks only when you ask. ",
+                    _ => "",
+                },
             ),
             "#2563eb",
         ),
@@ -211,9 +388,13 @@ pub fn page_html(check: &Check) -> String {
             format!(
                 "<p><a class=\"btn\" href=\"{releases}/tag/{t}\">Open the release page</a></p>\
                  <p class=\"hint\">Download the file for your computer there and replace this \
-                 copy of CoGgg. CoGgg doesn't download or install updates by itself. Your \
+                 copy of CoGgg. {alone}Your \
                  profile (history, bookmarks, cookies) stays as it is.</p>",
-                t = escape(tag)
+                t = escape(tag),
+                alone = match progress() {
+                    Progress::ByHand => "This build doesn't download or install updates by itself. ",
+                    _ => "",
+                }
             ),
             "#d97706",
         ),
@@ -239,8 +420,10 @@ h1 {{ font-size: 24px; margin: 0 0 12px 0; }}
 <h1>{title}</h1>
 <p>You have CoGgg <span class="mono">{version}</span>.</p>
 {body}
+{progress}
 </div></body></html>"#,
         version = VERSION,
+        progress = progress_html(),
     )
 }
 
@@ -260,6 +443,38 @@ mod tests {
         assert_eq!(v("v2.0.0"), v("2.0.0"));
         assert!(Version::parse("latest").is_none());
         assert!(Version::parse("2.0.0-").is_none());
+    }
+
+    #[test]
+    fn only_what_is_signed_is_taken() {
+        let (private, public) = new_key().unwrap();
+        let m = Manifest {
+            version: "5.0.1".into(),
+            files: vec![UpdateFile {
+                system: "linux-x86_64".into(),
+                name: "coggg-5.0.1-linux-x86_64.tar.gz".into(),
+                size: 3,
+                sha256: sha256(b"abc"),
+            }],
+        };
+        let text = m.sign(&private).unwrap();
+        assert_eq!(Manifest::read(&text, &public).unwrap(), m);
+        for bad in [
+            text.replace("5.0.1", "5.0.2"),
+            text.replace(" 3 ", " 4 "),
+            text.replace("signature ", "signature 00"),
+            format!("version 9.0.0\n{text}"),
+            m.body(),
+            String::new(),
+        ] {
+            assert!(Manifest::read(&bad, &public).is_err(), "{bad}");
+        }
+        let other = new_key().unwrap();
+        assert!(Manifest::read(&text, &other.1).is_err());
+        // Even signed, a file is only a name.
+        let mut m = m;
+        m.files[0].name = "../x".into();
+        assert!(Manifest::read(&m.sign(&private).unwrap(), &public).is_err());
     }
 
     #[test]

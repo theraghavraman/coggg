@@ -111,11 +111,34 @@ globalThis.__c_dom = function (nat, page) {
     set valueAsDate(d) { this.value = d === null ? "" : this.type === "month" ? d.toISOString().slice(0, 7) : written(this.type, +d); },
     stepUp(n = 1) { stepped(this, n); }, stepDown(n = 1) { stepped(this, -n); },
     get indeterminate() { return nat.mixed(this[ID]); }, set indeterminate(v) { nat.mixed(this[ID], !!v); },
-    get files() { return this.type === "file" ? noFiles : null; }, set files(v) {},
-    showPicker() {},
+    get files() { return this.type === "file" ? filesOf(this) : null; }, set files(v) {},
+    showPicker() {
+      if (!this.isConnected) throw new DOMException("The field isn't in the page", "InvalidStateError");
+      if (attr(this, "disabled") !== null || (attr(this, "readonly") !== null && this.type !== "file")) throw new DOMException("The field can't be changed", "InvalidStateError");
+      if (!nat.env("byHand")) throw new DOMException("A page can show a picker only when somebody clicks or presses a key", "NotAllowedError");
+      if (this.type === "file") nat.pick(this[ID]);
+    },
   });
-  class FileList extends NodeList { get [Symbol.toStringTag]() { return "FileList"; } }
-  const noFiles = new FileList();
+  // The files the user chose, as File objects: the same list until they
+  // choose others.
+  class FileList {
+    #all;
+    constructor(k, all) { if (k !== ID) throw new TypeError("Illegal constructor"); this.#all = all; all.forEach((f, i) => Object.defineProperty(this, i, { value: f, enumerable: true })); }
+    get length() { return this.#all.length; }
+    item(i) { return this.#all[i >>> 0] ?? null; }
+    *[Symbol.iterator]() { yield* this.#all; }
+    get [Symbol.toStringTag]() { return "FileList"; }
+  }
+  const lists = new WeakMap();
+  const filesOf = (el) => {
+    const raw = nat.files(el[ID]) || [], key = raw.join("\u0001"), had = lists.get(el);
+    if (had && had.key === key) return had.list;
+    const all = [];
+    for (let i = 0; i + 5 < raw.length; i += 6) all.push(page.picked(raw.slice(i, i + 6)));
+    const list = new FileList(ID, all);
+    lists.set(el, { key, list });
+    return list;
+  };
 
   // The labels of a field, and the field of a label.
   const LABELLED = "button, input:not([type=hidden]), meter, output, progress, select, textarea";
@@ -217,7 +240,7 @@ globalThis.__c_dom = function (nat, page) {
     // `remove()` takes the list itself away, `remove(2)` a choice.
     remove(...i) { if (!i.length) return Node.prototype.remove.call(this); const o = this.options[i[0]]; if (o) o.remove(); },
     namedItem(n) { return this.options.namedItem(n); },
-    get selectedIndex() { const l = this.options, i = l.findIndex((o) => o.selected); return i < 0 && !this.multiple && !(attr(this, "size") > 1) && l.length ? l.findIndex((o) => !o.matches(":disabled, optgroup[disabled] *")) : i; },
+    get selectedIndex() { const l = [...this.options], i = this.multiple ? l.findIndex((o) => o.selected) : l.findLastIndex((o) => o.selected); return i < 0 && !this.multiple && !(attr(this, "size") > 1) && l.length ? l.findIndex((o) => !o.matches(":disabled, optgroup[disabled] *")) : i; },
     set selectedIndex(v) { [...this.options].forEach((o, j) => { o.selected = j === v; }); },
     *[Symbol.iterator]() { yield* this.options; },
   });
@@ -321,6 +344,64 @@ globalThis.__c_dom = function (nat, page) {
     close(v) { close(this, v); },
     requestClose(v) { if (this.open && dispatchEvent(this, new Event("cancel", { cancelable: true }))) close(this, v); },
   });
+  // ------------------------------------------------ filling the screen
+  // Only after a click or a key, and the window goes along: it leaves its
+  // toolbar out while an element fills the screen.
+  let full = null;
+  const fullEvent = (el, type) => dispatchEvent(el.isConnected ? el : document, new Event(type, { bubbles: true, composed: true }));
+  const fullOk = () => !nat.env("noFull");
+  const unfull = () => {
+    const el = full;
+    if (!el) return false;
+    full = null;
+    nat.full(-1);
+    later(() => fullEvent(el, "fullscreenchange"));
+    return true;
+  };
+  function requestFullscreen() {
+    const el = this;
+    return new Promise((ok, no) => {
+      const why = !el.isConnected ? "The element is not on the page"
+        : !nat.env("byHand") ? "A page can fill the screen only when somebody clicks or presses a key"
+        : !fullOk() ? "This frame may not fill the screen"
+        : el.localName === "dialog" && el.matches(":modal") ? "A modal dialog can't fill the screen"
+        : el.namespaceURI !== "http://www.w3.org/1999/xhtml" && el.localName !== "svg" ? "This element can't fill the screen" : "";
+      if (why) { later(() => { fullEvent(el, "fullscreenerror"); no(new TypeError(why)); }); return; }
+      const was = full;
+      if (was === el) { later(ok); return; }
+      full = el;
+      nat.full(el[ID]);
+      later(() => { if (was) fullEvent(was, "fullscreenchange"); fullEvent(el, "fullscreenchange"); ok(); });
+    });
+  }
+  function exitFullscreen() {
+    return new Promise((ok, no) => {
+      if (!full) { no(new TypeError("Nothing fills the screen")); return; }
+      unfull();
+      later(ok);
+    });
+  }
+  const fullNow = () => (full && !full.isConnected ? (unfull(), null) : full);
+  add(Element, { requestFullscreen, webkitRequestFullscreen: requestFullscreen, webkitRequestFullScreen: requestFullscreen });
+  add(Document, {
+    get fullscreenEnabled() { return this[ID] === 0 && fullOk(); },
+    get webkitFullscreenEnabled() { return this.fullscreenEnabled; },
+    get fullscreenElement() { return this[ID] === 0 ? page.components().retarget(fullNow(), document) : null; },
+    get webkitFullscreenElement() { return this.fullscreenElement; },
+    get webkitCurrentFullScreenElement() { return this.fullscreenElement; },
+    get fullscreen() { return this.fullscreenElement !== null; },
+    get webkitIsFullScreen() { return this.fullscreen; },
+    exitFullscreen, webkitExitFullscreen: exitFullscreen, webkitCancelFullScreen: exitFullscreen,
+  });
+  for (const on of [Element.prototype, Document.prototype]) for (const t of ["fullscreenchange", "fullscreenerror"]) {
+    const store = new WeakMap();
+    Object.defineProperty(on, "on" + t, {
+      get() { return store.get(this) ?? null; },
+      set(f) { const was = store.get(this); if (was) this.removeEventListener(t, was); f = typeof f === "function" ? f : null; store.set(this, f); if (f) this.addEventListener(t, f); },
+      enumerable: true, configurable: true,
+    });
+  }
+
   // What a button does with a popover or dialog; true if it had to do so.
   const press = (el) => { const l = nat.open(el[ID], "press", -1); if (l === null) return false; tell(l); return true; };
 
@@ -426,13 +507,16 @@ globalThis.__c_dom = function (nat, page) {
     comparePoint(n, o) { if (!(n instanceof Node)) throw new TypeError("The first value is not a Node"); if (n.getRootNode() !== this.startContainer.getRootNode()) throw new DOMException("The place is in another tree", "WrongDocumentError"); o = point(n, o); return order(n, o, this.startContainer, this.startOffset) < 0 ? -1 : order(n, o, this.endContainer, this.endOffset) > 0 ? 1 : 0; }
     isPointInRange(n, o) { if (!(n instanceof Node)) throw new TypeError("The first value is not a Node"); return n.getRootNode() === this.startContainer.getRootNode() && this.comparePoint(n, o) === 0; }
     intersectsNode(n) { const p = n.parentNode; if (n.getRootNode() !== this.startContainer.getRootNode()) return false; if (!p) return true; const i = indexOf(n); return order(p, i, this.endContainer, this.endOffset) < 0 && order(p, i + 1, this.startContainer, this.startOffset) > 0; }
-    createContextualFragment(html) { const f = document.createDocumentFragment(); nat.setInnerHTML(f[ID], String(html), true); return f; }
-    // The boxes of the elements the range has a part of.
+    createContextualFragment(html) { let f = document.createDocumentFragment(), n = this.startContainer; if (n.nodeType !== 1) n = n.parentElement; const e = n && n.localName !== "html" ? n.cloneNode(false) : document.createElement("body"); nat.setInnerHTML(e[ID], String(html), true); while (e.firstChild) f.appendChild(e.firstChild); return f; }
+    // The boxes of the elements that are in it as a whole, and of the text.
     getClientRects() {
-      const n = this.startContainer, one = (e) => { const r = nat.rect(e[ID]); return r ? [new DOMRect(r[0], r[1], r[2], r[3])] : []; };
-      if (this.startContainer === this.endContainer && n.nodeType === 1 && !this.collapsed) { const l = [...n.childNodes].slice(this.startOffset, this.endOffset); if (l.some((c) => c.nodeType === 1)) return l.flatMap((c) => (c.nodeType === 1 ? one(c) : [])); }
-      const e = n.nodeType === 1 ? n : n.parentElement;
-      return e ? one(e) : [];
+      const a = this.startContainer, b = this.endContainer, l = [];
+      if (!a.isConnected) return l;
+      const host = page.scope(this.commonAncestorContainer);
+      const v = this.collapsed ? (isText(a) ? nat.caretBox(a[ID], this.startOffset, false, host) : null) : nat.textBoxes(a[ID], this.startOffset, b[ID], this.endOffset, host);
+      for (let i = 0; v && i < v.length; i += 4) l.push(new DOMRect(v[i], v[i + 1], this.collapsed ? 0 : v[i + 2], v[i + 3]));
+      if (a === b && a.nodeType === 1 && !this.collapsed && !l.length) for (const c of [...a.childNodes].slice(this.startOffset, this.endOffset)) if (c.nodeType === 1) { const r = nat.rect(c[ID]); if (r) l.push(new DOMRect(r[0], r[1], r[2], r[3])); }
+      return l;
     }
     getBoundingClientRect() {
       const l = this.getClientRects();
@@ -452,11 +536,19 @@ globalThis.__c_dom = function (nat, page) {
   }
   constants(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
 
-  // The selection scripts make. What a person marks is CoGgg's own.
+  // What is marked in the page, by scripts or by a person.
+  let marks;
   class Selection {
-    #r = null; #back = false; #told = false;
+    #r = null; #back = false; #told = false; #up = false; #sent = "";
+    static {
+      // The caret stands at the end of a line that goes on below.
+      marks = { up: () => selection.#up, set: (a, i, b, j, up = false) => { const s = selection, same = s.#r && s.anchorNode === a && s.anchorOffset === i && s.focusNode === b && s.focusOffset === j; if (!same) s.setBaseAndExtent(a, i, b, j); s.#up = up; },
+        // What is marked now, for the window, if it doesn't know yet.
+        news() { const s = selection, r = s.#r, v = r && r.startContainer.isConnected && r.endContainer.isConnected ? [s.anchorNode[ID], s.anchorOffset, 0, s.focusNode[ID], s.focusOffset, s.#up ? 1 : 0].join(" ") : ""; if (v !== s.#sent) { s.#sent = v; page.out("marked", v); } },
+        known(v) { selection.#sent = v; } };
+    }
     constructor(k) { if (k !== ID) throw new TypeError("Illegal constructor"); }
-    #set(r, back = false) { this.#r = r; this.#back = back; if (!this.#told) { this.#told = true; later(() => { this.#told = false; dispatchEvent(document, new Event("selectionchange")); }); } }
+    #set(r, back = false) { this.#up = false; this.#r = r; this.#back = back; if (!this.#told) { this.#told = true; later(() => { this.#told = false; dispatchEvent(document, new Event("selectionchange")); }); } if (r) page.marked(); }
     get rangeCount() { return this.#r ? 1 : 0; }
     get isCollapsed() { return !this.#r || this.#r.collapsed; }
     get type() { return !this.#r ? "None" : this.#r.collapsed ? "Caret" : "Range"; }
@@ -480,7 +572,7 @@ globalThis.__c_dom = function (nat, page) {
     containsNode(n, partly) { const r = this.#r; if (!r || !n.parentNode) return false; if (partly) return r.intersectsNode(n); const i = indexOf(n); return r.isPointInRange(n.parentNode, i) && r.isPointInRange(n.parentNode, i + 1); }
     deleteFromDocument() { if (this.#r) this.#r.deleteContents(); }
     getComposedRanges() { return this.#r ? [new StaticRange(this.#r)] : []; }
-    modify() {}
+    modify(alter, direction, by) { page.modify(alter, direction, by); }
     toString() { return this.#r ? this.#r.toString() : ""; }
     get [Symbol.toStringTag]() { return "Selection"; }
   }
@@ -549,16 +641,8 @@ globalThis.__c_dom = function (nat, page) {
     get high() { return real(this, "high", this.max); }, set high(v) { put(this, "high", v); }, get optimum() { return real(this, "optimum", (this.min + this.max) / 2); }, set optimum(v) { put(this, "optimum", v); },
   });
   add(C.HTMLLIElement, { get value() { return parseInt(attr(this, "value"), 10) || 0; }, set value(v) { put(this, "value", Math.trunc(v) || 0); } });
-  add(HTMLImageElement, { get currentSrc() { return this.src; }, get loading() { return /^lazy$/i.test(attr(this, "loading") || "") ? "lazy" : "eager"; }, set loading(v) { put(this, "loading", v); }, get x() { return Math.round(this.getBoundingClientRect().x + page.scrollX()); }, get y() { return Math.round(this.getBoundingClientRect().y + nat.env("scrollY")); } });
+  add(HTMLImageElement, { get loading() { return /^lazy$/i.test(attr(this, "loading") || "") ? "lazy" : "eager"; }, set loading(v) { put(this, "loading", v); }, get x() { return Math.round(this.getBoundingClientRect().x + page.scrollX()); }, get y() { return Math.round(this.getBoundingClientRect().y + nat.env("scrollY")); } });
   add(C.HTMLMapElement, { get areas() { return page.elements(nat.qsa(this[ID], "area")); } });
-  // Films and sounds: what a player looks at before it finds that it can't.
-  const media = new WeakMap(), of = (m) => kept(media, m, () => ({ volume: 1, playbackRate: 1, defaultPlaybackRate: 1, muted: attr(m, "muted") !== null, srcObject: null, preservesPitch: true }));
-  class TimeRanges { get length() { return 0; } start() { throw bad("part"); } end() { throw bad("part"); } }
-  for (const k of ["volume", "playbackRate", "defaultPlaybackRate", "muted", "srcObject", "preservesPitch"]) add(C.HTMLMediaElement, { get [k]() { return of(this)[k]; }, set [k](v) { if (k === "volume" && !(v >= 0 && v <= 1)) throw new DOMException("The volume is from 0 to 1", "IndexSizeError"); of(this)[k] = v; if (k === "volume" || k === "muted") later(() => dispatchEvent(this, new Event("volumechange"))); } });
-  add(C.HTMLMediaElement, { get buffered() { return new TimeRanges(); }, get played() { return new TimeRanges(); }, get seekable() { return new TimeRanges(); }, get error() { return null; }, get ended() { return false; }, get seeking() { return false; }, get networkState() { return attr(this, "src") === null && !this.querySelector("source") ? 0 : 3; }, get currentSrc() { return ""; }, get textTracks() { return []; } });
-  add(C.HTMLVideoElement, { get videoWidth() { return 0; }, get videoHeight() { return 0; } });
-  constants(C.HTMLMediaElement, { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 });
-
   // What a custom element knows about itself.
   const internals = new WeakMap();
   // The states it says it is in, for `:state()`.
@@ -631,10 +715,8 @@ globalThis.__c_dom = function (nat, page) {
   add(Element, { getHTML() { return this.innerHTML; }, setHTMLUnsafe(h) { this.innerHTML = h; }, scrollIntoViewIfNeeded() { this.scrollIntoView(); }, moveBefore: undefined });
   delete Element.prototype.moveBefore;
   add(Document, {
-    elementFromPoint(x, y) { return this[ID] === 0 ? wrap(nat.at(Number(x), Number(y))) : null; },
-    elementsFromPoint(x, y) { const l = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) l.push(e); return l; },
-    get fullscreenEnabled() { return false; }, exitFullscreen() { return Promise.reject(new TypeError("Nothing fills the screen")); }, get pictureInPictureEnabled() { return false; },
-    queryCommandSupported() { return false; }, queryCommandEnabled() { return false; }, queryCommandState() { return false; }, queryCommandIndeterm() { return false; }, queryCommandValue() { return ""; },
+    get pictureInPictureEnabled() { return false; },
+    queryCommandSupported(c) { return /^(copy|cut)$/i.test(c); }, queryCommandEnabled(c) { return /^(copy|cut)$/i.test(c) && !!nat.env("byHand"); }, queryCommandState() { return false; }, queryCommandIndeterm() { return false; }, queryCommandValue() { return ""; },
     get plugins() { return this.embeds; }, hasStorageAccess() { return Promise.resolve(true); },
   });
   add(more.api.CompositionEvent, { initCompositionEvent(t, b, c, v, d) { this.initUIEvent(t, b, c, v); this.data = d; } });
@@ -693,7 +775,7 @@ globalThis.__c_dom = function (nat, page) {
   [...cellNames.map((k, i) => [k, i]), ["a", 0], ["b", 1], ["c", 4], ["d", 5], ["e", 12], ["f", 13]].forEach(([k, i]) => { Object.defineProperty(DOMMatrixReadOnly.prototype, k, { get() { return this._m[i]; }, configurable: true }); Object.defineProperty(DOMMatrix.prototype, k, { get() { return this._m[i]; }, set(v) { this._m[i] = Number(v); }, configurable: true }); });
 
   return {
-    api: { ValidityState, RadioNodeList, HTMLFormControlsCollection, HTMLOptionsCollection, FileList, AbstractRange, StaticRange, Range, Selection, ElementInternals, CustomStateSet, CustomStateSet: Set, TimeRanges, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix },
-    selection, tell, press, extra, texts,
+    api: { ValidityState, RadioNodeList, HTMLFormControlsCollection, HTMLOptionsCollection, FileList, AbstractRange, StaticRange, Range, Selection, ElementInternals, CustomStateSet, CustomStateSet: Set, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix },
+    selection, marks, tell, press, extra, texts, full: fullNow, unfull,
   };
 };

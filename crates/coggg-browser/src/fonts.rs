@@ -175,8 +175,8 @@ pub(crate) fn load_imports(
             .iter()
             .flatten()
             .cloned()
-            .map(|u| crate::Sub::Sheet(u, None));
-        let (mut results, _) = crate::fetch_subresources(
+            .map(|u| crate::Sub::Sheet(u, None, Default::default()));
+        let (mut results, _) = crate::early::fetch(
             fetcher,
             subs.collect(),
             opts,

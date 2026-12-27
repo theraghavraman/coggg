@@ -662,6 +662,7 @@ impl Build {
             .map(|(i, (_, p))| (i as u32, *p))
             .collect();
         code.consts = self.consts;
+        code.settled = first_input as usize;
         code.before = self.before;
         code.ops = self.ops;
         code.tables = self.tables;

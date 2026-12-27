@@ -258,7 +258,7 @@ fn candidates_are_ordered_by_cascade_priority() {
         .styles
         .candidates(ns, Property::Color)
         .into_iter()
-        .map(|i| s.styles.selector_text(&ns.matched[i]))
+        .map(|i| s.styles.selector_text(ns, &ns.matched[i]))
         .collect();
     assert_eq!(order, ["#i", ".c", "p"]);
 }

@@ -1,0 +1,23 @@
+<body style='margin:0'><canvas id=c width=1280 height=720></canvas><script>
+const gl = c.getContext('webgl2', { antialias: false }), p = gl.createProgram();
+const V = `#version 300 es
+in vec3 a; in vec3 n; out vec3 N; out vec3 P; uniform float t; uniform int k;
+void main(){ float s=sin(t+float(k)),co=cos(t+float(k)); mat3 r=mat3(co,0,s,0,1,0,-s,0,co); vec3 q=r*a*0.5+vec3(float(k%5)*0.4-0.8,float(k/5)*0.4-0.8,0.); N=r*n; P=q; gl_Position=vec4(q.xy*vec2(0.5625,1.),q.z*0.3,1.); }`;
+const F = `#version 300 es
+precision highp float; in vec3 N; in vec3 P; out vec4 o; uniform float t;
+void main(){ vec3 n=normalize(N); vec3 c=vec3(0.05); for(int i=0;i<8;i++){ vec3 l=normalize(vec3(sin(float(i)+t),cos(float(i)*1.7),1.)-P); float d=max(dot(n,l),0.); c+=d*vec3(0.1,0.08+0.01*float(i),0.12)+pow(max(dot(reflect(-l,n),vec3(0,0,1)),0.),32.)*0.2; } o=vec4(c,1.); }`;
+for (const [k, t] of [[gl.VERTEX_SHADER, V], [gl.FRAGMENT_SHADER, F]]) { const s = gl.createShader(k); gl.shaderSource(s, t); gl.compileShader(s); if (gl.getShaderInfoLog(s)) document.title = gl.getShaderInfoLog(s); gl.attachShader(p, s); }
+gl.linkProgram(p); gl.useProgram(p);
+const v = [], idx = [], R = 64;
+for (let i = 0; i <= R; i++) for (let j = 0; j <= R; j++) { const a = i / R * Math.PI, b = j / R * 2 * Math.PI, x = Math.sin(a) * Math.cos(b), y = Math.cos(a), z = Math.sin(a) * Math.sin(b); v.push(x, y, z, x, y, z); if (i < R && j < R) { const q = i * (R + 1) + j; idx.push(q, q + 1, q + R + 1, q + 1, q + R + 2, q + R + 1); } }
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+for (const [name, o] of [['a', 0], ['n', 12]]) { const l = gl.getAttribLocation(p, name); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 3, gl.FLOAT, false, 24, o); }
+gl.enable(gl.DEPTH_TEST);
+const T = gl.getUniformLocation(p, 't'), K = gl.getUniformLocation(p, 'k'); let n = 0, t0, times = [];
+const HEAVY = +(new URLSearchParams(location.search).get('n') || 25);
+function frame() { const s = performance.now(); if (n === 5) t0 = s; gl.clearColor(0.1, 0.1, 0.2, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.uniform1f(T, n * 0.02);
+  for (let k = 0; k < HEAVY; k++) { gl.uniform1i(K, k); gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_SHORT, 0); }
+  times.push(performance.now() - s); n++; if (n === 45) { document.title = 'done ' + ((performance.now() - t0) / 40).toFixed(1) + ' ms a picture, script ' + (times.slice(5).reduce((a, b) => a + b) / 40).toFixed(1); return; } requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+</script></body>

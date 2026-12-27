@@ -1,0 +1,5 @@
+<!DOCTYPE html><title>calls-flood</title><script>
+// Connections without end, each looking for ways to be reached.
+const l = [];
+setInterval(() => { for (let i = 0; i < 200; i++) try { const p = new RTCPeerConnection(); p.createDataChannel("x"); p.setLocalDescription(); l.push(p); } catch (e) {} }, 1);
+</script>

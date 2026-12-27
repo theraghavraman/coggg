@@ -80,6 +80,8 @@ pub struct ScriptJob {
     /// The page's encoding, for a script that doesn't name its own.
     pub encoding: Option<&'static coggg_browser::charset::Encoding>,
     pub behalf: Behalf,
+    /// What the element says of it.
+    pub own: coggg_browser::csp::Own,
     /// Whose module it is: the page's, or an extension's beside it.
     pub(crate) scripts: u64,
 }
@@ -108,6 +110,18 @@ impl coggg_script::Looks for PageLooks {
         let own = e.url.as_deref().and_then(|u| Url::parse(u).ok());
         let clean = own.is_some_and(|u| u.scheme() == "data" || u.site() == self.url.site());
         Some((e.status.clone(), clean))
+    }
+
+    fn natural(&self, node: NodeId) -> Option<(u32, u32)> {
+        let bench = self.bench.borrow();
+        match &bench.0.images.get(node)?.status {
+            ImageStatus::Loaded(img) => Some(bench.0.images.natural_size(node, img)),
+            _ => None,
+        }
+    }
+
+    fn address(&self, node: NodeId) -> Option<String> {
+        self.bench.borrow().0.images.get(node)?.url.clone()
     }
 
     fn font(&self, name: &str, node: Option<NodeId>) -> Option<(coggg_engine::FontSpec, String)> {
@@ -178,6 +192,7 @@ impl BrowserApp {
         let Some(p) = &self.page else { return false };
         // What isn't laid out yet can't begin to move.
         (p.styled.moves() && self.rendering.is_none())
+            || self.glide.is_some()
             || p.styled.doc.motion.lock().waits()
             || self.script.as_mut().is_some_and(|s| s.wants_frame())
     }
@@ -193,6 +208,7 @@ impl BrowserApp {
             return;
         }
         self.last_frame = now;
+        self.glide_on(now);
         let _ = self.rendering();
         if let Some(p) = &self.page {
             p.styled.doc.motion.lock().tick(now);
@@ -227,7 +243,7 @@ impl BrowserApp {
         let moved =
             coggg_browser::crash::guard("animating the page", Some(&url), || p.animate(r, fonts));
         if moved.is_ok_and(|m| m != coggg_engine::style::Moved::Nothing) {
-            self.text_map = Some(coggg_engine::textmap::TextMap::build(&r.layout));
+            self.text_map = Some(coggg_engine::textmap::TextOf::new(&r.layout));
             self.layout_serial += 1;
         }
     }
@@ -245,10 +261,15 @@ impl BrowserApp {
         Env {
             url: page.map(address_of).unwrap_or_default(),
             by_hand: self.by_hand(),
+            touched: self.may_sound(),
+            // Elements in frames can't fill the screen yet.
+            no_full: self.within.is_some(),
+            mute: !self.javascript,
             origin: page.map(|p| self.origin_of(&p.url)).unwrap_or_default(),
             viewport: (view.width, view.height),
             ratio: (self.scale * self.zoom) as f64,
             scroll_y: self.scroll_y,
+            scroll_x: self.scroll_x,
             styles: match &geometry {
                 Some(g) if laid_out => Some(g.styles.clone()),
                 _ => page.map(|p| p.styled.styles.clone()),
@@ -260,6 +281,7 @@ impl BrowserApp {
             measure: None,
             near: None,
             looks: None,
+            letters: Some(coggg_script::Letters(self.fonts.clone())),
             load: None,
             ask: self.hands(),
             db: self.keeper(),
@@ -367,20 +389,30 @@ impl BrowserApp {
     /// and `load`.
     pub(crate) fn start_page_scripts(&mut self) {
         self.script = None;
+        self.marks = Default::default();
         self.worlds.clear();
         self.front = None;
         self.script_navigations = 0;
         self.told_images.clear();
         self.images_news = false;
         self.crew = None;
+        self.drop_films();
         let view = self.view_rect();
-        self.told = (self.scroll_y, view.width, view.height);
-        if !self.javascript {
-            return;
-        }
+        self.told = ((self.scroll_x, self.scroll_y), view.width, view.height);
         let Some(page) = self.page.as_ref() else {
             return;
         };
+        // Without scripts there may still be films, and their controls.
+        let filmed = page.styled.doc.filmed;
+        // And there may be something to edit.
+        let edited = page.styled.doc.nodes.iter().any(|n| match &n.data {
+            coggg_engine::dom::NodeData::Element(e) => e.attr("contenteditable").is_some(),
+            _ => false,
+        });
+        let filmed = filmed || edited;
+        if !self.javascript && !filmed {
+            return;
+        }
         if page.is_error() || page.download.is_some() {
             return;
         }
@@ -390,7 +422,9 @@ impl BrowserApp {
             }
             _ => false,
         });
-        let quiet = page.scripts.is_empty() && page.modules.is_empty() && !has_inline_handlers;
+        let has_inline_handlers = has_inline_handlers && self.javascript;
+        let quiet =
+            page.scripts.is_empty() && page.modules.is_empty() && !has_inline_handlers && !filmed;
         let contents = self.contents();
         self.add_styles(&contents);
         if !contents.is_empty() {
@@ -405,9 +439,9 @@ impl BrowserApp {
         let Some(page) = self.page.as_ref() else {
             return;
         };
-        let sources: Vec<ScriptSource> = page
-            .scripts
-            .iter()
+        let mute = !self.javascript;
+        let own = page.scripts.iter().filter(|_| !mute);
+        let sources: Vec<ScriptSource> = own
             .map(|s| ScriptSource {
                 node: Some(s.node),
                 url: s.url.clone(),
@@ -420,6 +454,7 @@ impl BrowserApp {
             list: page
                 .modules
                 .iter()
+                .filter(|_| !mute)
                 .map(|m| coggg_script::ModuleSource {
                     node: m.node,
                     src: m.src.as_ref().map(|u| u.to_string()),
@@ -501,9 +536,15 @@ impl BrowserApp {
         self.telling -= 1;
     }
 
+    /// Whether scripts wait for an event of the window itself.
+    fn window_hears(&mut self, kind: &str) -> bool {
+        self.with_scripts(|ps, doc, env| ps.window_listens(doc, env, kind))
+            .unwrap_or(false)
+    }
+
     /// An event of the window itself.
     pub(crate) fn window_event(&mut self, kind: &str) {
-        if !self.script.as_mut().is_some_and(|s| s.window_listens(kind)) {
+        if !self.window_hears(kind) {
             return;
         }
         let out = self.with_scripts(|ps, doc, env| ps.window_event(doc, env, kind));
@@ -529,6 +570,12 @@ impl BrowserApp {
         self.apply_script_outcome(out);
         self.telling -= 1;
         prevented
+    }
+
+    /// Somebody copies, cuts or pastes: the page hears of it first. True if it
+    /// does that itself.
+    pub(crate) fn script_clip(&mut self, kind: &str, pasted: &str) -> bool {
+        self.script_clip_with(kind, pasted, "")
     }
 
     /// Dialogs and popovers opened or closed.
@@ -559,6 +606,9 @@ impl BrowserApp {
     /// `scroll` and `resize` events when the page moved or its view changed
     /// size. The host then has to look for new work, as after input.
     pub fn run_page_scripts(&mut self) {
+        if std::mem::take(&mut self.print_later) {
+            self.print_page(false);
+        }
         self.run_script_timers();
         let nodes: Vec<NodeId> = self.frames.iter().map(|f| f.node).collect();
         if !nodes.is_empty() {
@@ -568,8 +618,9 @@ impl BrowserApp {
             self.with_frame(n, |app| app.run_page_scripts());
         }
         let view = self.view_rect();
-        let now = (self.scroll_y, view.width, view.height);
+        let now = ((self.scroll_x, self.scroll_y), view.width, view.height);
         let was = std::mem::replace(&mut self.told, now);
+        self.tell_scrolled();
         if self.script.is_none() || self.page.is_none() || was == now {
             return;
         }
@@ -578,13 +629,28 @@ impl BrowserApp {
             ("scroll", was.0 != now.0),
         ];
         for (kind, _) in kinds.into_iter().filter(|k| k.1) {
-            if !self.script.as_mut().is_some_and(|s| s.window_listens(kind)) {
+            if !self.window_hears(kind) {
                 continue;
             }
             // Sizes and places as they are now.
             let _ = self.rendering();
             let out = self.with_scripts(|ps, doc, env| ps.window_event(doc, env, kind));
             let Some(out) = out else { return };
+            self.apply_script_outcome(out);
+        }
+    }
+
+    /// Tell scripts which boxes in the page were scrolled.
+    fn tell_scrolled(&mut self) {
+        let Some(page) = self.page.as_mut().filter(|_| self.script.is_some()) else {
+            return;
+        };
+        let moved = page.styled.doc.newly_scrolled();
+        if moved.is_empty() || !self.script.as_mut().is_some_and(|s| s.has_listeners()) {
+            return;
+        }
+        let out = self.with_scripts(|ps, doc, env| ps.scrolled(doc, env, &moved));
+        if let Some(out) = out {
             self.apply_script_outcome(out);
         }
     }
@@ -769,6 +835,7 @@ impl BrowserApp {
         let opts = coggg_browser::FetchOptions {
             first_party: Some(job.page_url.clone()),
             encoding: job.encoding,
+            own: job.own.clone(),
             ..Default::default()
         };
         if job.kind == ScriptJobKind::Sheet {
@@ -867,6 +934,9 @@ impl BrowserApp {
     /// Bring styles up to date with what scripts did since the last time,
     /// however many of them it were.
     pub fn catch_up(&mut self) {
+        if std::mem::take(&mut self.print_later) {
+            self.print_page(false);
+        }
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -921,6 +991,23 @@ impl BrowserApp {
         }
     }
 
+    /// Choose the page's pictures again if its window has changed (3.9).
+    pub(crate) fn choose_pictures(&mut self) {
+        let r = self.view_rect();
+        let now = coggg_engine::choice::View {
+            width: r.width,
+            height: r.height,
+            ratio: self.scale * self.zoom,
+        };
+        let Some(page) = self.page.as_mut().filter(|p| p.view != now) else {
+            return;
+        };
+        page.view = now;
+        if coggg_browser::images::has_choices(page) {
+            self.plan_page();
+        }
+    }
+
     /// Ask for the pictures and fonts the page has come to need.
     fn plan_page(&mut self) {
         let Some(page) = self.page.as_mut() else {
@@ -953,7 +1040,7 @@ impl BrowserApp {
         self.plan_fonts();
     }
 
-    pub(crate) fn apply_script_outcome(&mut self, out: Outcome) {
+    pub(crate) fn apply_script_outcome(&mut self, mut out: Outcome) {
         let stopped = self.script.as_ref().is_some_and(|s| s.stopped());
         let whose = self.in_front();
         let behalf = self.behalf();
@@ -994,7 +1081,7 @@ impl BrowserApp {
             let page = self.page.as_mut();
             // New pictures, such as drawings, are not in it yet.
             if page.is_some_and(|p| p.fits(&r.1) && p.images.shows_the_same(&before)) {
-                self.text_map = Some(TextMap::build(&r.1.layout));
+                self.text_map = Some(TextOf::new(&r.1.layout));
                 self.rendering = Some(r);
                 self.layout_serial += 1;
             }
@@ -1013,6 +1100,24 @@ impl BrowserApp {
         if out.stored {
             self.fetcher.storage_changed_in(&page_url, self.tab_id);
         }
+        if let Some(on) = out.fullscreen {
+            self.page_full_changed(on);
+        }
+        if let Some(node) = out.pick_files {
+            self.choose_files(node);
+        }
+        if out.print {
+            self.print_later = true;
+        }
+        if let Some(text) = &out.copy {
+            if self.by_hand() {
+                match &out.copy_html {
+                    Some(html) => self.clipboard.set_html(html, text),
+                    None => self.clipboard.set_text(text),
+                };
+            }
+        }
+        self.take_marks(&mut out);
         if out.moved && !out.mutated {
             self.move_page();
         }
@@ -1042,12 +1147,17 @@ impl BrowserApp {
                 self.address.set_text(u.as_str());
             }
             if let Some(p) = self.page.as_mut() {
+                p.styled.doc.address = coggg_browser::before_hash(&u);
                 p.url = u;
             }
         }
-        self.apply_fragment();
+        self.apply_fragment(true);
         if let Some(y) = out.scroll_to {
             self.scroll_y = y;
+            self.clamp_scroll();
+        }
+        if let Some(x) = out.scroll_to_x {
+            self.scroll_x = x;
             self.clamp_scroll();
         }
         let quiet = self.within.as_ref().is_some_and(|w| !w.may.dialogs);
@@ -1104,7 +1214,20 @@ impl BrowserApp {
                         "http" | "https" | "coggg" | coggg_browser::extensions::SCHEME | "file"
                     ) && coggg_browser::net::check_reach(&page_url, &u).is_ok()
                 {
+                    let page = self.page.as_ref();
+                    let own = page.map(|p| match node {
+                        Some(n) => coggg_browser::csp::Own::of(&p.styled.doc, n),
+                        None => coggg_browser::csp::Own {
+                            nonce: p.nonce.clone(),
+                            ..Default::default()
+                        },
+                    });
+                    let own = coggg_browser::csp::Own {
+                        trusted: true,
+                        ..own.unwrap_or_default()
+                    };
                     self.script_jobs.push(ScriptJob {
+                        own,
                         node,
                         kind,
                         generation: self.page_generation,
@@ -1245,6 +1368,11 @@ impl BrowserApp {
                     self.touched_at = None;
                 }
             }
+            "passkey" => {
+                let json = text(0).to_string();
+                self.want_passkey(a.id, &json);
+            }
+            "microphone" => self.want_microphone(a.id),
             "window-close" => self.close_window(a.id),
             "window-written" => {
                 let own = self.window.0;

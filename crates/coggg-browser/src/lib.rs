@@ -6,28 +6,37 @@
 //! The desktop shell drives exactly these types; [`Tab`] wraps them
 //! synchronously for tests and headless use.
 
+mod avif;
 pub mod broker;
 pub mod bundled;
+pub mod csp;
 pub mod extensions;
+pub mod hsts;
 pub mod place;
 pub use place::Place;
 pub mod cache;
 pub mod caches;
+pub mod calls;
 pub mod charset;
 pub mod clients;
 pub mod cookies;
 pub mod crash;
 pub mod databases;
 pub mod downloads;
+pub mod early;
 pub mod fonts;
 pub mod framed;
-mod http;
+pub mod http;
 pub mod images;
+pub mod import;
 mod inline_svg;
 pub mod net;
+pub mod passkeys;
 pub mod profile;
 pub mod referrer;
+pub mod safety;
 pub mod scriptnet;
+pub mod seal;
 pub mod settings;
 pub mod sitedata;
 pub mod sitefiles;
@@ -35,9 +44,11 @@ pub mod socket;
 pub mod submit;
 mod svg_text;
 pub mod updates;
+pub mod uploads;
 pub mod wire;
 
 use coggg_engine::css::Stylesheet;
+use coggg_engine::dom::Inline;
 use coggg_engine::style::{sheet_sources, style_element_sheet, SheetSource};
 use coggg_engine::{css, html, NodeId, StyledDocument};
 pub use fonts::{load_font, load_fonts_sync, FontRequest};
@@ -70,6 +81,8 @@ pub struct Page {
     /// The page's `<img>` elements: resolved URL and load status. Kept with
     /// the page so a resize reuses the decoded pixels.
     pub images: coggg_engine::image::ImageSet,
+    /// The window its pictures were chosen for (3.9).
+    pub view: coggg_engine::choice::View,
     /// Images still to fetch and decode (taken by whoever loads them).
     pub image_requests: Vec<ImageRequest>,
     /// What the page is written in; its forms are sent in the same.
@@ -97,6 +110,10 @@ pub struct Page {
     /// that server was told of where the user came from.
     pub policy: referrer::Policy,
     pub referrer: String,
+    /// What the page may load and run (3.9), and the word by which its
+    /// scripts are known, which the ones they bring have from them.
+    pub csp: Option<std::sync::Arc<csp::Csp>>,
+    pub nonce: String,
 }
 
 /// How long a page waits for its style sheets and scripts before it is
@@ -212,7 +229,7 @@ pub fn runnable_script_type(t: Option<&str>) -> bool {
 /// Where `<meta http-equiv="refresh">` sends the page, and after how long.
 /// No address (or an empty one) means the page itself.
 pub fn meta_refresh(doc: &coggg_engine::Document) -> Option<(std::time::Duration, Option<String>)> {
-    let content = doc.live_nodes().into_iter().find_map(|n| {
+    let content = doc.find_shown("meta").into_iter().find_map(|n| {
         let el = doc.element(n)?;
         let refresh = el.tag == "meta"
             && el
@@ -268,20 +285,66 @@ pub struct PageModule {
     pub text: String,
 }
 
+/// Why something of the page isn't used, for its log.
+fn refusal(what: &str, url: Option<&Url>) -> String {
+    let whose = url.map_or("written into the page".to_string(), redact);
+    format!("Refused a {what} ({whose}): the site's security policy (CSP) doesn't allow it")
+}
+
+/// An address without what follows its `#`.
+pub fn before_hash(url: &Url) -> String {
+    url[..url::Position::AfterQuery].to_string()
+}
+
+/// Do to a page that has just been read what its policies say: its styles
+/// in attributes go, and a `<base>` that leads elsewhere.
+fn apply_policy(
+    doc: &mut coggg_engine::Document,
+    csp: &std::sync::Arc<csp::Csp>,
+    url: &Url,
+    log: &mut Vec<String>,
+) {
+    doc.guard = Some(csp.clone());
+    let mut gone = 0;
+    for n in doc.live_nodes() {
+        let Some(e) = doc.element(n) else { continue };
+        if let Some(style) = e.attr("style") {
+            if !csp.allows_inline(csp::Kind::StyleAttribute, "", style) {
+                gone += 1;
+                doc.remove_attr(n, "style");
+            }
+        }
+        let e = doc.element(n).filter(|e| e.tag == "base");
+        let to = e.and_then(|e| url.join(e.attr("href")?.trim()).ok());
+        if to.is_some_and(|u| !csp.allows(csp::Kind::BaseUri, &u, false, &Default::default())) {
+            log.push(refusal("base address", None));
+            doc.remove_attr(n, "href");
+        }
+    }
+    if gone > 0 {
+        log.push(format!(
+            "{} · {gone} in all",
+            refusal("style attribute", None)
+        ));
+    }
+}
+
 /// The page's modules in order, each marked as taken, and its import map.
 fn plan_modules(
     doc: &mut coggg_engine::Document,
     base: &Url,
+    csp: Option<&csp::Csp>,
     log: &mut Vec<String>,
 ) -> (Vec<PageModule>, Option<String>) {
     let (mut out, mut map) = (Vec::new(), None);
-    for n in doc.live_nodes() {
+    for n in doc.find_shown("script") {
         let Some(el) = doc.element(n).filter(|e| e.tag == "script") else {
             continue;
         };
         let kind = el.attr("type").unwrap_or("").trim().to_ascii_lowercase();
         if kind == "importmap" && map.is_none() {
-            map = Some(doc.text_content(n));
+            let text = doc.text_content(n);
+            map = Some(text).filter(|t| doc.may_use(Inline::Script, n, t));
         }
         if kind != "module" {
             continue;
@@ -299,6 +362,15 @@ fn plan_modules(
             Some(_) => String::new(),
             None => doc.text_content(n),
         };
+        let own = csp::Own::of(doc, n);
+        let may = match &src {
+            Some(u) => csp.is_none_or(|c| c.allows(csp::Kind::Script, u, false, &own)),
+            None => doc.may_use(Inline::Script, n, &text),
+        };
+        if !may {
+            log.push(refusal("module", src.as_ref()));
+            continue;
+        }
         out.push(PageModule { node: n, src, text });
     }
     out.truncate(MAX_PAGE_SCRIPTS);
@@ -328,7 +400,7 @@ fn plan_scripts(
     log: &mut Vec<String>,
 ) -> Vec<PlannedScript> {
     let mut found = Vec::new();
-    for n in doc.live_nodes() {
+    for n in doc.find_shown("script") {
         let Some(el) = doc.element(n) else { continue };
         // `nomodule` ones are for browsers without modules.
         if el.tag != "script"
@@ -361,12 +433,19 @@ fn plan_scripts(
             break;
         }
         match src {
-            None => out.push(PlannedScript {
-                node: n,
-                src: None,
-                text: doc.text_content(n),
-                last: false,
-            }),
+            None => {
+                let text = doc.text_content(n);
+                if !doc.may_use(Inline::Script, n, &text) {
+                    log.push(refusal("script", None));
+                    continue;
+                }
+                out.push(PlannedScript {
+                    node: n,
+                    src: None,
+                    text,
+                    last: false,
+                })
+            }
             Some(src) => match base.join(&src) {
                 Ok(u) => {
                     let has = |a: &str| doc.element(n).is_some_and(|e| e.attr(a).is_some());
@@ -392,78 +471,8 @@ type SubResult = Option<(Result<String, NavError>, std::time::Duration)>;
 /// What to fetch for a page: a style sheet or a script.
 #[derive(Clone)]
 enum Sub {
-    Sheet(Url, Option<referrer::Policy>),
-    Script(Url, Option<referrer::Policy>),
-}
-
-/// Fetch a page's style sheets and scripts, up to [`PARALLEL_FETCHES`] at
-/// a time, and wait at most `wait` for all of them. Results come back in
-/// the order asked; `None` means still loading when the wait ended. Files
-/// that finish later still go into the HTTP cache, so Reload gets them.
-fn fetch_subresources(
-    fetcher: &Fetcher,
-    subs: Vec<Sub>,
-    opts: &FetchOptions,
-    wait: std::time::Duration,
-) -> (Vec<SubResult>, std::time::Duration) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
-    let started = std::time::Instant::now();
-    let n = subs.len();
-    let mut results: Vec<SubResult> = (0..n).map(|_| None).collect();
-    if n == 0 {
-        return (results, started.elapsed());
-    }
-    let queue = Arc::new(Mutex::new(
-        subs.into_iter()
-            .enumerate()
-            .collect::<std::collections::VecDeque<_>>(),
-    ));
-    let gave_up = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    for _ in 0..PARALLEL_FETCHES.min(n) {
-        let (queue, gave_up, tx) = (queue.clone(), gave_up.clone(), tx.clone());
-        let (fetcher, opts) = (fetcher.clone(), opts.clone());
-        std::thread::spawn(move || loop {
-            if gave_up.load(Ordering::Relaxed) {
-                break;
-            }
-            let Some((i, sub)) = queue.lock().ok().and_then(|mut q| q.pop_front()) else {
-                break;
-            };
-            let t = std::time::Instant::now();
-            let (Sub::Sheet(_, policy) | Sub::Script(_, policy)) = &sub;
-            let opts = FetchOptions {
-                policy: *policy,
-                ..opts.clone()
-            };
-            let r = match &sub {
-                Sub::Sheet(u, _) => fetcher.fetch_stylesheet_with(u, &opts),
-                Sub::Script(u, _) => fetcher.fetch_script_with(u, &opts),
-            };
-            if tx.send((i, r, t.elapsed())).is_err() {
-                break;
-            }
-        });
-    }
-    drop(tx);
-    let deadline = started + wait;
-    let mut left = n;
-    while left > 0 {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match rx.recv_timeout(deadline - now) {
-            Ok((i, r, t)) => {
-                results[i] = Some((r, t));
-                left -= 1;
-            }
-            Err(_) => break,
-        }
-    }
-    gave_up.store(true, Ordering::Relaxed);
-    (results, started.elapsed())
+    Sheet(Url, Option<referrer::Policy>, csp::Own),
+    Script(Url, Option<referrer::Policy>, csp::Own),
 }
 
 fn escape(s: &str) -> String {
@@ -483,7 +492,8 @@ impl Page {
                 coggg_engine::dom::NodeData::Text(t) if !t.trim().is_empty() => return false,
                 coggg_engine::dom::NodeData::Element(e) => match e.tag.as_str() {
                     "head" | "script" | "style" | "noscript" | "template" => continue,
-                    "img" | "svg" | "input" | "button" | "select" | "textarea" => return false,
+                    "img" | "svg" | "input" | "button" | "select" | "textarea" | "video"
+                    | "audio" => return false,
                     _ => {}
                 },
                 _ => {}
@@ -663,6 +673,7 @@ fn page_from_text(
     };
     let mut doc = doc;
     doc.declare_shadows(None);
+    doc.address = before_hash(url);
     let parse_time = t.elapsed();
     let mut base_page = Page {
         restyle_due: None,
@@ -678,6 +689,7 @@ fn page_from_text(
         sheet_log: Vec::new(),
         images: Default::default(),
         image_requests: Vec::new(),
+        view: Default::default(),
         encoding,
         form_defaults: Default::default(),
         download: None,
@@ -689,7 +701,24 @@ fn page_from_text(
         client: None,
         policy: fetcher.map(|f| f.policy).unwrap_or_default(),
         referrer: String::new(),
+        csp: None,
+        nonce: String::new(),
     };
+    let csp = csp::Csp::with_metas(fetcher.and_then(|f| f.csp.clone()), &doc, url);
+    let mut refused = Vec::new();
+    if let Some(csp) = &csp {
+        apply_policy(&mut doc, csp, url, &mut refused);
+    }
+    base_page.nonce = doc
+        .live_nodes()
+        .into_iter()
+        .filter(|&n| doc.tag(n) == Some("script"))
+        .map(|n| csp::Own::of(&doc, n).nonce)
+        .find(|n| !n.is_empty())
+        .unwrap_or_default();
+    base_page.csp = csp.clone();
+    let fetcher = fetcher.map(|f| f.with_csp(csp.clone()));
+    let fetcher = fetcher.as_ref();
     // Temporarily hold the doc to resolve <base>.
     base_page.styled.doc = doc;
     let base = base_page.base_url();
@@ -698,7 +727,7 @@ fn page_from_text(
     // Plan: inline sheets and scripts are ready; linked ones are fetched
     // together below.
     enum SheetSlot {
-        Ready(Stylesheet),
+        Ready(Box<Stylesheet>),
         Linked {
             node: NodeId,
             scope: Option<NodeId>,
@@ -707,7 +736,7 @@ fn page_from_text(
             media: Option<String>,
         },
     }
-    let mut log = Vec::new();
+    let mut log = refused;
     let mut slots = Vec::new();
     for src in sheet_sources(&doc) {
         let media = src.media().map(str::to_string);
@@ -721,7 +750,7 @@ fn page_from_text(
                 if let Some(m) = &media {
                     sheet.restrict_to_media(m);
                 }
-                slots.push(SheetSlot::Ready(sheet));
+                slots.push(SheetSlot::Ready(Box::new(sheet)));
             }
             // Scripts haven't run yet.
             SheetSource::Adopted { .. } => {}
@@ -754,7 +783,7 @@ fn page_from_text(
         Vec::new()
     };
     let (modules, import_map) = if scripting {
-        plan_modules(&mut doc, &base, &mut log)
+        plan_modules(&mut doc, &base, csp.as_deref(), &mut log)
     } else {
         Default::default()
     };
@@ -766,12 +795,14 @@ fn page_from_text(
     let mut subs = Vec::new();
     for slot in &slots {
         if let SheetSlot::Linked { url, node, .. } = slot {
-            subs.push(Sub::Sheet(url.clone(), own_policy(*node)));
+            let own = csp::Own::of(&doc, *node);
+            subs.push(Sub::Sheet(url.clone(), own_policy(*node), own));
         }
     }
     for p in &planned {
         if let Some(u) = &p.src {
-            subs.push(Sub::Script(u.clone(), own_policy(p.node)));
+            let own = csp::Own::of(&doc, p.node);
+            subs.push(Sub::Script(u.clone(), own_policy(p.node), own));
         }
     }
     let opts = FetchOptions {
@@ -783,7 +814,7 @@ fn page_from_text(
     let mut timing = LoadTiming::default();
     let started = std::time::Instant::now();
     let (mut fetched, wall) = match fetcher {
-        Some(f) => fetch_subresources(f, subs.clone(), &opts, SUBRESOURCE_WAIT),
+        Some(f) => early::fetch(f, subs.clone(), &opts, SUBRESOURCE_WAIT),
         None => (
             subs.iter().map(|_| None).collect(),
             std::time::Duration::ZERO,
@@ -794,8 +825,8 @@ fn page_from_text(
     let mut late_scripts = 0;
     for (sub, r) in subs.iter().zip(fetched.iter()) {
         let (kind, u) = match sub {
-            Sub::Sheet(u, _) => ("style sheet", u),
-            Sub::Script(u, _) => ("script", u),
+            Sub::Sheet(u, ..) => ("style sheet", u),
+            Sub::Script(u, ..) => ("script", u),
         };
         let outcome = match (r, fetcher) {
             (Some((Ok(_), _)), _) => "loaded".to_string(),
@@ -822,7 +853,7 @@ fn page_from_text(
     let mut sheets: Vec<Stylesheet> = Vec::new();
     for slot in slots {
         match slot {
-            SheetSlot::Ready(sheet) => sheets.push(sheet),
+            SheetSlot::Ready(sheet) => sheets.push(*sheet),
             SheetSlot::Linked {
                 node,
                 scope,
@@ -894,6 +925,10 @@ fn page_from_text(
     if let Some(f) = fetcher {
         let deadline = started + SUBRESOURCE_WAIT;
         fonts::load_imports(f, &mut sheets, &base, &opts, deadline, &mut log);
+        // The whole page is about to be here: no early one is needed.
+        if let Some((all, false)) = &f.gathered {
+            all.end();
+        }
     }
     let pending_note = (late_sheets + late_scripts > 0).then(|| {
         let mut parts = Vec::new();
@@ -1019,7 +1054,8 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
     let fetcher = &fetcher.framed(opts.framed.clone());
     if let Some(text) = &opts.text {
         let base = opts.base.as_ref().unwrap_or(url);
-        let mut page = page_within(url, base, text, fetcher);
+        let fetcher = fetcher.with_csp(opts.csp.clone());
+        let mut page = page_within(url, base, text, &fetcher);
         page.alias = Some("about:srcdoc");
         return page;
     }
@@ -1038,6 +1074,21 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
     } else {
         opts
     };
+    // What there is of it is shown while the rest is coming (4.0).
+    let early = opts.early.as_ref().filter(|_| opts.framed.is_none());
+    let early = early.map(|show| early::Early::start(fetcher, show.0.clone()));
+    let own_opts;
+    let (opts, own_fetcher) = match &early {
+        Some(e) => {
+            own_opts = FetchOptions {
+                arrivals: Some(early::Listener(e.0.clone())),
+                ..opts.clone()
+            };
+            (&own_opts, fetcher.gathering(&e.0.gathered, false))
+        }
+        None => (opts, fetcher.clone()),
+    };
+    let fetcher = &own_fetcher;
     let fetched = match fetcher.fetch_with(url, opts) {
         Ok(f) => f,
         Err(e) => {
@@ -1047,6 +1098,9 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
         }
     };
     let document_time = started.elapsed();
+    if let Some(e) = &early {
+        e.0.has_come();
+    }
     if let Some(f) = &opts.framed {
         if !fetched.frame_rules.allow(&fetched.final_url, &f.around) {
             let host = fetched.final_url.host_str().unwrap_or("This site");
@@ -1117,6 +1171,10 @@ fn load_page_unguarded(fetcher: &Fetcher, url: &Url, opts: &FetchOptions) -> Pag
             id => fetcher.new_client(id.to_string(), &fetched.final_url, "window"),
         },
         policy: fetched.frame_rules.policy.unwrap_or_default(),
+        // What CoGgg makes of a picture or a text is its own page.
+        csp: matches!(ct.as_str(), "" | "text/html" | "application/xhtml+xml")
+            .then(|| csp::Csp::new(&fetched.frame_rules.csp, &fetched.final_url))
+            .flatten(),
     };
     let mut page = page_from_text(
         &fetched.final_url,

@@ -128,8 +128,12 @@ globalThis.__c_more = function (nat, page) {
   };
   class DataTransfer {
     #d = new Map(); files = []; dropEffect = "none"; effectAllowed = "all";
-    get types() { return [...this.#d.keys()]; }
-    get items() { return this.types.map((type) => ({ kind: "string", type, getAsString: (f) => f(this.#d.get(type)), getAsFile: () => null })); }
+    get types() { return [...this.#d.keys(), ...(this.files.length ? ["Files"] : [])]; }
+    get items() {
+      const text = [...this.#d.keys()].map((type) => ({ kind: "string", type, getAsString: (f) => f(this.#d.get(type)), getAsFile: () => null }));
+      const files = Array.from(this.files, (file) => ({ kind: "file", type: file.type, getAsString() {}, getAsFile: () => file, webkitGetAsEntry: () => null }));
+      return [...text, ...files];
+    }
     getData(t) { t = String(t).toLowerCase(); return this.#d.get(t === "text" ? "text/plain" : t) || ""; }
     setData(t, v) { t = String(t).toLowerCase(); this.#d.set(t === "text" ? "text/plain" : t, String(v)); }
     clearData(t) { if (t === undefined) this.#d.clear(); else this.#d.delete(String(t).toLowerCase()); }

@@ -203,6 +203,7 @@ pub(crate) fn size_control(
 ) -> ImageLayoutInfo {
     let doc = ctx.doc;
     let st = ctx.style(node);
+    let sz = st.sizes(cb_width.unwrap_or(0.0));
     let el = doc.element(node).expect("control element");
     let kind = forms::control_type(doc, node).unwrap_or(ControlType::Text);
     let mut font = ctx.font(node);
@@ -231,7 +232,7 @@ pub(crate) fn size_control(
             TextAlign::Center => 0.5,
             TextAlign::Right => 1.0,
             TextAlign::Left => 0.0,
-            TextAlign::Start | TextAlign::Justify => st.rtl as u8 as f32,
+            TextAlign::Start | TextAlign::Justify | TextAlign::JustifyAll => st.rtl as u8 as f32,
             TextAlign::End => !st.rtl as u8 as f32,
         },
         line_height: lh,
@@ -259,13 +260,15 @@ pub(crate) fn size_control(
             (w, lh, "the width of its label, one line tall".into())
         }
         ControlType::File => {
-            let b = "Choose File";
+            let b = forms::file_button(doc, node);
             let bw = measure(b) + 12.0;
-            let n = forms::NO_FILE;
+            // As wide as "No file chosen", whatever was chosen.
+            let room = measure(forms::NO_FILE);
+            let n = forms::file_label(doc, node);
             paint.file_button_w = bw;
-            paint.lines = vec![(n.to_string(), measure(n))];
+            paint.lines = vec![(b.to_string(), measure(b)), (n.clone(), measure(&n))];
             (
-                bw + 6.0 + measure(n),
+                bw + 6.0 + room,
                 lh + 4.0,
                 "its button and \"No file chosen\"".into(),
             )
@@ -322,7 +325,7 @@ pub(crate) fn size_control(
     // CSS width and height, min and max.
     let declared_w = forced_width
         .map(|f| (f, format!("set by the flex container ({})", px(f))))
-        .or_else(|| match st.width {
+        .or_else(|| match sz.width {
             Size::Px(v) => Some((v, format!("CSS width ({})", px(v)))),
             Size::Percent(p) => cb_width.map(|cb| {
                 (
@@ -331,19 +334,19 @@ pub(crate) fn size_control(
                 )
             }),
             Size::Calc(..) | Size::Math(_) => cb_width.and_then(|cb| {
-                let css = fmt_size(&st.width, "auto");
-                st.width
+                let css = fmt_size(&sz.width, "auto");
+                sz.width
                     .resolve_size(cb)
                     .map(|w| (w, format!("CSS width {css} of {}", px(cb))))
             }),
-            Size::Auto => None,
+            Size::Auto | Size::Key(_) | Size::FitIn(_) => None,
         });
     let (mut width, mut w_src) = match declared_w {
         Some(d) => d,
         None => (iw, format!("intrinsic: {why}")),
     };
     let cbw = cb_width.unwrap_or(f32::INFINITY);
-    if let Some(mx) = st.max_width.resolve_size(cbw).filter(|m| m.is_finite()) {
+    if let Some(mx) = sz.max_width.resolve_size(cbw).filter(|m| m.is_finite()) {
         if width > mx {
             steps.push(format!(
                 "max-width clamps the width from {} to {}",
@@ -354,7 +357,7 @@ pub(crate) fn size_control(
             w_src = format!("max-width ({})", px(mx));
         }
     }
-    if let Some(mn) = st.min_width.resolve_size(cb_width.unwrap_or(0.0)) {
+    if let Some(mn) = sz.min_width.resolve_size(cb_width.unwrap_or(0.0)) {
         if width < mn {
             steps.push(format!(
                 "min-width raises the width from {} to {}",
@@ -365,25 +368,19 @@ pub(crate) fn size_control(
             w_src = format!("min-width ({})", px(mn));
         }
     }
-    let (mut height, mut h_src) = match st.height {
-        Size::Px(v) => (v, format!("CSS height ({})", px(v))),
-        _ => (ih, format!("intrinsic: {why}")),
+    // Percentages count where the height around it is known.
+    let of = |s: &Size| ctx.height_for(st, s, cb_width.unwrap_or(0.0));
+    let (mut height, mut h_src) = match of(&sz.height) {
+        Some(v) => (v, format!("CSS height ({})", px(v))),
+        None => (ih, format!("intrinsic: {why}")),
     };
-    if let Some(mx) = st
-        .max_height
-        .resolve_size(f32::INFINITY)
-        .filter(|m| m.is_finite())
-    {
-        if height > mx {
-            height = mx;
-            h_src = format!("max-height ({})", px(mx));
-        }
+    if let Some(mx) = of(&sz.max_height).filter(|mx| height > *mx) {
+        height = mx;
+        h_src = format!("max-height ({})", px(mx));
     }
-    if let Some(mn) = st.min_height.resolve_size(0.0) {
-        if height < mn {
-            height = mn;
-            h_src = format!("min-height ({})", px(mn));
-        }
+    if let Some(mn) = of(&sz.min_height).filter(|mn| height < *mn) {
+        height = mn;
+        h_src = format!("min-height ({})", px(mn));
     }
     let width = width.max(0.0);
     let height = height.max(0.0);
@@ -454,6 +451,7 @@ pub(crate) fn size_control(
         fallback_text: None,
         pixels: None,
         frame: false,
+        controls: false,
         control: Some(Box::new(paint)),
     }
 }

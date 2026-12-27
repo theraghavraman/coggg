@@ -496,3 +496,15 @@ fn a_box_is_as_wide_as_the_floats_side_by_side_in_it() {
     assert_eq!(at(&p, "b")[2..], [50, 20]);
     assert_eq!(at(&p, "c")[2], 35);
 }
+
+/// What a negative margin puts above the first column is still in it (4.0).
+#[test]
+fn columns_keep_what_begins_above_them() {
+    let p = coggg_engine::StyledDocument::from_html(
+        "<!DOCTYPE html><style>body { margin: 0 } section { column-count: 2; margin-top: 20px }
+         ol { margin: -4px 0; opacity: .5 }</style><section><ol id=o>one</ol>two</section>",
+    );
+    let r = p.render(400.0, &coggg_engine::FixedMeasurer);
+    let ol = p.doc.get_element_by_id("o").unwrap();
+    assert!(r.layout.find(ol).is_some());
+}

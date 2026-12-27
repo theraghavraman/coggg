@@ -1,10 +1,13 @@
 //! Inline layout: whitespace processing, greedy line breaking, vertical
 //! alignment on the baseline and `text-align`.
 
+use super::align::{Put, StaticAt};
 use super::{Ctx, Fragment, InlineBox, InlineItem, ItemKind, LineBox, LineEnd, Rect};
 use crate::dom::NodeId;
 use crate::shape;
+use crate::style::visual::{Justify, LineBreak, Tab};
 use crate::style::{Bidi, Cutting, TextAlign, TextDecoration};
+use crate::style::{Cuts, Spaces};
 use crate::text::FontSpec;
 use std::collections::HashMap;
 
@@ -17,13 +20,22 @@ enum Tok {
     /// A collapsible space (break opportunity, dropped at line edges).
     Space {
         item: usize,
+        /// There is a line break in it.
+        broken: bool,
+    },
+    /// A preserved tab.
+    Tab {
+        item: usize,
     },
     /// A preserved space (`pre`, `pre-wrap`): always painted.
     Hard {
         item: usize,
         text: String,
     },
-    Break,
+    /// The item that has it.
+    Break {
+        item: usize,
+    },
     /// The line may end here, within a word, with a hyphen or without.
     Chance {
         item: usize,
@@ -31,6 +43,9 @@ enum Tok {
     },
     /// An inline image: one atomic box, with break opportunities around it.
     Replaced {
+        item: usize,
+    },
+    Float {
         item: usize,
     },
     /// The start or end edge of an inline element: room for its margin,
@@ -84,10 +99,35 @@ struct ReplacedBox {
 struct Piece {
     item: usize,
     text: String,
+    /// How wide it is, if it is a tab.
+    tab: f32,
     /// How deep it is in text of the other direction: odd from right to left.
     level: u8,
     /// Its place in the order the line is read in.
     order: u32,
+}
+
+/// Where a line may end within the words of an element.
+fn rules(ctx: &Ctx, owner: NodeId) -> shape::Rules {
+    let st = ctx.style(owner);
+    let strictness = st.text().breaks;
+    let mut cjk = false;
+    if !matches!(strictness, LineBreak::Auto | LineBreak::Anywhere) {
+        let around = std::iter::successors(Some(owner), |n| ctx.doc.flat_parent(*n));
+        let lang = around
+            .filter_map(|n| ctx.doc.element(n)?.attr("lang"))
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        cjk = ["zh", "ja"].contains(&lang.split('-').next().unwrap_or(""));
+    }
+    shape::Rules {
+        any: strictness == LineBreak::Anywhere,
+        all: st.cutting == Cutting::All,
+        keep: st.cutting == Cutting::Keep,
+        strictness,
+        cjk,
+    }
 }
 
 /// Cut words where a line may end within them.
@@ -98,31 +138,40 @@ fn with_chances(ctx: &Ctx, items: &[InlineItem], toks: Vec<Tok>) -> Vec<Tok> {
             .all(|b| b.is_ascii() && !matches!(b, b'-' | b'?')),
         _ => true,
     };
-    let plain = |it: &InlineItem| ctx.style(it.owner).cutting == Cutting::Normal;
+    let plain = |it: &InlineItem| {
+        let st = ctx.style(it.owner);
+        st.cutting == Cutting::Normal && st.text().breaks != LineBreak::Anywhere
+    };
     if toks.iter().all(quick) && items.iter().all(plain) {
         return toks;
     }
+    let mut known: Option<(NodeId, shape::Rules)> = None;
     let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
     for t in toks {
         let Tok::Word { item, text } = t else {
             out.push(t);
             continue;
         };
-        let st = ctx.style(items[item].owner);
-        let (all, keep) = (st.cutting == Cutting::All, st.cutting == Cutting::Keep);
+        let owner = items[item].owner;
+        let st = ctx.style(owner);
         let soft = |t: &str| t.replace('\u{ad}', "");
         if !st.white_space.wraps() {
             let text = soft(&text);
             out.push(Tok::Word { item, text });
             continue;
         }
+        let r = match known {
+            Some((n, r)) if n == owner => r,
+            _ => rules(ctx, owner),
+        };
+        known = Some((owner, r));
         // Between two elements, too.
         if let Some(Tok::Word { text: before, .. }) = out.last() {
             let (a, b) = (before.chars().next_back(), text.chars().next());
             if let (Some(a), Some(b)) = (a, b) {
                 let pair = format!("{a}{b}");
-                let cut = shape::breaks_in(&pair, all, keep);
-                if (all || !pair.is_ascii()) && cut.iter().any(|c| c.0 == a.len_utf8()) {
+                let cut = shape::breaks_in(&pair, &r);
+                if (r.any || r.all || !pair.is_ascii()) && cut.iter().any(|c| c.0 == a.len_utf8()) {
                     out.push(Tok::Chance {
                         item,
                         hyphen: false,
@@ -130,8 +179,12 @@ fn with_chances(ctx: &Ctx, items: &[InlineItem], toks: Vec<Tok>) -> Vec<Tok> {
                 }
             }
         }
+        let no_hyphens = st.text().no_hyphens;
         let mut from = 0;
-        for (at, hyphen) in shape::breaks_in(&text, all, keep) {
+        for (at, hyphen) in shape::breaks_in(&text, &r) {
+            if hyphen && no_hyphens {
+                continue;
+            }
             let part = soft(&text[from..at]);
             if part.is_empty() {
                 continue;
@@ -314,34 +367,57 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
     let mut toks: Vec<Tok> = Vec::new();
     for (idx, it) in items.iter().enumerate() {
         match &it.kind {
-            ItemKind::Break => toks.push(Tok::Break),
+            ItemKind::Break => toks.push(Tok::Break { item: idx }),
+            ItemKind::Float(_) => toks.push(Tok::Float { item: idx }),
             ItemKind::Replaced | ItemKind::InlineBlock(_) => toks.push(Tok::Replaced { item: idx }),
             ItemKind::Edge { start, .. } => toks.push(Tok::Edge {
                 item: idx,
                 start: *start,
             }),
-            ItemKind::MarkerSpace | ItemKind::Mark { .. } => toks.push(Tok::Edge {
-                item: idx,
-                start: true,
-            }),
+            ItemKind::MarkerSpace | ItemKind::Mark { .. } | ItemKind::Here => {
+                toks.push(Tok::Edge {
+                    item: idx,
+                    start: true,
+                })
+            }
             ItemKind::Text(t) => {
                 let ws = ctx.style(it.owner).white_space;
+                let real = ws.spaces == Spaces::BreakSpaces && ws.wraps();
                 for c in t.chars() {
                     let is_space = matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
                     if c == '\n' && ws.preserves_newlines() {
-                        toks.push(Tok::Break);
+                        toks.push(Tok::Break { item: idx });
                         continue;
                     }
                     if is_space {
                         if ws.collapses_spaces() {
-                            if !matches!(toks.last(), Some(Tok::Space { .. })) {
-                                toks.push(Tok::Space { item: idx });
+                            match toks.last_mut() {
+                                Some(Tok::Space { broken, .. }) => *broken |= c == '\n',
+                                _ => toks.push(Tok::Space {
+                                    item: idx,
+                                    broken: c == '\n',
+                                }),
                             }
+                        } else if c == '\t' && ws.spaces != Spaces::PreserveSpaces {
+                            toks.push(Tok::Tab { item: idx });
+                        } else if real {
+                            // It takes room like a letter, and the line may
+                            // end after it.
+                            match toks.last_mut() {
+                                Some(Tok::Word { item, text }) if *item == idx => text.push(' '),
+                                _ => toks.push(Tok::Word {
+                                    item: idx,
+                                    text: " ".into(),
+                                }),
+                            }
+                            toks.push(Tok::Chance {
+                                item: idx,
+                                hyphen: false,
+                            });
                         } else {
-                            let text = if c == '\t' { "    " } else { " " };
                             toks.push(Tok::Hard {
                                 item: idx,
-                                text: text.into(),
+                                text: " ".into(),
                             });
                         }
                         continue;
@@ -357,7 +433,35 @@ fn tokenize(ctx: &Ctx, items: &[InlineItem]) -> Vec<Tok> {
             }
         }
     }
+    drop_breaks(&mut toks);
     with_chances(ctx, items, toks)
+}
+
+/// A line break in the source between two Chinese or Japanese letters is no
+/// space, nor is one beside a zero width space (CSS Text 3, 4.1.3).
+fn drop_breaks(toks: &mut Vec<Tok>) {
+    let near = |t: Option<&Tok>, last: bool| match t {
+        Some(Tok::Word { text, .. }) if last => text.chars().next_back(),
+        Some(Tok::Word { text, .. }) => text.chars().next(),
+        _ => None,
+    };
+    let mut keep = vec![true; toks.len()];
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(t, Tok::Space { broken: true, .. }) {
+            continue;
+        }
+        let edge = |t: &&Tok| matches!(t, Tok::Edge { .. });
+        let a = near(toks[..i].iter().rev().find(|t| !edge(t)), true);
+        let b = near(toks[i + 1..].iter().find(|t| !edge(t)), false);
+        let none = '\u{200b}';
+        keep[i] = !(a == Some(none)
+            || b == Some(none)
+            || a.is_some_and(shape::is_wide) && b.is_some_and(shape::is_wide));
+    }
+    if keep.contains(&false) {
+        let mut keep = keep.into_iter();
+        toks.retain(|_| keep.next().unwrap_or(true));
+    }
 }
 
 /// Min-content width of a run of inline content: the widest piece that
@@ -373,6 +477,44 @@ pub(crate) fn min_content_width(ctx: &Ctx, items: &[InlineItem]) -> f32 {
 /// is by itself. Each line's `rect` is then as wide as what is on it.
 pub(crate) const MEASURING: f32 = 1.0e7;
 
+/// What shows where a word is cut at a soft hyphen.
+fn hyphen_of<'s>(ctx: &'s Ctx, owner: NodeId) -> &'s str {
+    ctx.style(owner).text().hyphen.as_deref().unwrap_or("-")
+}
+
+/// How wide a tab is that begins `at` pixels from the start of its line.
+fn tab_width(ctx: &Ctx, owner: NodeId, at: f32) -> f32 {
+    let font = ctx.font(owner);
+    let every = match ctx.style(owner).text().tab {
+        Tab::Px(w) => w,
+        Tab::Spaces(n) => n * ctx.measurer.width(" ", &font),
+    };
+    if every <= 0.0 {
+        return 0.0;
+    }
+    let next = ((at / every + 0.001).floor() + 1.0) * every - at;
+    // One that is hardly there takes the next stop.
+    if next < ctx.measurer.width("0", &font) / 2.0 {
+        return next + every;
+    }
+    next
+}
+
+/// How wide a float among the text is, with its margins, at least or at
+/// most.
+fn float_width(ctx: &Ctx, it: &InlineItem, max: bool) -> f32 {
+    let ItemKind::Float(b) = &it.kind else {
+        return 0.0;
+    };
+    let (ex, mg) = super::horizontal_extras(ctx.style(b.node), 0.0);
+    super::size::asked_width(ctx, b, max, 1) + ex + mg
+}
+
+/// The widths of the floats among the text together.
+pub(crate) fn floats_width(ctx: &Ctx, items: &[InlineItem]) -> f32 {
+    items.iter().map(|i| float_width(ctx, i, true)).sum()
+}
+
 fn measure_min_content(ctx: &Ctx, items: &[InlineItem]) -> f32 {
     let toks = tokenize(ctx, items);
     let fonts: Vec<FontSpec> = items.iter().map(|it| ctx.font(it.owner)).collect();
@@ -383,19 +525,39 @@ fn measure_min_content(ctx: &Ctx, items: &[InlineItem]) -> f32 {
     // the line.
     let mut space = 0.0f32;
     for t in &toks {
-        if !matches!(t, Tok::Space { .. } | Tok::Break) {
+        if !matches!(t, Tok::Space { .. } | Tok::Break { .. }) {
             run += std::mem::take(&mut space);
         }
         match t {
-            Tok::Word { item, text } => run += ctx.measurer.width(text, &fonts[*item]),
+            Tok::Word { item, text } => {
+                let st = ctx.style(items[*item].owner);
+                if st.cuts_long == Cuts::Anywhere && st.white_space.wraps() {
+                    use unicode_segmentation::UnicodeSegmentation;
+                    let one = text.graphemes(true);
+                    let one = one.map(|g| ctx.measurer.width(g, &fonts[*item]));
+                    best = best.max(run).max(one.fold(0.0, f32::max));
+                    run = 0.0;
+                } else {
+                    run += ctx.measurer.width(text, &fonts[*item]);
+                }
+            }
             Tok::Chance { item, hyphen } => {
                 if *hyphen {
-                    best = best.max(run + ctx.measurer.width("-", &fonts[*item]));
+                    let hyphen = hyphen_of(ctx, items[*item].owner);
+                    best = best.max(run + ctx.measurer.width(hyphen, &fonts[*item]));
                 }
                 best = best.max(run);
                 run = 0.0;
             }
-            Tok::Space { item } => {
+            Tok::Tab { item } => {
+                if wraps(*item) {
+                    best = best.max(run);
+                    run = 0.0;
+                } else {
+                    run += tab_width(ctx, items[*item].owner, run);
+                }
+            }
+            Tok::Space { item, .. } => {
                 if wraps(*item) {
                     best = best.max(run);
                     run = 0.0;
@@ -411,22 +573,19 @@ fn measure_min_content(ctx: &Ctx, items: &[InlineItem]) -> f32 {
                     run += ctx.measurer.width(text, &fonts[*item]);
                 }
             }
-            Tok::Break => {
+            Tok::Break { .. } => {
                 best = best.max(run);
                 run = 0.0;
                 space = 0.0;
             }
             Tok::Edge { item, .. } => run += edge_width(ctx, &items[*item], 0.0),
+            Tok::Float { item } => best = best.max(float_width(ctx, &items[*item], false)),
             Tok::Replaced { item } => {
                 let it = &items[*item];
                 let st = ctx.style(it.owner);
                 if let ItemKind::InlineBlock(b) = &it.kind {
                     let (ex, mg) = super::horizontal_extras(st, 0.0);
-                    let w = if let crate::style::Size::Px(w) = st.width {
-                        w + ex + mg
-                    } else {
-                        super::min_content_width(ctx, b, 1) + ex + mg
-                    };
+                    let w = super::size::asked_width(ctx, b, false, 1) + ex + mg;
                     if wraps(*item) {
                         best = best.max(run).max(w);
                         run = 0.0;
@@ -473,14 +632,15 @@ enum Place {
 /// the line's baseline: each is at least one line of its own text tall.
 fn placement(
     ctx: &Ctx,
-    it: &InlineItem,
+    path: &[NodeId],
+    owner: NodeId,
     block: NodeId,
     boxed: Option<(f32, f32)>,
 ) -> (Place, (f32, f32)) {
     use crate::style::VerticalAlign as V;
-    let inside = it.path.iter().copied();
+    let inside = path.iter().copied();
     // An inline-block isn't in its own path.
-    let own = (boxed.is_some() && it.path.last() != Some(&it.owner)).then_some(it.owner);
+    let own = (boxed.is_some() && path.last() != Some(&owner)).then_some(owner);
     let mut raised = 0.0;
     let mut reach = (0.0f32, 0.0f32);
     let mut parent = block;
@@ -489,7 +649,7 @@ fn placement(
         let (pst, pvm) = (ctx.style(parent), ctx.measurer.metrics(&ctx.font(parent)));
         // Height of the element above and below its own baseline.
         let (a, d) = match boxed {
-            Some(b) if n == it.owner => b,
+            Some(b) if n == owner => b,
             _ => {
                 let vm = ctx.measurer.metrics(&ctx.font(n));
                 let half = (st.line_height_px() - (vm.ascent + vm.descent)) / 2.0;
@@ -509,7 +669,7 @@ fn placement(
             V::Raise(px) => px,
             V::RaisePart(p) => p * st.line_height_px(),
         };
-        if boxed.is_none() || n != it.owner {
+        if boxed.is_none() || n != owner {
             reach = (reach.0.max(a + raised), reach.1.max(d - raised));
         }
         parent = n;
@@ -517,20 +677,60 @@ fn placement(
     (Place::Raised(raised), reach)
 }
 
+/// What is at the end of a line so far, apart from edges and spaces that
+/// may be dropped.
+#[derive(Clone, Copy, Debug)]
+enum Last {
+    Nothing,
+    /// A space or tab that is kept.
+    Hard(usize),
+    Box(usize),
+    Word(usize, char),
+}
+
+/// Where a line goes when there are floats beside it.
+struct Beside {
+    /// The top of the line, and those of the lines before it.
+    top: f32,
+    tops: Vec<f32>,
+    /// How high it is so far, at least.
+    tall: f32,
+    /// The block's content box.
+    x: f32,
+    width: f32,
+    /// Floats that go below the line.
+    late: Vec<(usize, super::LayoutBox)>,
+    /// The height above and below the baseline that every line has.
+    strut: (f32, f32),
+    block: NodeId,
+}
+
 struct Breaker<'a, 'b> {
     ctx: &'a Ctx<'b>,
     items: &'a [InlineItem],
-    fonts: Vec<FontSpec>,
-    replaced: Vec<Option<ReplacedBox>>,
+    fonts: &'a [FontSpec],
+    replaced: &'a [Option<ReplacedBox>],
     /// Width of each edge item (0 for other items).
-    edges: Vec<f32>,
+    edges: &'a [f32],
     width: f32,
-    /// Space left by floats for each line: (offset, width); `band` gives
-    /// the space for the line with a given index.
+    /// The width without floats.
+    whole: f32,
+    /// Space left by floats for each line: (offset, width).
     bands: Vec<(f32, f32)>,
-    band: &'a dyn Fn(usize) -> (f32, f32),
+    /// What `text-indent` takes from a line, and from which side.
+    indent: (f32, f32),
+    /// The block's first line is among them.
+    first_of_block: bool,
+    /// All lines but the first, and those after a line break too.
+    indents: (bool, bool),
+    /// There are floats.
+    beside: Option<Beside>,
     lines: Vec<Vec<Piece>>,
     ends: Vec<LineEnd>,
+    /// What ends the line now, if it is a line break, and what ended those
+    /// before it.
+    cut: Option<NodeId>,
+    cuts: Vec<Option<NodeId>>,
     cur: Vec<Piece>,
     cur_w: f32,
 }
@@ -582,13 +782,40 @@ impl Breaker<'_, '_> {
     fn push_piece(&mut self, item: usize, text: &str) {
         self.cur_w += self.added(self.last_char(), item, text);
         match self.cur.last_mut() {
-            Some(p) if p.item == item => p.text.push_str(text),
+            Some(p) if p.item == item && p.text != "\t" => p.text.push_str(text),
             _ => self.cur.push(Piece {
                 item,
                 text: text.to_string(),
+                tab: 0.0,
                 level: 0,
                 order: 0,
             }),
+        }
+    }
+
+    fn push_tab(&mut self, item: usize) {
+        let from = self.bands.last().map_or(0.0, |b| b.0);
+        let w = tab_width(self.ctx, self.items[item].owner, from + self.cur_w);
+        self.cur_w += w;
+        self.cur.push(Piece {
+            item,
+            text: "\t".into(),
+            tab: w,
+            level: 0,
+            order: 0,
+        });
+    }
+
+    /// What is taken from the line that comes next.
+    fn indent_now(&self) -> (f32, f32) {
+        let first = match self.ends.last() {
+            None => self.first_of_block,
+            Some(end) => self.indents.1 && *end == LineEnd::Hard,
+        };
+        if first != self.indents.0 {
+            self.indent
+        } else {
+            (0.0, 0.0)
         }
     }
 
@@ -596,16 +823,132 @@ impl Breaker<'_, '_> {
         let line = std::mem::take(&mut self.cur);
         self.lines.push(line);
         self.ends.push(end);
+        self.cuts.push(self.cut.take());
         self.cur_w = 0.0;
-        let next = (self.band)(self.lines.len());
-        self.bands.push(next);
-        self.width = next.1;
+        self.below();
+        self.bands.push((0.0, 0.0));
+        self.look();
+    }
+
+    /// The line is done: the next one goes below it, and below the floats a
+    /// `<br>` clears. Floats that didn't fit beside it come first.
+    fn below(&mut self) {
+        let Some(b) = &self.beside else { return };
+        let (line, end) = (self.lines.last().unwrap(), self.ends.last().unwrap());
+        let mark = |p: &Piece| self.items[p.item].kind.is_nothing();
+        let nothing = !line.is_empty() && *end != LineEnd::Hard && line.iter().all(mark);
+        let tall = if nothing { 0.0 } else { self.height(line, b) };
+        let broken = self.cuts.last().copied().flatten();
+        let clear = broken.map(|n| self.ctx.style(n).clear);
+        let b = self.beside.as_mut().unwrap();
+        b.tops.push(b.top);
+        b.top += tall;
+        b.tall = 0.0;
+        if let Some(c) = clear.filter(|c| *c != crate::style::Clear::None) {
+            let floats = self.ctx.floats.borrow();
+            if let Some(y) = floats.last().and_then(|f| f.clear_y(c)) {
+                b.top = b.top.max(y);
+            }
+        }
+        for (item, lb) in std::mem::take(&mut b.late) {
+            put_float(self.ctx, &self.items[item], lb, b);
+        }
+    }
+
+    /// How high a line is.
+    fn height(&self, line: &[Piece], b: &Beside) -> f32 {
+        let (mut up, mut down) = b.strut;
+        let (mut top, mut bottom) = (0.0f32, 0.0f32);
+        for p in line.iter().filter(|p| p.text != EDGE) {
+            let it = &self.items[p.item];
+            let st = self.ctx.style(it.owner);
+            let own = self.replaced[p.item].as_ref().filter(|_| p.text == OBJ);
+            let (a, d) = match own {
+                Some(r) => (r.outer_h - r.below, r.below),
+                None => {
+                    let vm = self.ctx.measurer.metrics(&self.fonts[p.item]);
+                    let half = (st.line_height_px() - (vm.ascent + vm.descent)) / 2.0;
+                    (vm.ascent + half, vm.descent + half)
+                }
+            };
+            let (place, reach) =
+                placement(self.ctx, &it.path, it.owner, b.block, own.map(|_| (a, d)));
+            if !(own.is_some() && self.ctx.quirks) {
+                up = up.max(reach.0);
+                down = down.max(reach.1);
+            }
+            match place {
+                Place::Raised(r) => {
+                    up = up.max(a + r);
+                    down = down.max(d - r);
+                }
+                Place::Top => top = top.max(a + d),
+                Place::Bottom => bottom = bottom.max(a + d),
+            }
+        }
+        down = down.max(top - up);
+        up = up.max(bottom - down);
+        up + down
+    }
+
+    /// Look up what space the floats leave for the line.
+    fn look(&mut self) {
+        let mut band = match &self.beside {
+            Some(b) => {
+                let tall = b.tall.max(b.strut.0 + b.strut.1).max(1.0);
+                self.ctx.float_band(b.top, tall, b.x, b.width)
+            }
+            None => (0.0, self.whole),
+        };
+        let indent = self.indent_now();
+        band = (band.0 + indent.1, band.1 - indent.0);
+        self.width = band.1;
+        *self.bands.last_mut().expect("a line has a band") = band;
+    }
+
+    /// Before the first thing on a line, `w` wide: go down past floats until
+    /// there is room for it.
+    fn make_room(&mut self, w: f32) {
+        while self.cur.is_empty() && w > self.width + 0.01 {
+            let most = self.whole - self.indent_now().0;
+            let Some(b) = self.beside.as_mut().filter(|_| self.width < most - 0.01) else {
+                return;
+            };
+            let next = self
+                .ctx
+                .floats
+                .borrow()
+                .last()
+                .and_then(|f| f.next_end(b.top));
+            let Some(y) = next else { return };
+            b.top = y;
+            self.look();
+        }
+    }
+
+    /// A float in the middle of the line: beside it if there is room.
+    fn meet_float(&mut self, item: usize) {
+        let ItemKind::Float(block) = &self.items[item].kind else {
+            return;
+        };
+        let Some(b) = &mut self.beside else { return };
+        let lb = super::float_box(self.ctx, block, b.width, 1);
+        let w = lb.dims.margin_box().width;
+        if b.late.is_empty() && (self.cur.is_empty() || self.cur_w + w <= self.width + 0.01) {
+            put_float(self.ctx, &self.items[item], lb, b);
+            self.look();
+        } else {
+            b.late.push((item, lb));
+        }
     }
 
     /// Place an unbreakable cluster of words, splitting it by characters only
     /// when it cannot fit on an empty line and the style allows that.
     fn place_cluster(&mut self, cluster: &[(usize, String)], wraps: bool) {
         let total = self.cluster_width(None, cluster);
+        if wraps {
+            self.make_room(total);
+        }
         if !wraps || self.cur_w + total <= self.width + 0.01 {
             for (i, t) in cluster {
                 self.push_piece(*i, t);
@@ -614,7 +957,7 @@ impl Breaker<'_, '_> {
         }
         // Emergency break: character by character.
         for (i, t) in cluster {
-            if t == EDGE || !self.ctx.style(self.items[*i].owner).cuts_long {
+            if t == EDGE || self.ctx.style(self.items[*i].owner).cuts_long == Cuts::No {
                 self.push_piece(*i, t);
                 continue;
             }
@@ -627,6 +970,334 @@ impl Breaker<'_, '_> {
             }
         }
     }
+
+    /// Whether something sticks out at the end of a line.
+    fn is_too_long(&self) -> bool {
+        self.lines.iter().zip(&self.bands).any(|(l, band)| {
+            let wide = |p: &Piece| match p.text == "\t" {
+                true => p.tab,
+                false => self.measure(p.item, p.text.trim_end_matches(' ')),
+            };
+            l.iter().map(wide).sum::<f32>() > band.1 + 0.5
+        })
+    }
+
+    /// Whether a line may end where a text and a box meet, or two boxes.
+    fn meets(&self, before: Last, next: Option<char>, item: usize) -> bool {
+        let wraps = |i: usize| self.ctx.style(self.items[i].owner).white_space.wraps();
+        match before {
+            Last::Nothing => false,
+            Last::Hard(i) => wraps(i),
+            Last::Box(i) => {
+                wraps(i) && wraps(item) && next.is_none_or(|c| shape::breaks_beside_box(c, false))
+            }
+            Last::Word(i, c) => {
+                next.is_none() && wraps(i) && wraps(item) && shape::breaks_beside_box(c, true)
+            }
+        }
+    }
+
+    /// How much there is after `last` that the line can't end before, as far
+    /// as it matters: up to `most` pixels.
+    fn stuck(&self, toks: &[Tok], mut last: Last, most: f32) -> f32 {
+        let wraps = |i: usize| self.ctx.style(self.items[i].owner).white_space.wraps();
+        let mut w = 0.0;
+        // A space came last that holds what is around it together.
+        let mut held = false;
+        for t in toks {
+            if w > most {
+                break;
+            }
+            match t {
+                Tok::Edge { item, .. } => w += self.edges[*item],
+                Tok::Space { item, .. } if !wraps(*item) => {
+                    w += if held { 0.0 } else { self.measure(*item, " ") };
+                    held = true;
+                }
+                Tok::Hard { item, text } if !wraps(*item) => {
+                    w += self.measure(*item, text);
+                    last = Last::Hard(*item);
+                }
+                Tok::Chance { item, .. } if !wraps(*item) => {}
+                Tok::Word { item, text } => {
+                    let first = text.chars().next();
+                    if !held && !matches!(last, Last::Word(..)) && self.meets(last, first, *item) {
+                        break;
+                    }
+                    w += self.measure(*item, text);
+                    last = text
+                        .chars()
+                        .next_back()
+                        .map_or(last, |c| Last::Word(*item, c));
+                    held = false;
+                }
+                Tok::Replaced { item } => {
+                    if !held && self.meets(last, None, *item) {
+                        break;
+                    }
+                    w += self.measure(*item, OBJ);
+                    (last, held) = (Last::Box(*item), false);
+                }
+                _ => break,
+            }
+        }
+        w
+    }
+
+    fn break_lines(&mut self, toks: &[Tok]) {
+        self.look();
+        // Whether the next token that isn't an edge is a word: a start edge
+        // before a word belongs to the word's cluster.
+        let word_follows = |from: usize| {
+            toks[from..]
+                .iter()
+                .find(|t| !matches!(t, Tok::Edge { .. }))
+                .is_some_and(|t| matches!(t, Tok::Word { .. }))
+        };
+        let (ctx, items) = (self.ctx, self.items);
+        let wraps_at = |i: usize| ctx.style(items[i].owner).white_space.wraps();
+        let mut pending_space: Option<usize> = None;
+        // The line may end here though there is no space.
+        let mut chance: Option<(usize, bool)> = None;
+        // Start edges waiting for the content they open.
+        let mut prefix: Vec<usize> = Vec::new();
+        let mut last = Last::Nothing;
+        let mut i = 0;
+        while i < toks.len() {
+            match &toks[i] {
+                Tok::Edge { item, start } => {
+                    let item = *item;
+                    if *start {
+                        if word_follows(i) {
+                            // Taken with the word's cluster below.
+                            while let Some(Tok::Edge { item, .. }) = toks.get(i) {
+                                prefix.push(*item);
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        prefix.push(item);
+                    } else {
+                        for p in std::mem::take(&mut prefix) {
+                            self.push_piece(p, EDGE);
+                        }
+                        self.push_piece(item, EDGE);
+                    }
+                    i += 1;
+                }
+                Tok::Break { item } => {
+                    self.cut = Some(items[*item].source);
+                    for p in std::mem::take(&mut prefix) {
+                        self.push_piece(p, EDGE);
+                    }
+                    if matches!(items[*item].kind, ItemKind::Break) {
+                        // A place for the `<br>` itself.
+                        self.push_piece(*item, EDGE);
+                    }
+                    self.finish_line(LineEnd::Hard);
+                    pending_space = None;
+                    (chance, last) = (None, Last::Nothing);
+                    i += 1;
+                }
+                Tok::Float { item } => {
+                    self.meet_float(*item);
+                    i += 1;
+                }
+                Tok::Chance { item, hyphen } => {
+                    chance = Some((*item, *hyphen));
+                    i += 1;
+                }
+                Tok::Space { item, .. } => {
+                    if !self.cur.is_empty() {
+                        // One that lets the line end wins over one that doesn't.
+                        if !pending_space.is_some_and(wraps_at) {
+                            pending_space = Some(*item);
+                        }
+                    }
+                    i += 1;
+                }
+                Tok::Tab { .. } | Tok::Hard { .. } => {
+                    if let Some(s) = pending_space.take() {
+                        self.push_piece(s, " ");
+                    }
+                    for p in std::mem::take(&mut prefix) {
+                        self.push_piece(p, EDGE);
+                    }
+                    match &toks[i] {
+                        Tok::Tab { item } => {
+                            let st = ctx.style(items[*item].owner);
+                            let real = st.white_space.spaces == Spaces::BreakSpaces;
+                            if real && self.cur_w >= self.width - 0.01 && !self.cur.is_empty() {
+                                self.finish_line(LineEnd::MidWord);
+                            }
+                            self.push_tab(*item);
+                            last = Last::Hard(*item);
+                        }
+                        Tok::Hard { item, text } => {
+                            self.push_piece(*item, text);
+                            last = Last::Hard(*item);
+                        }
+                        _ => {}
+                    }
+                    chance = None;
+                    i += 1;
+                }
+                Tok::Replaced { item } => {
+                    let item = *item;
+                    let pre = std::mem::take(&mut prefix);
+                    let w =
+                        self.measure(item, OBJ) + pre.iter().map(|p| self.edges[*p]).sum::<f32>();
+                    let space_w = pending_space.map(|s| self.measure(s, " ")).unwrap_or(0.0);
+                    let may_end = pending_space.is_some_and(wraps_at)
+                        || chance.is_some_and(|c| wraps_at(c.0))
+                        || pending_space.is_none() && self.meets(last, None, item);
+                    let tall = self.replaced[item].as_ref().map_or(0.0, |r| r.outer_h);
+                    let mut before = 0.0;
+                    if let Some(b) = &mut self.beside {
+                        before = b.tall;
+                        b.tall = b.tall.max(tall);
+                        self.look();
+                    }
+                    if !self.cur.is_empty() {
+                        let mut all = self.cur_w + space_w + w;
+                        if may_end && all <= self.width {
+                            all += self.stuck(&toks[i + 1..], Last::Box(item), self.width - all);
+                        }
+                        if !may_end || all <= self.width + 0.01 {
+                            if let Some(s) = pending_space {
+                                self.push_piece(s, " ");
+                            }
+                        } else {
+                            if let Some(b) = &mut self.beside {
+                                b.tall = before;
+                                self.look();
+                            }
+                            self.finish_line(match pending_space {
+                                Some(_) => LineEnd::Wrap,
+                                None => LineEnd::MidWord,
+                            });
+                            if let Some(b) = &mut self.beside {
+                                b.tall = tall;
+                                self.look();
+                            }
+                        }
+                    }
+                    self.make_room(w);
+                    for p in pre {
+                        self.push_piece(p, EDGE);
+                    }
+                    self.push_piece(item, OBJ);
+                    pending_space = None;
+                    (chance, last) = (None, Last::Box(item));
+                    i += 1;
+                }
+                Tok::Word {
+                    item: word_item,
+                    text: first,
+                } => {
+                    let mut cluster: Vec<(usize, String)> = std::mem::take(&mut prefix)
+                        .into_iter()
+                        .map(|p| (p, EDGE.to_string()))
+                        .collect();
+                    let first = first.chars().next();
+                    let may_end = pending_space.is_some_and(wraps_at)
+                        || chance.is_some_and(|c| wraps_at(c.0))
+                        || pending_space.is_none()
+                            && !matches!(last, Last::Word(..))
+                            && self.meets(last, first, *word_item);
+                    loop {
+                        match toks.get(i) {
+                            Some(Tok::Word { item, text }) => {
+                                let c = text.chars().next_back();
+                                last = c.map_or(last, |c| Last::Word(*item, c));
+                                cluster.push((*item, text.clone()));
+                            }
+                            // An end edge sticks to the word before it; a
+                            // start edge joins only a word right after it.
+                            Some(Tok::Edge { item, start: false }) => {
+                                cluster.push((*item, EDGE.into()))
+                            }
+                            Some(Tok::Edge { item, start: true }) if word_follows(i) => {
+                                cluster.push((*item, EDGE.into()))
+                            }
+                            _ => break,
+                        }
+                        i += 1;
+                    }
+                    let wraps = wraps_at(*word_item);
+                    let mut cluster_w = self.cluster_width(pending_space, &cluster);
+                    if may_end && !self.cur.is_empty() {
+                        let left = self.width - self.cur_w - cluster_w;
+                        if left >= 0.0 {
+                            cluster_w += self.stuck(&toks[i..], last, left);
+                        }
+                    }
+                    if self.cur.is_empty() {
+                        self.place_cluster(&cluster, wraps);
+                    } else if !may_end || self.cur_w + cluster_w <= self.width + 0.01 {
+                        if let Some(s) = pending_space {
+                            self.push_piece(s, " ");
+                        }
+                        self.place_cluster(&cluster, wraps);
+                    } else {
+                        let end = match (chance, pending_space) {
+                            (Some((item, hyphen)), None) => {
+                                if hyphen {
+                                    self.push_piece(item, hyphen_of(ctx, items[item].owner));
+                                }
+                                LineEnd::MidWord
+                            }
+                            (_, Some(_)) => LineEnd::Wrap,
+                            _ => LineEnd::MidWord,
+                        };
+                        self.finish_line(end);
+                        self.place_cluster(&cluster, wraps);
+                    }
+                    chance = None;
+                    pending_space = None;
+                }
+            }
+        }
+        for p in std::mem::take(&mut prefix) {
+            self.push_piece(p, EDGE);
+        }
+        if !self.cur.is_empty() {
+            self.finish_line(LineEnd::Last);
+        }
+    }
+}
+
+/// Place a float at the top of a line.
+fn put_float(ctx: &Ctx, it: &InlineItem, lb: super::LayoutBox, at: &Beside) {
+    if let ItemKind::Float(block) = &it.kind {
+        let lb = super::place_float(ctx, block, lb, (at.x, at.width), at.top);
+        ctx.inline_blocks.borrow_mut().push(lb);
+    }
+}
+
+/// How wide the spaces at the end of a line are that are kept, but have no
+/// say in how long the line is.
+fn hanging(ctx: &Ctx, items: &[InlineItem], fonts: &[FontSpec], pieces: &[Piece]) -> f32 {
+    let mut w = 0.0;
+    let mut order: Vec<&Piece> = pieces.iter().filter(|p| p.text != EDGE).collect();
+    order.sort_by_key(|p| std::cmp::Reverse(p.order));
+    for p in order {
+        let ws = ctx.style(items[p.item].owner).white_space;
+        let hangs = matches!(ws.spaces, Spaces::Preserve | Spaces::PreserveSpaces) && ws.wraps();
+        if !hangs || p.text == OBJ {
+            break;
+        }
+        if p.text == "\t" {
+            w += p.tab;
+            continue;
+        }
+        let rest = p.text.trim_end_matches(' ');
+        w += ctx.measurer.width(&p.text[rest.len()..], &fonts[p.item]);
+        if !rest.is_empty() {
+            break;
+        }
+    }
+    w
 }
 
 /// Break `items` into line boxes starting at (`x`, `y`), `width` wide.
@@ -684,7 +1355,9 @@ pub(crate) fn layout_lines(
                 // Baseline: the last line box inside, else the bottom
                 // margin edge.
                 let below = match last_baseline(lb) {
-                    Some(b) if ctx.style(it.owner).overflow == crate::style::Overflow::Visible => {
+                    Some(b)
+                        if ctx.style(it.owner).overflow() == crate::style::Overflow::Visible =>
+                    {
                         (mb.bottom() - b).max(0.0)
                     }
                     _ => 0.0,
@@ -710,7 +1383,7 @@ pub(crate) fn layout_lines(
                 let (extras, margins) = super::horizontal_extras(st, 0.0);
                 return Some(ReplacedBox {
                     below: 0.0,
-                    outer_w: super::shrink_to_fit(ctx, b, 1.0e6, 1) + extras + margins,
+                    outer_w: super::size::asked_width(ctx, b, true, 1) + extras + margins,
                     outer_h: 0.0,
                     margin: [0.0; 4],
                     inset: [0.0; 4],
@@ -765,198 +1438,85 @@ pub(crate) fn layout_lines(
     let bhalf = (blh - (bvm.ascent + bvm.descent)) / 2.0;
     let (strut_a, strut_d) = (bvm.ascent + bhalf, bvm.descent + bhalf);
 
-    // Floats beside the lines: each line's space is looked up at the height
-    // it will have if every line is one strut tall. Intrinsic-size
-    // measurements (huge widths) ignore floats.
-    let line_est = (strut_a + strut_d).max(1.0);
-    let band_fn = |i: usize| -> (f32, f32) {
-        if measuring {
-            return (0.0, width);
-        }
-        ctx.float_band(y + i as f32 * line_est, line_est, x, width)
+    // Floats beside the lines. Measurements of the content's own width
+    // ignore them.
+    let floated = |i: &InlineItem| matches!(i.kind, ItemKind::Float(_));
+    let some = || {
+        ctx.floats
+            .borrow()
+            .last()
+            .is_some_and(|f| !f.boxes.is_empty())
     };
-    let mut first = band_fn(0);
-    if first_of_block && bst.text_indent != crate::style::Size::Px(0.0) {
+    let beside = (!measuring && (items.iter().any(floated) || some())).then(|| Beside {
+        top: y,
+        tops: Vec::new(),
+        tall: 0.0,
+        x,
+        width,
+        late: Vec::new(),
+        strut: (strut_a, strut_d),
+        block,
+    });
+    let mut indent = (0.0, 0.0);
+    if bst.text_indent != crate::style::Size::Px(0.0) {
         let around = if measuring { 0.0 } else { width };
-        let indent = bst.text_indent.resolve(around).unwrap_or(0.0);
-        let from = if bst.rtl { 0.0 } else { indent };
-        first = (first.0 + from, first.1 - indent);
+        let by = bst.text_indent.resolve(around).unwrap_or(0.0);
+        indent = (by, if bst.rtl { 0.0 } else { by });
     }
-    let mut br = Breaker {
-        ctx,
-        items,
-        fonts,
-        replaced,
-        edges: items
-            .iter()
-            .map(|it| edge_width(ctx, it, if measuring { 0.0 } else { width }))
-            .collect(),
-        width: first.1,
-        bands: vec![first],
-        band: &band_fn,
-        lines: Vec::new(),
-        ends: Vec::new(),
-        cur: Vec::new(),
-        cur_w: 0.0,
+    let br_edges: Vec<f32> = items
+        .iter()
+        .map(|it| edge_width(ctx, it, if measuring { 0.0 } else { width }))
+        .collect();
+    let within = |width: f32, beside: Option<Beside>| {
+        let mut br = Breaker {
+            ctx,
+            items,
+            fonts: &fonts,
+            replaced: &replaced,
+            edges: &br_edges,
+            width,
+            whole: width,
+            bands: vec![(0.0, width)],
+            indent,
+            first_of_block,
+            indents: bst.indents,
+            beside,
+            lines: Vec::new(),
+            ends: Vec::new(),
+            cut: None,
+            cuts: Vec::new(),
+            cur: Vec::new(),
+            cur_w: 0.0,
+        };
+        br.break_lines(&toks);
+        br
     };
-
-    // Whether the next token that isn't an edge is a word: a start edge
-    // before a word belongs to the word's cluster.
-    let word_follows = |from: usize| {
-        toks[from..]
-            .iter()
-            .find(|t| !matches!(t, Tok::Edge { .. }))
-            .is_some_and(|t| matches!(t, Tok::Word { .. }))
-    };
-    let mut pending_space: Option<usize> = None;
-    // The line may end here though there is no space.
-    let mut chance: Option<(usize, bool)> = None;
-    // Start edges waiting for the content they open.
-    let mut prefix: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while i < toks.len() {
-        match &toks[i] {
-            Tok::Edge { item, start } => {
-                let item = *item;
-                if *start {
-                    if word_follows(i) {
-                        // Taken with the word's cluster below.
-                        let mut j = i;
-                        let mut cluster = Vec::new();
-                        while let Some(Tok::Edge { item, .. }) = toks.get(j) {
-                            cluster.push(*item);
-                            j += 1;
-                        }
-                        prefix.extend(cluster);
-                        i = j;
-                        continue;
-                    }
-                    prefix.push(item);
-                } else {
-                    for p in std::mem::take(&mut prefix) {
-                        br.push_piece(p, EDGE);
-                    }
-                    br.push_piece(item, EDGE);
-                }
-                i += 1;
-            }
-            Tok::Break => {
-                for p in std::mem::take(&mut prefix) {
-                    br.push_piece(p, EDGE);
-                }
-                br.finish_line(LineEnd::Hard);
-                pending_space = None;
-                i += 1;
-            }
-            Tok::Chance { item, hyphen } => {
-                chance = Some((*item, *hyphen));
-                i += 1;
-            }
-            Tok::Space { item } => {
-                if !br.cur.is_empty() {
-                    pending_space = Some(*item);
-                }
-                i += 1;
-            }
-            Tok::Hard { item, text } => {
-                if let Some(s) = pending_space.take() {
-                    br.push_piece(s, " ");
-                }
-                let (item, text) = (*item, text.clone());
-                for p in std::mem::take(&mut prefix) {
-                    br.push_piece(p, EDGE);
-                }
-                br.push_piece(item, &text);
-                i += 1;
-            }
-            Tok::Replaced { item } => {
-                let item = *item;
-                let pre = std::mem::take(&mut prefix);
-                let w = br.measure(item, OBJ) + pre.iter().map(|p| br.edges[*p]).sum::<f32>();
-                let space_w = pending_space.map(|s| br.measure(s, " ")).unwrap_or(0.0);
-                let wraps = ctx.style(br.items[item].owner).white_space.wraps();
-                if !br.cur.is_empty() {
-                    if !wraps || br.cur_w + space_w + w <= br.width + 0.01 {
-                        if let Some(s) = pending_space {
-                            br.push_piece(s, " ");
-                        }
-                    } else {
-                        br.finish_line(LineEnd::Wrap);
-                    }
-                }
-                for p in pre {
-                    br.push_piece(p, EDGE);
-                }
-                br.push_piece(item, OBJ);
-                pending_space = None;
-                i += 1;
-            }
-            Tok::Word { .. } => {
-                let mut cluster: Vec<(usize, String)> = std::mem::take(&mut prefix)
-                    .into_iter()
-                    .map(|p| (p, EDGE.to_string()))
-                    .collect();
-                let first_word = i;
-                loop {
-                    match toks.get(i) {
-                        Some(Tok::Word { item, text }) => cluster.push((*item, text.clone())),
-                        // An end edge sticks to the word before it; a start
-                        // edge joins only a word right after it.
-                        Some(Tok::Edge { item, start: false }) => {
-                            cluster.push((*item, EDGE.into()))
-                        }
-                        Some(Tok::Edge { item, start: true }) if word_follows(i) => {
-                            cluster.push((*item, EDGE.into()))
-                        }
-                        _ => break,
-                    }
-                    i += 1;
-                }
-                let Tok::Word {
-                    item: word_item, ..
-                } = &toks[first_word]
-                else {
-                    unreachable!()
-                };
-                let wraps = ctx.style(br.items[*word_item].owner).white_space.wraps();
-                let cluster_w = br.cluster_width(pending_space, &cluster);
-                if br.cur.is_empty() {
-                    br.place_cluster(&cluster, wraps);
-                } else if !wraps || br.cur_w + cluster_w <= br.width + 0.01 {
-                    if let Some(s) = pending_space {
-                        br.push_piece(s, " ");
-                    }
-                    br.place_cluster(&cluster, wraps);
-                } else {
-                    let end = match chance {
-                        Some((item, hyphen)) => {
-                            if hyphen {
-                                br.push_piece(item, "-");
-                            }
-                            LineEnd::MidWord
-                        }
-                        None => LineEnd::Wrap,
-                    };
-                    br.finish_line(end);
-                    br.place_cluster(&cluster, wraps);
-                }
-                chance = None;
-                pending_space = None;
+    let plain = beside.is_none();
+    let mut br = within(width, beside);
+    let n = br.lines.len();
+    if bst.text().balance && plain && !measuring && (2..=10).contains(&n) {
+        // The narrowest that makes no more lines of it: they are all about
+        // as long then.
+        let (mut low, mut high) = (width / n as f32 * 0.5, width);
+        while high - low > 1.0 {
+            let w = (low + high) / 2.0;
+            let b = within(w, None);
+            if b.lines.len() > n || b.is_too_long() {
+                low = w;
+            } else {
+                high = w;
+                br = b;
             }
         }
-    }
-    for p in std::mem::take(&mut prefix) {
-        br.push_piece(p, EDGE);
-    }
-    if !br.cur.is_empty() {
-        br.finish_line(LineEnd::Last);
+        for b in &mut br.bands {
+            b.1 += width - br.whole;
+        }
     }
     let mut lines = std::mem::take(&mut br.lines);
     let ends = std::mem::take(&mut br.ends);
     let bands = std::mem::take(&mut br.bands);
-    let fonts = br.fonts;
-    let replaced = br.replaced;
-    let br_edges = br.edges;
+    let cuts = std::mem::take(&mut br.cuts);
+    let tops = br.beside.take().map(|b| b.tops);
 
     for pieces in &mut lines {
         // Trim trailing collapsible space (before any closing edges).
@@ -978,37 +1538,65 @@ pub(crate) fn layout_lines(
     let mut top = y;
     for (li, (pieces, end)) in lines.into_iter().zip(ends).enumerate() {
         let rtl = sides[li];
+        if let Some(t) = &tops {
+            top = t[li];
+        }
         let (band_off, band_w) = bands.get(li).copied().unwrap_or((0.0, width));
         let edge = x;
+        let line_room = width;
         let (x, width) = (x + band_off, band_w);
-        // Justified lines: what is left over goes into the spaces.
-        let more = if bst.text_align == TextAlign::Justify && end == LineEnd::Wrap && !measuring {
-            let is_text = |p: &&Piece| p.text != EDGE && p.text != OBJ;
-            let texts = || pieces.iter().filter(is_text);
-            let spaces: usize = texts()
-                .map(|p| p.text.matches([' ', '\u{a0}']).count())
-                .sum();
-            let boxes = pieces.iter().filter(|p| !is_text(p));
-            let boxes = boxes.map(|p| match &replaced[p.item] {
-                Some(r) if p.text == OBJ => r.outer_w,
-                _ => br_edges[p.item],
-            });
-            let used: f32 = texts()
-                .map(|p| ctx.measurer.width(&p.text, &fonts[p.item]))
-                .chain(boxes)
-                .sum();
-            if spaces > 0 {
-                ((width - used) / spaces as f32).max(0.0)
-            } else {
-                0.0
-            }
-        } else {
+        let hang = if measuring {
             0.0
+        } else {
+            hanging(ctx, items, &fonts, &pieces)
         };
+        let ways = bst.text();
+        let align = match (end, bst.text_align) {
+            (LineEnd::Hard | LineEnd::Last, a) => ways.last.unwrap_or(match a {
+                TextAlign::Justify => TextAlign::Start,
+                TextAlign::JustifyAll => TextAlign::Justify,
+                a => a,
+            }),
+            (_, TextAlign::JustifyAll) => TextAlign::Justify,
+            (_, a) => a,
+        };
+        // Justified lines: what is left over goes into the spaces, or
+        // between all letters.
+        let (mut more, mut apart) = (0.0, 0.0);
+        if align == TextAlign::Justify && ways.justify != Justify::None && !measuring {
+            let is_text = |p: &&Piece| p.text != EDGE && p.text != OBJ && p.text != "\t";
+            let texts = || pieces.iter().filter(is_text);
+            let wide = |p: &Piece| match &replaced[p.item] {
+                _ if p.text == "\t" => p.tab,
+                Some(r) if p.text == OBJ => r.outer_w,
+                _ if p.text == EDGE => br_edges[p.item],
+                _ => ctx.measurer.width(&p.text, &fonts[p.item]),
+            };
+            let used: f32 = pieces.iter().map(wide).sum::<f32>() - hang;
+            let left = (width - used).max(0.0);
+            let count = |c: fn(char) -> bool| {
+                texts()
+                    .map(|p| p.text.chars().filter(|x| c(*x)).count())
+                    .sum::<usize>()
+            };
+            if ways.justify == Justify::Letters {
+                let n = count(|_| true);
+                if n > 1 {
+                    apart = left / (n - 1) as f32;
+                }
+            } else {
+                let n = count(|c| matches!(c, ' ' | '\u{a0}'));
+                if n > 0 {
+                    more = left / n as f32;
+                }
+            }
+        }
         let font_of = |p: &Piece| {
             let mut f = fonts[p.item];
             f.rtl = p.level % 2 == 1;
             f.word += more;
+            f.letter += apart;
+            f.tab = p.tab;
             f
         };
 
@@ -1056,7 +1644,9 @@ pub(crate) fn layout_lines(
                 let w = ctx.measurer.width(&p.text, &font);
                 (w, vm, vm.ascent + half, vm.descent + half)
             };
-            let (place, reach) = placement(ctx, &items[p.item], block, is_box.then_some((a, d)));
+            let it = &items[p.item];
+            let boxed = is_box.then_some((a, d));
+            let (place, reach) = placement(ctx, &it.path, it.owner, block, boxed);
             // In quirks mode only text counts.
             if p.text != EDGE && !(is_box && quirks) {
                 max_a = max_a.max(reach.0);
@@ -1078,34 +1668,53 @@ pub(crate) fn layout_lines(
         let line_h = max_a + max_d;
         let line_baseline = top + max_a;
         let line_w: f32 = measured.iter().map(|m| m.0).sum();
-        let offset = match bst.text_align {
+        // Spaces at the end that there is no room for stick out.
+        let hang = match end {
+            LineEnd::Wrap | LineEnd::MidWord => hang,
+            _ => hang.min((line_w - width).max(0.0)),
+        };
+        let line_w = line_w - hang;
+        let offset = match align {
             // At the far end of a line millions of pixels wide, positions are
             // rounded to whole pixels and the width measured is wrong.
             _ if measuring => 0.0,
             // What is too long goes over the edge that lines end at.
-            TextAlign::Start | TextAlign::Justify | TextAlign::Right if rtl => width - line_w,
+            TextAlign::Start | TextAlign::Justify | TextAlign::JustifyAll | TextAlign::Right
+                if rtl =>
+            {
+                width - line_w
+            }
             TextAlign::End if rtl => 0.0f32.min(width - line_w),
             TextAlign::Left if rtl => 0.0f32.min(width - line_w),
             TextAlign::Center if rtl && line_w > width => width - line_w,
-            TextAlign::Start | TextAlign::Left | TextAlign::Justify => 0.0,
+            TextAlign::Start | TextAlign::Left | TextAlign::Justify | TextAlign::JustifyAll => 0.0,
             TextAlign::Center => ((width - line_w) / 2.0).max(0.0),
             TextAlign::Right | TextAlign::End => (width - line_w).max(0.0),
         };
-        let mut pen = x + offset;
-        let mark = |p: &Piece| matches!(items[p.item].kind, ItemKind::Mark { .. });
+        let mut pen = x + offset - if rtl { hang } else { 0.0 };
+        let mark = |p: &Piece| items[p.item].kind.is_nothing();
         // Marks alone don't make a line.
         let empty = !pieces.is_empty() && end != LineEnd::Hard && pieces.iter().all(mark);
         let mut fragments = Vec::new();
+        // From where to where each of them takes room.
+        let mut spans = Vec::new();
         for (p, (w, vm, place, a, d)) in pieces.iter().zip(measured) {
             let it = &items[p.item];
             let owner = it.owner;
             if let ItemKind::Mark { block } = it.kind {
                 if measuring {
                 } else if !block {
-                    ctx.mark(it.source, pen, top);
+                    ctx.mark(StaticAt {
+                        across: Put::at(if rtl { 1.0 } else { 0.0 }),
+                        ..StaticAt::point(it.source, pen, top)
+                    });
                 } else {
                     let below = if fragments.is_empty() { 0.0 } else { line_h };
-                    ctx.mark(it.source, edge, top + below);
+                    ctx.mark(StaticAt {
+                        w: line_room,
+                        across: Put::at(if rtl { 1.0 } else { 0.0 }),
+                        ..StaticAt::point(it.source, edge, top + below)
+                    });
                 }
                 continue;
             }
@@ -1132,6 +1741,7 @@ pub(crate) fn layout_lines(
                     order: p.order,
                     image_content: None,
                 });
+                spans.push((pen, pen + w));
                 pen += w;
                 continue;
             }
@@ -1170,6 +1780,7 @@ pub(crate) fn layout_lines(
                     // the block holding the line).
                     image_content: (!is_block).then_some(content),
                 });
+                spans.push((pen, pen + w));
                 pen += w;
                 continue;
             }
@@ -1193,30 +1804,41 @@ pub(crate) fn layout_lines(
                 order: p.order,
                 image_content: None,
             });
+            spans.push((pen, pen + w));
             pen += w;
         }
         if empty {
             continue;
         }
-        if bst.ellipsis && bst.overflow != crate::style::Overflow::Visible && line_w > width + 0.5 {
-            if rtl {
-                cut_at_left(ctx, &mut fragments, x);
-            } else {
-                cut_with_ellipsis(ctx, &mut fragments, x + width);
+        if apart != 0.0 {
+            // There is nothing after the last letter to keep away from it.
+            let text = |f: &(&mut Fragment, &mut (f32, f32))| !f.0.text.is_empty();
+            if let Some((f, span)) = fragments.iter_mut().zip(&mut spans).rev().find(text) {
+                f.rect.width -= apart;
+                span.1 -= apart;
             }
         }
-        // Inline boxes: union of fragment rects per inline element.
-        let mut inline_boxes: Vec<InlineBox> = Vec::new();
-        for f in &fragments {
-            for &n in &f.inline_path {
-                match inline_boxes.iter_mut().find(|b| b.node == n) {
-                    Some(b) => b.rect = b.rect.union(&f.rect),
-                    None => inline_boxes.push(InlineBox {
-                        node: n,
-                        rect: f.rect,
-                    }),
-                }
+        let mut inline_boxes =
+            boxes_of(
+                ctx,
+                &fragments,
+                &spans,
+                block,
+                width,
+                |place, a, d| match place {
+                    Place::Raised(r) => line_baseline - r,
+                    Place::Top => top + a,
+                    Place::Bottom => top + line_h - d,
+                },
+            );
+        if bst.ellipsis && bst.overflow() != crate::style::Overflow::Visible && line_w > width + 0.5
+        {
+            if rtl {
+                cut_at_left(ctx, &mut fragments, x, false);
+            } else {
+                cut_with_ellipsis(ctx, &mut fragments, x + width, false);
             }
+            cut_boxes(&fragments, &mut inline_boxes);
         }
         out.push(LineBox {
             rect: Rect::new(
@@ -1229,16 +1851,147 @@ pub(crate) fn layout_lines(
             fragments,
             inline_boxes,
             end,
+            cut: cuts[li],
         });
         top += line_h;
     }
     (out, top - y)
 }
 
+/// A line was cut off: so are the elements on it.
+fn cut_boxes(fragments: &[Fragment], boxes: &mut Vec<InlineBox>) {
+    boxes.retain_mut(|b| {
+        let mine = fragments.iter().filter(|f| f.inline_path.contains(&b.node));
+        let ends = |(a, z): (f32, f32), f: &Fragment| (a.min(f.rect.x), z.max(f.rect.right()));
+        let (from, to) = mine.fold((f32::MAX, f32::MIN), ends);
+        let (from, to) = (from.min(b.rect.right()), to.min(b.rect.right()));
+        (b.rect.x, b.rect.width) = (from.max(b.rect.x), (to - from.max(b.rect.x)).max(0.0));
+        from <= to
+    });
+}
+
+/// The border box of each inline element with something among `fragments`.
+/// How high it is depends on its own font alone, not on what is in it.
+/// `baseline` tells where a place with something this high above and below
+/// it is.
+fn boxes_of(
+    ctx: &Ctx,
+    fragments: &[Fragment],
+    spans: &[(f32, f32)],
+    block: NodeId,
+    width: f32,
+    baseline: impl Fn(Place, f32, f32) -> f32,
+) -> Vec<InlineBox> {
+    let mut boxes: Vec<InlineBox> = Vec::new();
+    for (f, &(from, to)) in fragments.iter().zip(spans) {
+        for (i, &n) in f.inline_path.iter().enumerate() {
+            let mut r = f.rect;
+            if f.image_content.is_some() && n == f.owner {
+                boxes.push(InlineBox { node: n, rect: r });
+                continue;
+            }
+            (r.x, r.width) = (from, to - from);
+            if let Some(b) = boxes.iter_mut().find(|b| b.node == n) {
+                let right = b.rect.right().max(r.right());
+                b.rect.x = b.rect.x.min(r.x);
+                b.rect.width = right - b.rect.x;
+                continue;
+            }
+            let st = ctx.style(n);
+            let vm = ctx.measurer.metrics(&ctx.font(n));
+            let half = (st.line_height_px() - (vm.ascent + vm.descent)) / 2.0;
+            let (place, _) = placement(ctx, &f.inline_path[..=i], n, block, None);
+            let y = baseline(place, vm.ascent + half, vm.descent + half) - vm.ascent;
+            let edges = st.used_border();
+            let edge = |i: usize| st.padding[i].resolve_size(width).unwrap_or(0.0) + edges[i];
+            r.y = y - edge(0);
+            r.height = vm.ascent + vm.descent + edge(0) + edge(2);
+            boxes.push(InlineBox { node: n, rect: r });
+        }
+    }
+    boxes
+}
+
+/// `-webkit-line-clamp`: if there are more than `most` lines, end the last
+/// of them with `…` and tell where it ends.
+pub(crate) fn clamp(
+    ctx: &Ctx,
+    kids: &mut super::Kids,
+    lines: &mut [LineBox],
+    most: usize,
+) -> Option<f32> {
+    let mut left = most;
+    match count(kids, lines, most + 1) > most {
+        true => clamp_in(ctx, kids, lines, &mut left),
+        false => None,
+    }
+}
+
+/// Whether the lines of a box count for the block it is in.
+fn is_plain(k: &super::LayoutBox) -> bool {
+    k.layer == super::Layer::Normal && k.kind != super::BoxKind::Button && !k.fit.apart
+}
+
+/// How many lines there are, but no more than `enough`.
+fn count(kids: &super::Kids, lines: &[LineBox], enough: usize) -> usize {
+    let mut n = lines.len();
+    if n > 0 {
+        // The boxes beside lines are on them.
+        return n;
+    }
+    for k in kids.kids().iter().filter(|k| is_plain(k.arc())) {
+        n += count(&k.arc().children, &k.arc().lines, enough - n);
+        if n >= enough {
+            break;
+        }
+    }
+    n
+}
+
+fn clamp_in(
+    ctx: &Ctx,
+    kids: &mut super::Kids,
+    lines: &mut [LineBox],
+    left: &mut usize,
+) -> Option<f32> {
+    if !lines.is_empty() {
+        if lines.len() < *left {
+            *left -= lines.len();
+            return None;
+        }
+        let l = &mut lines[*left - 1];
+        let first = l.fragments.iter().min_by_key(|f| f.order);
+        if first.is_some_and(|f| f.font.rtl) {
+            cut_at_left(ctx, &mut l.fragments, l.rect.x, true);
+        } else {
+            cut_with_ellipsis(ctx, &mut l.fragments, l.rect.right(), true);
+        }
+        cut_boxes(&l.fragments, &mut l.inline_boxes);
+        return Some(l.rect.bottom());
+    }
+    for i in 0..kids.len() {
+        let k = kids.kids()[i].arc();
+        if !is_plain(k) {
+            continue;
+        }
+        let n = count(&k.children, &k.lines, *left);
+        if n < *left {
+            *left -= n;
+            continue;
+        }
+        let k = kids.edit(i);
+        let y = clamp_in(ctx, &mut k.children, &mut k.lines, left);
+        kids.done(i);
+        return y;
+    }
+    None
+}
+
 /// `text-overflow: ellipsis`: end the line with `…` before `edge`, leaving
-/// out what doesn't fit.
-fn cut_with_ellipsis(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32) {
-    let Some(i) = fragments.iter().position(|f| f.rect.right() > edge) else {
+/// out what doesn't fit, or only if something doesn't.
+fn cut_with_ellipsis(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32, always: bool) {
+    let over = fragments.iter().position(|f| f.rect.right() > edge + 0.5);
+    let Some(i) = over.or(fragments.len().checked_sub(1).filter(|_| always)) else {
         return;
     };
     // The piece that crosses the edge, or one before it when `…` alone
@@ -1250,7 +2003,8 @@ fn cut_with_ellipsis(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32) {
         }
         let room = edge - f.rect.x;
         let fits = |t: &str| ctx.measurer.width(t, &f.font) <= room;
-        let ends = f.text.char_indices().map(|(n, _)| n).collect::<Vec<_>>();
+        let ends = f.text.char_indices().map(|(n, _)| n).chain([f.text.len()]);
+        let ends = ends.collect::<Vec<_>>();
         let kept = ends
             .partition_point(|&n| fits(&format!("{}…", f.text[..n].trim_end())))
             .checked_sub(1);
@@ -1268,8 +2022,9 @@ fn cut_with_ellipsis(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32) {
 }
 
 /// The same for a line that is read from right to left.
-fn cut_at_left(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32) {
-    let Some(i) = fragments.iter().rposition(|f| f.rect.x < edge) else {
+fn cut_at_left(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32, always: bool) {
+    let over = fragments.iter().rposition(|f| f.rect.x < edge - 0.5);
+    let Some(i) = over.or((always && !fragments.is_empty()).then_some(0)) else {
         return;
     };
     for i in i..fragments.len() {
@@ -1306,11 +2061,11 @@ fn cut_at_left(ctx: &Ctx, fragments: &mut Vec<Fragment>, edge: f32) {
 }
 
 /// The baseline of the last line box inside `lb` (absolute y).
-fn last_baseline(lb: &super::LayoutBox) -> Option<f32> {
-    for c in lb.children.iter().rev() {
-        if c.layer == super::Layer::Normal {
-            if let Some(b) = last_baseline(c) {
-                return Some(b);
+pub(crate) fn last_baseline(lb: &super::LayoutBox) -> Option<f32> {
+    for k in lb.children.kids().iter().rev() {
+        if k.arc().layer == super::Layer::Normal {
+            if let Some(b) = last_baseline(k.arc()) {
+                return Some(b + k.by().1);
             }
         }
     }

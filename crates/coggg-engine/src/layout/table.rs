@@ -15,8 +15,8 @@
 //! Every decision is written into the boxes' notes for the inspector.
 
 use super::{
-    flex::max_content_width, horizontal_extras, inline, layout_block, min_content_width, BoxKind,
-    BuildBlock, BuildChild, Ctx, Dimensions, Edges, InlineItem, Layer, LayoutBox, Rect,
+    horizontal_extras, inline, layout_block, size::asked_width, BoxKind, BuildBlock, BuildChild,
+    Ctx, Dimensions, Edges, InlineItem, Layer, LayoutBox, Rect,
 };
 use crate::css::values::Color;
 use crate::dom::NodeId;
@@ -241,7 +241,7 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
             BuildChild::Block(b) => {
                 let d = display_of(ctx, b);
                 match d {
-                    Display::TableCaption => captions.push(b),
+                    Display::TableCaption => captions.push(&**b),
                     Display::TableColumn => {
                         let span = span_attr(ctx, b.node, "span", 1, 1000).max(1);
                         for _ in 0..span {
@@ -258,7 +258,7 @@ fn build_grid<'a>(ctx: &Ctx, src: &TableSrc<'a>) -> Grid<'a> {
                                 BuildChild::Block(cb)
                                     if display_of(ctx, cb) == Display::TableColumn =>
                                 {
-                                    Some(cb)
+                                    Some(&**cb)
                                 }
                                 _ => None,
                             })
@@ -495,13 +495,11 @@ fn cell_intrinsic(
             let pad = st.padding[1].resolve_size(0.0).unwrap_or(0.0)
                 + st.padding[3].resolve_size(0.0).unwrap_or(0.0);
             let extras = pad + borders[1] + borders[3];
-            let min = min_content_width(ctx, b, depth + 1) + extras;
-            let mut max = max_content_width(ctx, b, depth + 1).max(min - extras) + extras;
-            let spec = match &st.width {
-                Size::Auto => None,
-                w => Some(w.clone()),
-            };
-            if let Size::Px(w) = st.width {
+            let min = asked_width(ctx, b, false, depth + 1) + extras;
+            let mut max = asked_width(ctx, b, true, depth + 1).max(min - extras) + extras;
+            let width = st.sizes(0.0).width;
+            let spec = Some(width.clone()).filter(|w| *w != Size::Auto && !w.is_key());
+            if let Size::Px(w) = width {
                 max = max.max(min).max(w + extras);
                 // A fixed width is also a floor, like browsers do.
                 return (min.max(w + extras), max, spec);
@@ -511,14 +509,14 @@ fn cell_intrinsic(
         CellSrc::Wrapped(b) => {
             let st = ctx.style(b.node);
             let (ex, m) = horizontal_extras(st, 0.0);
-            let min = min_content_width(ctx, b, depth + 1) + ex + m;
-            let max = max_content_width(ctx, b, depth + 1) + ex + m;
+            let min = asked_width(ctx, b, false, depth + 1) + ex + m;
+            let max = asked_width(ctx, b, true, depth + 1) + ex + m;
             (min, max.max(min), None)
         }
         CellSrc::Loose(children, node, from) => {
             let b = loose_block(children, node, from);
-            let min = min_content_width(ctx, &b, depth + 1);
-            (min, max_content_width(ctx, &b, depth + 1).max(min), None)
+            let min = asked_width(ctx, &b, false, depth + 1);
+            (min, asked_width(ctx, &b, true, depth + 1).max(min), None)
         }
         CellSrc::Inline(items, _) => {
             let min = inline::min_content_width(ctx, items);
@@ -712,8 +710,8 @@ fn separated_cell_borders(ctx: &Ctx, grid: &Grid) -> Vec<[f32; 4]> {
 fn content_extent(lb: &LayoutBox) -> f32 {
     let top = lb.dims.content.y;
     let mut bottom = top;
-    for c in &lb.children {
-        bottom = bottom.max(c.dims.margin_box().bottom());
+    for k in lb.children.kids() {
+        bottom = bottom.max(k.arc().dims.margin_box().bottom() + k.by().1);
     }
     for l in &lb.lines {
         bottom = bottom.max(l.rect.bottom());
@@ -735,7 +733,7 @@ pub(crate) fn layout_table(
     let snode = src.style_node();
     let st = ctx.style(snode);
     let is_element = matches!(src, TableSrc::Element(_));
-    let table_h = ctx.known_height(&st.height).filter(|_| is_element);
+    let table_h = ctx.height_for(st, &st.height, cb_w).filter(|_| is_element);
     // A cell's own height depends on its row: percentages inside don't count.
     ctx.heights.borrow_mut().push(None);
     let mut table = layout_table_boxes(ctx, src, cb_x, cb_w, y, depth, forced_width, table_h);
@@ -958,7 +956,7 @@ fn layout_table_boxes(
     let caption_min: f32 = grid
         .captions
         .iter()
-        .map(|c| min_content_width(ctx, c, depth + 1))
+        .map(|c| asked_width(ctx, c, false, depth + 1))
         .fold(0.0, f32::max);
     let grid_w = grid_w.max(caption_min - extras_h);
     let target = (grid_w - gaps_h).max(0.0);
@@ -979,7 +977,8 @@ fn layout_table_boxes(
                 let cst = ctx.style(b.node);
                 let ex = cst.padding[1].resolve_size(target).unwrap_or(0.0)
                     + cst.padding[3].resolve_size(target).unwrap_or(0.0);
-                let w = cst.width.resolve_size(target).map(|w| w + ex);
+                let w = cst.sizes(target).width.resolve_size(target);
+                let w = w.map(|w| w + ex);
                 if let Some(w) = w {
                     let per = w / c.colspan as f32;
                     for s in set.iter_mut().skip(c.col).take(c.colspan) {
@@ -1242,18 +1241,18 @@ fn layout_table_boxes(
                         content: Rect::new(x, 0.0, w, h),
                         ..Default::default()
                     },
-                    children: vec![inner],
+                    children: vec![inner].into(),
                     lines: Vec::new(),
                     marker: None,
                     notes: vec!["Anonymous table cell around a block that isn't a cell".into()],
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
-                    stuck: 0.0,
+                    stuck: (0.0, 0.0),
                     moved: (0.0, 0.0),
                     cut: (false, false),
                     rules: Vec::new(),
-                    order: 0,
+                    whole: Default::default(),
                     area: None,
                     fit: Default::default(),
                 }
@@ -1276,20 +1275,23 @@ fn layout_table_boxes(
                         content: Rect::new(x, 0.0, w, h),
                         ..Default::default()
                     },
-                    children: blocks,
+                    children: blocks.into(),
                     lines,
                     marker: None,
                     notes: vec!["Anonymous table cell around text".into()],
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
-                    stuck: 0.0,
+                    stuck: (0.0, 0.0),
                     moved: (0.0, 0.0),
                     cut: (false, false),
                     rules: Vec::new(),
-                    order: 0,
+                    whole: Default::default(),
                     area: None,
-                    fit: Default::default(),
+                    fit: super::Fit {
+                        statics: ctx.marked.take(),
+                        ..Default::default()
+                    },
                 }
             }
         };
@@ -1500,7 +1502,7 @@ fn layout_table_boxes(
                 content: rect,
                 ..Default::default()
             },
-            children: std::mem::take(&mut cell_boxes[r]),
+            children: std::mem::take(&mut cell_boxes[r]).into(),
             lines: Vec::new(),
             marker: None,
             notes: vec![format!(
@@ -1519,11 +1521,11 @@ fn layout_table_boxes(
             flex_item: None,
             border_colors: None,
             layer: Layer::Normal,
-            stuck: 0.0,
+            stuck: (0.0, 0.0),
             moved: (0.0, 0.0),
             cut: (false, false),
             rules: Vec::new(),
-            order: 0,
+            whole: Default::default(),
             area: None,
             fit: Default::default(),
         }));
@@ -1545,7 +1547,7 @@ fn layout_table_boxes(
                         content: rect,
                         ..Default::default()
                     },
-                    children: rows,
+                    children: rows.into(),
                     lines: Vec::new(),
                     marker: None,
                     notes: vec![format!(
@@ -1561,11 +1563,11 @@ fn layout_table_boxes(
                     flex_item: None,
                     border_colors: None,
                     layer: Layer::Normal,
-                    stuck: 0.0,
+                    stuck: (0.0, 0.0),
                     moved: (0.0, 0.0),
                     cut: (false, false),
                     rules: Vec::new(),
-                    order: 0,
+                    whole: Default::default(),
                     area: None,
                     fit: Default::default(),
                 });
@@ -1591,7 +1593,7 @@ fn layout_table_boxes(
                 Edges::default()
             },
         },
-        children: table_children,
+        children: table_children.into(),
         lines: Vec::new(),
         marker: None,
         notes: {
@@ -1613,11 +1615,11 @@ fn layout_table_boxes(
             None
         },
         layer: Layer::Normal,
-        stuck: 0.0,
+        stuck: (0.0, 0.0),
         moved: (0.0, 0.0),
         cut: (false, false),
         rules: Vec::new(),
-        order: 0,
+        whole: Default::default(),
         area: None,
         fit: Default::default(),
     };
@@ -1656,7 +1658,7 @@ fn layout_table_boxes(
             },
             ..Default::default()
         },
-        children,
+        children: children.into(),
         lines: Vec::new(),
         marker: None,
         notes: vec![
@@ -1666,11 +1668,11 @@ fn layout_table_boxes(
         flex_item: None,
         border_colors: None,
         layer: Layer::Normal,
-        stuck: 0.0,
+        stuck: (0.0, 0.0),
         moved: (0.0, 0.0),
         cut: (false, false),
         rules: Vec::new(),
-        order: 0,
+        whole: Default::default(),
         area: None,
         fit: Default::default(),
     }

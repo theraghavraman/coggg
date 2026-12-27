@@ -361,10 +361,15 @@ impl Writer<'_> {
             }
             if key == "href" {
                 // Only references inside the page.
-                let Some(id) = value.trim().strip_prefix('#') else {
+                let Some((page, id)) = value.trim().split_once('#') else {
                     continue;
                 };
+                if !page.is_empty() && page != self.doc.address {
+                    continue;
+                }
                 self.want(id);
+                self.attribute("href", &format!("#{id}"));
+                continue;
             } else if key == "style" {
                 let kept: Vec<&str> = value
                     .split(';')

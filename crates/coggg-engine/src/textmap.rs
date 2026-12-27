@@ -73,6 +73,29 @@ pub struct TextMap {
     pub runs: Vec<Run>,
 }
 
+/// The text of a layout, put together when it is first asked for (4.0).
+#[derive(Debug)]
+pub struct TextOf {
+    layout: std::sync::Arc<LayoutTree>,
+    map: std::cell::OnceCell<TextMap>,
+}
+
+impl TextOf {
+    pub fn new(layout: &std::sync::Arc<LayoutTree>) -> TextOf {
+        TextOf {
+            layout: layout.clone(),
+            map: Default::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for TextOf {
+    type Target = TextMap;
+    fn deref(&self) -> &TextMap {
+        self.map.get_or_init(|| TextMap::build(&self.layout))
+    }
+}
+
 /// Where `collect` is in the tree: the innermost table row and cell, and
 /// counters that number them.
 #[derive(Default)]

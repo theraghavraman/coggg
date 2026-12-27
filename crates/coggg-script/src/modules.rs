@@ -301,6 +301,11 @@ impl Host for PageHost {
     }
 
     #[cfg(windows)]
+    fn zone_name(&mut self) -> Option<String> {
+        iana_time_zone::get_timezone().ok()
+    }
+
+    #[cfg(windows)]
     fn offset_minutes(&mut self, ms: f64, local: bool) -> f64 {
         use chrono::{Local, LocalResult, Offset, TimeZone};
         let at = ms.clamp(-8.64e15, 8.64e15) as i64;

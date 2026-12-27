@@ -235,6 +235,47 @@ fn walking_and_comparing() {
 }
 
 #[test]
+fn html_is_read_for_the_element_it_is_put_into() {
+    let mut p = Page::new(
+        "<!DOCTYPE html><table id=t><tr id=r><td>1</table><svg id=s><a/><title>t</title></svg>
+         <math><mi>x</mi></math><div id=d></div>",
+    );
+    p.is(
+        "var $ = (i) => document.getElementById(i);
+         $('r').innerHTML = '<td>2<td>3'; $('d').innerHTML = '<td>4'; [$('r').cells.length, $('d').innerHTML].join()",
+        "2,4",
+    );
+    p.is(
+        "$('r').outerHTML = '<tr><td>5<tr><td>6'; $('t').rows.length + $('t').textContent",
+        "256",
+    );
+    p.is(
+        "$('t').tBodies[0].insertAdjacentHTML('beforeend', '<tr><td>7'); $('t').rows.length",
+        "3",
+    );
+    p.is(
+        "var f = document.createElement('template'); f.innerHTML = '<tr><td>8'; f.content.firstChild.localName",
+        "tr",
+    );
+    p.is(
+        "var r = document.createRange(), q = r.createContextualFragment('<td>9</td>').firstChild.nodeName;
+         r.selectNodeContents($('t').rows[0]); q + r.createContextualFragment('<td>9</td>').firstChild.localName",
+        "#texttd",
+    );
+    // What is in a drawing or a formula is of its language.
+    p.is(
+        "var ns = (e) => e.namespaceURI.replace(/.*\\//, '');
+         [...$('s').children, document.querySelector('mi'), $('d')].map(ns).join()",
+        "svg,svg,MathML,xhtml",
+    );
+    p.is(
+        "var g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+         g.innerHTML = '<path/><clippath viewbox=\"0\"/>'; g.outerHTML + ns(g.lastChild) + g.lastChild.localName",
+        "<g><path></path><clipPath viewBox=\"0\"></clipPath></g>svgclipPath",
+    );
+}
+
+#[test]
 fn the_address_and_what_goes_with_it() {
     let mut p = Page::new("<p>x</p>");
     let code = "history.pushState({n: 1}, '', '?p=1'); history.replaceState({n: 2}, ''); location.hash = 'h';

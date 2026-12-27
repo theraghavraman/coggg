@@ -2,10 +2,13 @@
 //! sending it what the user does, answering what it asks, and noticing when
 //! it ends.
 
+use super::shared::{spawn_with, Shared};
 use super::{FromRoom, ToRoom};
+use crate::media::line::Projector;
 use coggg_browser::broker::{Answer, Ask, Desk};
+use coggg_browser::calls::{Call, CallNews, CallOrder};
 use coggg_browser::socket::SocketOrder;
-use coggg_browser::wire::{from_bytes, read_frame, to_bytes, write_frame};
+use coggg_browser::wire::{from_bytes, read_frame, to_bytes, write_frame, Bytes};
 use coggg_browser::Fetcher;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -44,6 +47,16 @@ pub struct Room {
     pasted: Arc<Mutex<Option<Instant>>>,
     /// The tabs it has, by the window's number for them.
     pub tabs: Vec<u64>,
+    /// The process that plays its films, if there is one now.
+    pub films: crate::media::line::Watch,
+    /// And the one that opens the microphone for it (5.1).
+    microphone: Option<Arc<Projector>>,
+    /// The user has said yes to that.
+    may_hear: Arc<AtomicBool>,
+    /// The same for the one that draws its 3D canvases.
+    pub pictures: crate::media::line::Watch,
+    /// Where it puts its pictures.
+    pub memory: Option<Arc<Shared>>,
     /// Pending clipboard questions (answered on the window's thread).
     pub when_started: Instant,
 }
@@ -72,6 +85,8 @@ pub struct Rooms {
     exe: std::path::PathBuf,
     /// Turn the sandbox on in the rooms (tests may turn it off).
     pub sandbox: bool,
+    /// Films make no sound (tests).
+    pub quiet: bool,
     /// Settings the rooms start with.
     pub javascript: std::cell::Cell<bool>,
     /// Windows of one room that a page of another holds.
@@ -128,6 +143,8 @@ pub struct Remote {
     /// A frame of the page has something to go back or forward to.
     pub back: bool,
     pub forward: bool,
+    /// Where text is typed in the room's picture, if it is.
+    pub typing: Option<(f32, f32, f32, f32)>,
     /// Where the room's history starts in the tab's, and how many entries
     /// it has.
     pub start: usize,
@@ -141,6 +158,10 @@ pub struct Remote {
     /// Pictures and bytes of pixels that came, for measuring.
     pub pictures: u64,
     pub bytes: u64,
+    /// For the graphics card (3.7): which picture this is (0 before it was
+    /// first shown), and the rows that changed since it was last sent.
+    pub id: u64,
+    pub changed: Option<(u32, u32)>,
 }
 
 impl Rooms {
@@ -154,6 +175,7 @@ impl Rooms {
             fetcher,
             exe,
             sandbox: true,
+            quiet: std::env::var_os("COGGG_QUIET").is_some(),
             javascript: std::cell::Cell::new(true),
             far: RefCell::new(Vec::new()),
             lines: RefCell::new(Vec::new()),
@@ -213,13 +235,17 @@ impl Rooms {
     }
 
     fn start(&self, site: &str, size: (f32, f32, f32), zoom: f32) -> Result<u64, String> {
-        let mut child = Command::new(&self.exe)
-            .arg("--room")
+        let mut c = Command::new(&self.exe);
+        c.arg("--room")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("could not start a room: {e}"))?;
+            .stderr(Stdio::inherit());
+        // Memory for its pictures of pages, and for those that the graphics
+        // card draws for it. Without it they go through the pipes.
+        let memory = Shared::new().and_then(|a| Ok((Arc::new(a), Arc::new(Shared::new()?))));
+        let (memory, drawn) = memory.ok().unzip();
+        let all: Vec<&Shared> = memory.iter().chain(&drawn).map(|m| &**m).collect();
+        let mut child = spawn_with(c, &all).map_err(|e| format!("could not start a room: {e}"))?;
         let input = Arc::new(Mutex::new(child.stdin.take().ok_or("no pipe")?));
         let output = child.stdout.take().ok_or("no pipe")?;
         let id = {
@@ -241,6 +267,11 @@ impl Rooms {
             pasted: pasted.clone(),
             tabs: Vec::new(),
             when_started: Instant::now(),
+            films: Default::default(),
+            microphone: None,
+            may_hear: Default::default(),
+            pictures: Default::default(),
+            memory,
         };
         room.send(&ToRoom::Hello {
             site: site.to_string(),
@@ -256,7 +287,51 @@ impl Rooms {
             room.send(e);
         }
         self.inner.borrow_mut().rooms.insert(id, room);
+        let to_room = input.clone();
+        let tell = move |b| {
+            let news = Bytes(b);
+            send_to(&to_room, &ToRoom::Film { news });
+        };
+        let films = Projector::new(self.exe.clone(), self.quiet, Arc::new(tell));
+        let to_room = input.clone();
+        let tell = move |b| {
+            let news = Bytes(b);
+            send_to(&to_room, &ToRoom::Pictures { news });
+        };
+        let pictures =
+            Projector::of_pictures(self.exe.clone(), !self.sandbox, drawn, Arc::new(tell));
+        let to_room = input.clone();
+        let (news, wake) = (self.news.clone(), self.wake.clone());
+        let tell = move |b: Vec<u8>| {
+            use crate::calls::MicNews;
+            if b.len() < 16 && from_bytes(&b).is_ok_and(|n: MicNews| n == MicNews::Silent {}) {
+                let arg = "The microphone gives only silence: look at the system's settings";
+                let what = super::order::STATUS;
+                let arg = arg.into();
+                let m = Box::new(FromRoom::Order { what, arg });
+                let mut n = news.lock().unwrap_or_else(|e| e.into_inner());
+                n.push_back(News::From(id, m));
+                drop(n);
+                wake();
+            }
+            let news = Bytes(b);
+            send_to(&to_room, &ToRoom::Microphone { news });
+        };
+        let ear = Projector::of_microphone(self.exe.clone(), !self.sandbox, Arc::new(tell));
+        let microphone = Arc::new(ear);
+        let may_hear: Arc<AtomicBool> = Default::default();
+        self.with_room(id, |r| {
+            r.microphone = Some(microphone.clone());
+            r.may_hear = may_hear.clone();
+            r.films = films.watch();
+            r.pictures = pictures.watch();
+        });
         let reader = Reader {
+            microphone,
+            may_hear,
+            calls: Default::default(),
+            films,
+            pictures,
             id,
             site: site.to_string(),
             input,
@@ -485,6 +560,64 @@ impl Rooms {
         v
     }
 
+    /// The processes that play the rooms' films: site, process, sandbox.
+    pub fn films(&self) -> Vec<(String, u32, String)> {
+        let i = self.inner.borrow();
+        let mut v: Vec<_> = i
+            .rooms
+            .values()
+            .filter_map(|r| Some((r.site.clone(), r.films.pid()?, r.films.sandbox())))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// And those that have the microphone open.
+    pub fn ears(&self) -> Vec<(String, u32, String)> {
+        let i = self.inner.borrow();
+        let mut v: Vec<_> = i
+            .rooms
+            .values()
+            .filter_map(|r| {
+                let w = r.microphone.as_ref()?.watch();
+                Some((r.site.clone(), w.pid()?, w.sandbox()))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The user lets `room` hear the microphone.
+    pub fn let_hear(&self, room: u64) {
+        self.with_room(room, |r| r.may_hear.store(true, Ordering::Relaxed));
+    }
+
+    pub fn hears(&self, room: u64) -> bool {
+        self.with_room(room, |r| r.may_hear.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    /// No room hears it any more.
+    pub fn deafen(&self) {
+        for r in self.inner.borrow().rooms.values() {
+            let could = r.may_hear.swap(false, Ordering::Relaxed);
+            if let (true, Some(m)) = (could, &r.microphone) {
+                m.order(b"");
+                let news = Bytes(to_bytes(&crate::calls::MicNews::Gone {}));
+                r.send(&ToRoom::Microphone { news });
+            }
+        }
+    }
+
+    /// The same for those that draw 3D canvases with the graphics card.
+    pub fn pictures(&self) -> Vec<(String, u32, String)> {
+        let i = self.inner.borrow();
+        let one = |r: &Room| Some((r.site.clone(), r.pictures.pid()?, r.pictures.sandbox()));
+        let mut v: Vec<_> = i.rooms.values().filter_map(one).collect();
+        v.sort();
+        v
+    }
+
     /// Answer a clipboard question on the window's thread.
     pub fn answer(&self, room: u64, id: u64, answer: Answer) {
         self.send(room, &ToRoom::Answer { id, answer });
@@ -522,6 +655,14 @@ impl Drop for Rooms {
 
 /// Reads one room's messages on a thread of its own.
 struct Reader {
+    microphone: Arc<Projector>,
+    may_hear: Arc<AtomicBool>,
+    /// The room's connections (5.1).
+    calls: Mutex<HashMap<u64, Call>>,
+    /// The process that plays the room's films.
+    films: Projector,
+    /// And the one that draws its 3D canvases.
+    pictures: Projector,
     id: u64,
     site: String,
     input: Arc<Mutex<ChildStdin>>,
@@ -533,6 +674,9 @@ struct Reader {
     sockets: Arc<Mutex<HashMap<u64, Sender<SocketOrder>>>>,
     streams: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
 }
+
+/// Most connections a room may have at once.
+const MOST_CALLS: usize = 64;
 
 /// Most questions a room may have open at once.
 const MAX_OPEN_ASKS: usize = 512;
@@ -576,11 +720,29 @@ impl Reader {
                     }
                     match ask {
                         // The clipboard is the window's thread's.
-                        Ask::ClipboardText {} | Ask::SetClipboardText { .. } => {
+                        Ask::ClipboardText {}
+                        | Ask::ClipboardHtml {}
+                        | Ask::SetClipboardText { .. } => {
                             self.tell(News::From(self.id, Box::new(FromRoom::Ask { id, ask })))
                         }
                         ask => self.serve(id, ask, open.clone()),
                     }
+                }
+                // Not by way of the window's thread, which may be busy.
+                FromRoom::Film { order } => self.films.order(&order.0),
+                FromRoom::Pictures { order } => self.pictures.order(&order.0),
+                FromRoom::Call { call, order } => self.call(call, &order.0),
+                FromRoom::Microphone { on } => {
+                    if on && !self.may_hear.load(Ordering::Relaxed) {
+                        let why = "The user has not said yes".into();
+                        let n = crate::calls::MicNews::Failed { why };
+                        let news = Bytes(to_bytes(&n));
+                        send_to(&self.input, &ToRoom::Microphone { news });
+                    } else {
+                        self.microphone.order(if on { b"on" } else { b"" });
+                    }
+                    // The toolbar shows it.
+                    self.tell(News::From(self.id, Box::new(FromRoom::Microphone { on })));
                 }
                 FromRoom::SocketOrder { id, order } => {
                     let s = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
@@ -607,6 +769,48 @@ impl Reader {
             eprintln!("room {} ({}) is gone: {why}", self.id, self.site);
         }
         self.tell(News::Gone(self.id, why));
+    }
+
+    /// An order for one of the room's connections. What the room can't know
+    /// or may not decide is put in here.
+    fn call(&self, id: u64, order: &[u8]) {
+        let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut o) = from_bytes::<CallOrder>(order) else {
+            calls.remove(&id);
+            return;
+        };
+        if let CallOrder::Open {
+            shy,
+            proxied,
+            inside,
+            ..
+        } = &mut o
+        {
+            let page =
+                Url::parse(&self.site).or_else(|_| Url::parse(&format!("https://{}", self.site)));
+            let page = page.ok();
+            *shy = !self.may_hear.load(Ordering::Relaxed);
+            *proxied = coggg_browser::calls::proxied(page.as_ref());
+            *inside = page.is_none_or(|p| coggg_browser::scriptnet::is_private_host(&p));
+            if calls.len() < MOST_CALLS {
+                let input = self.input.clone();
+                let tell = move |n: CallNews| {
+                    let news = Bytes(to_bytes(&n));
+                    send_to(&input, &ToRoom::Call { call: id, news });
+                };
+                if let Some(c) = Call::new(Arc::new(tell)) {
+                    calls.insert(id, c);
+                }
+            }
+        }
+        match calls.get(&id) {
+            Some(c) => c.order(o),
+            None => {
+                let why = "There are too many connections".into();
+                let news = Bytes(to_bytes(&CallNews::Failed { why }));
+                send_to(&self.input, &ToRoom::Call { call: id, news });
+            }
+        }
     }
 
     /// Answer a question on a thread of its own: a slow server holds up
@@ -673,20 +877,61 @@ impl Reader {
 }
 
 /// Copy strips of a room's picture into the tab's picture.
-pub fn apply_strips(r: &mut Remote, width: u32, height: u32, strips: Vec<(u32, u32, Vec<u8>)>) {
+pub fn apply_strips(r: &mut Remote, width: u32, height: u32, strips: &[(u32, u32, Bytes)]) {
+    let strips = strips.iter().map(|(y, rows, px)| (*y, *rows, px));
+    apply(r, width, height, strips, |px, out| {
+        let fits = px.0.len() == out.len();
+        if fits {
+            out.copy_from_slice(&px.0);
+        }
+        fits
+    });
+}
+
+/// The same for strips in the memory shared with the room.
+pub fn apply_shown(
+    r: &mut Remote,
+    width: u32,
+    height: u32,
+    strips: &[(u32, u32, u64)],
+    from: &Shared,
+) {
+    let strips = strips.iter().copied();
+    apply(r, width, height, strips, |at, out| from.read(at, out));
+}
+
+/// Longer sides than any screen has.
+const LONGEST: u32 = 32_768;
+
+fn apply<T>(
+    r: &mut Remote,
+    width: u32,
+    height: u32,
+    strips: impl Iterator<Item = (u32, u32, T)>,
+    copy: impl Fn(T, &mut [u8]) -> bool,
+) {
+    // A room that says nonsense gets no memory for it.
+    if width > LONGEST || height > LONGEST || width as u64 * height as u64 > 1 << 28 {
+        return;
+    }
     let row = width as usize * 4;
     if r.width != width || r.height != height {
         r.width = width;
         r.height = height;
         r.pixels = vec![255; row * height as usize];
+        r.changed = Some((0, height));
     }
     r.pictures += 1;
     for (y, rows, px) in strips {
-        r.bytes += px.len() as u64;
         let start = y as usize * row;
-        let end = start + rows as usize * row;
-        if end <= r.pixels.len() && px.len() == end - start {
-            r.pixels[start..end].copy_from_slice(&px);
+        let end = start.saturating_add((rows as usize).saturating_mul(row));
+        let Some(out) = r.pixels.get_mut(start..end) else {
+            continue;
+        };
+        r.bytes += out.len() as u64;
+        if copy(px, out) {
+            let (a, b) = r.changed.unwrap_or((y, y + rows));
+            r.changed = Some((a.min(y), b.max(y + rows)));
         }
     }
 }

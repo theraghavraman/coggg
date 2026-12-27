@@ -438,3 +438,32 @@ mod tests {
         assert!(read_frame(&mut huge.as_slice()).is_err());
     }
 }
+
+// What a room tells the window of a page for screen readers (3.8).
+impl Wire for coggg_engine::access::Role {
+    fn put(&self, w: &mut Writer) {
+        (*self as u8).put(w)
+    }
+    fn get(r: &mut Reader) -> WireResult<Self> {
+        Ok(coggg_engine::access::Role::from_number(u8::get(r)?))
+    }
+}
+
+mod access {
+    use coggg_engine::access::AccessNode;
+    crate::wire_struct!(AccessNode {
+        id,
+        role,
+        name,
+        value,
+        description,
+        bounds,
+        children,
+        states,
+        level,
+        live,
+        url,
+        range,
+        placeholder
+    });
+}

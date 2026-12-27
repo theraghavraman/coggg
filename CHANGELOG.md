@@ -1,5 +1,395 @@
 # Changelog
 
+## 5.1.0
+
+Voice calls. A page can hear you, if you say so, and talk to somebody else's browser.
+There is no camera and no video yet.
+
+- **The microphone** (`navigator.mediaDevices.getUserMedia`). The window asks, not the page:
+  "Let example.com use the microphone?". While somebody hears it, the toolbar says
+  **Mic is on**, and a click there stops it for everybody. A site that was allowed isn't asked about
+  again until CoGgg is closed; one that was refused can only ask again after a click.
+  Frames can't ask. It is opened by a process of its own, `coggg --microphone`, which runs only
+  while it is needed and has no files and no network.
+- **Calls** (`RTCPeerConnection`): voices with Opus or the telephone's G.711, in both
+  directions, directly or through STUN and TURN servers; changes in the middle of a call,
+  new ways after a change of network, and what `getStats` says. The connection is made by the
+  process that has the network, encrypted from end to end (DTLS, SRTP).
+- **Your address stays yours**: a page that can't hear you gets a made-up name in place of
+  your computer's address in the local network. With a proxy, calls go only through a
+  TURN server over the proxy.
+- **What you hear isn't sent back.** CoGgg takes the loudspeaker's sound and steady noise
+  out of the microphone's, evens out how loud you are, and fills in what gets lost on
+  the way. Pages can turn these off.
+- **Messages between browsers** (`RTCDataChannel`), up to 64 KB each.
+- **Try it**: `coggg://demo/call.html` calls itself and plays back what arrived.
+- **`MediaStream`** in `<audio>` and `<video>`, and in audio graphs
+  (`createMediaStreamSource`, `createMediaStreamDestination`).
+- **Fixed: sound made by scripts had gaps.** In 5.0.0 about half of what Web Audio should
+  play through a real loudspeaker was silence, because CoGgg made it later than the system
+  took it. Tests with a pretend loudspeaker didn't show it.
+- Fixed: on Linux the first sound came up to two seconds late.
+- **Not yet:** the camera, video and sharing the screen; telephone keys (DTMF);
+  `AudioWorklet`; choosing between microphones (the system's own setting counts); names for
+  the local network that other browsers can look up, so that two computers in one
+  network without the internet may not find each other unless a microphone is allowed.
+- **How it was checked.** All 1,064 tests pass, with the network in its own process and
+  without. Tones and messages went through calls between two pages, and between CoGgg and
+  aiortc, another WebRTC program, whichever of them called; and through coturn, a TURN server.
+  With PulseAudio and its pretend sound card, the echo of recorded speech was 25 to 48 dB
+  quieter after the first second or two.
+- **Not checked for this release:** Windows and macOS (compiled only), a real microphone in a
+  real room, other browsers, and the sites that offer calls.
+
+## 5.0.0
+
+Towards daily use: the network behind walls of its own, sign-ins that are kept
+encrypted, passkeys, warnings, sound made by scripts, and updates that install
+themselves. Calls are not in it.
+
+- **The network has a process of its own**, `coggg --network`. It makes every
+  connection and reads what servers answer, and has no files, no profile and no other
+  program: on Linux by Landlock and seccomp, on macOS by a profile, on Windows by a job
+  and a low level of trust. The window no longer talks to servers.
+  `coggg://processes` shows it.
+- **Cookies are encrypted** on disk. The system keeps the key: the keychain on macOS,
+  data protection on Windows, the secret service on Linux. Where there is none, and in
+  a folder named with `--profile`, the key is in a file that only you may read; the
+  settings say which. Cookies from earlier versions are taken over, and the old file is
+  emptied and removed.
+- **Passkeys** (`navigator.credentials`). CoGgg makes them, keeps them encrypted
+  behind a PIN, and asks in the window, not in the page. `coggg://passkeys` lists them.
+  Keys on USB sticks, in phones and in the system's own store aren't used.
+- **Bookmarks from other browsers**: Chrome and its relatives and Firefox directly, any
+  browser by the HTML file it exports, with folders.
+- **Warnings about dangerous sites.** A name that only looks like a known site's or one of
+  yours (`paypa1.com`) shows a page of warning first. A list of dangerous sites can be
+  added in the settings; it is off until you choose one. Both are
+  looked up on your computer, and nobody is told what you open.
+- **Web Audio**: oscillators, samples, filters, reverb, panning, compressors,
+  analysers, `OfflineAudioContext`, `decodeAudioData` and `ScriptProcessorNode`.
+- **Updates that install themselves**, in builds made with an update key: once a day
+  CoGgg looks for a new version, takes only what that key has signed, tries that it
+  runs, and uses it at the next start. The settings turn it off. A build without a key
+  looks only when you ask, as before. `docs/RELEASING.md` has how to make the key.
+- **Fixed:** a click in the top 48 points of a page could press the toolbar's
+  invisible twin in the page's process, such as Back or Reload. This was so from 3.4 to
+  4.3.
+- Fixed: a server that stops in the middle of an answer is reported as one that takes too
+  long, not as a broken connection. Names that end in `.localhost` are this
+  computer.
+- **Not yet:** calls (camera, microphone, WebRTC), `AudioWorklet`, the sound of a
+  `<audio>` or `<video>` inside an audio graph, and the outside security review this
+  version should have before anybody relies on it.
+- **How it was checked.** All tests pass with the network in its own process and without. The
+  code for Windows and macOS was compiled and linted from Linux, but not run.
+- **Not checked for this release:** running on Windows and macOS, a real keyring, keychain or
+  loudspeaker, an update from GitHub, the public web tests, and the sites in
+  `docs/sites.txt`.
+
+## 4.3.0
+
+Scripts run faster, dates and numbers are written as people write them where they
+live, and 3D pictures are drawn by the graphics card.
+
+- **Scripts** run on [CoGgg JS 0.5](https://github.com/theraghavraman/coggg-js). Small
+  functions are done in place instead of being called, and objects that were just
+  made are cleaned up apart from the old ones. In Octane scripts are now
+  about 5 times slower than Chrome's engine on average; with 4.2 it was 7. The goal
+  for this version was 4.
+- **`Intl` for 449 languages and regions**, Hindi first: numbers, money, dates, time
+  zones, calendars, lists, plurals, sorting, and where words end, in pages and in
+  workers. Until 4.2 all of it was American English. `toLocaleString()` and
+  `localeCompare()` follow it.
+- **`Temporal`**, the new dates and times of the language.
+- **WebGL is drawn by the graphics card**, in a process of its own: the one that draws
+  has neither the page nor the profile, and on Linux and macOS no files and no network
+  either. If there is no card, it draws wrongly in a trial, or it stops, the page
+  goes on with CoGgg's own drawing. `coggg://processes` says which it is;
+  `--no-gpu` keeps the card out.
+- **Pictures of pages get to the window by memory that both share**, not through a
+  pipe. On a window of 2560 by 1600 a turn of the wheel is seen after 28 ms instead of
+  55.
+- Cubes of pictures in WebGL have no seams at their edges, and copying from a
+  picture kept as sRGB gives the right brightness.
+- A room can't ask the window for a picture of any size any more.
+- **How it was checked.** some 35 fixed 3D scenes and 900 random ones were drawn by the
+  processor and by Mesa's driver, the only one there is on the machine used: 99% of the
+  random ones are the same but for a few pixels, and the others have thin lines, which
+  may go through other pixels.
+- **Not yet:** pages themselves are drawn by the processor, as before; so are 3D
+  scenes that use textures with whole numbers.
+- **Not checked for this release:** a real graphics card, Windows and macOS, the
+  official tests for `Intl` and `Temporal`, the public web tests, the sites in
+  `docs/sites.txt`, and Speedometer.
+
+## 4.2.0
+
+Pages are laid out more like in other browsers: sizes, flexible boxes, grids and
+text follow the standards much more closely, and scripts that measure or scroll
+get the answers they expect.
+
+- **Sizes.** `min-content`, `max-content`, `fit-content` and `stretch` for widths
+  and heights, percentages of heights that are only known later, margins that
+  become one, `aspect-ratio`, `align-content` in ordinary blocks, `contain`,
+  `content-visibility: hidden` and `contain-intrinsic-size`.
+- **Floats** in the middle of a text go beside the line they are on, and text and
+  boxes find the room beside them. `<br clear>` works.
+- **Flexible boxes.** What an item asks for at least and at most, wrapping,
+  baselines (also of the last line), and items that are stretched and then
+  measured again.
+- **Grids** were written anew: lines before the first one, named lines and areas
+  that aren't there, `auto-fit` anywhere, `minmax()` and `fit-content()`,
+  `fr` below 1, spanning items, baselines, and absolutely positioned boxes in an
+  area. Form fields fill their cell.
+- **Text.** Where a line may end is decided as the standard says: at spaces, not by
+  the words beside them; beside pictures; in Japanese and Chinese with
+  `line-break`, `word-break` and `overflow-wrap`; at soft hyphens (`hyphens`,
+  `hyphenate-character`). New: `text-wrap: balance`, `tab-size`,
+  `white-space-collapse`, `break-spaces`, `text-align-last`, `justify-all`,
+  `text-justify`, `text-indent` with `hanging` and `each-line`,
+  `text-transform: full-width` and `full-size-kana`.
+- **`-webkit-line-clamp`** cuts a text off after so many lines, with `…`.
+- **Measuring from scripts.** Elements with nothing in them, and `<br>`, are
+  somewhere; an element in a line is as high as its own text;
+  `offsetParent`, `offsetTop` and `offsetLeft` in boxes that are moved or scrolled;
+  `elementsFromPoint()` finds all that is there, not only what is around the first;
+  `checkVisibility()` with its options, `scrollParent()`, `DOMRectList`.
+- **Scrolling from scripts.** `behavior: "smooth"` and `scroll-behavior`, also
+  for links to a part of the page; `scrollIntoView()` with `block`, `inline` and
+  `container`; `scroll-margin` and `scroll-padding`, so that a heading isn't hidden
+  under a bar; `scrollend`. **Boxes that scroll now tell scripts so** (`scroll`),
+  which long lists that load as you go rely on. `href="#"` goes to the top.
+- **How it was checked.** Random layouts were compared with Taffy, a layout library
+  that is tested against Chrome (used beside CoGgg, not in it). Simple ones that
+  match, 4.1 and now: blocks 90% and 99.6%, flexible boxes 64% and 89%, grids 51% and
+  90%, all of them in each other 72% and 94%. 550 of these are tests now.
+- Small changes and whole pages take as long as with 4.1.
+- **Not yet:** text from top to bottom (`writing-mode`), `zoom`, `calc-size()`,
+  hyphens that the browser finds by itself, `hanging-punctuation`.
+- **Not checked for this release:** Chrome itself, the public web tests, the sites
+  in `docs/sites.txt`, Speedometer, and anything on macOS or Windows.
+
+## 4.1.0
+
+You can write in the page: in mail, documents, forums and notes that bring
+an editor of their own.
+
+- **Editors work.** What a page marks with `contenteditable` (also
+  `plaintext-only`) or `designMode` can be clicked into, typed in, marked with
+  mouse and keys, and changed. ProseMirror, Quill, Lexical and Trix, which many
+  sites build on, were used from start to finish.
+- **Keys:** letters, Enter, Shift+Enter, Backspace and Delete, by word with
+  Ctrl (Option on a Mac), arrows, Home and End, with Shift to mark, bold, italic
+  and underline, undo and redo.
+- **Looks:** `document.execCommand()` with bold and its like, colours, fonts,
+  headings, lists, indents, alignment, links, pictures, lines and HTML, and
+  `queryCommandState()` and its family.
+- **Undo** takes back any of it, exactly, and redo does it again.
+- **Hindi, Chinese, Japanese and others:** text of an input method is put
+  together right in the page, and its list of candidates opens at the caret.
+  That is so in tabs with a process of their own too.
+- **Copy and paste with looks.** Bold, links and lists go along, between pages and
+  to and from other programs. Ctrl+Shift+V pastes only the text. Scripts and
+  style sheets never come along.
+- **One selection.** `getSelection()` tells scripts what you mark on any page, and
+  what they mark is shown. Also new: `selectionchange` for it,
+  `getTargetRanges()`, `Range.getClientRects()` of the text itself,
+  `caretRangeFromPoint()`, `caretPositionFromPoint()`, `user-select: none`,
+  and a press on a button leaves alone what is marked.
+- **HTML is read as the standard says**, down to how broken pages are repaired.
+  The public parser tests: 98.6% of 1,700 trees and all of 6,800 smaller
+  pieces.
+- In a text of 3,000 paragraphs a letter takes about 9 ms.
+- Fixed on the way: `option.selected` and `input.checked` no longer change
+  the `selected` and `checked` attributes; `MutationObserver` says what was
+  beside a node that is gone; drawings that use a part of another by the page's whole
+  address (`<use href="page#icon">`); floats in buttons are centred;
+  the edge of rounded boxes with sides in several colours;
+  `createContextualFragment()` reads for the place its range is in.
+- **Not yet:** `beforeinput` in ordinary fields, dragging text, spell checking.
+- **Not checked for this release:** the public web tests, the sites in
+  `docs/sites.txt`, Speedometer, and anything on macOS or Windows.
+
+## 4.0.0
+
+Only what changed is done again. Before, one new word on a page made CoGgg
+work out the styles, the layout and the picture of all of it.
+
+- **Styles.** A change is compared with what the style sheets ask about, and
+  only the elements it can matter to are looked at again.
+- **Layout.** Boxes in which nothing changed are used again as they are, and
+  only moved if something above them grew.
+- **Drawing.** The page's picture is kept. What is different is drawn into it,
+  and scrolling moves what is there and draws the strip that is new.
+- On a page of 40,000 parts (`crates/coggg-shell/examples/change.rs`), a new
+  word is on the screen in 7 ms; it took 350 ms. A row that pushes down
+  everything under it takes 8 ms, and scrolling a bit under 2 ms.
+- **Slow pages show up while they arrive.** When a page takes longer than a
+  quarter of a second, what there is of it is shown, with its styles, and you
+  can read, scroll and fill in fields while the rest and the scripts are still
+  coming. What you did stays. If the connection breaks off, so does what came
+  until then. Pictures, frames and scripts begin when all of the page's text
+  is here, as before.
+- Style sheets and scripts are asked for as soon as the page names them, not
+  only when it has ended, and each only once.
+- Scripts that measure (`offsetTop`, `getBoundingClientRect()`), and
+  `getElementById` and its like, only look at what they need.
+- **A checking mode** for developers: with `COGGG_CHECK_QUICK=1` everything is
+  also done from the start, and CoGgg stops at the first difference. All
+  tests pass in it, and so did thousands of random pages with random changes.
+- Fixed on the way: rounding at the ends of floats, a few boxes in columns
+  and tables, and letters and edges that sat a pixel further on at some zoom
+  levels depending on what was drawn around them.
+- **Not checked for this release:** the public web tests, the sites in
+  `docs/sites.txt`, Speedometer, and anything on macOS or Windows.
+
+## 3.9.0
+
+What ordinary pages need: scrolling sideways, copy buttons, the right
+picture, and the rules a site sets for its own pages.
+
+- **Scrolling sideways.** A page that is wider than the window, and boxes with
+  `overflow-x`, scroll with a touchpad, Shift and the wheel, the Left and
+  Right keys, and a bar at the bottom. `overflow-x` and `overflow-y` are
+  told apart now; before, the last one written counted for both. Scripts have
+  `scrollLeft`, `scrollWidth`, `scrollX`, and the `left` of `scrollTo()`,
+  `scrollBy()` and `scrollIntoView()`; boxes with `overflow: hidden` move for
+  scripts only. `position: sticky` holds on to `left` and `right` too.
+- **Copy and paste for pages.** `navigator.clipboard.writeText()` and
+  `write()` (text only) and `document.execCommand("copy")` and `"cut"` work
+  just after a click or a key, never by themselves. Pages hear `copy`, `cut`
+  and `paste`, and may put words of their own on the clipboard or take the
+  paste over. They can't read the clipboard: `readText()` is refused, and
+  a password is never copied out of its field.
+- **The right picture.** `srcset` with `x` and `w`, `sizes`, and `<picture>`
+  with `media` and `type`: the smallest picture that is sharp enough for the
+  window and the screen is loaded, and a sharper one that is there already
+  stays. `currentSrc` says which it is.
+- **AVIF pictures**, still ones, with transparency, more than 8 bits, tiles
+  and turning. Of an animated one the first picture is shown.
+- **Content security policies** (`Content-Security-Policy` headers and
+  `<meta>`): what the policy doesn't allow isn't loaded or run. That covers
+  scripts, styles, pictures, fonts, media, connections, workers, frames,
+  forms and `<base>`, with nonces, hashes, `'strict-dynamic'`,
+  `'unsafe-eval'` and `upgrade-insecure-requests`. Not yet: reports,
+  `sandbox`, trusted types.
+- **Sites that insist on https** (`Strict-Transport-Security`) are remembered
+  in the profile, and nothing goes to them in the open again.
+- **`integrity`** on scripts and style sheets is checked: a file that was
+  changed isn't used.
+- **One name.** Servers and scripts are told the same: `Mozilla/5.0 (…)
+  CoGgg/3.9.0`. Before, servers heard another one than
+  `navigator.userAgent` said.
+- Keys such as Ctrl+C and Ctrl+A on the page reach its scripts first, as in
+  other browsers.
+- One new library: `re_rav1d` (BSD), which decodes AV1 in Rust, without its
+  assembly, so that no assembler is needed to build CoGgg. 600,000 damaged
+  files were tried on it.
+- **Not checked for this release:** the public web tests (five folders are
+  new in `tests/web/areas.txt`; they run with the next push), the sites in
+  `docs/sites.txt`, Speedometer, and anything on macOS or Windows.
+
+## 3.8.0
+
+Uploading files, printing, and screen readers.
+
+- **Uploading files.** `<input type=file>` shows the system's dialog, after
+  a click or a key: one file, several (`multiple`), the kinds the page asks
+  for (`accept`) or a whole folder (`webkitdirectory`). It shows its button
+  and the names chosen. Files dropped on it are its files. `FileList`,
+  `File`, `Blob`, `FileReader`, `FormData` and `showPicker()` work, and a
+  form sends the files as `multipart/form-data` without reading them whole
+  into memory.
+- Files dropped on a page reach its drop zones: `dragenter`, `dragover` and
+  `drop` with `dataTransfer.files` and `items`.
+- The window keeps the files' paths. Pages, and their processes, get a
+  number for each file, and read it through the window, which checks the
+  site: see SECURITY.md.
+- **Printing.** Ctrl+P (Cmd+P on a Mac) or the menu's **Print…** writes the
+  page as a PDF and gives it to the system's PDF viewer, to print.
+  Ctrl+Shift+P or **Save as PDF…** saves it; that always works.
+  `window.print()` does the same after a click or a key, with `beforeprint`
+  and `afterprint`.
+- Pages are laid out for paper: `@media print` and `<link media=print>`,
+  `@page` with `size` and margins, `break-before`, `break-after`,
+  `break-inside` (and the `page-break-` names), `orphans` and `widows`. Lines,
+  pictures and table rows are not cut in two, and a table's head comes again
+  on every sheet it goes on to. Backgrounds are printed only when asked for.
+- **The PDF is written by CoGgg itself.** Text stays text, with only the
+  letters used from each font, so it can be found, copied and read aloud;
+  links work. `coggg --print-to-pdf FILE` prints without a window, with
+  `--paper`, `--print-margins`, `--print-scale`, `--pages` and
+  `--print-backgrounds`.
+- **Screen readers** read the window and the page, through AccessKit (UI
+  Automation on Windows, the Accessibility API on macOS, AT-SPI on Linux).
+  The page's process works out what each part is from the HTML and its ARIA
+  attributes: roles, names, values, states, live regions and where it is.
+  Only what changed is sent, and only while a screen reader asks. A click,
+  the keyboard or a new value asked for by the screen reader goes to the
+  page.
+- **The keyboard alone:** F6 goes from the page to the address field and to
+  the toolbar, whose buttons Tab and the arrows go through, with a ring that
+  shows where the keyboard is. Enter or Space presses.
+- **Public web tests:** the files, forms and `FormData` folders run whole
+  (`/FileAPI/`, `/html/semantics/forms/the-input-element/`,
+  `/html/semantics/forms/form-submission-0/`, `/xhr/formdata/`) pass 2,440
+  of 4,210 checks (3.5.0: 2,413). The usual run passes 90,123 of 109,373;
+  one file does better and none worse than with 3.5.0 on the same computer.
+
+## 3.7.0
+
+The window on the graphics card.
+
+- **The window is shown with the graphics card** where there is one that
+  works, through `wgpu`: Metal on macOS, Direct3D 12 on Windows, Vulkan or
+  OpenGL on Linux. The window's own parts and the picture of the page are
+  pictures of their own on the card; only the rows that changed are sent,
+  and the card puts them together. Pages look as before: the pixels are
+  copied as they are.
+- Without a card, with a driver that draws with the processor (such as
+  Mesa's llvmpipe), or when the card is lost, CoGgg goes on with the
+  processor as before. `--no-gpu` asks for that. `coggg://processes` says
+  which one draws, and why.
+- Pages still draw themselves with the processor in their own process, and
+  never touch the card or its driver.
+- `COGGG_FRAME_TIMES=FILE` writes how long each picture of the window took,
+  for measuring.
+
+## 3.6.0
+
+Films and sounds, and elements that fill the screen.
+
+- **`<video>`, `<audio>` and `new Audio()` play.** CoGgg reads MP4, WebM,
+  Ogg, MP3, AAC, FLAC and WAV itself, a part of the file at a time, and asks
+  only for the parts it needs (`Range`). The pictures and the sound are
+  unpacked by the system's own decoders: VideoToolbox and AudioToolbox on
+  macOS, Media Foundation on Windows, GStreamer on Linux. Vorbis is unpacked
+  by CoGgg itself. Which formats play depends on the system; `canPlayType()`
+  asks it, and a film that can't be played says why on the page.
+- **Films in a process of their own.** `coggg --media` unpacks and plays, in a
+  sandbox of its own, so a broken file can't take the page or the window with
+  it. `coggg://processes` lists it for each site.
+- Controls for films, also with scripts off: play, time, sound, captions and
+  full screen, by mouse and by keyboard. A page makes no sound before you have
+  clicked or typed in it.
+- **Media Source Extensions:** a script can put a film together from pieces,
+  and change the quality while it plays, as most video sites do.
+- **Captions:** `<track>` with WebVTT, and text tracks for scripts.
+- **Full screen for elements:** `requestFullscreen()`, `exitFullscreen()`,
+  `fullscreenElement`, the events, `:fullscreen` and `::backdrop`, only after
+  a click or a key. Escape leaves it; F11 fills the screen with the window as
+  before.
+- A film can be drawn on a canvas or used in WebGL.
+- On Linux, GStreamer is loaded when it is there. Without it, or without the
+  plugin a film needs, the film says what is missing; the rest of CoGgg works.
+- The `load` event of a page waits for the first picture of its films, and a
+  request of a script that went to another site and came back is treated as
+  that site's, as the standards say.
+- **Public web tests:** the sample of films' tests passes 88 of 142 checks
+  (3.5.0: 24 of 130), and `/media-source/` now runs too, with 515 of 773.
+  41 files do better, none worse than with 3.5.0 on the same computer.
+
 ## 3.5.0
 
 A score for every change, styles that move, components, Arabic and Hindi,

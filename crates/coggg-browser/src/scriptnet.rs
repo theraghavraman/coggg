@@ -15,15 +15,19 @@
 //! - **Private network.** A page on the public internet can't reach
 //!   `localhost` or private addresses (routers, printers, local servers).
 //! - Only `http:` and `https:` (and `data:`); at most 64 MB per response.
+//!   Films and sounds (3.6) may be longer, as they are loaded in parts, and
+//!   a page that is a file may play others.
 //!
 //! A reply is handed over as it arrives ([`Fetcher::script_stream`]), so a
 //! page can show an answer while the server is still writing it.
 
 use crate::clients::{Said, Wanted};
 use crate::cookies::same_site;
+use crate::csp::{Kind, Own};
 use crate::extensions::rules::{change, Question, Verdict};
 use crate::extensions::SCHEME;
-use crate::net::{Fetcher, NavError};
+use crate::hsts::secured;
+use crate::net::{Fetcher, NavError, AGAINST_POLICY};
 use crate::place::Place;
 use crate::referrer::Policy;
 use std::io::Read;
@@ -95,23 +99,33 @@ pub fn is_private_host(u: &Url) -> bool {
                     .any(|t| d.ends_with(t))
         }
         Some(url::Host::Ipv4(ip)) => private_v4(ip),
-        Some(url::Host::Ipv6(ip)) => {
-            let s = ip.segments();
-            // An IPv4 address written as IPv6: ::ffff:a.b.c.d (mapped),
-            // ::a.b.c.d (compatible) or 64:ff9b::a.b.c.d (NAT64).
-            let holds_v4 = matches!(
-                s[..6],
-                [0, 0, 0, 0, 0, 0xffff] | [0, 0, 0, 0, 0, 0] | [0x64, 0xff9b, 0, 0, 0, 0]
-            );
-            let [.., a, b, c, d] = ip.octets();
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (holds_v4 && private_v4(Ipv4Addr::new(a, b, c, d)))
-        }
+        Some(url::Host::Ipv6(ip)) => private_v6(ip),
         None => false,
     }
+}
+
+/// The same for an address.
+pub(crate) fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => private_v4(ip),
+        std::net::IpAddr::V6(ip) => private_v6(ip),
+    }
+}
+
+fn private_v6(ip: std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    // An IPv4 address written as IPv6: ::ffff:a.b.c.d (mapped),
+    // ::a.b.c.d (compatible) or 64:ff9b::a.b.c.d (NAT64).
+    let holds_v4 = matches!(
+        s[..6],
+        [0, 0, 0, 0, 0, 0xffff] | [0, 0, 0, 0, 0, 0] | [0x64, 0xff9b, 0, 0, 0, 0]
+    );
+    let [.., a, b, c, d] = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (holds_v4 && private_v4(Ipv4Addr::new(a, b, c, d)))
 }
 
 fn private_v4(ip: Ipv4Addr) -> bool {
@@ -159,8 +173,19 @@ fn safelisted_header(name: &str, value: &str) -> bool {
                 .as_str(),
             "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
         ),
+        "range" => part_of(value).is_some(),
         _ => false,
     }
+}
+
+/// `bytes=5-9` or `bytes=5-`: from where, and up to where.
+fn part_of(range: &str) -> Option<(u64, Option<u64>)> {
+    let (from, to) = range.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let to = match to {
+        "" => None,
+        t => Some(t.parse().ok()?),
+    };
+    Some((from.parse().ok()?, to))
 }
 
 /// Whether a comma-separated list names `want` (any case), or is `*` where
@@ -300,6 +325,48 @@ impl Fetcher {
         req: &ScriptRequest,
         on: &mut dyn FnMut(ScriptPart) -> bool,
     ) {
+        let mut req = std::borrow::Cow::Borrowed(req);
+        if let Some(csp) = self.csp() {
+            let kind = if is_film(&req) {
+                Kind::Media
+            } else {
+                Kind::Connect
+            };
+            if let Ok(mut u) = page.join(req.url.trim()) {
+                if csp.upgrades() && u.scheme() == "http" && !is_private_host(&u) {
+                    u = secured(&u);
+                    req.to_mut().url = u.to_string();
+                }
+                if !csp.allows(kind, &u, false, &Own::default()) {
+                    on(ScriptPart::Failed(AGAINST_POLICY.into()));
+                    return;
+                }
+            }
+            // The page doesn't get to see where it may not go, also when a
+            // redirect leads there.
+            let csp = csp.clone();
+            let (mut first, mut over) = (true, false);
+            return self.script_stream_all(page, &req, &mut |part| {
+                if let ScriptPart::Head(h) = &part {
+                    let led = std::mem::take(&mut first) && h.redirected;
+                    let to = Url::parse(&h.url).ok().filter(|_| led);
+                    if to.is_some_and(|u| !csp.allows(kind, &u, true, &Own::default())) {
+                        over = true;
+                        on(ScriptPart::Failed(AGAINST_POLICY.into()));
+                    }
+                }
+                !over && on(part)
+            });
+        }
+        self.script_stream_all(page, &req, on)
+    }
+
+    fn script_stream_all(
+        &self,
+        page: &Url,
+        req: &ScriptRequest,
+        on: &mut dyn FnMut(ScriptPart) -> bool,
+    ) {
         if self.by_service_worker_stream(page, req, on) {
             return;
         }
@@ -332,7 +399,11 @@ impl Fetcher {
             return;
         }
         let mut room = vec![0; 64 * 1024];
-        let mut left = MAX_SCRIPT_RESPONSE_BYTES;
+        // Whoever loads a film stops when it is enough.
+        let mut left = match is_film(req) {
+            true => u64::MAX,
+            false => MAX_SCRIPT_RESPONSE_BYTES,
+        };
         loop {
             let last = match body.read(&mut room) {
                 Ok(0) => ScriptPart::End,
@@ -394,10 +465,10 @@ impl Fetcher {
         by.answer(wanted, on) == Said::Something
     }
 
-    fn judged_call(&self, page: &Url, url: &Url, method: &str) -> Verdict {
+    fn judged_call(&self, page: &Url, url: &Url, method: &str, film: bool) -> Verdict {
         self.extensions().judge(&Question {
             url,
-            kind: "xmlhttprequest",
+            kind: if film { "media" } else { "xmlhttprequest" },
             method,
             by: Some(page),
         })
@@ -409,10 +480,18 @@ impl Fetcher {
         page: &Url,
         req: &ScriptRequest,
     ) -> Result<(ScriptResponse, Box<dyn Read + Send + Sync>), String> {
-        let url = page
+        let mut url = page
             .join(req.url.trim())
             .map_err(|_| format!("Invalid URL \"{}\"", req.url))?;
         let page = &self.asking(page);
+        let film = is_film(req);
+        if film && url.scheme() == "file" && page.scheme() == "file" {
+            return film_file(&url, range_of(req));
+        }
+        // Nearly all of them can be had in a safe way as well.
+        if film && page.scheme() == "https" && url.scheme() == "http" && !is_private_host(&url) {
+            let _ = url.set_scheme("https");
+        }
         let method = req.method.trim().to_ascii_uppercase();
         if !matches!(
             method.as_str(),
@@ -483,7 +562,10 @@ impl Fetcher {
             .headers
             .iter()
             .filter(|(k, _)| !forbidden_header(k))
-            .filter(|(k, v)| !no_cors || same_origin || safelisted_header(k, v))
+            .filter(|(k, v)| {
+                let range = k.eq_ignore_ascii_case("range");
+                !no_cors || same_origin || film && range || !range && safelisted_header(k, v)
+            })
             .cloned()
             .collect();
         let unsafe_headers: Vec<String> = sent_headers
@@ -505,6 +587,10 @@ impl Fetcher {
                 req.include_credentials,
             )?;
         }
+        if film {
+            // Parts are of the file as it is, not of something packed.
+            sent_headers.push(("Accept-Encoding".into(), "identity".into()));
+        }
         // What the servers are told of the page.
         let mut policy = Policy::named(&req.how.policy).unwrap_or(self.policy);
         let named = match req.how.referrer.as_str() {
@@ -518,8 +604,15 @@ impl Fetcher {
         let mut body = req.body.clone();
         let mut hops = 0;
         let mut verdict;
+        // Whether the request has been to another site: what comes after that
+        // isn't the page's own any more, whoever sends it.
+        let mut abroad = !same_origin;
+        let mut origin = page_origin.clone();
         let resp = loop {
-            verdict = self.judged_call(page, &current, &method);
+            if self.only_secure(&current) {
+                current = secured(&current);
+            }
+            verdict = self.judged_call(page, &current, &method, film);
             if verdict.block {
                 return Err("Blocked by an extension".into());
             }
@@ -569,8 +662,8 @@ impl Fetcher {
                 && self.cookies_with(&current)
                 && (to_own_origin && (!extension || req.include_credentials)
                     || (req.include_credentials && same_site(page, &current)));
-            if !to_own_origin || !matches!(method.as_str(), "GET" | "HEAD") {
-                r.headers.push(("Origin".into(), page_origin.clone()));
+            if !to_own_origin || abroad || !matches!(method.as_str(), "GET" | "HEAD") {
+                r.headers.push(("Origin".into(), origin.clone()));
             }
             let now = crate::profile::now();
             if send_cookies {
@@ -583,6 +676,8 @@ impl Fetcher {
             }
             let resp = self.client_http().send(&r);
             let resp = resp.map_err(|e| format!("Network error: {e}"))?;
+            let said = resp.header("strict-transport-security");
+            self.learn_secure(&current, Some(page), said);
             if send_cookies {
                 let set: Vec<String> = resp
                     .all("set-cookie")
@@ -636,6 +731,10 @@ impl Fetcher {
                         return Err("Blocked: a redirect from https to http".into());
                     }
                     if next.site() != current.site() {
+                        if !ours(&current) {
+                            origin = "null".into();
+                        }
+                        abroad |= !ours(&next);
                         if needs_preflight && !ours(&next) {
                             return Err(
                                 "Blocked: this request can't be redirected to another site".into(),
@@ -662,7 +761,7 @@ impl Fetcher {
         let final_url = current;
         let status = resp.status;
         let status_text = resp.status_text.clone();
-        let same_origin = ours(&final_url);
+        let same_origin = ours(&final_url) && !abroad;
         let opaque = no_cors && !same_origin;
         if !same_origin && !opaque {
             let allow = resp
@@ -674,9 +773,9 @@ impl Fetcher {
                 .header("access-control-allow-credentials")
                 .is_some_and(|v| v.trim() == "true");
             let allowed = if with_credentials {
-                allow == page_origin && agreed
+                allow == origin && agreed
             } else {
-                allow == "*" || allow == page_origin
+                allow == "*" || allow == origin
             };
             if !allowed {
                 return Err(format!(
@@ -735,6 +834,56 @@ impl Fetcher {
         };
         Ok((head, resp.body))
     }
+}
+
+/// Whether it is for a `<video>` or an `<audio>`.
+fn is_film(req: &ScriptRequest) -> bool {
+    matches!(req.how.destination.as_str(), "video" | "audio")
+}
+
+/// The part of a file that a request asks for.
+fn range_of(req: &ScriptRequest) -> Option<(u64, Option<u64>)> {
+    let named = |h: &&(String, String)| h.0.eq_ignore_ascii_case("range");
+    part_of(&req.headers.iter().find(named)?.1)
+}
+
+type Opened = (ScriptResponse, Box<dyn Read + Send + Sync>);
+
+/// A film on this computer, for a page that is a file too. It answers as a
+/// server that knows `Range` would.
+fn film_file(url: &Url, range: Option<(u64, Option<u64>)>) -> Result<Opened, String> {
+    let path = url.to_file_path().map_err(|_| "not a file".to_string())?;
+    let open = || {
+        let mut f = std::fs::File::open(&path)?;
+        let whole = f.metadata()?;
+        if !whole.is_file() {
+            return Err(std::io::Error::other("not a file"));
+        }
+        let from = range.map_or(0, |r| r.0);
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(from))?;
+        Ok((f, whole.len()))
+    };
+    let (f, whole) = open().map_err(|e| e.to_string())?;
+    let mut head = ScriptResponse {
+        status: 200,
+        status_text: "OK".into(),
+        url: url.to_string(),
+        kind: "basic".into(),
+        ..Default::default()
+    };
+    let Some((from, to)) = range else {
+        return Ok((head, Box::new(f)));
+    };
+    let last = to.unwrap_or(u64::MAX).min(whole.saturating_sub(1));
+    if from > last || whole == 0 {
+        head.status = 416;
+        head.headers = vec![("content-range".into(), format!("bytes */{whole}"))];
+        return Ok((head, Box::new(std::io::empty())));
+    }
+    head.status = 206;
+    let said = format!("bytes {from}-{last}/{whole}");
+    head.headers = vec![("content-range".into(), said)];
+    Ok((head, Box::new(f.take(last - from + 1))))
 }
 
 #[cfg(test)]

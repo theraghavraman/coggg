@@ -129,6 +129,13 @@ impl Store {
 pub trait Looks {
     /// What an element shows, and whether scripts may read it.
     fn picture(&self, node: NodeId) -> Option<(ImageStatus, bool)>;
+    /// The size of what an `<img>` shows, in CSS pixels, and its address.
+    fn natural(&self, _: NodeId) -> Option<(u32, u32)> {
+        None
+    }
+    fn address(&self, _: NodeId) -> Option<String> {
+        None
+    }
     /// A font by its CSS name, for an element, and how the script reads it.
     fn font(&self, name: &str, node: Option<NodeId>) -> Option<(FontSpec, String)>;
     fn fonts(&self) -> Rc<FontSet>;
@@ -201,11 +208,28 @@ fn drawn(h: &mut Host) {
     h.out.painted = true;
 }
 
+/// Lend a picture that changes to another thread, by a number for it.
+pub(crate) fn lend(live: Live) -> u64 {
+    let n = crate::unique();
+    let mut lent = LENT.lock().unwrap_or_else(|e| e.into_inner());
+    lent.insert(n, live);
+    n
+}
+
+/// What was lent by that number, once.
+pub(crate) fn borrow(n: u64) -> Option<Live> {
+    let mut lent = LENT.lock().unwrap_or_else(|e| e.into_inner());
+    lent.remove(&n)
+}
+
 /// A picture a script draws or makes something of: its kind (0 an element,
 /// 1 a canvas, 2 a picture) and its number. `None` while there is none.
 pub(crate) fn source(h: &mut Host, kind: f64, id: f64) -> Does<Option<(Rc<Picture>, bool, f64)>> {
     if kind == 0.0 {
         let node = NodeId(id.max(0.0) as usize);
+        if h.doc.tag(node) == Some("video") {
+            return Ok(crate::film::picture(h, node));
+        }
         let looks = h.env.looks.clone();
         return Ok(match looks.and_then(|l| l.0.picture(node)) {
             Some((ImageStatus::Loaded(img), clean)) => {
@@ -764,17 +788,10 @@ fn ink(vm: &mut Vm, a: Args) -> Res<Value> {
         // A canvas for another thread to draw on, by a number for it.
         "lend" => {
             let live = host(vm, |h| Ok(h.store.canvas(id)?.live.clone()))?;
-            let n = crate::unique();
-            let mut lent = LENT.lock().unwrap_or_else(|e| e.into_inner());
-            lent.insert(n, live);
-            Ok(Value::from(n as f64))
+            Ok(Value::from(lend(live) as f64))
         }
         "borrow" => {
-            let live = LENT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(id as u64));
-            let Some(live) = live else {
+            let Some(live) = borrow(id as u64) else {
                 return vm.throw(P::Error, "the canvas is gone");
             };
             let made = host(vm, |h| {
@@ -795,7 +812,9 @@ fn ink(vm: &mut Vm, a: Args) -> Res<Value> {
             let r = host(vm, |h| {
                 let node = NodeId(id.max(0.0) as usize);
                 let src = h.doc.element(node).and_then(|e| e.attr("src"));
-                if src.is_none_or(|s| s.trim().is_empty()) {
+                if src.is_none_or(|s| s.trim().is_empty())
+                    && !coggg_engine::choice::has_choices(&h.doc, node)
+                {
                     return Ok([0, 0, 0]);
                 }
                 let looks = h.env.looks.clone();
@@ -803,9 +822,10 @@ fn ink(vm: &mut Vm, a: Args) -> Res<Value> {
                 if h.out.images.contains(&node) {
                     return Ok([1, 0, 0]);
                 }
+                let natural = looks.as_ref().and_then(|l| l.0.natural(node));
                 Ok(match looks.and_then(|l| l.0.picture(node)) {
                     Some((ImageStatus::Loaded(img), _)) => {
-                        let (w, h) = img.css_size();
+                        let (w, h) = natural.unwrap_or(img.css_size());
                         [2, w, h]
                     }
                     Some((ImageStatus::Failed(_), _)) => [3, 0, 0],
@@ -813,6 +833,15 @@ fn ink(vm: &mut Vm, a: Args) -> Res<Value> {
                 })
             })?;
             Ok(array(vm, r.map(|v| Value::from(v as f64)).to_vec()))
+        }
+        // Where the picture it shows is from.
+        "address" => {
+            let node = NodeId(id.max(0.0) as usize);
+            let url = host(vm, |h| {
+                let looks = h.env.looks.as_ref();
+                Ok(looks.and_then(|l| l.0.address(node)))
+            })?;
+            Ok(s(&url.unwrap_or_default()))
         }
         "fonts" => {
             let n = host(vm, |h| {

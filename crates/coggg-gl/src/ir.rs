@@ -123,6 +123,8 @@ pub struct Code {
     /// For each value of the uniforms, its column, if it is used.
     pub uniform_cols: Vec<(u32, Col)>,
     pub columns: usize,
+    /// How many of them are constants and uniforms.
+    pub settled: usize,
     /// Which of the inputs any step reads, while it is compiled.
     pub read: Vec<bool>,
     pub uniforms: Vec<Uniform>,

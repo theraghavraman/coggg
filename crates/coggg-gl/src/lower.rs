@@ -157,6 +157,7 @@ pub fn compile(text: &str, stage: Stage) -> Res<Code> {
     code.consts = done.consts;
     code.uniform_cols = done.uniform_cols;
     code.columns = done.columns;
+    code.settled = done.settled;
     Ok(code)
 }
 

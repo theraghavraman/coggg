@@ -122,7 +122,8 @@ fn side_shape(bb: Rect, widths: [f32; 4], side: usize, reach: bool) -> Vec<(f32,
     };
     let mut depth = w;
     if reach {
-        depth = room;
+        // The other half is the opposite side's.
+        depth = room * w / (w + widths[(side + 2) % 4]);
         if start + end > 0.0 {
             depth = depth.min(length * w / (start + end));
         }
@@ -462,6 +463,15 @@ mod tests {
         let bb = Rect::new(10.0, 10.0, 100.0, 50.0);
         paint(NodeId(1), bb, &b, None, &mut out);
         out.into_iter().map(|i| i.paint).collect()
+    }
+
+    #[test]
+    fn a_side_of_a_rounded_border_keeps_to_its_half() {
+        let bb = Rect::new(0.0, 0.0, 200.0, 30.0);
+        let bottom = side_shape(bb, [1.0; 4], 2, true);
+        assert!(bottom.iter().all(|p| p.1 >= 15.0), "{bottom:?}");
+        let left = side_shape(bb, [1.0; 4], 3, true);
+        assert!(left.iter().all(|p| p.0 <= 15.0), "{left:?}");
     }
 
     #[test]

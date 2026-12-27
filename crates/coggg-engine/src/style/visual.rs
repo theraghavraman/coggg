@@ -37,6 +37,28 @@ pub const RARE: &[Property] = &[
     Property::BreakInside,
     Property::ContainerType,
     Property::ContainerName,
+    Property::TextAlignLast,
+    Property::TextJustify,
+    Property::TextWrapStyle,
+    Property::TabSize,
+    Property::LineBreak,
+    Property::Hyphens,
+    Property::HyphenateCharacter,
+    Property::LineClamp,
+    Property::WebkitBoxOrient,
+    Property::ScrollBehavior,
+    Property::ScrollMarginTop,
+    Property::ScrollMarginRight,
+    Property::ScrollMarginBottom,
+    Property::ScrollMarginLeft,
+    Property::ScrollPaddingTop,
+    Property::ScrollPaddingRight,
+    Property::ScrollPaddingBottom,
+    Property::ScrollPaddingLeft,
+    Property::Contain,
+    Property::ContentVisibility,
+    Property::ContainIntrinsicWidth,
+    Property::ContainIntrinsicHeight,
     Property::AnimationName,
     Property::AnimationDuration,
     Property::AnimationDelay,
@@ -259,6 +281,8 @@ pub fn size_css(s: &Size) -> String {
         Size::Calc(p, n) if *n < 0.0 => format!("calc({}% - {})", number(*p), format_px(-n)),
         Size::Calc(p, n) => format!("calc({}% + {})", number(*p), format_px(*n)),
         Size::Math(m) => m.to_string(),
+        Size::Key(k) => k.css().into(),
+        Size::FitIn(s) => format!("fit-content({})", size_css(s)),
     }
 }
 
@@ -275,7 +299,7 @@ pub fn size(t: &str, em: Em) -> Option<Size> {
         Size::Px(v) | Size::Percent(v) => ok(*v),
         Size::Calc(a, b) => ok(*a) && ok(*b),
         Size::Math(_) => true,
-        Size::Auto => false,
+        Size::Auto | Size::Key(_) | Size::FitIn(_) => false,
     }
     .then_some(s)
 }
@@ -810,7 +834,7 @@ pub fn parse_position(text: &str, em: Em) -> Option<(Size, Size)> {
         Size::Percent(p) => Size::Percent(100.0 - p),
         Size::Calc(p, v) => Size::Calc(100.0 - p, -v),
         Size::Math(_) => less_than_whole(&s),
-        Size::Auto => Size::Auto,
+        Size::Auto | Size::Key(_) | Size::FitIn(_) => Size::Auto,
     };
     match words[..] {
         [a] => match side(a) {
@@ -936,7 +960,7 @@ pub fn parse_clip_path(text: &str, em: Em) -> Option<ClipPath> {
                     Size::Percent(p) => Size::Percent(100.0 - p),
                     Size::Calc(p, v) => Size::Calc(100.0 - p, -v),
                     Size::Math(_) => less_than_whole(&s),
-                    Size::Auto => ZERO,
+                    Size::Auto | Size::Key(_) | Size::FitIn(_) => ZERO,
                 };
                 let sum = |a: &Size, b: &Size| match a.to_math().plus(b.to_math()) {
                     Math::Line(p, v) => Size::Calc(p, v),
@@ -1458,6 +1482,87 @@ pub struct Visual {
     /// paper.
     pub breaks: Breaks,
     pub container: Option<Container>,
+    pub contained: Contained,
+    pub text: TextWays,
+    /// `line-clamp`: how many lines of it show.
+    pub clamp: Option<usize>,
+    /// `content-visibility: hidden`: nothing in it is laid out or shown.
+    pub skips: bool,
+}
+
+/// How text is broken into lines and set on them, where a page says more
+/// than most do (CSS Text 3 and 4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextWays {
+    /// `text-align-last`; `None` is `auto`.
+    pub last: Option<super::TextAlign>,
+    pub justify: Justify,
+    /// `text-wrap-style: balance`: lines of about the same length.
+    pub balance: bool,
+    pub tab: Tab,
+    pub breaks: LineBreak,
+    /// `hyphens: none`: a soft hyphen is no place to end a line.
+    pub no_hyphens: bool,
+    /// What shows at the end of a line that ends at one.
+    pub hyphen: Option<String>,
+}
+
+impl TextWays {
+    pub const USUAL: TextWays = TextWays {
+        last: None,
+        justify: Justify::Words,
+        balance: false,
+        tab: Tab::Spaces(8.0),
+        breaks: LineBreak::Auto,
+        no_hyphens: false,
+        hyphen: None,
+    };
+}
+
+impl Default for TextWays {
+    fn default() -> TextWays {
+        TextWays::USUAL
+    }
+}
+
+/// `text-justify`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Justify {
+    Words,
+    /// Between all letters.
+    Letters,
+    None,
+}
+
+/// `tab-size`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tab {
+    Spaces(f32),
+    Px(f32),
+}
+
+/// `line-break`: how strict the rules of Chinese and Japanese are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineBreak {
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+/// What a box keeps to itself (CSS Containment 2, CSS Sizing 4).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Contained {
+    /// Its content has no say in its width, and in its height.
+    pub width: bool,
+    pub height: bool,
+    pub layout: bool,
+    pub paint: bool,
+    /// Nor do margins and floats get out of it.
+    pub flow: bool,
+    /// The content's size to go by instead, if not nothing.
+    pub own: (Option<f32>, Option<f32>),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1606,6 +1711,67 @@ impl Visual {
                     .collect(),
             });
         }
+        v.clamp = get(P::LineClamp).and_then(|n| n.parse().ok());
+        let t = &mut v.text;
+        t.last = get(P::TextAlignLast).and_then(|w| match w.as_str() {
+            "start" => Some(super::TextAlign::Start),
+            "end" => Some(super::TextAlign::End),
+            "left" => Some(super::TextAlign::Left),
+            "right" => Some(super::TextAlign::Right),
+            "center" => Some(super::TextAlign::Center),
+            "justify" => Some(super::TextAlign::Justify),
+            _ => None,
+        });
+        t.justify = match get(P::TextJustify).as_deref() {
+            Some("none") => Justify::None,
+            Some("inter-character" | "distribute") => Justify::Letters,
+            _ => Justify::Words,
+        };
+        t.balance = get(P::TextWrapStyle).as_deref() == Some("balance");
+        if let Some(w) = get(P::TabSize) {
+            t.tab = match (w.parse().ok(), size(&w, em)) {
+                (Some(n), _) => Tab::Spaces(n),
+                (_, Some(Size::Px(w))) => Tab::Px(w),
+                _ => t.tab,
+            };
+        }
+        t.breaks = match get(P::LineBreak).as_deref() {
+            Some("loose") => LineBreak::Loose,
+            Some("normal") => LineBreak::Normal,
+            Some("strict") => LineBreak::Strict,
+            Some("anywhere") => LineBreak::Anywhere,
+            _ => LineBreak::Auto,
+        };
+        t.no_hyphens = get(P::Hyphens).as_deref() == Some("none");
+        t.hyphen = get(P::HyphenateCharacter)
+            .filter(|h| h != "auto")
+            .map(|h| h.trim_matches('"').to_string());
+        let contain = get(P::Contain).unwrap_or_default();
+        let has = |w: &str| contain.split_ascii_whitespace().any(|k| k == w);
+        let shown = get(P::ContentVisibility).unwrap_or_default();
+        let (strict, content) = (has("strict"), has("content") || !shown.is_empty());
+        v.skips = shown == "hidden";
+        let c = &mut v.contained;
+        c.height = strict || has("size") || v.skips;
+        c.width = c.height || has("inline-size");
+        c.layout = strict || content || has("layout");
+        c.paint = strict || content || has("paint");
+        if let Some(k) = &v.container {
+            c.width |= k.inline;
+            c.height |= k.block;
+        }
+        c.flow = c.layout || c.paint || v.container.as_ref().is_some_and(|k| k.inline);
+        let own = |p: P| {
+            let t = get(p)?;
+            match size(t.strip_prefix("auto ").unwrap_or(&t), em) {
+                Some(Size::Px(w)) => Some(w),
+                _ => None,
+            }
+        };
+        c.own = (
+            own(P::ContainIntrinsicWidth),
+            own(P::ContainIntrinsicHeight),
+        );
         (v != Visual::default()).then_some(v)
     }
 
@@ -1620,6 +1786,8 @@ impl Visual {
             || self.perspective.is_some()
             || !self.filter.is_empty()
             || !self.backdrop.is_empty()
+            || self.contained.layout
+            || self.contained.paint
             || self.will_move
             || self.deep
     }
@@ -1949,6 +2117,95 @@ pub fn canonical(p: Property, v: &str, raw: &str, em: Em) -> Option<String> {
             }
             _ => None,
         },
+        P::TextAlignLast => words_of(
+            v,
+            &[
+                "auto",
+                "start",
+                "end",
+                "left",
+                "right",
+                "center",
+                "justify",
+                "match-parent",
+            ],
+        ),
+        P::TextJustify => match v {
+            "distribute" => Some("inter-character".into()),
+            _ => words_of(v, &["auto", "none", "inter-word", "inter-character"]),
+        },
+        P::TextWrapStyle => words_of(v, &["auto", "balance", "stable", "pretty"]),
+        P::ScrollBehavior => words_of(v, &["auto", "smooth"]),
+        P::ScrollMarginTop | P::ScrollMarginRight | P::ScrollMarginBottom | P::ScrollMarginLeft => {
+            px(v).map(format_px)
+        }
+        P::ScrollPaddingTop
+        | P::ScrollPaddingRight
+        | P::ScrollPaddingBottom
+        | P::ScrollPaddingLeft => match v.strip_suffix('%').map(str::parse::<f32>) {
+            _ if v == "auto" => Some(v.into()),
+            Some(Ok(p)) => (p >= 0.0).then(|| v.to_string()),
+            _ => px(v).filter(not_negative).map(format_px),
+        },
+        P::WebkitBoxOrient => match v {
+            "horizontal" | "inline-axis" => Some("horizontal".into()),
+            "vertical" | "block-axis" => Some("vertical".into()),
+            _ => None,
+        },
+        P::LineClamp => match v {
+            "none" => Some(v.into()),
+            _ => v
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(|n| n.to_string()),
+        },
+        P::TabSize => match v.parse::<f32>() {
+            Ok(n) => (n >= 0.0).then(|| n.to_string()),
+            _ => px(v).filter(not_negative).map(format_px),
+        },
+        P::LineBreak => words_of(v, &["auto", "loose", "normal", "strict", "anywhere"]),
+        P::Hyphens => words_of(v, &["none", "manual", "auto"]),
+        P::HyphenateCharacter => match v {
+            "auto" => Some(v.into()),
+            _ => {
+                let quoted =
+                    raw.len() > 1 && raw.starts_with(['"', '\'']) && raw.ends_with(&raw[..1]);
+                quoted.then(|| format!("\"{}\"", &raw[1..raw.len() - 1]))
+            }
+        },
+        P::ContentVisibility => words_of(v, &["visible", "auto", "hidden"]),
+        P::ContainIntrinsicWidth | P::ContainIntrinsicHeight => {
+            let one = |t: &str| match t {
+                "none" => Some("none".to_string()),
+                _ => px(t).filter(not_negative).map(format_px),
+            };
+            match v.strip_prefix("auto ") {
+                Some(t) => one(t.trim()).map(|t| format!("auto {t}")),
+                None => one(v),
+            }
+        }
+        P::Contain => {
+            if matches!(v, "none" | "strict" | "content") {
+                return Some(v.into());
+            }
+            let words: Vec<&str> = v.split_ascii_whitespace().collect();
+            const ORDER: [&str; 5] = ["size", "inline-size", "layout", "style", "paint"];
+            let known = words.iter().all(|w| ORDER.contains(w));
+            let both = words.contains(&"size") && words.contains(&"inline-size");
+            let mut once = words.clone();
+            once.sort_unstable();
+            once.dedup();
+            if words.is_empty() || !known || both || once.len() != words.len() {
+                return None;
+            }
+            let has: Vec<&str> = ORDER.into_iter().filter(|w| words.contains(w)).collect();
+            Some(match has[..] {
+                ["size", "layout", "style", "paint"] => "strict".into(),
+                ["layout", "style", "paint"] => "content".into(),
+                _ => has.join(" "),
+            })
+        }
         P::ContainerName => {
             if v == "none" {
                 return Some(v.into());

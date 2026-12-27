@@ -6,10 +6,19 @@ use crate::room::ToRoom;
 use coggg_browser::settings::ZOOM_STEPS;
 
 /// Something only the window can do, asked for by a key or a menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostCommand {
     NewPrivateWindow,
     ToggleFullscreen,
+    /// An element of the page fills the screen, or no longer does: the
+    /// window fills the screen too, unless it already did.
+    PageFullscreen(bool),
+    /// A file input wants the system's dialog for choosing files (3.8):
+    /// call [`BrowserApp::files_chosen`] with what was chosen.
+    PickFiles(super::uploads::Wanted),
+    /// A printed page (3.8): its PDF, a name for it, and whether to save it
+    /// (`true`) or give it to the system to print.
+    Printed(Vec<u8>, String, bool),
 }
 
 /// Most tabs brought back from the last session.
@@ -89,6 +98,9 @@ impl BrowserApp {
     /// A press on the scroll bar: hold the thumb, or jump to that place and
     /// hold it there. Returns false when the press was elsewhere.
     pub(crate) fn scroll_bar_press(&mut self, x: f32, y: f32) -> bool {
+        if self.press_across(x, y) {
+            return true;
+        }
         let Some((track, thumb)) = self.scroll_bar() else {
             return false;
         };
@@ -115,7 +127,67 @@ impl BrowserApp {
         self.scroll_y = at * self.max_scroll();
     }
 
+    /// The bar along the bottom of a page that is wider than the window. It
+    /// lies over the page, so that the page needs no other layout for it.
+    pub fn scroll_bar_across(&mut self) -> Option<(Rect, Rect)> {
+        let most = self.max_scroll_x() * self.zoom;
+        let pr = self.page_rect();
+        if most <= 0.5 || pr.height < 2.0 * SCROLLBAR_W || self.page_full {
+            return None;
+        }
+        let track = Rect::new(pr.x, pr.bottom() - SCROLLBAR_W, pr.width, SCROLLBAR_W);
+        let w = (pr.width / (pr.width + most) * pr.width)
+            .max(32.0)
+            .min(pr.width);
+        let x = pr.x + self.scroll_x * self.zoom / most * (pr.width - w);
+        let thumb = Rect::new(x, track.y + 2.0, w, SCROLLBAR_W - 4.0);
+        Some((track, thumb))
+    }
+
+    fn press_across(&mut self, x: f32, y: f32) -> bool {
+        let Some((track, thumb)) = self.scroll_bar_across() else {
+            return false;
+        };
+        if !track.contains(x, y) {
+            return false;
+        }
+        let on_thumb = x >= thumb.x && x < thumb.right();
+        self.scroll_grab_x = Some(if on_thumb {
+            x - thumb.x
+        } else {
+            thumb.width / 2.0
+        });
+        self.scroll_bars_drag(x, y);
+        true
+    }
+
+    /// The mouse moved while the thumb of one of them is held.
+    pub(crate) fn scroll_bars_drag(&mut self, x: f32, y: f32) {
+        self.scroll_bar_drag(y);
+        let (Some(grab), Some((track, thumb))) = (self.scroll_grab_x, self.scroll_bar_across())
+        else {
+            return;
+        };
+        let room = (track.width - thumb.width).max(1.0);
+        let at = ((x - grab - track.x) / room).clamp(0.0, 1.0);
+        self.scroll_x = at * self.max_scroll_x();
+    }
+
+    fn draw_across(&mut self, canvas: &mut Canvas) {
+        let Some((track, thumb)) = self.scroll_bar_across() else {
+            return;
+        };
+        canvas.fill_rect(track, rgba(0xf3f4f6, 230), track);
+        let active = self.scroll_grab_x.is_some() || track.contains(self.mouse.0, self.mouse.1);
+        let color = if active { rgb(0x7c8798) } else { rgb(0xb4bcc8) };
+        canvas.fill_rounded(thumb, [thumb.height / 2.0; 4], color, track);
+    }
+
     pub(crate) fn draw_scroll_bar(&mut self, canvas: &mut Canvas) {
+        if self.page_full {
+            return;
+        }
+        self.draw_across(canvas);
         let Some((track, thumb)) = self.scroll_bar() else {
             return;
         };
@@ -275,6 +347,9 @@ impl BrowserApp {
                 return;
             }
         }
+        if self.focused_field().is_none() && self.edited().is_some() {
+            return self.compose_text(text, true);
+        }
         if self.focused_field().is_some() || self.control_has_text_focus() {
             self.key(Key::Char(text.to_string()), Mods::default());
         }
@@ -294,6 +369,9 @@ impl BrowserApp {
             self.with_frame(n, |app| app.set_preedit(text));
             return;
         }
+        if self.focused_field().is_none() && self.edited().is_some() {
+            return self.compose_text(&text.unwrap_or_default(), false);
+        }
         self.preedit = text.filter(|t| !t.is_empty());
     }
 
@@ -302,6 +380,9 @@ impl BrowserApp {
         match self.focused_field() {
             Some(Field::Address) => self.address.has_selection(),
             Some(Field::Find) => self.find.as_ref().is_some_and(|f| f.field.has_selection()),
+            None if self.edited().is_some() => {
+                (self.marks.at).is_some_and(|(a, b)| (a.node, a.at) != (b.node, b.at))
+            }
             None => self
                 .control_focus
                 .as_ref()
@@ -315,6 +396,15 @@ impl BrowserApp {
         match self.focused_field() {
             Some(Field::Address) => Some(self.address_rect()),
             Some(Field::Find) => Some(self.find_bar_parts().0),
+            None if self.remote.is_some() => {
+                let (x, y, w, h) = self.remote.as_ref()?.typing?;
+                Some(Rect::new(x, y + self.chrome_height(), w, h))
+            }
+            None if self.frame_focus.is_some() => {
+                let n = self.frame_focus?;
+                self.with_frame(n, |app| app.text_area()).flatten()
+            }
+            None if self.edited().is_some() => self.caret_box(),
             None => {
                 let node = self
                     .control_focus
@@ -324,7 +414,7 @@ impl BrowserApp {
                 let (b, _) = self.control_boxes(node)?;
                 let (v, z) = (self.view_rect(), self.zoom);
                 Some(Rect::new(
-                    (v.x + b.x) * z,
+                    (v.x + b.x - self.scroll_x) * z,
                     (v.y + b.y - self.scroll_y) * z,
                     b.width * z,
                     b.height * z,

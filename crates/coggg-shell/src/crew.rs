@@ -4,6 +4,7 @@
 
 use crate::extensions::Side;
 use crate::mail::{office, Address, Letter, Mailbox, What};
+use crate::media::reel::{self, Level, Piece, Reel, Wish};
 use crate::service::{Services, Version, IDLE};
 use coggg_browser::caches::{headers_from, Entry, Loosely, SiteCaches};
 use coggg_browser::clients::new_id;
@@ -14,6 +15,8 @@ use coggg_browser::Fetcher;
 use coggg_browser::Place;
 use coggg_engine::image::{ImageStatus, RgbaImage};
 use coggg_engine::{FontSet, FontSpec, NodeId};
+use coggg_media::film::Codec;
+use coggg_media::shelves::{self, Terms};
 use coggg_script::{
     Answer, Ask, Datum, Db, Env, FetchCall, FetchPart, FetchReply, Load, LooksOf, ModuleSource,
     Now, Outcome, PageModules, PageScript, ScriptSource,
@@ -35,8 +38,12 @@ const MOST_WORKERS: usize = 256;
 
 static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Most films and sounds a page has open.
+const MAX_FILMS: usize = 1000;
+
 enum Beside {
     Socket(Sender<SocketOrder>),
+    Film(Reel),
     Worker(WorkerHold),
 }
 
@@ -80,6 +87,10 @@ pub struct Crew {
     known: bool,
     /// The site's databases, once asked for, and how they answer.
     databases: Option<(Arc<Site>, Tell)>,
+    /// Its calls, and tracks of sound (5.1).
+    calls: crate::calls::tracks::Calls,
+    /// Sound its scripts make (5.0).
+    tunes: crate::media::sound::Tunes,
     /// The service workers there are, and what the site keeps with `caches`.
     services: Option<Arc<Services>>,
     caches: Option<Arc<SiteCaches>>,
@@ -136,6 +147,49 @@ fn number(a: &Ask, i: usize) -> u64 {
     a.values.get(i).map_or(0, |v| v.number() as u64)
 }
 
+/// The kind of files a script speaks of.
+fn files_of(name: &str) -> Option<shelves::Kind> {
+    match name {
+        "mp4" => Some(shelves::Kind::Mp4),
+        "webm" => Some(shelves::Kind::WebM),
+        "mpeg" | "aac" => Some(shelves::Kind::Plain),
+        _ => None,
+    }
+}
+
+/// A piece of a film that a script hands over.
+fn piece_of(a: Ask, work: crate::mail::Work) -> Piece {
+    let n = |i: usize| a.values.get(i).map_or(0.0, |v: &Datum| v.number());
+    let time = |i: usize| (n(i) * 1e6).clamp(-9e18, 9e18) as i64;
+    let terms = Terms {
+        offset: time(3),
+        window: (time(4), time(5)),
+        sequence: a.values.get(6) == Some(&Datum::Flag(true)),
+    };
+    let start = Some(n(7)).filter(|s| s.is_finite()).map(|_| time(7));
+    let (shelf, request) = (n(0) as u32, n(1));
+    let mut values = a.values;
+    let bytes = match values.get_mut(2).map(|v| std::mem::replace(v, Datum::None)) {
+        Some(Datum::Bytes(b)) => b,
+        _ => Vec::new(),
+    };
+    Piece {
+        shelf,
+        request,
+        bytes,
+        terms,
+        start,
+        work,
+    }
+}
+
+fn level(name: &str) -> Level {
+    match name {
+        "auto" => Level::Auto,
+        _ => Level::Metadata,
+    }
+}
+
 fn or_list(n: Option<u64>) -> Vec<Datum> {
     n.map(|n| Datum::Number(n as f64)).into_iter().collect()
 }
@@ -165,6 +219,8 @@ impl Crew {
             shared: Vec::new(),
             known: false,
             databases: None,
+            calls: Default::default(),
+            tunes: Default::default(),
         }
     }
 
@@ -179,6 +235,8 @@ impl Crew {
     /// Whether anything runs, or may still say something.
     pub fn is_idle(&self) -> bool {
         self.beside.is_empty()
+            && self.tunes.is_empty()
+            && self.calls.is_empty()
             && self.shared.is_empty()
             && !self.serves
             && !(self.known && office().knows(&self.home))
@@ -199,6 +257,29 @@ impl Crew {
         }
         if let Some(what) = kind.strip_prefix("service-") {
             return Ok(self.about_services(what, &values));
+        }
+        if kind == "pick-read" {
+            // A file the user chose for this page: the window reads it.
+            let n = |i: usize| values.get(i).map_or(0.0, Datum::number).max(0.0) as u64;
+            let bytes = self.fetcher.read_pick(n(0), n(1), n(2)).unwrap_or_default();
+            return Ok(vec![Datum::Bytes(bytes)]);
+        }
+        if let Some(what) = kind.strip_prefix("sound-") {
+            let r = self.tunes.ask(what, &values, &self.home);
+            // A graph's own track is the page's, like any other.
+            if let ("add", Some("mouth"), Ok(l)) =
+                (what, values.get(2).map(|v| v.text()), r.as_ref())
+            {
+                l.iter().for_each(|t| self.calls.owns(t.number() as u64));
+            }
+            return r;
+        }
+        if let Some(what) = kind.strip_prefix("call-") {
+            return self.calls.ask(what, &values, &self.home, &self.page);
+        }
+        if kind == "film-can" {
+            let can = |c: &Codec| Datum::Flag(crate::media::line::can(*c));
+            return Ok(crate::media::CODECS.iter().map(can).collect());
         }
         if self.databases.is_none() {
             let Some(site) = self.fetcher.site_key(&self.page) else {
@@ -291,6 +372,44 @@ impl Crew {
                         };
                         let _ = s.send(SocketOrder::Close(why));
                     }
+                }
+                "film" => self.open_film(a),
+                "film-close" => self.ended(a.id),
+                k if k.starts_with("film-") => {
+                    let film = match self.beside.get(&a.id) {
+                        Some(Beside::Film(f)) => f,
+                        _ => return None,
+                    };
+                    if k == "film-add" {
+                        film.wish(Wish::Add(piece_of(a, home.mail.work())));
+                        return None;
+                    }
+                    let n = |i: usize| a.values.get(i).map_or(0.0, |v| v.number());
+                    let time = |i: usize| (n(i) * 1e6).clamp(-9e18, 9e18) as i64;
+                    let on = |i: usize| a.values.get(i) == Some(&Datum::Flag(true));
+                    film.wish(match k {
+                        "film-play" => Wish::Play(on(0)),
+                        "film-seek" => Wish::Seek((n(0) * 1e6) as i64),
+                        "film-sound" => Wish::Sound {
+                            volume: n(0) as f32,
+                            speed: n(1) as f32,
+                            same_pitch: on(2),
+                        },
+                        "film-level" => Wish::Level(level(text(&a, 0))),
+                        "film-frames" => Wish::Frames(on(0)),
+                        "film-shelf" => Wish::Shelf(n(0) as u32, files_of(text(&a, 1))),
+                        "film-cut" => Wish::Cut {
+                            shelf: n(0) as u32,
+                            request: n(1),
+                            times: (time(2), time(3)),
+                            work: home.mail.work(),
+                        },
+                        "film-reset" => Wish::Reset(n(0) as u32, files_of(text(&a, 1))),
+                        "film-lasts" => Wish::Lasts(n(0)),
+                        "film-all" => Wish::All(on(0)),
+                        "film-tidy" => Wish::Tidy(time(0)),
+                        _ => return None,
+                    });
                 }
                 "worker" => self.open_worker(a),
                 "shared-worker" => self.open_shared(a),
@@ -603,6 +722,45 @@ impl Crew {
         match thread.spawn(run) {
             Ok(_) => drop(self.beside.insert(id, Beside::Socket(tell))),
             Err(e) => refuse(&home, &e.to_string()),
+        }
+    }
+
+    fn open_film(&mut self, a: Ask) {
+        let films = self.beside.values();
+        let many = films.filter(|b| matches!(b, Beside::Film(_))).count() >= MAX_FILMS;
+        let on = |i: usize| a.values.get(i) == Some(&Datum::Flag(true));
+        let screen = coggg_script::screen_of(a.id).filter(|_| on(5));
+        let address = reel::Source::Address {
+            url: text(&a, 0).to_string(),
+            mode: text(&a, 1).to_string(),
+            credentials: on(2),
+            policy: text(&a, 3).to_string(),
+        };
+        let start = reel::Start {
+            home: self.home.clone(),
+            id: a.id,
+            fetcher: self.fetcher.clone(),
+            page: self.page.clone(),
+            source: match text(&a, 1) {
+                "pieces" => reel::Source::Pieces,
+                _ => address,
+            },
+            level: level(text(&a, 4)),
+            screen,
+        };
+        match Reel::open(start) {
+            Ok(r) if !many => drop(self.beside.insert(a.id, Beside::Film(r))),
+            _ => {
+                let why = "the page has too many films".into();
+                self.home.tell(a.id, "failed", vec![4.0.into(), why]);
+            }
+        }
+    }
+
+    /// The pictures of a film are shown in this size.
+    pub fn size_film(&self, film: u64, (width, height): (u32, u32)) {
+        if let Some(Beside::Film(f)) = self.beside.get(&film) {
+            f.wish(Wish::Size(width, height));
         }
     }
 
@@ -1145,7 +1303,7 @@ fn short(url: &str) -> String {
 
 /// A worker's own script: from the page's site, or made by the page.
 fn read(fetcher: &Fetcher, page: &Url, url: &str) -> Result<(Url, String), String> {
-    let (at, text) = read_any(fetcher, page, url)?;
+    let (at, text) = read_any(fetcher, page, url, "worker")?;
     if at.scheme() != "data" && at.site() != page.site() && at.scheme() != "file" {
         return Err("it belongs to another site".into());
     }
@@ -1169,7 +1327,7 @@ fn read_for(
     url: &str,
 ) -> Result<(Url, String), String> {
     let Some(v) = v else {
-        return read_any(fetcher, page, url);
+        return read_any(fetcher, page, url, "script");
     };
     if let (Some(text), Ok(u)) = (v.file(url), Url::parse(url)) {
         return Ok((u, text));
@@ -1177,13 +1335,18 @@ fn read_for(
     if !v.still_growing() {
         return Err("it wasn't asked for when the service worker was installed".into());
     }
-    let (at, text) = read_any(fetcher, page, url)?;
+    let (at, text) = read_any(fetcher, page, url, "script")?;
     v.add_file(url, &text);
     Ok((at, text))
 }
 
 /// A script or module a worker asks for.
-fn read_any(fetcher: &Fetcher, page: &Url, url: &str) -> Result<(Url, String), String> {
+fn read_any(
+    fetcher: &Fetcher,
+    page: &Url,
+    url: &str,
+    destination: &'static str,
+) -> Result<(Url, String), String> {
     let u = Url::parse(url).map_err(|e| e.to_string())?;
     if !matches!(
         u.scheme(),
@@ -1193,6 +1356,12 @@ fn read_any(fetcher: &Fetcher, page: &Url, url: &str) -> Result<(Url, String), S
     }
     let opts = coggg_browser::FetchOptions {
         first_party: Some(page.clone()),
+        destination,
+        // A script asked for it.
+        own: coggg_browser::csp::Own {
+            trusted: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     fetcher

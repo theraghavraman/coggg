@@ -435,3 +435,15 @@ fn window_listeners_need_no_window_in_front() {
         window.dispatchEvent(new Event('custom')); n";
     assert_eq!(eval(&mut ps, &mut doc, code), "21");
 }
+
+#[test]
+fn watchers_hear_what_was_beside_a_node() {
+    let mut ps = PageScript::new();
+    let mut doc = html::parse("<ul id=u><li id=a><li id=b><li id=c></ul>");
+    let code = "const seen = []; new MutationObserver((l) => { for (const r of l) seen.push([...r.addedNodes].map((n) => '+' + n.id).join('') + [...r.removedNodes].map((n) => '-' + n.id).join('') + ' ' + (r.previousSibling || {}).id + ' ' + (r.nextSibling || {}).id); }).observe(u, { childList: true });
+        b.remove(); u.append(a); u.insertAdjacentHTML('afterbegin', '<li id=d>');";
+    let (_, out) = ps.eval(&mut doc, env(), code);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let (v, _) = ps.eval(&mut doc, env(), "seen.join()");
+    assert_eq!(v, "-b a c,-a undefined c,+a c undefined,+d undefined c");
+}

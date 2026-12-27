@@ -260,3 +260,50 @@ fn profile_folder_keeps_everything_across_restarts() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Bookmarks from the file another browser exported, chosen on the page.
+#[test]
+fn bookmarks_come_over_from_a_file() {
+    use coggg_browser::net::PostData;
+    let dir = std::env::temp_dir().join(format!("coggg-import-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("theirs.html");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &file,
+        "<DL><DT><A HREF=\"https://a.test/\">Mine</A><DT><H3>Work & co</H3><DL><DT><A HREF=\"https://b.test/\">B</A></DL></DL>",
+    )
+    .unwrap();
+    let f = Fetcher::with_profile(&dir.join("p"));
+    f.profile().toggle_bookmark("https://a.test/", "Kept", 1);
+    let text = |post: Option<PostData>| {
+        let own = Url::parse("coggg://bookmarks").unwrap();
+        let page = coggg_browser::load_page_opts(&f, &own, false, post);
+        let doc = &page.styled.doc;
+        doc.text_content(doc.root())
+    };
+    assert!(text(None).contains("Bring your bookmarks over"));
+    let picked = f.add_picks(vec![(file, String::new())], "");
+    let mut post = PostData {
+        content_type: "multipart/form-data; boundary=x".into(),
+        body: b"--x\r\n\r\n--x--".to_vec(),
+        uploads: vec![(5, picked[0].token)],
+    };
+    let t = text(Some(post.clone()));
+    assert!(
+        t.contains("Brought 1 bookmark over from the file. You had 1 already."),
+        "{t}"
+    );
+    assert!(t.contains("Kept") && t.contains("Work & co") && !t.contains("Mine"));
+    // It is there the next time, with its folder.
+    let again = Fetcher::with_profile(&dir.join("p"));
+    assert_eq!(again.profile().bookmarks[1].folder, "Work & co");
+    // Not a file that a web page was given.
+    let picked = f.add_picks(
+        vec![(dir.join("theirs.html"), String::new())],
+        "https://evil.test",
+    );
+    post.uploads = vec![(5, picked[0].token)];
+    assert!(!text(Some(post)).contains("already."));
+    let _ = std::fs::remove_dir_all(dir);
+}

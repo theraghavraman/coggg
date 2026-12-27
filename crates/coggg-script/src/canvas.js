@@ -130,7 +130,8 @@ globalThis.__c_canvas = function (nat, page) {
       if (state === 3) error("The picture could not be loaded", "InvalidStateError");
       return state === 2 && w && h ? [0, o[ID], w, h] : null;
     }
-    if (page.sourceOf) { const r = page.sourceOf(o); if (r !== undefined) return r; }
+const film = page.filmOf(o);
+    if (film !== undefined) return film;
     throw new TypeError("This can't be drawn: it is no picture, canvas or bitmap");
   }
   async function createImageBitmap(o, ...a) {
@@ -489,6 +490,6 @@ globalThis.__c_canvas = function (nat, page) {
     lend: (c) => { if (c[S] && c[S].context) error("The canvas is in use", "InvalidStateError"); const n = ink("lend", surface(c)); c[S].kind = "elsewhere"; c[S].context = {}; return n; },
     borrow: (n, w, h) => { const c = new OffscreenCanvas(w, h); own(c, ink("borrow", n)); Object.defineProperty(c, S, { value: { saved: [], context: null, kind: "" }, writable: true }); return c; },
     bitmap: (b, w, h) => new ImageBitmap(N, ink("pixels", 0, w, h, b)),
-    resized, state: (el) => ink("state", el[ID]), numberOf: (o) => o[N], surface, pictureOf, ofData: (d) => new ImageBitmap(N, ink("pixels", 0, d.width, d.height, d.data)),
+    resized, state: (el) => ink("state", el[ID]), address: (el) => ink("address", el[ID]), numberOf: (o) => o[N], surface, pictureOf, ofData: (d) => new ImageBitmap(N, ink("pixels", 0, d.width, d.height, d.data)),
   };
 };

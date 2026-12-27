@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 pub const MAX_VISITS: usize = 10_000;
 pub const HISTORY_FILE: &str = "history.tsv";
 pub const BOOKMARKS_FILE: &str = "bookmarks.tsv";
-pub const COOKIES_FILE: &str = "cookies.tsv";
+pub const COOKIES_FILE: &str = "cookies.sealed";
+/// Where they were up to 4.3, for everybody to read who had the file.
+pub const OLD_COOKIES_FILE: &str = "cookies.tsv";
 pub const CACHE_DIR: &str = "cache";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +32,8 @@ pub struct Visit {
 pub struct Bookmark {
     pub url: String,
     pub title: String,
+    /// "Work / Reports", or nothing (5.0): imported ones have it.
+    pub folder: String,
     pub added: u64,
 }
 
@@ -179,11 +183,12 @@ impl ProfileData {
         self.bookmarks.clear();
         for line in text.lines() {
             let f: Vec<String> = line.split('\t').map(unescape_field).collect();
-            if let [t, url, title] = &f[..] {
+            if let [t, url, title, folder @ ..] = &f[..] {
                 if let Ok(added) = t.parse() {
                     self.bookmarks.push(Bookmark {
                         url: url.clone(),
                         title: title.clone(),
+                        folder: folder.first().cloned().unwrap_or_default(),
                         added,
                     });
                 }
@@ -267,12 +272,26 @@ impl ProfileData {
                 } else {
                     title.to_string()
                 },
+                folder: String::new(),
                 added: time,
             });
             true
         };
         self.save_bookmarks();
         now_on
+    }
+
+    /// Take in bookmarks from elsewhere; how many were new. What is here
+    /// already stays as it is.
+    pub fn import_bookmarks(&mut self, all: Vec<Bookmark>) -> usize {
+        self.reload_bookmarks();
+        let had: std::collections::HashSet<String> =
+            self.bookmarks.iter().map(|b| b.url.clone()).collect();
+        let before = had.len();
+        self.bookmarks
+            .extend(all.into_iter().filter(|b| !had.contains(&b.url)));
+        self.save_bookmarks();
+        self.bookmarks.len() - before
     }
 
     pub fn remove_bookmark(&mut self, url: &str) {
@@ -294,10 +313,11 @@ impl ProfileData {
             .iter()
             .map(|b| {
                 format!(
-                    "{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\n",
                     b.added,
                     escape_field(&b.url),
-                    escape_field(&b.title)
+                    escape_field(&b.title),
+                    escape_field(&b.folder)
                 )
             })
             .collect();
@@ -326,7 +346,7 @@ impl ProfileData {
     pub fn internal_page_with(&self, host: &str, engine: &str) -> Option<String> {
         match host {
             "history" => Some(self.history_html()),
-            "bookmarks" => Some(self.bookmarks_html()),
+            "bookmarks" => Some(self.bookmarks_html(None)),
             "newtab" => Some(self.newtab_html(engine)),
             _ => None,
         }
@@ -372,13 +392,26 @@ impl ProfileData {
         page("History", &body)
     }
 
-    fn bookmarks_html(&self) -> String {
+    /// `note` is what an import said.
+    pub fn bookmarks_html(&self, note: Option<&str>) -> String {
         let mut body = String::new();
+        if let Some(n) = note {
+            body.push_str(&format!("<p class=\"note\" id=\"note\">{}</p>", esc(n)));
+        }
         if self.bookmarks.is_empty() {
             body.push_str("<p class=\"empty\">No bookmarks yet. Press the star in the toolbar (Ctrl+D, or Cmd+D on a Mac) to keep a page here.</p>");
         } else {
             body.push_str("<table class=\"list\">");
-            for b in &self.bookmarks {
+            // The user's own first, then folder by folder.
+            let mut all: Vec<&Bookmark> = self.bookmarks.iter().collect();
+            all.sort_by(|a, b| a.folder.cmp(&b.folder));
+            let mut folder = "";
+            for b in all {
+                if b.folder != folder {
+                    folder = &b.folder;
+                    let title = esc(&shorten(folder, 90));
+                    body.push_str(&format!("</table><h2>{title}</h2><table class=\"list\">"));
+                }
                 body.push_str(&format!(
                     "<tr><td><a href=\"{0}\">{1}</a> <span class=\"url\">{2}</span></td><td class=\"act\"><form method=\"post\" action=\"coggg://bookmarks\"><button name=\"remove\" value=\"{0}\" class=\"small\">Remove</button></form></td></tr>",
                     esc(&b.url),
@@ -388,6 +421,20 @@ impl ProfileData {
             }
             body.push_str("</table>");
         }
+        body.push_str("<section class=\"card\" id=\"import\"><h2>Bring your bookmarks over</h2>");
+        let found = crate::import::sources();
+        for (i, s) in found.iter().enumerate() {
+            body.push_str(&format!(
+                "<form method=\"post\" action=\"coggg://bookmarks\"><button name=\"from\" value=\"{i} {0}\">From {0}</button></form> ",
+                esc(&s.name)
+            ));
+        }
+        body.push_str(if found.is_empty() {
+            "<p>Export them in your other browser as an HTML file, and choose it here.</p>"
+        } else {
+            "<p>Or choose the HTML file that another browser exported.</p>"
+        });
+        body.push_str("<form method=\"post\" action=\"coggg://bookmarks\" enctype=\"multipart/form-data\"><input type=\"file\" name=\"file\" id=\"file\" accept=\".html,.htm,.json,.jsonlz4\"> <button id=\"take\">Bring them in</button></form><p class=\"hint\">Nothing changes in the other browser, and pages you keep here already stay as they are.</p></section>");
         page("Bookmarks", &body)
     }
 

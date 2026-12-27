@@ -124,12 +124,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
+        # Quick results have to be the same as those from the start.
+        env:
+          COGGG_CHECK_QUICK: 1
         run: cargo test --workspace --locked
 
       - name: Build
         env:
           # The update check (coggg://update) asks this repository's releases.
           COGGG_UPDATE_REPO: ${{ github.repository }}
+          # The public key of automatic updates; without it a build has none
+          # (see docs/RELEASING.md).
+          COGGG_UPDATE_KEY: ${{ vars.COGGG_UPDATE_KEY }}
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
             cargo build --release --locked --target aarch64-apple-darwin
@@ -360,3 +366,39 @@ jobs:
         run: |
           gh release upload "$TAG" "dist/$FILE" "dist/$FILE.sha256" \
             "dist/$EXTRA" "dist/$EXTRA.sha256" --clobber
+
+  # The signed list that automatic updates go by (5.0), once every build is
+  # attached to the release. Without the key there is no list, and no CoGgg
+  # updates itself.
+  update-list:
+    name: update list
+    needs: build
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      COGGG_UPDATE_SIGNING_KEY: ${{ secrets.COGGG_UPDATE_SIGNING_KEY }}
+      HAS_KEY: ${{ secrets.COGGG_UPDATE_SIGNING_KEY != '' }}
+    steps:
+      - uses: actions/download-artifact@v5
+        if: env.HAS_KEY == 'true'
+        with:
+          path: files
+          merge-multiple: true
+      - name: Sign the list and attach it
+        if: env.HAS_KEY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd files
+          # What is signed is what was built and tested in this run.
+          for f in *-linux-x86_64.tar.gz *-windows-x64.zip *-macos-universal.zip; do
+            sha256sum -c "$f.sha256"
+          done
+          tar -xzf *-linux-x86_64.tar.gz --strip-components=1 --wildcards '*/coggg'
+          ./coggg --sign-update - *-linux-x86_64.tar.gz *-windows-x64.zip \
+            *-macos-universal.zip > coggg-update.txt
+          cat coggg-update.txt
+          gh release upload "$TAG" coggg-update.txt --clobber

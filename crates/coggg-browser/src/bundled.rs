@@ -97,6 +97,11 @@ const FILES: &[(&str, &str, &str)] = &[
         include_str!("../../../demo/media.html"),
     ),
     (
+        "/call.html",
+        "text/html",
+        include_str!("../../../demo/call.html"),
+    ),
+    (
         "/tables.html",
         "text/html",
         include_str!("../../../demo/tables.html"),

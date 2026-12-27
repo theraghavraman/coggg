@@ -4,6 +4,8 @@
 //! coggg [ADDRESS]                       open a window
 //! coggg --screenshot OUT.png [ACTIONS] [ADDRESS]
 //!                                      render headlessly to a PNG
+//! coggg --print-to-pdf OUT.pdf [ACTIONS] [ADDRESS]
+//!                                      print headlessly to a PDF
 //! coggg --explain ID [ADDRESS]          print the inspector report for #ID
 //! coggg --dump-tree [ADDRESS]           print the parsed document tree
 //! ```
@@ -44,7 +46,8 @@ const HELP: &str = concat!(
 
 USAGE:
     coggg [--profile DIR | --private] [--download-dir DIR] [--no-js]
-         [--extension FOLDER] [--one-process] [--no-sandbox] [ADDRESS]
+         [--extension FOLDER] [--one-process] [--no-sandbox] [--no-gpu]
+         [ADDRESS]
     coggg --screenshot OUT.png [--size WxH] [--inspect] [--click X,Y] [--hover X,Y]
          [--click-on SELECTOR] [--double-click-on SELECTOR]
          [--hover-on SELECTOR]
@@ -56,6 +59,9 @@ USAGE:
          [--eval JS] [--wait MS] [--no-js] [--timing]
          [--extension FOLDER] [--extension-button NUMBER]
          [--profile DIR] [--download-dir DIR] [ADDRESS]
+    coggg --print-to-pdf OUT.pdf [--paper A4|A3|A5|LETTER|LEGAL[-landscape]]
+         [--print-margins MM] [--print-scale PERCENT] [--pages N-M]
+         [--print-backgrounds] [the actions of --screenshot] [ADDRESS]
     coggg --explain ELEMENT_ID [--width PX] [ADDRESS]
     coggg --dump-tree [ADDRESS]
 
@@ -84,17 +90,33 @@ the page's timers forward.
 prints what their scripts write.
 
 The window runs each site's pages in a process of its own, a room, in a
-sandbox, and draws the toolbar and tabs itself; coggg://processes lists the
+sandbox, makes connections in another, and draws the toolbar and tabs itself; coggg://processes lists the
 rooms. --one-process (or COGGG_ONE_PROCESS=1) runs every page in the
 window's process, as before 3.4; --no-sandbox (or COGGG_NO_SANDBOX=1) keeps
 the rooms but starts them without their sandbox.
+
+The window and 3D pictures (WebGL) are drawn with the graphics card where there
+is one that works, otherwise with the processor; --no-gpu (or COGGG_NO_GPU=1)
+asks for the processor. coggg://processes says which. The headless tools always use the
+processor.
+
+Ctrl+P (Cmd+P on a Mac) prints the page: CoGgg writes it as a PDF and the
+system's PDF viewer shows it, to print. Ctrl+Shift+P saves the PDF instead.
+--print-to-pdf does the same without a window. The paper is A4 with 10 mm
+margins unless the page's @page rules or the options say otherwise.
+Backgrounds are left out unless --print-backgrounds is given.
 
 --timing prints where the load's time went (page request, parsing, each
 style sheet and script, style, layout, paint and images) to standard error.
 Addresses are shown without their query; nothing is saved.
 
-CoGgg never checks for updates by itself. Open coggg://update and press
-Check now to ask GitHub Releases once whether a newer version is out.
+coggg://update asks GitHub Releases once whether a newer version is out. A
+build made with an update key also looks once a day and uses the new version
+at the next start, unless the settings say no.
+
+For whoever publishes CoGgg: --update-key FILE makes the key for updates,
+--sign-update FILE ARCHIVE... writes a release's signed list. See
+docs/RELEASING.md.
 "
 );
 
@@ -200,6 +222,22 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--room") {
         std::process::exit(coggg_shell::room::child::run());
     }
+    // The decoders of films and sounds (3.6): see `coggg_shell::media`.
+    if std::env::args().nth(1).as_deref() == Some("--media") {
+        std::process::exit(coggg_shell::media::process::run());
+    }
+    // What draws 3D canvases with the graphics card (4.3).
+    if std::env::args().nth(1).as_deref() == Some("--graphics") {
+        std::process::exit(coggg_shell::graphics::process::run());
+    }
+    // What opens the microphone (5.1): see `coggg_shell::calls`.
+    if std::env::args().nth(1).as_deref() == Some("--microphone") {
+        std::process::exit(coggg_shell::calls::microphone::run());
+    }
+    // What makes the connections (5.0): see `coggg_shell::network`.
+    if std::env::args().nth(1).as_deref() == Some("--network") {
+        std::process::exit(coggg_shell::network::run());
+    }
     #[cfg(windows)]
     attach_parent_console();
     if let Err(e) = run() {
@@ -219,6 +257,12 @@ fn run() -> Result<(), String> {
     let mut address: Option<String> = None;
     let mut profile_dir: Option<std::path::PathBuf> = None;
     let mut private = false;
+    let mut print_to: Option<String> = None;
+    let mut paper_name: Option<String> = None;
+    let mut print_backgrounds = false;
+    let mut print_scale: Option<f32> = None;
+    let mut print_margins: Option<f32> = None;
+    let mut print_pages: Option<(usize, usize)> = None;
     let mut download_dir: Option<std::path::PathBuf> = None;
     let mut no_js = std::env::var_os("COGGG_NO_JS").is_some();
     let mut timing = false;
@@ -237,6 +281,13 @@ fn run() -> Result<(), String> {
         coggg_shell::webtests::run();
         return Ok(());
     }
+    match args.first().map(String::as_str) {
+        Some("--update-key") => {
+            return coggg_shell::update::make_key(args.get(1).ok_or("--update-key needs a file")?)
+        }
+        Some("--sign-update") => return coggg_shell::update::sign(&args[1..]),
+        _ => {}
+    }
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
@@ -248,6 +299,34 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--screenshot" => screenshot = Some(next(&mut i)?),
+            "--print-to-pdf" => print_to = Some(next(&mut i)?),
+            "--paper" => paper_name = Some(next(&mut i)?),
+            "--print-backgrounds" => print_backgrounds = true,
+            "--print-scale" => {
+                print_scale = Some(
+                    next(&mut i)?
+                        .trim_end_matches('%')
+                        .parse::<f32>()
+                        .map_err(|_| "--print-scale wants a percentage")?
+                        / 100.0,
+                )
+            }
+            "--print-margins" => {
+                print_margins = Some(
+                    next(&mut i)?
+                        .trim_end_matches("mm")
+                        .parse::<f32>()
+                        .map_err(|_| "--print-margins wants millimetres")?,
+                )
+            }
+            "--pages" => {
+                let v = next(&mut i)?;
+                let (a, b) = v.split_once('-').unwrap_or((&v, &v));
+                print_pages = Some((
+                    a.trim().parse().map_err(|_| "--pages wants N or N-M")?,
+                    b.trim().parse().map_err(|_| "--pages wants N or N-M")?,
+                ));
+            }
             "--profile" => profile_dir = Some(next(&mut i)?.into()),
             "--private" => private = true,
             "--download-dir" => download_dir = Some(next(&mut i)?.into()),
@@ -262,6 +341,7 @@ fn run() -> Result<(), String> {
             "--no-sandbox" => no_sandbox = true,
             // Before any page is loaded, so before any engine looks.
             "--no-jit" => std::env::set_var("COGGG_JS_NO_JIT", "1"),
+            "--no-gpu" => std::env::set_var("COGGG_NO_GPU", "1"),
             "--timing" => timing = true,
             "--eval" => actions.push(Action::Eval(next(&mut i)?)),
             "--wait" => actions.push(Action::Wait(
@@ -365,6 +445,12 @@ fn run() -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| Url::parse(DEMO_URL).expect("demo url"));
 
+    // The network has a process of its own (5.0).
+    if !one_process {
+        let exe = coggg_shell::room::host::Rooms::default_exe();
+        coggg_shell::network::use_it(exe, no_sandbox);
+    }
+
     // Headless runs keep nothing on disk unless a profile is named; the
     // window uses the default profile unless --private is given.
     let headless_fetcher = || {
@@ -403,7 +489,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    if let Some(out) = screenshot {
+    if screenshot.is_some() || print_to.is_some() {
         let fetcher = headless_fetcher();
         for dir in &extensions {
             fetcher.extensions().add(dir)?;
@@ -477,18 +563,40 @@ fn run() -> Result<(), String> {
             }
             headless::settle(&mut app, &fetcher);
         }
-        let frame_started = std::time::Instant::now();
-        let canvas = headless::frame(&mut app, size.0, size.1);
-        if timing {
-            eprintln!(
-                "first frame (layout and paint): {:.0} ms",
-                frame_started.elapsed().as_secs_f64() * 1000.0
-            );
+        if let Some(to) = &print_to {
+            let mut paper = app.page_paper();
+            if let Some(name) = &paper_name {
+                let (name, turned) = match name.strip_suffix("-landscape") {
+                    Some(n) => (n, true),
+                    None => (name.as_str(), false),
+                };
+                let sized = coggg_shell::print::Paper::sized(name, turned);
+                (paper.width, paper.height) = (sized.width, sized.height);
+            }
+            if let Some(mm) = print_margins {
+                paper.margins = [mm * coggg_shell::print::PX_PER_MM; 4];
+            }
+            paper.scale = print_scale.unwrap_or(1.0).clamp(0.1, 10.0);
+            paper.backgrounds = print_backgrounds;
+            paper.range = print_pages;
+            let pdf = app.print_pdf(&paper).ok_or("there is no page to print")?;
+            std::fs::write(to, &pdf).map_err(|e| format!("writing {to}: {e}"))?;
+            headless::settle(&mut app, &fetcher);
         }
-        canvas
-            .pixmap
-            .save_png(&out)
-            .map_err(|e| format!("writing {out}: {e}"))?;
+        if let Some(out) = &screenshot {
+            let frame_started = std::time::Instant::now();
+            let canvas = headless::frame(&mut app, size.0, size.1);
+            if timing {
+                eprintln!(
+                    "first frame (layout and paint): {:.0} ms",
+                    frame_started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            canvas
+                .pixmap
+                .save_png(out)
+                .map_err(|e| format!("writing {out}: {e}"))?;
+        }
         println!("{}", app.status_text());
         println!(
             "history: {:?}",
@@ -531,6 +639,16 @@ fn run() -> Result<(), String> {
     if let Some(m) = &moved {
         eprintln!("{m}");
     }
+    // A new version that waits takes this one's place before any window opens
+    // (5.0), and is started with the same words.
+    if let Some(exe) = coggg_shell::update::at_start(private) {
+        let again = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .spawn();
+        if again.is_ok() {
+            return Ok(());
+        }
+    }
     let fetcher = if private {
         Fetcher::new()
     } else {
@@ -550,6 +668,7 @@ fn run() -> Result<(), String> {
         coggg_browser::crash::set_report_dir(d);
     }
     fetcher.set_download_dir(download_dir.or_else(coggg_browser::downloads::default_dir));
+    coggg_shell::update::keep_looking(&fetcher);
     let mut app = BrowserApp::with_fetcher(fetcher.clone());
     if let Some(m) = &moved {
         app.set_status(m);
@@ -576,6 +695,8 @@ fn run() -> Result<(), String> {
             .set(!no_js && fetcher.settings().javascript);
         app.rooms = Some(Rc::new(rooms));
         app.note_processes();
+    } else {
+        coggg_shell::media::line::be_heard();
     }
     // The window uses the system clipboard, opened on the first Copy, Cut
     // or Paste.
@@ -602,6 +723,11 @@ fn run() -> Result<(), String> {
         restore: restore && !private,
         session: String::new(),
         fullscreen: false,
+        frame_log: std::env::var_os("COGGG_FRAME_TIMES")
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(std::io::LineWriter::new),
+        dropped: Vec::new(),
+        page_fullscreen: false,
         fetcher,
         proxy: event_loop.create_proxy(),
         win: None,
@@ -609,6 +735,7 @@ fn run() -> Result<(), String> {
         start: Some(start),
         title: String::new(),
         live: Arc::new(Mutex::new(Vec::new())),
+        access: None,
     };
     event_loop
         .run_app(&mut shell)
@@ -665,7 +792,7 @@ fn open_event_loop() -> Result<EventLoop<UserEvent>, String> {
                      The window needs the X11/Wayland client libraries. On Debian or Ubuntu:\n    \
                      sudo apt install libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6\n\
                      On Fedora: sudo dnf install libxkbcommon-x11 libX11 libXcursor libXrandr libXi\n\
-                     The headless tools (--screenshot, --dump-tree) work without them."
+                     The headless tools (--screenshot, --print-to-pdf, --dump-tree) work without them."
                 ))
             } else {
                 Err(format!("could not open a window: {msg}"))
@@ -679,6 +806,8 @@ const PAGE_STACK: usize = 8 * 1024 * 1024;
 
 enum UserEvent {
     Loaded(u64, Box<Page>),
+    /// What there is so far of a page that is still arriving.
+    Early(u64, Box<Page>),
     Script(
         Box<coggg_shell::app::ScriptJob>,
         coggg_shell::app::ScriptFile,
@@ -697,12 +826,133 @@ enum UserEvent {
         Box<coggg_shell::app::FontJob>,
         Result<Arc<coggg_engine::webfont::FontData>, String>,
     ),
+    /// The system's screen reader asks or acts (3.8).
+    Access(accesskit_winit::Event),
+}
+
+impl From<accesskit_winit::Event> for UserEvent {
+    fn from(e: accesskit_winit::Event) -> UserEvent {
+        UserEvent::Access(e)
+    }
+}
+
+/// How the window's picture gets onto the screen (3.7).
+enum Show {
+    /// With the graphics card.
+    Gpu(Box<coggg_shell::gpu::Gpu>),
+    /// With the processor.
+    Cpu {
+        _context: softbuffer::Context<Rc<Window>>,
+        surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    },
+}
+
+/// The system's dialog for choosing files to upload (3.8), over the window.
+/// `COGGG_PICK_FILES` (paths, as in `PATH`) answers in its place, for tests.
+fn pick_files(
+    window: Option<&Window>,
+    wanted: &coggg_shell::app::uploads::Wanted,
+) -> Vec<(std::path::PathBuf, String)> {
+    use coggg_shell::app::uploads::folder_files;
+    let plain = |p: std::path::PathBuf| (p, String::new());
+    if let Some(list) = std::env::var_os("COGGG_PICK_FILES") {
+        let paths: Vec<_> = std::env::split_paths(&list).collect();
+        return match wanted.folder {
+            true => paths.iter().flat_map(|p| folder_files(p)).collect(),
+            false => paths.into_iter().map(plain).collect(),
+        };
+    }
+    let mut d = rfd::FileDialog::new();
+    if let Some(w) = window {
+        d = d.set_parent(w);
+    }
+    if !wanted.endings.is_empty() {
+        d = d
+            .add_filter("Files the page takes", &wanted.endings)
+            .add_filter("All files", &["*"]);
+    }
+    if wanted.folder {
+        d.pick_folder()
+            .map(|f| folder_files(&f))
+            .unwrap_or_default()
+    } else if wanted.multiple {
+        d.pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(plain)
+            .collect()
+    } else {
+        d.pick_file().into_iter().map(plain).collect()
+    }
+}
+
+/// A printed page: the system's PDF viewer gets it to print, or the user
+/// saves it. Saving is what is left when nothing can print it.
+fn printed(window: Option<&Window>, pdf: &[u8], name: &str, save: bool) -> String {
+    if !save {
+        let dir = std::env::temp_dir().join("coggg-printing");
+        let path = dir.join(name);
+        let shown = std::fs::create_dir_all(&dir).is_ok()
+            && std::fs::write(&path, pdf).is_ok()
+            && open_with_system(&path);
+        if shown {
+            return format!("{name} is open in the system's viewer, to print");
+        }
+    }
+    let to = match std::env::var_os("COGGG_SAVE_PDF") {
+        Some(p) => Some(std::path::PathBuf::from(p)),
+        None => {
+            let mut d = rfd::FileDialog::new()
+                .set_file_name(name)
+                .add_filter("PDF", &["pdf"]);
+            if let Some(w) = window {
+                d = d.set_parent(w);
+            }
+            d.save_file()
+        }
+    };
+    match to {
+        Some(p) => match std::fs::write(&p, pdf) {
+            Ok(()) => format!("Saved {}", p.display()),
+            Err(e) => format!("Could not save {}: {e}", p.display()),
+        },
+        None => "Not printed".into(),
+    }
+}
+
+/// Open a file with the program the system has for it.
+fn open_with_system(path: &std::path::Path) -> bool {
+    let mut c = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    c.arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Show with the processor.
+fn by_processor(window: &Rc<Window>) -> Result<Show, String> {
+    let c = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+    let s = softbuffer::Surface::new(&c, window.clone()).map_err(|e| e.to_string())?;
+    Ok(Show::Cpu {
+        _context: c,
+        surface: s,
+    })
 }
 
 struct Win {
+    // Before the window: the card's surface points to it.
+    show: Show,
     window: Rc<Window>,
-    _context: softbuffer::Context<Rc<Window>>,
-    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     canvas: Canvas,
 }
 
@@ -715,6 +965,13 @@ struct Shell {
     /// The session as last written to disk.
     session: String,
     fullscreen: bool,
+    /// Where to write how long each picture of the window took
+    /// (`COGGG_FRAME_TIMES`), for measuring.
+    frame_log: Option<std::io::LineWriter<std::fs::File>>,
+    /// Files dropped on the window, not yet taken.
+    dropped: Vec<std::path::PathBuf>,
+    /// The window fills the screen because an element of a page does.
+    page_fullscreen: bool,
     fetcher: Fetcher,
     proxy: EventLoopProxy<UserEvent>,
     win: Option<Win>,
@@ -724,9 +981,20 @@ struct Shell {
     /// Generations of the pages shown in the tabs, shared with image
     /// workers so they can abandon pages that are gone.
     live: Arc<Mutex<Vec<u64>>>,
+    /// What tells the system's screen reader what the window shows.
+    access: Option<accesskit_winit::Adapter>,
 }
 
 impl Shell {
+    /// Tell the screen reader what changed, if it asks.
+    fn tell_screen_reader(&mut self) {
+        if let Some(a) = self.access.as_mut() {
+            if let Some(update) = self.app.access_update() {
+                a.update_if_active(|| update);
+            }
+        }
+    }
+
     /// Start background fetches for anything the app asked to load.
     fn pump(&mut self) {
         if let Ok(mut l) = self.live.lock() {
@@ -741,7 +1009,11 @@ impl Shell {
                 .name("page".into())
                 .stack_size(PAGE_STACK)
                 .spawn(move || {
-                    let page = load_page_for(&fetcher, &job.url, &job.options());
+                    let (early, n) = (proxy.clone(), job.generation);
+                    let opts = job.options_with(move |page| {
+                        let _ = early.send_event(UserEvent::Early(n, Box::new(page)));
+                    });
+                    let page = load_page_for(&fetcher, &job.url, &opts);
                     let _ = proxy.send_event(UserEvent::Loaded(job.generation, Box::new(page)));
                 });
         }
@@ -859,14 +1131,37 @@ impl Shell {
                 }
             }
             HostCommand::ToggleFullscreen => {
-                self.fullscreen = !self.fullscreen;
-                if let Some(w) = &self.win {
-                    w.window.set_fullscreen(
-                        self.fullscreen
-                            .then_some(winit::window::Fullscreen::Borderless(None)),
-                    );
+                self.page_fullscreen = false;
+                self.set_fullscreen(!self.fullscreen);
+            }
+            HostCommand::PageFullscreen(on) => {
+                // The window goes back only if it was the page that made it
+                // fill the screen.
+                if on && !self.fullscreen {
+                    self.page_fullscreen = true;
+                    self.set_fullscreen(true);
+                } else if !on && std::mem::take(&mut self.page_fullscreen) {
+                    self.set_fullscreen(false);
                 }
             }
+            HostCommand::Printed(pdf, name, save) => {
+                let window = self.win.as_ref().map(|w| w.window.clone());
+                self.app.status_message = Some(printed(window.as_deref(), &pdf, &name, save));
+            }
+            HostCommand::PickFiles(wanted) => {
+                let window = self.win.as_ref().map(|w| w.window.clone());
+                let chosen = pick_files(window.as_deref(), &wanted);
+                self.app.files_chosen(chosen);
+                self.after_input();
+            }
+        }
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen = on;
+        if let Some(w) = &self.win {
+            w.window
+                .set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
         }
     }
 
@@ -907,6 +1202,7 @@ fn map_key(k: &WKey) -> Key {
             NamedKey::PageDown => Key::PageDown,
             NamedKey::Space => Key::Space,
             NamedKey::F5 => Key::F5,
+            NamedKey::F6 => Key::F6,
             NamedKey::F11 => Key::F11,
             NamedKey::F12 => Key::F12,
             NamedKey::Tab => Key::Tab,
@@ -932,7 +1228,9 @@ impl ApplicationHandler<UserEvent> for Shell {
             .with_title("CoGgg")
             .with_window_icon(window_icon())
             .with_inner_size(winit::dpi::LogicalSize::new(self.size.0, self.size.1))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(480.0, 320.0));
+            .with_min_inner_size(winit::dpi::LogicalSize::new(480.0, 320.0))
+            // Shown once the screen reader's part is in place.
+            .with_visible(false);
         // The name the desktop file uses, so the window gets its icon.
         #[cfg(target_os = "linux")]
         let attrs = {
@@ -948,10 +1246,31 @@ impl ApplicationHandler<UserEvent> for Shell {
                 return;
             }
         };
+        self.access = Some(accesskit_winit::Adapter::with_event_loop_proxy(
+            event_loop,
+            &window,
+            self.proxy.clone(),
+        ));
+        window.set_visible(true);
         window.set_ime_allowed(true);
-        let made = softbuffer::Context::new(window.clone())
-            .and_then(|c| softbuffer::Surface::new(&c, window.clone()).map(|s| (c, s)));
-        let (context, surface) = match made {
+        let card = if std::env::var_os("COGGG_NO_GPU").is_some() {
+            Err("not asked for (--no-gpu)".to_string())
+        } else {
+            coggg_shell::gpu::Gpu::new(event_loop, &window)
+        };
+        let show = match card {
+            Ok(g) => {
+                self.fetcher
+                    .set_drawing(&format!("the graphics card: {}", g.name));
+                Ok(Show::Gpu(Box::new(g)))
+            }
+            Err(why) => {
+                self.fetcher
+                    .set_drawing(&format!("the processor (no graphics card: {why})"));
+                by_processor(&window)
+            }
+        };
+        let show = match show {
             Ok(v) => v,
             Err(e) => {
                 fatal(&format!("could not draw in the window: {e}"));
@@ -965,8 +1284,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             .set_size(size.width as f32 / scale, size.height as f32 / scale);
         self.win = Some(Win {
             window,
-            _context: context,
-            surface,
+            show,
             canvas: Canvas::new(size.width, size.height, scale),
         });
         if let Some(start) = self.start.take() {
@@ -988,6 +1306,17 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let dropped = std::mem::take(&mut self.dropped);
+        if let Some(first) = dropped.first().cloned() {
+            // On a file input they are its files (3.8); elsewhere the first
+            // one is opened.
+            if !self.app.files_dropped(dropped) {
+                if let Ok(u) = Url::from_file_path(first) {
+                    self.app.navigate_to(u);
+                }
+            }
+            self.after_input();
+        }
         // Animated images on screen, or a page timer: wake when the next
         // one is due.
         let wake = match (self.app.next_frame_in(), self.app.next_script_timer_in()) {
@@ -1044,6 +1373,9 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let (Some(a), Some(w)) = (self.access.as_mut(), self.win.as_ref()) {
+            a.process_event(&w.window, &event);
+        }
         if matches!(event, WindowEvent::CloseRequested) {
             event_loop.exit();
             return;
@@ -1080,8 +1412,24 @@ impl Shell {
 
     fn on_user_event(&mut self, event: UserEvent) {
         match event {
+            UserEvent::Access(e) => {
+                use accesskit_winit::WindowEvent as A;
+                match e.window_event {
+                    A::InitialTreeRequested => self.app.set_accessibility(true),
+                    A::AccessibilityDeactivated => self.app.set_accessibility(false),
+                    A::ActionRequested(req) => {
+                        self.app.access_action(req);
+                        self.after_input();
+                    }
+                }
+                self.tell_screen_reader();
+            }
             UserEvent::Loaded(generation, page) => {
                 self.app.finish_load(generation, *page);
+                self.after_input();
+            }
+            UserEvent::Early(generation, page) => {
+                self.app.show_early(generation, *page);
                 self.after_input();
             }
             UserEvent::Mail => {
@@ -1186,11 +1534,13 @@ impl Shell {
                 self.after_input();
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / scale,
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        (-(p.x as f32) / scale, -(p.y as f32) / scale)
+                    }
                 };
-                self.app.wheel(dy);
+                self.app.wheel_both(dx, dy);
                 self.after_input();
             }
             WindowEvent::Focused(on) => {
@@ -1244,9 +1594,11 @@ impl Shell {
                 self.after_input();
             }
             WindowEvent::DroppedFile(path) => {
-                if let Ok(u) = Url::from_file_path(path) {
-                    self.app.navigate_to(u);
-                    self.after_input();
+                // Several files come one by one: they are taken together
+                // once all are there.
+                self.dropped.push(path);
+                if let Some(w) = &self.win {
+                    w.window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -1259,21 +1611,49 @@ impl Shell {
                 else {
                     return false;
                 };
-                if w.surface.resize(pw, ph).is_err() {
-                    return false;
-                }
+                let began = std::time::Instant::now();
                 let scale = w.window.scale_factor() as f32;
                 w.canvas.resize(size.width, size.height, scale);
+                self.app.gpu_page = matches!(w.show, Show::Gpu(_));
                 self.app.draw(&mut w.canvas);
-                if let Ok(mut buffer) = w.surface.buffer_mut() {
-                    w.canvas.copy_to_xrgb(&mut buffer);
-                    let _ = buffer.present();
+                let mut lost = false;
+                match &mut w.show {
+                    Show::Gpu(g) => {
+                        let page = self.app.page_layer();
+                        let data = w.canvas.pixmap.data();
+                        if !g.show((size.width, size.height, data), page) {
+                            lost = g.broken();
+                            w.window.request_redraw();
+                        }
+                    }
+                    Show::Cpu { surface, .. } => {
+                        if surface.resize(pw, ph).is_err() {
+                            return false;
+                        }
+                        if let Ok(mut buffer) = surface.buffer_mut() {
+                            w.canvas.copy_to_xrgb(&mut buffer);
+                            let _ = buffer.present();
+                        }
+                    }
+                }
+                if lost {
+                    // The card is gone: go on with the processor.
+                    if let Ok(cpu) = by_processor(&w.window) {
+                        w.show = cpu;
+                        self.fetcher
+                            .set_drawing("the processor (the graphics card was lost)");
+                    }
+                }
+                if let Some(log) = self.frame_log.as_mut() {
+                    use std::io::Write;
+                    let _ = writeln!(log, "{}", began.elapsed().as_micros());
                 }
                 let title = self.app.window_title();
                 if title != self.title {
                     w.window.set_title(&title);
                     self.title = title;
                 }
+                self.tell_screen_reader();
                 // Scripts that ran for this picture may have asked for more.
                 if self.app.has_work() {
                     self.after_input();

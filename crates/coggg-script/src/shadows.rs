@@ -159,6 +159,7 @@ pub(crate) fn install(vm: &mut Vm) {
                         h.doc.shadows.adopted.insert(tree, texts);
                     }
                     h.new_rules = true;
+                    h.doc.note(tree);
                     h.changed();
                     Ok(Vec::new())
                 })?
@@ -190,6 +191,7 @@ pub(crate) fn install(vm: &mut Vm) {
                     } else {
                         all.remove(&name);
                     }
+                    h.doc.note(id);
                     h.changed();
                     Ok(Vec::new())
                 })?

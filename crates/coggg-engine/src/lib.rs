@@ -15,19 +15,48 @@
 //! decisions the engine made for it. The engine has no windowing or network
 //! code and runs headless.
 
+/// The system as browsers write it. The version is always the same one, as
+/// elsewhere, so that it tells nobody apart.
+#[cfg(target_os = "macos")]
+macro_rules! system {
+    () => {
+        "Macintosh; Intel Mac OS X 10_15_7"
+    };
+}
+#[cfg(windows)]
+macro_rules! system {
+    () => {
+        "Windows NT 10.0; Win64; x64"
+    };
+}
+#[cfg(not(any(target_os = "macos", windows)))]
+macro_rules! system {
+    () => {
+        "X11; Linux x86_64"
+    };
+}
+
+pub mod access;
 pub mod animate;
 mod borders;
+pub mod caret;
+pub mod changes;
+pub mod choice;
 pub mod css;
 pub mod display;
 pub mod dom;
+pub mod film;
 pub mod find;
 pub mod forms;
 pub mod hit;
 pub mod html;
+pub mod identity;
 pub mod image;
+pub mod index;
 pub mod inspect;
 pub mod layout;
 mod paint_control;
+pub mod paper;
 pub mod shadow;
 pub mod shape;
 pub mod style;
@@ -86,6 +115,31 @@ pub struct StyledDocument {
     fonts: Mutex<webfont::WebFonts>,
     /// Fonts that canvases use and nothing else may: family, weight, italic.
     canvas_fonts: Mutex<Vec<(String, u16, bool)>>,
+    /// How far the document's changes have found their way into `styles`,
+    /// and what else those were made with (4.0).
+    seen: changes::Mark,
+    around: style::quick::Around,
+    /// A `<link>`'s file has come: the list of sheets is made anew.
+    sheets_due: bool,
+    /// What is kept of the last layout.
+    memo: Mutex<layout::Memo>,
+}
+
+/// Whether quick results are compared with those of doing everything again
+/// (`COGGG_CHECK_QUICK=1`): slow, and stops at the first difference.
+pub fn checks_quick() -> bool {
+    if CHECKS.load(Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COGGG_CHECK_QUICK").is_some_and(|v| v == "1"))
+}
+
+static CHECKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn that on, for tests.
+pub fn check_quick(on: bool) {
+    CHECKS.store(on, Relaxed);
 }
 
 /// How often a page is laid out for its container queries at most: sizes
@@ -122,6 +176,10 @@ impl Clone for StyledDocument {
             parsed: Default::default(),
             fonts: Mutex::new(self.fonts().clone()),
             canvas_fonts: Default::default(),
+            seen: Default::default(),
+            around: Default::default(),
+            sheets_due: true,
+            memo: Default::default(),
         }
     }
 }
@@ -173,7 +231,13 @@ impl StyledDocument {
             parsed: Default::default(),
             fonts: Default::default(),
             canvas_fonts: Default::default(),
+            seen: Default::default(),
+            around: Default::default(),
+            sheets_due: true,
+            memo: Default::default(),
         };
+        page.seen = page.doc.log.mark();
+        page.around = style::quick::Around::of(&page.doc);
         page.note_features();
         page.remember(style::DEFAULT_VIEWPORT_WIDTH, styles);
         page
@@ -231,7 +295,8 @@ impl StyledDocument {
                 Some(&nothing)
             }
         };
-        let mut styles = style::cascade(&self.doc, &self.sheets, view, boxes, before);
+        let known = before.and_then(|b| b.ready());
+        let mut styles = style::cascade(&self.doc, &self.sheets, view, boxes, before, known);
         self.choose_fonts(&mut styles);
         Arc::new(styles)
     }
@@ -360,7 +425,7 @@ impl StyledDocument {
                 let want = (n.clone(), s.font_weight, s.is_italic());
                 let set = texts.entry(want).or_default();
                 match s.text_transform {
-                    style::TextTransform::None => set.extend(chars.filter(|c| !c.is_whitespace())),
+                    t if t.is_none() => set.extend(chars.filter(|c| !c.is_whitespace())),
                     t => set.extend(t.apply(&chars.collect::<String>(), true).chars()),
                 }
             }
@@ -539,6 +604,7 @@ impl StyledDocument {
             list.retain(|s| s.owner != Some(node));
         }
         self.set_aside.push(sheet);
+        self.sheets_due = true;
     }
 
     /// A style sheet that isn't the page's, by a number of its own. Takes
@@ -611,22 +677,14 @@ impl StyledDocument {
         }
     }
 
-    fn signature(&self, viewport_width: f32) -> Signature {
-        let inline = || {
-            self.doc.nodes.iter().any(|n| match &n.data {
-                dom::NodeData::Element(e) => {
-                    e.attr("style").is_some_and(style::vars::uses_viewport)
-                }
-                _ => false,
-            })
-        };
-        let size = (self.viewport_units || inline())
+    fn signature(&self, viewport_width: f32, styles: &Styles) -> Signature {
+        let size = (self.viewport_units || styles.asks_view)
             .then(|| (viewport_width.to_bits(), self.viewport_height.to_bits()));
         (style::media_signature(&self.sheets, viewport_width), size)
     }
 
     fn remember(&self, viewport_width: f32, styles: Arc<Styles>) {
-        let sig = self.signature(viewport_width);
+        let sig = self.signature(viewport_width, &styles);
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((sig, styles));
     }
 
@@ -635,9 +693,9 @@ impl StyledDocument {
     /// window's size does and the page has viewport units.
     pub fn styles_at(&self, viewport_width: f32) -> Arc<Styles> {
         self.width.store(viewport_width.to_bits(), Relaxed);
-        let sig = self.signature(viewport_width);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_sig, styles)) = cache.as_ref() {
+            let sig = self.signature(viewport_width, styles);
             if *cached_sig == sig {
                 if styles.viewport_width == viewport_width {
                     return styles.clone();
@@ -653,6 +711,7 @@ impl StyledDocument {
         }
         let before = cache.take().map(|c| c.1);
         let styles = self.cascade(viewport_width, before.as_ref());
+        let sig = self.signature(viewport_width, &styles);
         *cache = Some((sig, styles.clone()));
         styles
     }
@@ -661,16 +720,127 @@ impl StyledDocument {
     /// selectors can see (a ticked box, a chosen option, a field that
     /// became empty). The next rendering runs the cascade again.
     pub fn restyle(&mut self) {
-        self.update_sheets();
-        style::generate_pseudo_elements(&mut self.doc, &self.sheets);
+        let changes = self.doc.log.since(self.seen);
+        let many = |c: &&[changes::Change]| changes::Log::too_many(c, self.doc.nodes.len());
+        let changes = changes.filter(|c| !many(c)).map(<[_]>::to_vec);
+        let around = style::quick::Around::of(&self.doc);
+        let sheets_may = changes.as_ref().is_none_or(|c| self.touches_sheets(c));
+        if self.sheets_due || sheets_may || around.off != self.around.off {
+            self.update_sheets();
+            self.sheets_due = false;
+        }
         let width = f32::from_bits(self.width.load(Relaxed));
         let before = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.as_ref().map(|c| c.1.clone())
         };
-        let fresh = self.cascade(width, before.as_ref());
+        let quick = changes.and_then(|c| self.restyle_quick(width, before.as_ref()?, c, &around));
+        let quick = quick.map(|(styles, _)| Arc::new(styles));
+        let fresh = quick.unwrap_or_else(|| {
+            style::generate_pseudo_elements(&mut self.doc, &self.sheets);
+            self.cascade(width, before.as_ref())
+        });
+        self.seen = self.doc.log.mark();
+        let known = self.seen.min(self.memo().mark());
+        self.doc.keep_index();
+        self.doc.log.forget(known);
+        self.around = around;
         self.remember(width, fresh.clone());
         self.styles = fresh;
+    }
+
+    /// Whether any of these can be about the page's style sheets.
+    fn touches_sheets(&self, changes: &[changes::Change]) -> bool {
+        use changes::Change;
+        let sheet = |n: NodeId| matches!(self.doc.tag(n), Some("style" | "link"));
+        let mut moved = Vec::new();
+        let at_once = changes.iter().any(|c| match c {
+            Change::Attr { node, .. } => sheet(*node),
+            Change::Text(n) => self.doc.parent(*n).is_some_and(sheet),
+            Change::Added(p, n) | Change::Removed(p, n) => {
+                moved.push(*n);
+                sheet(*p)
+            }
+            Change::Other(_) | Change::All => true,
+        });
+        at_once || self.doc.whole_of(moved).into_iter().any(sheet)
+    }
+
+    /// Style again only what the changes can have an effect on (4.0).
+    fn restyle_quick(
+        &mut self,
+        width: f32,
+        before: &Arc<Styles>,
+        changes: Vec<changes::Change>,
+        around: &style::quick::Around,
+    ) -> Option<(Styles, Vec<NodeId>)> {
+        let live = self.live.load(Relaxed);
+        if before.viewport() != (width, self.viewport_height) || before.live != live {
+            return None;
+        }
+        let ready = style::Ready::new(&self.doc, &self.sheets, width, before.ready());
+        let mut doc = std::mem::take(&mut self.doc);
+        // What a check does to animations must not be seen.
+        let motion = checks_quick().then(|| doc.motion.copy());
+        let made = style::quick::again(
+            &mut doc,
+            before,
+            &ready,
+            before.boxes.clone(),
+            changes,
+            (&self.around, around),
+            &|s| self.choose_font(s),
+        );
+        self.doc = doc;
+        if let (Some((styles, _)), Some(motion)) = (&made, motion) {
+            let own = std::mem::replace(&mut self.doc.motion, motion);
+            let nodes = self.doc.nodes.len();
+            style::generate_pseudo_elements(&mut self.doc, &self.sheets);
+            assert_eq!(nodes, self.doc.nodes.len(), "::before elements are missing");
+            let whole = self.cascade(width, Some(before));
+            self.doc.motion = own;
+            if let Some(d) = styles.differs(&whole, &self.doc) {
+                panic!("quick styles differ: {d}");
+            }
+        }
+        made
+    }
+
+    fn memo(&self) -> std::sync::MutexGuard<'_, layout::Memo> {
+        self.memo.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stage 3, as far as it isn't known from the last time.
+    fn lay(
+        &self,
+        styles: &Arc<Styles>,
+        view: (f32, f32),
+        measurer: &dyn TextMeasurer,
+        images: &image::ImageSet,
+    ) -> LayoutTree {
+        // Taken out, so that a crash leaves nothing behind that is half done.
+        let mut memo = std::mem::take(&mut *self.memo());
+        let made = layout::layout_again(&self.doc, styles, view, measurer, images, &mut memo);
+        *self.memo() = memo;
+        if checks_quick() {
+            let whole = layout::layout_document(&self.doc, styles, view, measurer, images);
+            if let Some(d) = made.differs(&whole, &self.doc) {
+                panic!("quick layout differs: {d}");
+            }
+        }
+        made
+    }
+
+    /// Stage 4, with what was painted before where nothing has changed.
+    fn paint(&self, styles: &Styles, layout: &LayoutTree) -> display::DisplayList {
+        let made = display::build_display_list(&self.doc, styles, layout);
+        if checks_quick() {
+            let whole = display::build_anew(&self.doc, styles, layout);
+            if let Some(d) = made.differs(&whole) {
+                panic!("quick painting differs: {d}");
+            }
+        }
+        made
     }
 
     /// Stages 2 to 4 at a viewport width, with no image data (every
@@ -689,8 +859,7 @@ impl StyledDocument {
     ) -> Rendering {
         let mut styles = self.styles_at(viewport_width);
         let view = (viewport_width, self.viewport_height);
-        let lay =
-            |styles: &Styles| layout::layout_document(&self.doc, styles, view, measurer, images);
+        let lay = |styles: &Arc<Styles>| self.lay(styles, view, measurer, images);
         let mut layout = lay(&styles);
         // What containers ask of their size is known only now, and may
         // change that of others.
@@ -706,7 +875,7 @@ impl StyledDocument {
             self.remember(viewport_width, styles.clone());
             layout = lay(&styles);
         }
-        let display = display::build_display_list(&self.doc, &styles, &layout);
+        let display = self.paint(&styles, &layout);
         Rendering {
             viewport_width,
             styles,
@@ -729,18 +898,29 @@ impl StyledDocument {
         if moved == style::Moved::Nothing {
             return moved;
         }
-        r.styles = Arc::new(styles);
+        let before = std::mem::replace(&mut r.styles, Arc::new(styles));
         if let Some((_, s)) = &mut *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
             *s = r.styles.clone();
         }
         if moved == style::Moved::Layout {
             let view = (r.viewport_width, self.viewport_height);
-            let layout = layout::layout_document(&self.doc, &r.styles, view, measurer, images);
+            let layout = self.lay(&r.styles, view, measurer, images);
             r.layout = Arc::new(layout);
         } else {
-            Arc::make_mut(&mut r.layout).move_again(&r.styles);
+            let layout = Arc::make_mut(&mut r.layout);
+            // What these look like changes, though the boxes are the same.
+            let others = r.styles.others(&before);
+            let others = others.filter(|(_, a, b)| match (a, b) {
+                (Some(a), Some(b)) => a.computed != b.computed,
+                _ => true,
+            });
+            let changed = others
+                .map(|(n, ..)| n)
+                .chain(r.styles.moving().iter().copied());
+            layout.look_at(&self.doc, &changed.collect());
+            layout.move_again(&r.styles);
         }
-        r.display = display::build_display_list(&self.doc, &r.styles, &r.layout);
+        r.display = self.paint(&r.styles, &r.layout);
         moved
     }
 
@@ -751,23 +931,33 @@ impl StyledDocument {
         for (n, info) in &mut layout.images {
             let new = images.get(*n).map(|e| &e.status);
             if let (Some(image::ImageStatus::Loaded(img)), Some(_)) = (new, &info.pixels) {
-                info.pixels = Some(img.clone());
+                Arc::make_mut(info).pixels = Some(img.clone());
             }
         }
-        r.display = display::build_display_list(&self.doc, &r.styles, &r.layout);
+        r.display = self.paint(&r.styles, &r.layout);
     }
 
     /// Move `rendering`'s sticky boxes to where they are with the page
     /// scrolled to `scroll`. Returns whether anything moved.
     pub fn scroll_to(&self, rendering: &mut Rendering, scroll: f32) -> bool {
+        self.scroll_both(rendering, (0.0, scroll))
+    }
+
+    /// The same for a page scrolled across and down.
+    pub fn scroll_both(&self, rendering: &mut Rendering, scroll: (f32, f32)) -> bool {
         if !rendering.layout.sticky {
             return false;
         }
         let r = rendering;
         let layout = Arc::make_mut(&mut r.layout);
-        let moved = layout.stick(&self.doc, &r.styles, scroll, self.viewport_height);
+        let moved = layout.stick(
+            &self.doc,
+            &r.styles,
+            scroll,
+            (r.viewport_width, self.viewport_height),
+        );
         if moved {
-            r.display = display::build_display_list(&self.doc, &r.styles, &r.layout);
+            r.display = self.paint(&r.styles, &r.layout);
         }
         moved
     }

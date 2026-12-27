@@ -582,6 +582,18 @@ impl Motion {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// All of it as it is now, for another document.
+    pub fn copy(&self) -> Motion {
+        let m = self.lock();
+        Motion(Arc::new(Mutex::new(Inner {
+            now: m.now,
+            next: m.next,
+            anims: m.anims.clone(),
+            looked: m.looked.clone(),
+            notices: m.notices.clone(),
+        })))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lock().anims.is_empty()
     }
@@ -1258,7 +1270,7 @@ fn parts(s: &Size) -> Option<(f32, f32)> {
         Size::Percent(p) => Some((*p, 0.0)),
         Size::Calc(p, v) => Some((*p, *v)),
         Size::Auto => Some((0.0, 0.0)),
-        Size::Math(_) => None,
+        Size::Math(_) | Size::Key(_) | Size::FitIn(_) => None,
     }
 }
 

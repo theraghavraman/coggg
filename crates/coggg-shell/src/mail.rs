@@ -51,6 +51,8 @@ pub struct Mailbox {
     wake: OnceLock<Wake>,
     /// How many threads are at work that will leave word soon.
     busy: AtomicUsize,
+    /// How many films are playing: they keep to the clock.
+    ticking: AtomicUsize,
 }
 
 impl Mailbox {
@@ -138,9 +140,29 @@ impl Mailbox {
         self.busy.fetch_add(1, Ordering::AcqRel);
         Work(self.clone())
     }
+
+    pub fn tick(self: &Arc<Self>) -> Tick {
+        self.ticking.fetch_add(1, Ordering::AcqRel);
+        Tick(self.clone())
+    }
+
+    /// Whether something goes by the clock, whatever a headless run says of
+    /// the time.
+    pub fn is_ticking(&self) -> bool {
+        self.ticking.load(Ordering::Acquire) > 0
+    }
 }
 
 pub struct Work(Arc<Mailbox>);
+
+/// Something goes by the clock until this is dropped.
+pub struct Tick(Arc<Mailbox>);
+
+impl Drop for Tick {
+    fn drop(&mut self) {
+        self.0.ticking.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 impl Drop for Work {
     fn drop(&mut self) {

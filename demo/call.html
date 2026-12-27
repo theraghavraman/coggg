@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>A call with yourself</title>
+<style>
+  body { font: 17px/1.5 system-ui, sans-serif; max-width: 36em; margin: 2em auto; padding: 0 1em; color: #1e293b }
+  button { font: inherit; padding: .5em 1.2em; border: 0; border-radius: .5em; background: #2563eb; color: #fff }
+  button:disabled { background: #94a3b8 }
+  #level { height: 14px; background: #e2e8f0; border-radius: 7px; overflow: hidden; margin: 1em 0 }
+  #level div { height: 100%; width: 0; background: #16a34a }
+  #said { min-height: 3em }
+</style>
+<h1>A call with yourself</h1>
+<p>Both ends of a voice call are on this page. Press the button, allow the
+  microphone and speak for five seconds. What arrives at the other end is then played
+  back to you. Nothing leaves your computer.</p>
+<button id="go">Call</button>
+<div id="level"><div></div></div>
+<p id="said" role="status"></p>
+<script>
+const say = (t) => { said.textContent = t; };
+const bar = document.querySelector("#level div");
+const SECONDS = 5;
+go.onclick = async () => {
+  go.disabled = true;
+  const ctx = new AudioContext(), a = new RTCPeerConnection(), b = new RTCPeerConnection();
+  let voice;
+  try {
+    await ctx.resume();
+    say("Asking for the microphone…");
+    voice = await navigator.mediaDevices.getUserMedia({ audio: true });
+    say("Connecting…");
+    a.onicecandidate = (e) => b.addIceCandidate(e.candidate);
+    b.onicecandidate = (e) => a.addIceCandidate(e.candidate);
+    const heard = new Promise((f) => { b.ontrack = (e) => { e.track.onunmute = () => f(e.streams[0]); }; });
+    a.addTrack(voice.getTracks()[0], voice);
+    await a.setLocalDescription();
+    await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription();
+    await a.setRemoteDescription(b.localDescription);
+    const stream = await heard;
+    // What comes out at the other end is kept.
+    const parts = [], from = ctx.createMediaStreamSource(stream), keep = ctx.createScriptProcessor(4096, 1, 1);
+    let left = SECONDS * ctx.sampleRate;
+    const full = new Promise((f) => {
+      keep.onaudioprocess = (e) => {
+        const v = e.inputBuffer.getChannelData(0).slice();
+        parts.push(v);
+        bar.style.width = Math.min(100, 140 * Math.max(...v.map(Math.abs))) + "%";
+        left -= v.length;
+        say(`Speak now: ${Math.max(0, Math.ceil(left / ctx.sampleRate))}`);
+        if (left <= 0) f();
+      };
+    });
+    from.connect(keep).connect(ctx.destination);
+    await full;
+    keep.onaudioprocess = null;
+    from.disconnect();
+    bar.style.width = 0;
+    voice.getTracks()[0].stop();
+    const s = [...(await b.getStats()).values()].find((r) => r.type === "inbound-rtp");
+    const sound = ctx.createBuffer(1, parts.length * 4096, ctx.sampleRate), all = sound.getChannelData(0);
+    parts.forEach((p, i) => all.set(p, i * 4096));
+    const loud = Math.max(...parts.map((p) => Math.max(...p.map(Math.abs))));
+    const play = ctx.createBufferSource();
+    play.buffer = sound;
+    play.connect(ctx.destination);
+    play.start();
+    say(loud < 0.01 ? "Only silence arrived. Is the microphone muted, or is another one the system's usual one?"
+      : `This is what arrived: ${s.packetsReceived} packets, ${s.packetsLost} lost.`);
+    await new Promise((f) => { play.onended = f; });
+    say(said.textContent + " That was it.");
+  } catch (e) {
+    say(`It didn't work: ${e.name}: ${e.message}`);
+  }
+  voice?.getTracks().forEach((t) => t.stop());
+  a.close(); b.close(); ctx.close();
+  bar.style.width = 0;
+  go.disabled = false;
+};
+</script>
+</html>

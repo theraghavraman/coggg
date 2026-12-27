@@ -640,3 +640,32 @@ fn what_a_site_keeps_is_told_to_its_other_pages_and_lasts() {
     assert_eq!(p.eval("localStorage.length"), "0");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Local ways to write numbers and dates, and `Temporal`: in the page and in
+/// the background alike.
+#[test]
+fn local_formats_and_dates_everywhere() {
+    let work = "const day = new Date(Date.UTC(2026, 11, 26, 18, 30)); \
+        const say = [\
+            (12345678.9).toLocaleString('hi-IN'), \
+            new Intl.NumberFormat('hi-IN-u-nu-deva', { style: 'currency', currency: 'INR' }).format(1234567), \
+            new Intl.DateTimeFormat('hi', { dateStyle: 'full', timeZone: 'Asia/Kolkata' }).format(day), \
+            day.toLocaleDateString('de-DE', { month: 'long', day: 'numeric', timeZone: 'UTC' }), \
+            ['ö', 'z', 'a'].sort(new Intl.Collator('sv').compare).join(''), \
+            ['ö', 'z', 'a'].sort((a, b) => a.localeCompare(b, 'de')).join(''), \
+            new Intl.PluralRules('ar').select(3), \
+            new Intl.ListFormat('hi').format(['क', 'ख', 'ग']), \
+            new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-1, 'day'), \
+            [...new Intl.Segmenter('hi').segment('नमस्ते')].length, \
+            Temporal.PlainDate.from('2026-01-31').add({ months: 1 }).toString(), \
+            Temporal.ZonedDateTime.from('2026-12-27T00:00[Asia/Kolkata]').toInstant().toString(), \
+        ].join('|');";
+    let want = "1,23,45,678.9|₹१२,३४,५६७.००|रविवार, 27 दिसंबर 2026|26. Dezember|azö|aöz|few|क, ख, और ग|yesterday|3|2026-02-28|2026-12-26T18:30:00Z";
+    let (mut p, _) = open(ASK);
+    assert_eq!(p.eval(&format!("(() => {{ {work} return say; }})()")), want);
+    p.eval(&format!(
+        "make({:?}); 0",
+        format!("{work} postMessage(say);")
+    ));
+    p.becomes("l.join()", want);
+}

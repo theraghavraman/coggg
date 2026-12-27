@@ -57,31 +57,43 @@ globalThis.__c_net = function (nat, streams, page) {
   // ---------------------------------------------------------------- files
   class Blob {
     #b; #type;
-    static { Blob.bytes = (x) => x.#b; }
+    // A file the user chose is read through the window when it is used:
+    // its number and size until then.
+    #pick = null;
+    static { Blob.bytes = (x) => x.#data(); Blob.picked = (x, token, size) => { x.#pick = { token, size }; x.#b = null; }; }
+    #data() {
+      if (this.#b === null) {
+        const p = this.#pick, got = nat.db("pick-read", p.token, 0, p.size);
+        this.#b = got && got[0] instanceof Uint8Array ? got[0] : new Uint8Array(0);
+      }
+      return this.#b;
+    }
     constructor(parts, o) {
       const all = [];
       if (parts !== undefined) {
         if (parts === null || typeof parts !== "object" || typeof parts[Symbol.iterator] !== "function") throw new TypeError("A Blob is made from a list of parts");
-        for (const p of parts) all.push(p instanceof Blob ? p.#b : isBytes(p) ? viewOf(p) : nat.encode(o && o.endings === "native" ? String(p).replace(/\r\n?/g, "\n") : String(p)));
+        for (const p of parts) all.push(p instanceof Blob ? p.#data() : isBytes(p) ? viewOf(p) : nat.encode(o && o.endings === "native" ? String(p).replace(/\r\n?/g, "\n") : String(p)));
       }
       // Copied, so that the page can go on using its own.
       this.#b = all.length === 1 ? all[0].slice() : join(all.length ? all : [new Uint8Array(0)]);
       const t = String((o && o.type) || "");
       this.#type = /^[\x20-\x7e]*$/.test(t) ? t.toLowerCase() : "";
     }
-    get size() { return this.#b.length; }
+    get size() { return this.#b === null ? this.#pick.size : this.#b.length; }
     get type() { return this.#type; }
-    async text() { return text(this.#b); }
-    async arrayBuffer() { return this.#b.slice().buffer; }
-    async bytes() { return this.#b.slice(); }
-    stream() { return streamOf(this.#b); }
-    slice(from, to, type) { const r = new Blob([], { type }); r.#b = this.#b.subarray(...[from, to].map((n) => (n === undefined ? undefined : Number(n)))); return r; }
+    async text() { return text(this.#data()); }
+    async arrayBuffer() { return this.#data().slice().buffer; }
+    async bytes() { return this.#data().slice(); }
+    stream() { return streamOf(this.#data()); }
+    slice(from, to, type) { const r = new Blob([], { type }); r.#b = this.#data().subarray(...[from, to].map((n) => (n === undefined ? undefined : Number(n)))); return r; }
     get [Symbol.toStringTag]() { return "Blob"; }
   }
-  const bytesOf = Blob.bytes;
+  const bytesOf = Blob.bytes, pickedBlob = Blob.picked;
   delete Blob.bytes;
+  delete Blob.picked;
   class File extends Blob {
-    #name; #at;
+    #name; #at; #path = "";
+    static { File.picked = (f, rel) => { f.#path = rel; }; }
     constructor(parts, name, o) {
       if (arguments.length < 2) throw new TypeError("A File needs its parts and a name");
       super(parts, o);
@@ -89,9 +101,18 @@ globalThis.__c_net = function (nat, streams, page) {
     }
     get name() { return this.#name; }
     get lastModified() { return this.#at; }
-    get webkitRelativePath() { return ""; }
+    get webkitRelativePath() { return this.#path; }
     get [Symbol.toStringTag]() { return "File"; }
   }
+  // A file the user chose for a file input: [token, name, size, type, ms, path].
+  const setPath = File.picked;
+  delete File.picked;
+  const picked = ([token, name, size, type, at, path]) => {
+    const f = new File([], name, { type, lastModified: at });
+    pickedBlob(f, token, size);
+    setPath(f, path);
+    return f;
+  };
   const dataURL = (b) => "data:" + (b.type || "application/octet-stream") + ";base64," + bytesOf(b).toBase64();
   const handlersOf = (C, names) => {
     const held = new WeakMap();
@@ -595,6 +616,6 @@ globalThis.__c_net = function (nat, streams, page) {
 
   return {
     api: { Headers, Blob, File, FileReader, ProgressEvent, FormData, Response, Request, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, EventSource, fetch: (input, init) => fetch(input, init) },
-    arrived, dataURL, bytesOf, handlersOf, ...forService,
+    arrived, dataURL, bytesOf, handlersOf, picked, ...forService,
   };
 };

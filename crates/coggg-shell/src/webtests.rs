@@ -305,6 +305,7 @@ fn run_line(line: &str) -> Result<String, String> {
 
 /// Run what comes in until there is no more.
 pub fn run() {
+    crate::app::films::allow_sound();
     let input = std::io::stdin().lock();
     for line in input.lines().map_while(Result::ok) {
         if line.trim().is_empty() {

@@ -28,7 +28,7 @@ fn parses_supported_queries() {
     assert_eq!(
         parse_media_query_list("(min-width: 720px)"),
         vec![MediaQuery::Supported {
-            type_matches: true,
+            kind: 0,
             features: vec![MediaFeature::MinWidth(720.0)]
         }]
     );
@@ -36,6 +36,12 @@ fn parses_supported_queries() {
     assert!(q[0].matches(400.0) && q[0].matches(800.0));
     assert!(!q[0].matches(399.0) && !q[0].matches(801.0));
     assert!(!parse_media_query_list("print")[0].matches(1000.0));
+    // On paper (3.8) it is the other way round.
+    coggg_engine::css::for_paper(|| {
+        assert!(parse_media_query_list("print")[0].matches(1000.0));
+        assert!(!parse_media_query_list("screen")[0].matches(1000.0));
+        assert!(parse_media_query_list("all")[0].matches(1000.0));
+    });
     assert!(parse_media_query_list("only screen")[0].matches(10.0));
     // 2.0.1: `not`, em/rem lengths and range syntax are supported now
     // (tests/modern_cascade.rs).

@@ -47,7 +47,7 @@ fn named_fonts_coggg_lacks_fall_through_to_the_generic_family() {
     let code = s.doc.get_element_by_id("c").unwrap();
     let mono = r.display.items.iter().any(|it| {
         it.node == Some(code)
-            || matches!(&it.paint, Paint::Text { text, font, .. } if text == "x" && font.mono)
+            || matches!(&it.paint, Paint::Text { text, font, .. } if **text == *"x" && font.mono)
     });
     assert!(mono);
 }
@@ -76,7 +76,7 @@ fn screen_reader_only_text_is_not_rendered() {
         .items
         .iter()
         .filter_map(|it| match &it.paint {
-            Paint::Text { text, .. } => Some(text.as_str()),
+            Paint::Text { text, .. } => Some(&**text),
             _ => None,
         })
         .collect();

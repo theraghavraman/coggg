@@ -1,20 +1,28 @@
 //! Browser window state, input handling and drawing, independent of the
 //! windowing library so it can be driven headlessly in tests.
 
+pub mod access;
+pub mod asking;
 mod background;
 mod beside;
+mod editing;
 mod extensions;
 mod family;
+pub mod films;
 mod forms;
 mod frames;
+mod full;
 pub(crate) mod guests;
+mod keep;
 pub mod menu;
 pub mod omnibox;
 mod paint;
+mod printing;
 mod remote;
 mod room_extensions;
 pub mod room_mode;
 mod scripting;
+pub mod uploads;
 mod view;
 pub use scripting::{ScriptFetchJob, ScriptFile, ScriptJob, ScriptJobKind};
 pub use view::HostCommand;
@@ -34,7 +42,8 @@ use coggg_browser::{
 use coggg_engine::find::{find_text, TextMatch};
 use coggg_engine::image::ImageStatus;
 use coggg_engine::inspect::{BoxInfo, Explanation};
-use coggg_engine::textmap::{TextMap, TextPos};
+use coggg_engine::style::Property;
+use coggg_engine::textmap::{TextOf, TextPos};
 use coggg_engine::webfont::FontData;
 use coggg_engine::{FontSet, FontSpec, NodeId, Paint, Rect, Rendering, TextMeasurer};
 use frames::Whose;
@@ -67,6 +76,9 @@ const FIELD_FONT: FontSpec = FontSpec {
     ..FontSpec::PLAIN
 };
 
+/// How wide the microphone's button is.
+const MIC_W: f32 = 98.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Back,
@@ -81,6 +93,8 @@ pub enum Button {
     Menu,
     /// Of an extension, counted from the right.
     Extension(u8),
+    /// A page hears the microphone (5.1): stops it.
+    Microphone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +114,7 @@ pub enum Key {
     PageDown,
     Space,
     F5,
+    F6,
     F11,
     F12,
     Tab,
@@ -125,6 +140,7 @@ fn key_name(key: &Key, place: &str) -> String {
         Key::PageDown => "PageDown",
         Key::Space => " ",
         Key::Tab => "Tab",
+        Key::F6 => "F6",
         Key::Other => match place {
             "ShiftLeft" | "ShiftRight" => "Shift",
             "ControlLeft" | "ControlRight" => "Control",
@@ -188,6 +204,8 @@ struct PagePress {
     node: Option<NodeId>,
     /// The second press of a double click: it follows no link.
     double: bool,
+    /// It was in this element, which is edited: the mouse marks there.
+    edited: Option<NodeId>,
 }
 
 /// Mouse movement, in window pixels, before a press counts as a drag.
@@ -233,6 +251,9 @@ struct Loading {
     url: Url,
     /// Who asked for it.
     from: Option<Asker>,
+    /// What there is of the page so far is shown (4.0), and where it was
+    /// put then.
+    shown: Option<(f32, f32)>,
 }
 
 /// A page load the host should run: its generation, address, whether it is
@@ -253,6 +274,8 @@ pub struct FetchJob {
     /// what its links go by.
     pub text: Option<Arc<str>>,
     pub base: Option<Url>,
+    /// Then that page's policies count for it too.
+    pub csp: Option<Arc<coggg_browser::csp::Csp>>,
 }
 
 impl FetchJob {
@@ -266,7 +289,23 @@ impl FetchJob {
             framed: self.framed.clone(),
             text: self.text.clone(),
             base: self.base.clone(),
+            csp: self.csp.clone(),
             ..Default::default()
+        }
+    }
+
+    /// The same, for a host that can show the page while it is still
+    /// arriving: `show` takes what there is of it, for
+    /// [`BrowserApp::show_early`]. A page loaded again stays until the new
+    /// one is here.
+    pub fn options_with(
+        &self,
+        show: impl Fn(Page) + Send + Sync + 'static,
+    ) -> coggg_browser::FetchOptions {
+        let show = coggg_browser::net::ShowEarly(Arc::new(show));
+        coggg_browser::FetchOptions {
+            early: (!self.reload).then_some(show),
+            ..self.options()
         }
     }
 }
@@ -306,6 +345,16 @@ const MAX_QUICK_MOVES: u32 = 20;
 /// Everything that belongs to one tab. The active tab's state lives in
 /// [`BrowserApp`]'s own fields; the other tabs' state is kept here and
 /// swapped in when they are selected.
+/// Scrolling that can be seen.
+struct Glide {
+    from: f32,
+    to: f32,
+    /// Where it has got to.
+    last: f32,
+    begun: f64,
+    time: f64,
+}
+
 struct TabState {
     /// Tells `sessionStorage` of one tab from another's.
     tab_id: u64,
@@ -314,11 +363,15 @@ struct TabState {
     frames: Vec<frames::Frame>,
     frame_focus: Option<NodeId>,
     touched_at: Option<Instant>,
+    /// The site of the last page the user did something in: its pages may
+    /// make a sound.
+    touched_site: Option<String>,
     nav: Navigation,
     page: Option<Page>,
     rendering: Option<(f32, Rendering)>,
     address_text: String,
     scroll_y: f32,
+    scroll_x: f32,
     selected: Option<NodeId>,
     explanation: Option<Explanation>,
     loading: Option<Loading>,
@@ -328,9 +381,10 @@ struct TabState {
     page_generation: u64,
     page_serial: u64,
     find: Option<FindBar>,
-    scroll_memory: HashMap<(usize, String), f32>,
-    text_map: Option<TextMap>,
+    scroll_memory: HashMap<(usize, String), (f32, f32)>,
+    text_map: Option<TextOf>,
     page_selection: Option<(TextPos, TextPos)>,
+    marks: editing::Marks,
     page_caret: Option<TextPos>,
     status_message: Option<String>,
     pending_fragment: Option<String>,
@@ -355,7 +409,9 @@ struct TabState {
     shown_at: Instant,
     quick_moves: u32,
     /// Scroll position and view size the page's scripts last heard of.
-    told: (f32, f32, f32),
+    told: ((f32, f32), f32, f32),
+    /// The page is on its way to a part of it.
+    glide: Option<Glide>,
     control_focus: Option<forms::ControlFocus>,
     script_focus: Option<NodeId>,
     dropdown: Option<forms::Dropdown>,
@@ -373,11 +429,13 @@ impl TabState {
             frames: Vec::new(),
             frame_focus: None,
             touched_at: None,
+            touched_site: None,
             nav: Navigation::default(),
             page: None,
             rendering: None,
             address_text: String::new(),
             scroll_y: 0.0,
+            scroll_x: 0.0,
             selected: None,
             explanation: None,
             loading: None,
@@ -390,6 +448,7 @@ impl TabState {
             scroll_memory: HashMap::new(),
             text_map: None,
             page_selection: None,
+            marks: Default::default(),
             page_caret: None,
             script: None,
             worlds: Vec::new(),
@@ -406,7 +465,8 @@ impl TabState {
             refresh: None,
             shown_at: Instant::now(),
             quick_moves: 0,
-            told: (0.0, 0.0, 0.0),
+            told: ((0.0, 0.0), 0.0, 0.0),
+            glide: None,
             control_focus: None,
             script_focus: None,
             dropdown: None,
@@ -438,9 +498,13 @@ fn next_generation() -> u64 {
 }
 
 /// What the places of the frames were worked out from.
-type PlaceKey = (u64, f32, f32, Rect, Rect);
+type PlaceKey = (u64, (f32, f32), f32, Rect, Rect);
 
 pub struct BrowserApp {
+    /// The picture of the page, and how many pixels of it were drawn anew
+    /// last time. See [`keep`].
+    kept: Option<keep::Kept>,
+    pub drawn_parts: u64,
     /// The tab's number among all windows and frames.
     window: Rc<Seat>,
     /// The pages in the page's frames; and, in the app of a frame, what the
@@ -492,6 +556,9 @@ pub struct BrowserApp {
     frame_press: Option<NodeId>,
     /// When the user last did something in the page.
     touched_at: Option<Instant>,
+    /// The site of the last page the user did something in: its pages may
+    /// make a sound.
+    touched_site: Option<String>,
     mail: Arc<crate::mail::Mailbox>,
     pub fonts: Rc<FontSet>,
     /// Pixels of the screen to one of the window.
@@ -520,6 +587,7 @@ pub struct BrowserApp {
     pub width: f32,
     pub height: f32,
     pub scroll_y: f32,
+    pub scroll_x: f32,
     pub inspect: bool,
     pub selected: Option<NodeId>,
     pub explanation: Option<Explanation>,
@@ -531,6 +599,8 @@ pub struct BrowserApp {
     pub hover_node: Option<NodeId>,
     hover_link: Option<String>,
     hover_button: Option<Button>,
+    /// The toolbar's button that has the keyboard (F6), if one does.
+    pub(crate) bar_focus: Option<Button>,
     pressed_button: Option<Button>,
     mouse: (f32, f32),
     loading: Option<Loading>,
@@ -551,12 +621,16 @@ pub struct BrowserApp {
     shift_held: bool,
     last_click: Option<(Instant, (f32, f32))>,
     /// Scroll position per history entry, restored on Back/Forward.
-    scroll_memory: HashMap<(usize, String), f32>,
+    scroll_memory: HashMap<(usize, String), (f32, f32)>,
     /// The page's rendered text with positions, rebuilt with the layout.
-    text_map: Option<TextMap>,
+    text_map: Option<TextOf>,
     /// Selected page text: (anchor, focus), in either order.
     pub page_selection: Option<(TextPos, TextPos)>,
     page_press: Option<PagePress>,
+    /// What is marked, as the page's scripts have it (4.1).
+    marks: editing::Marks,
+    /// The user marks something just now.
+    marking: bool,
     /// Where the last plain click (no drag, no link) landed in the text:
     /// Shift+click extends from here when nothing is selected.
     page_caret: Option<TextPos>,
@@ -586,6 +660,8 @@ pub struct BrowserApp {
     control_focus: Option<forms::ControlFocus>,
     /// An element of another kind that has the focus: a link, or what a
     /// `tabindex` or a script says.
+    /// Films' controls, and the sizes of their pictures.
+    films: films::Films,
     script_focus: Option<NodeId>,
     /// The scripts have told of a change of focus themselves.
     focus_told: bool,
@@ -615,7 +691,9 @@ pub struct BrowserApp {
     link_policy: Option<coggg_browser::referrer::Policy>,
     quick_moves: u32,
     /// Scroll position and view size the page's scripts last heard of.
-    told: (f32, f32, f32),
+    told: ((f32, f32), f32, f32),
+    /// The page is on its way to a part of it.
+    glide: Option<Glide>,
     javascript: bool,
     /// An open drop-down list.
     dropdown: Option<forms::Dropdown>,
@@ -625,9 +703,33 @@ pub struct BrowserApp {
     suggestions: Option<omnibox::Suggestions>,
     /// Where on the scroll bar's thumb the mouse holds it.
     scroll_grab: Option<f32>,
+    /// The same for the bar along the bottom.
+    scroll_grab_x: Option<f32>,
     /// Text an input method is composing.
     preedit: Option<String>,
     host_commands: Vec<HostCommand>,
+    /// An element of the page in front fills the screen: no toolbar.
+    page_full: bool,
+    /// The window is shown with the graphics card, which puts the picture of
+    /// a page in a room in itself (3.7): `draw` leaves its part clear.
+    pub gpu_page: bool,
+    /// When the user last clicked or typed in the room's page: only then
+    /// may it open the dialog for choosing files (3.8).
+    room_input_at: Option<std::time::Instant>,
+    /// What the window asks the user for a site (5.0).
+    pub sheet: Option<Box<asking::Asking>>,
+    /// Who may hear the microphone.
+    pub hearing: asking::Hearing,
+    /// The file input that waits for the files the user chooses.
+    picking: Option<NodeId>,
+    /// The window asked the room in front to print its page.
+    printing_asked: Option<bool>,
+    /// What screen readers have been told (3.8).
+    pub(crate) access: access::Access,
+    /// How deep in frames the page whose parts are worked out is.
+    access_depth: usize,
+    /// `window.print()` was called; the page prints when its script is done.
+    pub(crate) print_later: bool,
     /// Tabs of the last run that can be brought back; `true` marks the one
     /// that was in front.
     last_session: Vec<(Url, bool)>,
@@ -792,6 +894,8 @@ impl BrowserApp {
 
     fn bare(fetcher: Fetcher, javascript: bool, zoom: f32, window: Rc<Seat>) -> BrowserApp {
         BrowserApp {
+            kept: None,
+            drawn_parts: 0,
             window,
             family: Default::default(),
             bench: None,
@@ -822,6 +926,7 @@ impl BrowserApp {
             frame_hover: None,
             frame_press: None,
             touched_at: None,
+            touched_site: None,
             mail: Default::default(),
             fonts: Rc::new(FontSet::new()),
             scale: 1.0,
@@ -840,6 +945,7 @@ impl BrowserApp {
             width: 1200.0,
             height: 800.0,
             scroll_y: 0.0,
+            scroll_x: 0.0,
             inspect: false,
             selected: None,
             explanation: None,
@@ -851,6 +957,7 @@ impl BrowserApp {
             hover_node: None,
             hover_link: None,
             hover_button: None,
+            bar_focus: None,
             pressed_button: None,
             mouse: (-1.0, -1.0),
             loading: None,
@@ -868,6 +975,8 @@ impl BrowserApp {
             scroll_memory: HashMap::new(),
             text_map: None,
             page_selection: None,
+            marks: Default::default(),
+            marking: false,
             page_press: None,
             page_caret: None,
             quit_requested: false,
@@ -883,6 +992,7 @@ impl BrowserApp {
             anim_clock: None,
             next_frame_ms: None,
             control_focus: None,
+            films: Default::default(),
             script_focus: None,
             focus_told: false,
             by_keys: false,
@@ -902,15 +1012,27 @@ impl BrowserApp {
             shown_at: Instant::now(),
             quick_moves: 0,
             link_policy: None,
-            told: (0.0, 0.0, 0.0),
+            told: ((0.0, 0.0), 0.0, 0.0),
+            glide: None,
             javascript,
             dropdown: None,
             zoom,
             menu: None,
             suggestions: None,
             scroll_grab: None,
+            scroll_grab_x: None,
             preedit: None,
             host_commands: Vec::new(),
+            page_full: false,
+            gpu_page: false,
+            room_input_at: None,
+            sheet: None,
+            hearing: Default::default(),
+            picking: None,
+            printing_asked: None,
+            access: Default::default(),
+            access_depth: 0,
+            print_later: false,
             last_session: Vec::new(),
             private: false,
             no_js_forced: false,
@@ -962,7 +1084,9 @@ impl BrowserApp {
     }
 
     fn panel_width(&self) -> f32 {
-        if self.inspect {
+        if self.page_full {
+            0.0
+        } else if self.inspect {
             PANEL_W.min(self.width * 0.45)
         } else {
             self.side_width()
@@ -971,7 +1095,7 @@ impl BrowserApp {
 
     /// Height of the toolbar plus the tab strip (shown with 2+ tabs).
     pub fn chrome_height(&self) -> f32 {
-        if self.room.is_some() {
+        if self.room.is_some() || self.page_full {
             return 0.0;
         }
         if self.tabs.len() > 1 {
@@ -986,6 +1110,10 @@ impl BrowserApp {
         if let Some(w) = &self.within {
             let bar = if w.bar { SCROLLBAR_W } else { 0.0 };
             return Rect::new(w.place.x, w.place.y, w.place.width - bar, w.place.height);
+        }
+        if self.page_full {
+            // No scroll bar and no status line either.
+            return Rect::new(0.0, 0.0, self.width, self.height);
         }
         let top = self.chrome_height();
         Rect::new(
@@ -1024,7 +1152,11 @@ impl BrowserApp {
 
     /// What a window point is over in the tab strip.
     pub fn tab_hit(&self, p: (f32, f32)) -> Option<TabHit> {
-        if self.tabs.len() < 2 || p.1 < TOOLBAR_H || p.1 >= TOOLBAR_H + TABSTRIP_H {
+        if self.no_toolbar()
+            || self.tabs.len() < 2
+            || p.1 < TOOLBAR_H
+            || p.1 >= TOOLBAR_H + TABSTRIP_H
+        {
             return None;
         }
         let (rects, plus) = self.tab_rects();
@@ -1042,7 +1174,7 @@ impl BrowserApp {
         })
     }
 
-    fn button_rect(&self, b: Button) -> Rect {
+    pub fn button_rect(&self, b: Button) -> Rect {
         match b {
             Button::Back => Rect::new(8.0, 8.0, 32.0, 32.0),
             Button::Forward => Rect::new(44.0, 8.0, 32.0, 32.0),
@@ -1055,11 +1187,27 @@ impl BrowserApp {
                 let all = self.extension_buttons();
                 all.get(i as usize).map_or(Rect::default(), |b| b.1)
             }
+            Button::Microphone if self.is_heard() => {
+                Rect::new(self.address_rect().right() + 6.0, 8.0, MIC_W, 32.0)
+            }
+            Button::Microphone => Rect::default(),
         }
+    }
+
+    /// In a room, and in the full screen, the top of the page is where the
+    /// toolbar is otherwise: a press there is for the page (5.0).
+    fn no_toolbar(&self) -> bool {
+        self.room.is_some() || self.page_full
+    }
+
+    /// Whether a point is in the address bar.
+    fn over_address(&self, (x, y): (f32, f32)) -> bool {
+        !self.no_toolbar() && self.address_rect().contains(x, y)
     }
 
     fn address_rect(&self) -> Rect {
         let more = 36.0 * self.extension_buttons().len() as f32;
+        let more = more + if self.is_heard() { MIC_W + 8.0 } else { 0.0 };
         let w = self.width - 122.0 - 218.0 - more;
         Rect::new(122.0, 8.0, w.max(80.0), 32.0)
     }
@@ -1069,6 +1217,7 @@ impl BrowserApp {
     /// Layout and display list for the current viewport width (cached).
     pub fn rendering(&mut self) -> Option<&Rendering> {
         self.catch_up();
+        self.choose_pictures();
         let (w, h) = (self.view_rect().width, self.view_rect().height);
         let stale = match (&self.rendering, &self.page) {
             (Some((rw, _)), Some(p)) => {
@@ -1087,7 +1236,7 @@ impl BrowserApp {
             // its place instead of closing the browser.
             let built = coggg_browser::crash::guard("laying out the page", Some(&url), || {
                 let r = page.render_to_show(w, fonts);
-                let map = TextMap::build(&r.layout);
+                let map = TextOf::new(&r.layout);
                 (r, map)
             });
             let (r, map) = match built {
@@ -1120,8 +1269,8 @@ impl BrowserApp {
             self.refresh_find(false);
         }
         if let (Some((_, r)), Some(p)) = (&mut self.rendering, &self.page) {
-            if p.styled.scroll_to(r, self.scroll_y) {
-                self.text_map = Some(TextMap::build(&r.layout));
+            if p.styled.scroll_both(r, (self.scroll_x, self.scroll_y)) {
+                self.text_map = Some(TextOf::new(&r.layout));
                 self.layout_serial += 1;
             }
         }
@@ -1132,13 +1281,30 @@ impl BrowserApp {
         self.rendering().map(|r| r.layout.height).unwrap_or(0.0)
     }
 
-    fn max_scroll(&mut self) -> f32 {
+    pub fn max_scroll(&mut self) -> f32 {
         (self.content_height() - self.view_rect().height).max(0.0)
     }
 
     fn clamp_scroll(&mut self) {
         let m = self.max_scroll();
         self.scroll_y = self.scroll_y.clamp(0.0, m);
+        let m = self.max_scroll_x();
+        self.scroll_x = self.scroll_x.clamp(0.0, m);
+    }
+
+    /// How far the page can be moved to the left, to see what is right of
+    /// the window.
+    pub fn max_scroll_x(&mut self) -> f32 {
+        if self.within.as_ref().is_some_and(|w| !w.bars) {
+            return 0.0;
+        }
+        let width = self.rendering().map_or(0.0, |r| r.layout.width);
+        (width - self.view_rect().width).max(0.0)
+    }
+
+    pub fn scroll_across(&mut self, dx: f32) {
+        self.scroll_x += dx;
+        self.clamp_scroll();
     }
 
     pub fn scroll_by(&mut self, dy: f32) {
@@ -1151,7 +1317,7 @@ impl BrowserApp {
         let pr = self.page_rect();
         if pr.contains(x, y) {
             Some((
-                (x - pr.x) / self.zoom,
+                (x - pr.x) / self.zoom + self.scroll_x,
                 (y - pr.y) / self.zoom + self.scroll_y,
             ))
         } else {
@@ -1161,9 +1327,9 @@ impl BrowserApp {
 
     pub fn hit(&mut self, window_point: (f32, f32)) -> Option<NodeId> {
         let (dx, dy) = self.to_doc(window_point)?;
-        let scroll = self.scroll_y;
+        let scroll = (self.scroll_x, self.scroll_y);
         let r = self.rendering()?;
-        coggg_engine::hit::hit_test_scrolled(&r.layout, dx, dy, scroll)
+        coggg_engine::hit::hit_test_at(&r.layout, (dx, dy), scroll)
     }
 
     // ---------------------------------------------------------------- navigation
@@ -1200,6 +1366,7 @@ impl BrowserApp {
         if post.is_none() && self.same_document(&req, &url) {
             return self.navigate_within_page(req, url);
         }
+        self.stop_asking();
         self.generation = next_generation();
         self.status_message = None;
         let reload = req == NavRequest::Reload;
@@ -1208,6 +1375,7 @@ impl BrowserApp {
             request: req,
             url: url.clone(),
             from: initiator.clone(),
+            shown: None,
         });
         self.pending_fetch = Some(FetchJob {
             generation: self.generation,
@@ -1218,6 +1386,7 @@ impl BrowserApp {
             framed: self.framed(),
             text: None,
             base: None,
+            csp: None,
         });
         if !self.address.focused {
             self.address.set_text(url.as_str());
@@ -1360,6 +1529,7 @@ impl BrowserApp {
                 .as_ref()
                 .map(Page::referrer_policy)
                 .unwrap_or_default(),
+            csp: self.page.as_ref().and_then(|p| p.csp.clone()),
         }
     }
 
@@ -1434,6 +1604,7 @@ impl BrowserApp {
         let batch = |p: &Option<Page>, all: (u64, Vec<ImageRequest>, bool), framed| {
             let client = p.as_ref().and_then(|p| p.client.clone());
             let policy = p.as_ref().map(Page::referrer_policy).unwrap_or_default();
+            let csp = p.as_ref().and_then(|p| p.csp.clone());
             let (generation, jobs, reload) = all;
             Some(ImageBatch {
                 generation,
@@ -1444,6 +1615,7 @@ impl BrowserApp {
                     framed,
                     client,
                     policy,
+                    csp,
                 },
             })
         };
@@ -1519,7 +1691,11 @@ impl BrowserApp {
             self.stop_images();
             return;
         }
-        self.loading = None;
+        let was = self.loading.take();
+        if was.is_some_and(|l| l.shown.is_some()) {
+            // What there is of it is the page now.
+            self.note_page();
+        }
         self.pending_fetch = None;
         for f in self.frames.iter_mut() {
             f.app.loading = None;
@@ -1558,6 +1734,16 @@ impl BrowserApp {
         if self.room_redirected(&page) {
             return;
         }
+        let shown = self.loading.as_ref().and_then(|l| l.shown);
+        let broken = page.error.as_ref();
+        let broken = broken.filter(|e| !matches!(e, coggg_browser::NavError::EngineCrash(_)));
+        if let (Some(_), Some(e)) = (shown, broken) {
+            // The rest of it won't come. What there is stays.
+            self.status_message = Some(format!("Only part of the page arrived: {}", e.title()));
+            self.loading = None;
+            self.note_page();
+            return;
+        }
         // A link that turned out to be a file: it was saved to the
         // downloads folder. Stay on the page and say so in the status bar.
         let showing_page = self
@@ -1581,20 +1767,33 @@ impl BrowserApp {
             .loading
             .as_ref()
             .is_some_and(|l| l.request == NavRequest::Reload);
+        let view = self.view_of_pictures();
+        if page.view != view {
+            page.view = view;
+            if coggg_browser::images::has_choices(&page) {
+                let (images, requests) = coggg_browser::images::plan_images(&page);
+                page.images = images;
+                page.image_requests = requests;
+            }
+        }
         let jobs = std::mem::take(&mut page.image_requests);
         self.pending_images = (!jobs.is_empty()).then_some((generation, jobs, reload));
-        if !page.is_error() && self.within.is_none() {
-            self.fetcher
-                .profile()
-                .record_visit(page.url.as_str(), &page.title, profile::now());
-        }
         let loading = self.loading.take().unwrap();
-        let keep_scroll = loading.request == NavRequest::Reload;
+        // The user reads on where they are, if they have begun to.
+        let reading = shown.is_some_and(|at| at != (self.scroll_x, self.scroll_y));
+        let keep_scroll = loading.request == NavRequest::Reload || reading;
         let restore = matches!(loading.request, NavRequest::Back | NavRequest::Forward);
-        self.nav.commit(&loading.request, &page);
+        let restore = restore && !reading;
+        let mut focus = None;
+        if shown.is_some() {
+            focus = self.carry_on(&mut page);
+        } else {
+            self.nav.commit(&loading.request, &page);
+        }
         self.page_serial += 1;
         self.clear_page_selection();
-        self.pending_fragment = page.url.fragment().map(str::to_string);
+        let fragment = page.url.fragment().filter(|_| !reading);
+        self.pending_fragment = fragment.map(str::to_string);
         if !self.address.focused {
             self.address.set_text(page.url.as_str());
         }
@@ -1609,11 +1808,12 @@ impl BrowserApp {
             self.status_message = Some(note.clone());
         }
         self.page = Some(page);
+        self.note_page();
         self.drop_frames();
         if let Some(w) = self.within.as_mut() {
             w.bar = false;
         }
-        self.control_focus = None;
+        self.control_focus = focus;
         self.script_focus = None;
         self.dropdown = None;
         self.geometry = None;
@@ -1625,13 +1825,14 @@ impl BrowserApp {
         self.relayout_panel();
         if !keep_scroll {
             self.scroll_y = 0.0;
+            self.scroll_x = 0.0;
         }
         if restore {
-            if let Some(y) = self.scroll_memory.get(&self.history_key()) {
-                self.scroll_y = *y;
+            if let Some(at) = self.scroll_memory.get(&self.history_key()) {
+                (self.scroll_x, self.scroll_y) = *at;
             }
         }
-        self.apply_fragment();
+        self.apply_fragment(false);
         self.clamp_scroll();
         if self
             .page
@@ -1647,6 +1848,107 @@ impl BrowserApp {
         self.start_page_scripts();
         self.tell_frames();
         self.note_empty_page();
+    }
+
+    /// What pages choose their pictures by.
+    fn view_of_pictures(&self) -> coggg_engine::choice::View {
+        let r = self.view_rect();
+        coggg_engine::choice::View {
+            width: r.width,
+            height: r.height,
+            ratio: self.scale * self.zoom,
+        }
+    }
+
+    /// The page shown is one the user has been to.
+    fn note_page(&self) {
+        let Some(page) = self.page.as_ref().filter(|p| !p.is_error()) else {
+            return;
+        };
+        if self.within.is_none() {
+            let mut profile = self.fetcher.profile();
+            profile.record_visit(page.url.as_str(), &page.title, profile::now());
+        }
+    }
+
+    /// A longer copy of the page shown takes its place: what the user did in
+    /// it stays. Returns the control being typed in.
+    fn carry_on(&mut self, page: &mut Page) -> Option<forms::ControlFocus> {
+        let was = self.page.as_ref()?;
+        // Perhaps they went to one of its headings.
+        page.url = was.url.clone();
+        let doc = &mut page.styled.doc;
+        was.form_defaults.carry(&was.styled.doc, doc);
+        let focus = self.control_focus.take()?;
+        let named = |d: &coggg_engine::Document| {
+            let e = d.element(focus.node)?;
+            Some((e.tag.to_string(), e.attr("name").map(str::to_string)))
+        };
+        let same = doc.nodes.len() > focus.node.0 && named(doc) == named(&was.styled.doc);
+        same.then_some(focus)
+    }
+
+    /// Show what there is of a page that is still arriving (4.0): `page` has
+    /// no scripts and no pictures yet. [`BrowserApp::finish_load`] puts the
+    /// whole page in its place.
+    pub fn show_early(&mut self, generation: u64, mut page: Page) {
+        let active = self.loading.as_ref();
+        if !active.is_some_and(|l| l.generation == generation) {
+            self.elsewhere(Whose::Load(generation), |app| {
+                app.show_early(generation, page)
+            });
+            return;
+        }
+        let Some(mut loading) = self.loading.take() else {
+            return;
+        };
+        page.view = self.view_of_pictures();
+        let at = (self.scroll_x, self.scroll_y);
+        let reading = loading.shown.is_some_and(|was| was != at);
+        let mut focus = None;
+        if loading.shown.is_some() {
+            focus = self.carry_on(&mut page);
+        } else {
+            // The page before it ends here.
+            self.clear_page();
+            self.crew = None;
+            self.drop_films();
+            self.pending_fonts.clear();
+            self.page_generation = generation;
+            self.nav.commit(&loading.request, &page);
+            if !self.address.focused {
+                self.address.set_text(page.url.as_str());
+            }
+        }
+        self.page_serial += 1;
+        self.clear_page_selection();
+        let fragment = page.url.fragment().filter(|_| !reading);
+        self.pending_fragment = fragment.map(str::to_string);
+        self.page = Some(page);
+        self.control_focus = focus;
+        self.dropdown = None;
+        self.geometry = None;
+        self.rendering = None;
+        self.selected = None;
+        self.explanation = None;
+        self.hover_node = None;
+        self.hover_link = None;
+        self.relayout_panel();
+        if !reading {
+            if matches!(loading.request, NavRequest::Back | NavRequest::Forward) {
+                if let Some(at) = self.scroll_memory.get(&self.history_key()) {
+                    (self.scroll_x, self.scroll_y) = *at;
+                }
+            }
+            self.apply_fragment(false);
+        }
+        self.clamp_scroll();
+        loading.shown = Some(match reading {
+            // Never where they are now.
+            true => (f32::NAN, f32::NAN),
+            false => (self.scroll_x, self.scroll_y),
+        });
+        self.loading = Some(loading);
     }
 
     /// The engine hit a bug while showing or using the current page. The
@@ -1689,6 +1991,7 @@ impl BrowserApp {
         self.control_focus = None;
         self.dropdown = None;
         self.scroll_y = 0.0;
+        self.scroll_x = 0.0;
     }
 
     /// A link to a `#fragment` of the page already shown (or Back/Forward
@@ -1714,9 +2017,12 @@ impl BrowserApp {
     }
 
     fn navigate_within_page(&mut self, req: NavRequest, url: Url) {
-        // This replaces any load still in progress, as in other browsers.
-        self.loading = None;
-        self.pending_fetch = None;
+        // This replaces any load still in progress, as in other browsers;
+        // not that of the page itself.
+        if self.loading.as_ref().is_none_or(|l| l.shown.is_none()) {
+            self.loading = None;
+            self.pending_fetch = None;
+        }
         self.status_message = None;
         let restore = matches!(req, NavRequest::Back | NavRequest::Forward);
         let from = match self.page.as_mut() {
@@ -1728,13 +2034,14 @@ impl BrowserApp {
             self.address.set_text(url.as_str());
         }
         match self.scroll_memory.get(&self.history_key()) {
-            Some(y) if restore => self.scroll_y = *y,
+            Some(at) if restore => (self.scroll_x, self.scroll_y) = *at,
             _ => {
                 if url.fragment().is_none() {
                     self.scroll_y = 0.0;
+                    self.scroll_x = 0.0;
                 }
                 self.pending_fragment = url.fragment().map(str::to_string);
-                self.apply_fragment();
+                self.apply_fragment(true);
             }
         }
         self.clamp_scroll();
@@ -1757,11 +2064,13 @@ impl BrowserApp {
     fn remember_scroll(&mut self) {
         if self.page.is_some() && self.nav.history.index().is_some() {
             let k = self.history_key();
-            self.scroll_memory.insert(k, self.scroll_y);
+            self.scroll_memory.insert(k, (self.scroll_x, self.scroll_y));
         }
     }
 
-    fn apply_fragment(&mut self) {
+    /// Go to the part of the page that its address names. `within`: only the
+    /// part is new, not the page.
+    fn apply_fragment(&mut self, within: bool) {
         let Some(frag) = self.pending_fragment.take() else {
             return;
         };
@@ -1772,16 +2081,76 @@ impl BrowserApp {
                 .into_iter()
                 .find(|&a| doc.element(a).and_then(|e| e.attr("name")) == Some(frag.as_str()))
         });
-        let Some(target) = target else { return };
-        if let Some(r) = self.rendering() {
-            let y = r
-                .layout
-                .find(target)
-                .map(|b| b.dims.border_box().y)
-                .or_else(|| r.layout.inline_rects(target).first().map(|r| r.y));
-            if let Some(y) = y {
-                self.scroll_y = y;
+        let Some(target) = target else {
+            if frag.is_empty() || frag.eq_ignore_ascii_case("top") {
+                self.scroll_y = 0.0;
             }
+            return;
+        };
+        let Some(r) = self.rendering() else { return };
+        let (layout, styles) = (r.layout.clone(), r.styles.clone());
+        let Some(page) = &self.page else { return };
+        let doc = &page.styled.doc;
+        let place = (layout.find(target).map(|b| b.dims.border_box()))
+            .or_else(|| layout.inline_rects(target).first().copied())
+            .or_else(|| layout.empty_rect(doc, &styles, target));
+        let Some(place) = place else { return };
+        let root = doc.find_first("html").and_then(|n| styles.get(n));
+        let height = self.view_rect().height;
+        // Pages with a bar that stays at the top keep room for it.
+        let px = |t: Option<&str>| match t.unwrap_or("0px") {
+            t if t.ends_with('%') => {
+                t[..t.len() - 1].parse::<f32>().unwrap_or(0.0) * height / 100.0
+            }
+            t => t.trim_end_matches("px").parse().unwrap_or(0.0),
+        };
+        let own = styles.get(target);
+        let above = px(own.and_then(|s| s.drawn_text(Property::ScrollMarginTop)))
+            + px(root.and_then(|s| s.drawn_text(Property::ScrollPaddingTop)));
+        let smooth = root.is_some_and(|s| s.drawn_text(Property::ScrollBehavior) == Some("smooth"));
+        let y = place.y - above;
+        // A page that is new begins there; within one, the way can be seen.
+        if smooth && within {
+            let most = (layout.height - height).max(0.0);
+            self.glide_to(y.clamp(0.0, most));
+        } else {
+            self.scroll_y = y;
+        }
+    }
+
+    /// Scroll there, a bit with every frame.
+    fn glide_to(&mut self, y: f32) {
+        let far = (y - self.scroll_y).abs();
+        if far < 1.0 {
+            return;
+        }
+        self.glide = Some(Glide {
+            from: self.scroll_y,
+            last: self.scroll_y,
+            to: y,
+            begun: self.script_now_ms(),
+            time: (200.0 + 12.0 * far.sqrt()).min(700.0) as f64,
+        });
+    }
+
+    /// The next bit of the way. Whoever scrolls meanwhile has the page.
+    pub(crate) fn glide_on(&mut self, now: f64) {
+        let Some(mut g) = self.glide.take() else {
+            return;
+        };
+        if (self.scroll_y - g.last).abs() > 0.6 {
+            return;
+        }
+        let t = (((now - g.begun) / g.time) as f32).clamp(0.0, 1.0);
+        let k = match t {
+            t if t < 0.5 => 4.0 * t * t * t,
+            t => 1.0 - (2.0 - 2.0 * t).powi(3) / 2.0,
+        };
+        self.scroll_y = g.from + (g.to - g.from) * k;
+        self.clamp_scroll();
+        if t < 1.0 {
+            g.last = self.scroll_y;
+            self.glide = Some(g);
         }
     }
 
@@ -1820,6 +2189,7 @@ impl BrowserApp {
                 self.selected = None;
                 self.explanation = None;
                 self.scroll_y = 0.0;
+                self.scroll_x = 0.0;
                 self.status_message = Some(e.to_string());
                 self.relayout_panel();
             }
@@ -1877,6 +2247,7 @@ impl BrowserApp {
 
     /// Move the active tab's state out of the app's fields.
     fn stash(&mut self) -> TabState {
+        self.stop_asking();
         self.own_scripts();
         let (carried, own) = std::mem::take(&mut self.frames)
             .into_iter()
@@ -1890,6 +2261,7 @@ impl BrowserApp {
             frames: std::mem::take(&mut self.frames),
             frame_focus: self.frame_focus.take(),
             touched_at: self.touched_at,
+            touched_site: self.touched_site.take(),
             nav: std::mem::take(&mut self.nav),
             page: self.page.take(),
             rendering: self.rendering.take(),
@@ -1902,6 +2274,7 @@ impl BrowserApp {
                     .unwrap_or_else(|| self.address.text.clone())
             },
             scroll_y: self.scroll_y,
+            scroll_x: self.scroll_x,
             selected: self.selected.take(),
             explanation: self.explanation.take(),
             loading: self.loading.take(),
@@ -1914,6 +2287,7 @@ impl BrowserApp {
             scroll_memory: std::mem::take(&mut self.scroll_memory),
             text_map: self.text_map.take(),
             page_selection: self.page_selection.take(),
+            marks: std::mem::take(&mut self.marks),
             page_caret: self.page_caret.take(),
             status_message: self.status_message.take(),
             pending_fragment: self.pending_fragment.take(),
@@ -1933,6 +2307,7 @@ impl BrowserApp {
             shown_at: self.shown_at,
             quick_moves: self.quick_moves,
             told: self.told,
+            glide: self.glide.take(),
             control_focus: self.control_focus.take(),
             script_focus: self.script_focus.take(),
             dropdown: self.dropdown.take(),
@@ -1954,6 +2329,7 @@ impl BrowserApp {
         self.frame_hover = None;
         self.frame_press = None;
         self.touched_at = t.touched_at;
+        self.touched_site = t.touched_site;
         self.layout_serial += 1;
         self.geometry = None;
         self.nav = t.nav;
@@ -1961,6 +2337,7 @@ impl BrowserApp {
         self.rendering = t.rendering;
         self.address.set_text(&t.address_text);
         self.scroll_y = t.scroll_y;
+        self.scroll_x = t.scroll_x;
         self.selected = t.selected;
         self.explanation = t.explanation;
         self.loading = t.loading;
@@ -1973,6 +2350,7 @@ impl BrowserApp {
         self.scroll_memory = t.scroll_memory;
         self.text_map = t.text_map;
         self.page_selection = t.page_selection;
+        self.marks = t.marks;
         self.page_caret = t.page_caret;
         self.status_message = t.status_message;
         self.pending_fragment = t.pending_fragment;
@@ -1993,11 +2371,13 @@ impl BrowserApp {
         self.shown_at = t.shown_at;
         self.quick_moves = t.quick_moves;
         self.told = t.told;
+        self.glide = t.glide;
         self.control_focus = t.control_focus;
         self.script_focus = t.script_focus;
         self.dropdown = t.dropdown;
         self.zoom = t.zoom;
         self.scroll_grab = None;
+        self.scroll_grab_x = None;
         self.page_press = None;
         self.control_press = None;
         self.hover_node = None;
@@ -2031,6 +2411,9 @@ impl BrowserApp {
     pub fn select_tab(&mut self, i: usize) {
         if i == self.active || i >= self.tabs.len() {
             return;
+        }
+        if self.page_full {
+            self.leave_page_full();
         }
         self.remember_scroll();
         self.suggestions = None;
@@ -2230,7 +2613,7 @@ impl BrowserApp {
         if self.inspect {
             return;
         }
-        self.touched_at = Some(Instant::now());
+        self.touch();
         if let Some(n) = self.frame_at((x, y)) {
             self.with_frame(n, |app| app.middle_click(x, y));
             return;
@@ -2341,9 +2724,13 @@ impl BrowserApp {
             self.scroll_y = y - view.height / 2.0;
             self.clamp_scroll();
         }
+        if x < self.scroll_x || x > self.scroll_x + view.width {
+            self.scroll_x = x - view.width / 2.0;
+            self.clamp_scroll();
+        }
         let page = self.page_rect();
         Some((
-            page.x + x * self.zoom,
+            page.x + (x - self.scroll_x) * self.zoom,
             page.y + (y - self.scroll_y) * self.zoom,
         ))
     }
@@ -2416,6 +2803,9 @@ impl BrowserApp {
     // ---------------------------------------------------------------- input
 
     fn button_at(&self, p: (f32, f32)) -> Option<Button> {
+        if self.no_toolbar() {
+            return None;
+        }
         [
             Button::Back,
             Button::Forward,
@@ -2424,6 +2814,7 @@ impl BrowserApp {
             Button::Bookmark,
             Button::NewTab,
             Button::Menu,
+            Button::Microphone,
         ]
         .into_iter()
         .find(|&b| rect_contains(self.button_rect(b), p))
@@ -2442,6 +2833,7 @@ impl BrowserApp {
                 self.page.is_some() || self.loading.is_some() || self.remote.is_some()
             }
             Button::Inspect | Button::NewTab | Button::Menu | Button::Extension(_) => true,
+            Button::Microphone => self.is_heard(),
             Button::Bookmark => {
                 self.page.as_ref().is_some_and(bookmarkable)
                     || self
@@ -2501,6 +2893,7 @@ impl BrowserApp {
             Button::NewTab => self.open_new_tab(),
             Button::Menu => self.toggle_main_menu(),
             Button::Extension(i) => self.press_extension(i as usize),
+            Button::Microphone => self.stop_hearing(),
         }
     }
 
@@ -2512,8 +2905,8 @@ impl BrowserApp {
             self.hover_button = None;
             return;
         }
-        if self.scroll_grab.is_some() {
-            return self.scroll_bar_drag(y);
+        if self.scroll_grab.is_some() || self.scroll_grab_x.is_some() {
+            return self.scroll_bars_drag(x, y);
         }
         if self.suggestions.is_some() && self.drag.is_none() && self.suggestions_hover(x, y) {
             self.hover_link = None;
@@ -2563,12 +2956,15 @@ impl BrowserApp {
             return;
         }
         if self.within.is_some() {
-            if self.scroll_grab.is_some() {
-                return self.scroll_bar_drag(y);
+            if self.scroll_grab.is_some() || self.scroll_grab_x.is_some() {
+                return self.scroll_bars_drag(x, y);
             }
             if self.dropdown.is_some() {
                 self.dropdown_hover(x / self.zoom, y / self.zoom);
             }
+        }
+        if self.film_mouse() {
+            return;
         }
         let held = self.page_press.is_some() || self.control_press.is_some();
         let over = if held { None } else { self.frame_at((x, y)) };
@@ -2589,13 +2985,29 @@ impl BrowserApp {
                 } else if y > pr.bottom() {
                     self.scroll_by((y - pr.bottom()).min(40.0));
                 }
+                if x < pr.x {
+                    self.scroll_across(-(pr.x - x).min(40.0));
+                } else if x > pr.right() {
+                    self.scroll_across((x - pr.right()).min(40.0));
+                }
                 let cy = y.clamp(pr.y, pr.bottom() - 1.0);
                 let cx = x.clamp(pr.x, pr.right() - 1.0);
                 let doc = (
-                    (cx - pr.x) / self.zoom,
+                    (cx - pr.x) / self.zoom + self.scroll_x,
                     (cy - pr.y) / self.zoom + self.scroll_y,
                 );
                 self.rendering();
+                let edited = self.page_press.as_ref().and_then(|p| p.edited);
+                if self.script.is_some() {
+                    let told = self.page_press.as_ref().is_some_and(|p| p.anchor.is_some());
+                    if edited.is_some() || told {
+                        self.mark_at((cx, cy), editing::How::Extend, edited);
+                    }
+                }
+                if edited.is_some() {
+                    self.hover_link = None;
+                    return;
+                }
                 let focus = self
                     .text_map
                     .as_ref()
@@ -2678,6 +3090,7 @@ impl BrowserApp {
     pub fn is_dragging(&self) -> bool {
         self.frame_press.is_some()
             || self.scroll_grab.is_some()
+            || self.scroll_grab_x.is_some()
             || self.page_press.is_some()
             || self.control_press.is_some()
             || self.drag.is_some()
@@ -2710,7 +3123,7 @@ impl BrowserApp {
             let (_, p, n, c) = self.find_bar_parts();
             [p, n, c].iter().any(|r| rect_contains(*r, self.mouse))
         };
-        if self.menu.is_some() || self.scroll_grab.is_some() {
+        if self.menu.is_some() || self.scroll_grab.is_some() || self.scroll_grab_x.is_some() {
             return CursorKind::Default;
         }
         if self
@@ -2722,7 +3135,7 @@ impl BrowserApp {
             return CursorKind::Pointer;
         }
         let dragging_text = self.page_press.as_ref().is_some_and(|p| p.dragged);
-        let over_address = self.within.is_none() && rect_contains(self.address_rect(), self.mouse);
+        let over_address = self.within.is_none() && self.over_address(self.mouse);
         if over_address || over_find_field || dragging_text {
             CursorKind::Text
         } else if over_find_button
@@ -2734,7 +3147,10 @@ impl BrowserApp {
             CursorKind::Pointer
         } else if let Some(f) = (self.frames.iter()).find(|f| Some(f.node) == self.frame_hover) {
             f.app.cursor()
-        } else if !self.inspect && self.over_page_text(self.mouse) {
+        } else if !self.inspect
+            && (self.over_page_text(self.mouse)
+                || self.hover_node.is_some_and(|n| self.edited_at(n).is_some()))
+        {
             CursorKind::Text
         } else {
             CursorKind::Default
@@ -2749,9 +3165,10 @@ impl BrowserApp {
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32) {
+        self.bar_focus = None;
         self.mouse = (x, y);
         self.pressed_button = None;
-        if self.menu_press(x, y) || self.suggestions_press(x, y) {
+        if self.menu_press(x, y) || self.suggestions_press(x, y) || self.asking_press(x, y) {
             return;
         }
         // Anywhere else closes what an extension shows; its own button does
@@ -2789,7 +3206,7 @@ impl BrowserApp {
         }
         let double = self.is_double((x, y));
         let ar = self.address_rect();
-        if ar.contains(x, y) {
+        if self.over_address((x, y)) {
             if let Some(b) = self.find.as_mut() {
                 b.field.blur();
             }
@@ -2848,7 +3265,7 @@ impl BrowserApp {
     pub(crate) fn page_down(&mut self, x: f32, y: f32, double: bool) {
         self.by_keys = false;
         self.mouse = (x, y);
-        self.touched_at = Some(Instant::now());
+        self.touch();
         if self.guest_mouse(crate::room::mouse::DOWN, x, y) {
             return;
         }
@@ -2914,6 +3331,7 @@ impl BrowserApp {
                     new_tab,
                     node: Some(n),
                     double,
+                    edited: None,
                 });
                 return;
             }
@@ -2923,11 +3341,43 @@ impl BrowserApp {
             if self.click_on_control(n, dx, dy) {
                 return;
             }
+            if let Some(host) = self.edited_at(n) {
+                return self.press_edited((x, y), n, host, double);
+            }
+            if self.press_film(n, dx, dy) {
+                // Scripts hear of the click all the same.
+                self.page_press = Some(PagePress {
+                    start: (x, y),
+                    anchor: None,
+                    link: None,
+                    dragged: false,
+                    new_tab: false,
+                    node: Some(n),
+                    double: false,
+                    edited: None,
+                });
+                return;
+            }
         } else {
             self.focus_frame(None);
             self.blur_control();
         }
         let link = node.and_then(|n| self.page.as_ref().and_then(|p| p.link_target(n)));
+        let kept = node.is_some_and(|n| self.unmarkable(n));
+        if kept {
+            // What is marked elsewhere stays as it is.
+            self.page_press = Some(PagePress {
+                start: (x, y),
+                anchor: None,
+                link,
+                dragged: false,
+                new_tab,
+                node,
+                double,
+                edited: None,
+            });
+            return;
+        }
         let pos = self
             .text_map
             .as_ref()
@@ -2936,6 +3386,7 @@ impl BrowserApp {
             // Double-click selects a word (and never follows a link).
             let word = pos.and_then(|p| self.text_map.as_ref().and_then(|m| m.word_at(p)));
             self.page_selection = word;
+            self.mark_at((x, y), editing::How::Word, None);
             self.page_press = Some(PagePress {
                 start: (x, y),
                 anchor: None,
@@ -2944,6 +3395,7 @@ impl BrowserApp {
                 new_tab: false,
                 node,
                 double: true,
+                edited: None,
             });
             return;
         }
@@ -2953,6 +3405,7 @@ impl BrowserApp {
             let anchor = self.page_selection.map(|(a, _)| a).or(self.page_caret);
             if let (Some(a), Some(p)) = (anchor, pos) {
                 self.page_selection = Some((a, p));
+                self.mark_at((x, y), editing::How::Extend, None);
                 self.page_press = Some(PagePress {
                     start: (x, y),
                     anchor: Some(a),
@@ -2961,6 +3414,7 @@ impl BrowserApp {
                     new_tab: false,
                     node: None,
                     double: false,
+                    edited: None,
                 });
                 return;
             }
@@ -2969,6 +3423,7 @@ impl BrowserApp {
         // a drag is decided when the mouse moves or is released.
         self.page_selection = None;
         self.page_caret = None;
+        self.mark_at((x, y), editing::How::Put, None);
         self.page_press = Some(PagePress {
             start: (x, y),
             anchor: pos,
@@ -2977,6 +3432,7 @@ impl BrowserApp {
             new_tab,
             node,
             double: false,
+            edited: None,
         });
     }
 
@@ -3005,6 +3461,7 @@ impl BrowserApp {
         }
         self.drag = None;
         self.scroll_grab = None;
+        self.scroll_grab_x = None;
         self.buttons = 0;
         if let Some(n) = self.frame_press.take() {
             self.with_frame(n, |app| app.mouse_up());
@@ -3013,6 +3470,7 @@ impl BrowserApp {
         if let Some(c) = self.control_press.take() {
             return self.release_control(c);
         }
+        self.release_film();
         let Some(press) = self.page_press.take() else {
             return;
         };
@@ -3045,7 +3503,8 @@ impl BrowserApp {
                 }
                 None
             });
-            let selected = press.dragged && self.page_selection.is_some();
+            let edited = press.edited.is_some();
+            let selected = press.dragged && (self.page_selection.is_some() || edited);
             let mut kept = false;
             if let Some(c) = clicked.filter(|_| !selected) {
                 kept = self.script_event(c, "click", init.clone());
@@ -3053,7 +3512,7 @@ impl BrowserApp {
                     self.script_event(c, "dblclick", init);
                 }
             }
-            if kept || press.double {
+            if kept || press.double || edited {
                 return;
             }
         }
@@ -3152,6 +3611,7 @@ impl BrowserApp {
     pub fn select_all_page(&mut self) {
         self.rendering();
         self.page_selection = self.text_map.as_ref().and_then(|m| m.all());
+        self.mark_all();
     }
 
     /// Highlight rectangles of the page selection, in document coordinates.
@@ -3169,40 +3629,67 @@ impl BrowserApp {
     }
 
     pub fn wheel(&mut self, dy: f32) {
+        self.wheel_both(0.0, dy);
+    }
+
+    /// The wheel or two fingers on a touchpad: to the right and down when
+    /// positive. A wheel with Shift goes across.
+    pub fn wheel_both(&mut self, dx: f32, dy: f32) {
+        let (dx, dy) = match self.shift_held && dx == 0.0 {
+            true => (dy, 0.0),
+            false => (dx, dy),
+        };
         self.menu = None;
         if self.primary_held && self.remote.is_some() {
             self.zoom_step(if dy < 0.0 { 1 } else { -1 });
             return;
         }
-        if self.remote_wheel(dy) {
+        if self.remote_wheel(dx, dy) {
             return;
         }
-        self.wheel_page(dy);
+        self.wheel_page((dx, dy));
     }
 
     /// The wheel turned: whether it did anything.
-    fn wheel_page(&mut self, dy: f32) -> bool {
-        if let Some(took) = self.guest_wheel(dy) {
+    fn wheel_page(&mut self, (dx, dy): (f32, f32)) -> bool {
+        if let Some(took) = self.guest_wheel(dx, dy) {
             return took;
         }
-        let page_dy = dy / self.zoom;
+        let (page_dx, page_dy) = (dx / self.zoom, dy / self.zoom);
         if self.primary_held && self.within.is_none() {
             self.zoom_step(if dy < 0.0 { 1 } else { -1 });
             return true;
         }
-        let was = self.scroll_y;
+        let was = (self.scroll_x, self.scroll_y);
         if let Some(n) = self.frame_at(self.mouse) {
-            if self.with_frame(n, |app| app.wheel_page(dy)) == Some(true) {
+            if self.with_frame(n, |app| app.wheel_page((dx, dy))) == Some(true) {
                 return true;
             }
         }
         if self.inspect && self.panel_rect().contains(self.mouse.0, self.mouse.1) {
             let max = (self.panel_height - self.panel_content_rect().height).max(0.0);
             self.panel_scroll = (self.panel_scroll + dy).clamp(0.0, max);
-        } else if self.script_wheel(page_dy) || self.scroll_box(page_dy) {
+        } else if self.script_wheel(page_dx, page_dy) {
             return true;
         } else {
-            self.scroll_by(page_dy);
+            // Each way on its own: a table may go across while the page
+            // goes down.
+            let mut boxes = false;
+            if page_dx != 0.0 {
+                match self.scroll_box_across(page_dx) {
+                    true => boxes = true,
+                    false => self.scroll_across(page_dx),
+                }
+            }
+            if page_dy != 0.0 {
+                match self.scroll_box(page_dy) {
+                    true => boxes = true,
+                    false => self.scroll_by(page_dy),
+                }
+            }
+            if boxes {
+                return true;
+            }
         }
         let (x, y) = self.mouse;
         if self.within.is_some() {
@@ -3210,11 +3697,11 @@ impl BrowserApp {
         } else {
             self.mouse_move(x, y);
         }
-        self.scroll_y != was
+        (self.scroll_x, self.scroll_y) != was
     }
 
     /// The wheel turned over the page: whether a script keeps it to itself.
-    fn script_wheel(&mut self, dy: f32) -> bool {
+    fn script_wheel(&mut self, dx: f32, dy: f32) -> bool {
         if self.script.is_none() || !self.script_wants("wheel mousewheel") {
             return false;
         }
@@ -3222,7 +3709,7 @@ impl BrowserApp {
             return false;
         };
         let mut init = self.mouse_init(self.mouse);
-        init.delta = (0.0, dy);
+        init.delta = (dx, dy);
         init.detail = 0;
         self.script_event(n, "wheel", init)
     }
@@ -3257,6 +3744,28 @@ impl BrowserApp {
         true
     }
 
+    /// The same from side to side.
+    fn scroll_box_across(&mut self, dx: f32) -> bool {
+        let Some((x, y)) = self.to_doc(self.mouse) else {
+            return false;
+        };
+        let Some(r) = self.rendering() else {
+            return false;
+        };
+        let Some(node) = coggg_engine::hit::scroller_across(&r.layout, x, y, dx) else {
+            return false;
+        };
+        let at = (r.layout.scrollers.iter())
+            .find(|s| s.node == node)
+            .map_or(0.0, |s| (s.offset_x + dx).clamp(s.min_x, s.max_x));
+        let Some(page) = self.page.as_mut() else {
+            return false;
+        };
+        page.styled.doc.scroll_x.insert(node, at);
+        self.rendering = None;
+        true
+    }
+
     /// The field that has keyboard focus, if any.
     pub fn focused_field(&self) -> Option<Field> {
         if self.address.focused {
@@ -3287,7 +3796,7 @@ impl BrowserApp {
     }
 
     /// Put the address bar back to the current page's address and leave it.
-    fn blur_address(&mut self) {
+    pub(crate) fn blur_address(&mut self) {
         self.suggestions = None;
         if self.address.focused {
             self.address.blur();
@@ -3318,14 +3827,19 @@ impl BrowserApp {
         if self.menu_key(&key) {
             return;
         }
-        if self.suggestions_key(&key) {
+        if self.suggestions_key(&key) || self.asking_key(&key, mods) {
             return;
         }
         if key == Key::Escape && self.popup_of.is_some() {
             return self.close_popup();
         }
+        // Escape always gets the page out of the full screen, and the page
+        // isn't told of the key.
+        if key == Key::Escape && self.remote.is_none() && self.page_is_full() {
+            return self.leave_page_full();
+        }
         let editing = self.focused_field();
-        self.touched_at = Some(Instant::now());
+        self.touch();
         let in_frame = self.frame_focus.filter(|_| editing.is_none());
         if self.within.is_some() {
             // The page around has seen to the shortcuts.
@@ -3337,6 +3851,12 @@ impl BrowserApp {
         }
         let in_control = self.focused_app().control_has_text_focus();
         if self.extension_key(&key, mods) {
+            return;
+        }
+        if key == Key::F6 {
+            return self.next_region(mods.shift);
+        }
+        if self.bar_focus.is_some() && self.bar_key(&key, mods) {
             return;
         }
         // Global shortcuts.
@@ -3354,7 +3874,10 @@ impl BrowserApp {
                     "t" if mods.shift => return self.reopen_closed_tab(),
                     "t" => return self.open_new_tab(),
                     "d" => return self.toggle_bookmark(),
-                    "y" => return self.open_internal("coggg://history"),
+                    // In a text it is Redo, except on a Mac.
+                    "y" if !in_control || mods.meta => {
+                        return self.open_internal("coggg://history")
+                    }
                     "n" if mods.shift => return self.run_command(menu::Command::NewPrivateWindow),
                     "n" => return self.open_new_tab(),
                     "j" if mods.shift => return self.open_internal("coggg://downloads"),
@@ -3382,6 +3905,7 @@ impl BrowserApp {
                     }
                     "l" => return self.focus_address(),
                     "f" => return self.open_find(),
+                    "p" => return self.print_page(mods.shift),
                     "g" if self.find.is_some() => {
                         return self.find_step(!mods.shift);
                     }
@@ -3403,7 +3927,7 @@ impl BrowserApp {
                     Some("Press \"Clear browsing data\" on this page to confirm".into());
                 return;
             }
-            Key::F11 => return self.host_commands.push(HostCommand::ToggleFullscreen),
+            Key::F11 => return self.toggle_fullscreen(),
             Key::F5 => return self.press(Button::Reload),
             Key::F12 => return self.press(Button::Inspect),
             // Option/Alt+arrows and Cmd+arrows go Back/Forward only when no
@@ -3436,22 +3960,6 @@ impl BrowserApp {
     /// A key for the page, or for the field that has the keyboard.
     fn page_key(&mut self, key: Key, mods: Mods, editing: Option<Field>) {
         self.by_keys = true;
-        // With the page focused, Copy and Select All act on the page text;
-        // in a field they edit the field (below).
-        if let (Key::Char(c), true) = (&key, mods.primary()) {
-            if editing.is_none() && !self.control_has_text_focus() {
-                match c.to_ascii_lowercase().as_str() {
-                    "c" => {
-                        if let Some(t) = self.page_selection_text() {
-                            self.clipboard.set_text(&t);
-                        }
-                        return;
-                    }
-                    "a" => return self.select_all_page(),
-                    _ => {}
-                }
-            }
-        }
         // Keys on the page (not the address or find field) go to its
         // scripts first; a script can cancel the key's default action.
         if editing.is_none() && self.script.is_some() {
@@ -3546,7 +4054,27 @@ impl BrowserApp {
         if editing.is_none() && key == Key::Escape && !listed && self.close_topmost() {
             return;
         }
-        if editing.is_none() && self.control_key(&key, mods) {
+        // With the page focused, Copy and Select All act on the page text;
+        // in a field they edit the field (below).
+        if let (Key::Char(c), true) = (&key, mods.primary()) {
+            if editing.is_none() && (self.edited().is_some() || !self.control_has_text_focus()) {
+                match c.to_ascii_lowercase().as_str() {
+                    "c" => return self.page_clip("copy", false),
+                    "x" if self.script.is_some() => return self.page_clip("cut", false),
+                    "v" if self.script.is_some() => return self.page_clip("paste", mods.shift),
+                    "a" if self.edited().is_some() => {
+                        self.edit_key(&key, mods);
+                        return;
+                    }
+                    "a" => return self.select_all_page(),
+                    _ => {}
+                }
+            }
+        }
+        if editing.is_none() && self.edit_key(&key, mods) {
+            return;
+        }
+        if editing.is_none() && (self.film_key(&key, mods) || self.control_key(&key, mods)) {
             return;
         }
         match editing {
@@ -3574,6 +4102,8 @@ impl BrowserApp {
         match key {
             Key::Up => self.scroll_by(-SCROLL_STEP),
             Key::Down => self.scroll_by(SCROLL_STEP),
+            Key::Left => self.scroll_across(-SCROLL_STEP),
+            Key::Right => self.scroll_across(SCROLL_STEP),
             Key::PageUp => self.scroll_by(-(page_h - 40.0)),
             Key::PageDown => self.scroll_by(page_h - 40.0),
             Key::Space if mods.shift => self.scroll_by(-(page_h - 40.0)),
@@ -3713,6 +4243,11 @@ impl BrowserApp {
             self.scroll_y = b.y - view_h / 3.0;
             self.clamp_scroll();
         }
+        let view_w = self.view_rect().width;
+        if b.x < self.scroll_x || b.right() > self.scroll_x + view_w {
+            self.scroll_x = b.x - view_w / 3.0;
+            self.clamp_scroll();
+        }
     }
 
     fn find_bar_rect(&self) -> Rect {
@@ -3764,7 +4299,7 @@ impl BrowserApp {
         let held = self.page_press.is_some() || self.control_press.is_some();
         let control = self.control_focus.as_ref().map(|f| f.node);
         let focus = control.or(self.script_focus);
-        let shown = control.is_some() || self.by_keys;
+        let shown = control.is_some() || self.by_keys || self.edited().is_some();
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -3776,6 +4311,7 @@ impl BrowserApp {
             focus,
             focus_visible: focus.is_some() && shown,
             target: page.url.fragment().map(str::to_string),
+            design: doc.state.design,
         };
         if page.styled.doc.state == state {
             return;
@@ -3874,6 +4410,7 @@ impl BrowserApp {
         self.place_frames();
         self.run_page_scripts();
         self.sync_dynamic_state();
+        self.check_page_full();
         let (w, h) = canvas.logical_size();
         if (w - self.width).abs() > 0.5 || (h - self.height).abs() > 0.5 {
             self.set_size(w, h);
@@ -3900,6 +4437,12 @@ impl BrowserApp {
             self.draw_preedit(canvas);
             return;
         }
+        if self.page_full {
+            self.draw_popup(canvas);
+            self.draw_preedit(canvas);
+            self.draw_asking(canvas);
+            return;
+        }
         self.draw_toolbar(canvas);
         self.draw_tab_strip(canvas);
         if self.inspect && self.remote.is_none() {
@@ -3912,6 +4455,7 @@ impl BrowserApp {
         self.draw_popup(canvas);
         self.draw_preedit(canvas);
         self.draw_suggestions(canvas);
+        self.draw_asking(canvas);
         self.draw_menu(canvas);
     }
 
@@ -3957,8 +4501,15 @@ impl BrowserApp {
         } else if dl.painted {
             canvas.fill_rect(window, dl.canvas, window);
         }
-        let ox = pr.x;
-        let oy = pr.y - scroll;
+        // The page of a window moves by whole pixels of the screen.
+        let s = canvas.scale;
+        let moved = |v: f32| (v * s).round() as i32;
+        let steps = (moved(self.scroll_x), moved(scroll));
+        let whole = self.within.is_none();
+        let (ox, oy) = match whole {
+            true => (pr.x - steps.0 as f32 / s, pr.y - steps.1 as f32 / s),
+            false => (pr.x - self.scroll_x, pr.y - scroll),
+        };
         let mut brush = paint::Brush {
             ox,
             oy,
@@ -3969,9 +4520,12 @@ impl BrowserApp {
             next_frame: None,
             stretch: None,
         };
-        self.draw_items(canvas, dl, &dl.items, &mut brush);
+        match whole {
+            true => self.draw_flow(canvas, dl, steps, &mut brush),
+            false => self.draw_items(canvas, dl, &dl.items, &mut brush),
+        }
         // Fixed boxes (2.0) are painted last and don't scroll.
-        brush.oy = pr.y;
+        (brush.ox, brush.oy) = (pr.x, pr.y);
         self.draw_items(canvas, dl, &dl.fixed, &mut brush);
         let next_frame = brush.next_frame;
 
@@ -3985,6 +4539,8 @@ impl BrowserApp {
                 }
             }
         }
+
+        self.draw_marks(canvas);
 
         // Find-in-page highlights: every match, the active one stronger.
         // They are in document coordinates, so they move with scrolling.
@@ -4059,7 +4615,12 @@ impl BrowserApp {
         ] {
             let r = self.button_rect(b);
             let enabled = self.button_enabled(b);
-            if enabled && self.hover_button == Some(b) {
+            if self.bar_focus == Some(b) {
+                // The keyboard is here: a ring that can be seen.
+                canvas.rounded_rect(r, 6.0, rgb(0xdde3ea), Some(rgb(0x2563eb)));
+                let inner = Rect::new(r.x + 1.0, r.y + 1.0, r.width - 2.0, r.height - 2.0);
+                canvas.rounded_rect(inner, 5.0, rgb(0xdde3ea), Some(rgb(0x2563eb)));
+            } else if enabled && self.hover_button == Some(b) {
                 canvas.rounded_rect(r, 6.0, rgb(0xdde3ea), None);
             }
             let color = if !enabled {
@@ -4103,6 +4664,33 @@ impl BrowserApp {
             }
         } else {
             self.draw_address(canvas, ar);
+        }
+
+        // Somebody hears the microphone.
+        if self.is_heard() {
+            let r = self.button_rect(Button::Microphone);
+            let over = self.hover_button == Some(Button::Microphone);
+            let ring = self.bar_focus == Some(Button::Microphone);
+            let fill = if over { rgb(0xfecaca) } else { rgb(0xfee2e2) };
+            let edge = if ring { rgb(0x2563eb) } else { rgb(0xdc2626) };
+            canvas.rounded_rect(r, 16.0, fill, Some(edge));
+            let dot = Rect::new(r.x + 12.0, r.y + 11.0, 10.0, 10.0);
+            canvas.rounded_rect(dot, 5.0, rgb(0xdc2626), None);
+            let f = FontSpec {
+                size: 13.0,
+                bold: true,
+                ..FontSpec::PLAIN
+            };
+            let text = if over { "Stop mic" } else { "Mic is on" };
+            canvas.draw_text(
+                &self.fonts,
+                text,
+                r.x + 28.0,
+                r.y + 21.0,
+                f,
+                rgb(0x991b1b),
+                bar,
+            );
         }
 
         // Inspect toggle.

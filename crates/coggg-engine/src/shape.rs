@@ -3,6 +3,7 @@
 //! and below, ligatures. The fonts say how; `rustybuzz` reads that. Here
 //! texts are cut into parts of one direction, one script and one font.
 
+use crate::style::visual::LineBreak;
 use crate::webfont::FontData;
 use rustybuzz::ttf_parser::Tag;
 use rustybuzz::{Direction, Feature, ShapePlan, UnicodeBuffer};
@@ -295,10 +296,96 @@ pub fn word(
     w
 }
 
+/// Between which letters a line may end.
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    /// `line-break: anywhere`: between any two.
+    pub any: bool,
+    /// `word-break: break-all`: letters count as Chinese ones.
+    pub all: bool,
+    /// `word-break: keep-all`: between no two letters.
+    pub keep: bool,
+    pub strictness: LineBreak,
+    /// The text is said to be Chinese or Japanese.
+    pub cjk: bool,
+}
+
+impl Rules {
+    pub const USUAL: Rules = Rules {
+        any: false,
+        all: false,
+        keep: false,
+        strictness: LineBreak::Auto,
+        cjk: false,
+    };
+
+    /// The letter whose rules `c` follows.
+    fn stand_in(&self, c: char) -> char {
+        use LineBreak as L;
+        const PLAIN: char = '字';
+        if self.all && c.is_alphanumeric() {
+            return PLAIN;
+        }
+        let easy = matches!(self.strictness, L::Loose | L::Normal);
+        let loose = self.strictness == L::Loose;
+        match c {
+            // Small kana and the sign that makes a vowel long.
+            'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'っ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'ゎ'
+            | 'ゕ'
+            | 'ゖ'
+            | 'ァ'
+            | 'ィ'
+            | 'ゥ'
+            | 'ェ'
+            | 'ォ'
+            | 'ッ'
+            | 'ャ'
+            | 'ュ'
+            | 'ョ'
+            | 'ヮ'
+            | 'ヵ'
+            | 'ヶ'
+            | 'ー'
+            | '\u{31f0}'..='\u{31ff}'
+            | '\u{ff67}'..='\u{ff70}'
+                if easy =>
+            {
+                PLAIN
+            }
+            // Dashes of theirs.
+            '\u{301c}' | '\u{30a0}' if easy && self.cjk => PLAIN,
+            '\u{2010}' | '\u{2013}' if easy && self.cjk => PLAIN,
+            // Signs that repeat a letter, and dots that belong together.
+            '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | '\u{2025}' | '\u{2026}' if loose => {
+                PLAIN
+            }
+            // Points in the middle, exclamation marks, and what stands
+            // before or after a number.
+            '・' | '：' | '；' | '･' | '‼' | '⁇' | '⁈' | '⁉' | '！' | '？' | '\u{b0}' | '‰'
+            | '′' | '″' | '℃' | '％' | '￠' | '%' | '\u{a2}' | '№' | '￡' | '￥' | '＄' | '€'
+            | '$' | '\u{a3}' | '\u{a5}' | '±'
+                if loose && self.cjk =>
+            {
+                PLAIN
+            }
+            c => c,
+        }
+    }
+}
+
 /// Where a line may end within a word: the bytes to break before, and
 /// whether a hyphen shows there.
-pub fn breaks_in(word: &str, any: bool, keep: bool) -> Vec<(usize, bool)> {
-    if any {
+pub fn breaks_in(word: &str, r: &Rules) -> Vec<(usize, bool)> {
+    if r.any {
         let all = word.grapheme_indices(true).skip(1);
         return all.map(|(i, _)| (i, false)).collect();
     }
@@ -321,30 +408,55 @@ pub fn breaks_in(word: &str, any: bool, keep: bool) -> Vec<(usize, bool)> {
             out.push((i, false));
         }
     }
-    if !ascii {
-        let mut before = '\0';
-        let more = unicode_linebreak::linebreaks(word);
-        let mut chars = word.char_indices().peekable();
-        for (i, _) in more {
-            while let Some((at, c)) = chars.next_if(|(at, _)| *at < i) {
-                debug_assert!(at < i);
-                before = c;
-            }
-            let next = chars.peek().map(|c| c.1);
-            let Some(next) = next.filter(|_| i < word.len()) else {
-                continue;
-            };
-            if before.is_ascii() && next.is_ascii() {
-                continue;
-            }
-            let letters = before.is_alphabetic() && next.is_alphabetic();
-            if keep && letters {
-                continue;
-            }
-            out.push((i, before == '\u{ad}'));
-        }
-        out.sort_unstable();
-        out.dedup();
+    if ascii && !r.all {
+        return out;
     }
+    // By the rules of Unicode (UAX #14), with some letters taken for others.
+    let mut like = String::with_capacity(word.len());
+    let mut from: std::collections::HashMap<usize, usize> = Default::default();
+    for (i, c) in word.char_indices() {
+        from.insert(like.len(), i);
+        like.push(r.stand_in(c));
+    }
+    for (at, _) in unicode_linebreak::linebreaks(&like) {
+        let Some(&i) = from.get(&at).filter(|i| **i > 0) else {
+            continue;
+        };
+        let (Some(before), Some(next)) = (word[..i].chars().next_back(), word[i..].chars().next())
+        else {
+            continue;
+        };
+        if !r.all && before.is_ascii() && next.is_ascii() {
+            continue;
+        }
+        if r.keep && before.is_alphanumeric() && next.is_alphanumeric() {
+            continue;
+        }
+        out.push((i, before == '\u{ad}'));
+    }
+    out.sort_unstable();
+    out.dedup();
     out
+}
+
+/// Whether a line may end between a letter and a picture beside it.
+pub fn breaks_beside_box(c: char, before: bool) -> bool {
+    if c.is_ascii_alphanumeric() {
+        return true;
+    }
+    let pair = match before {
+        true => format!("{c}字"),
+        false => format!("字{c}"),
+    };
+    let at = pair.char_indices().nth(1).map_or(0, |c| c.0);
+    let fits = unicode_linebreak::linebreaks(&pair).any(|(i, _)| i == at);
+    fits
+}
+
+/// A Chinese or Japanese letter or sign, which stands without spaces.
+pub fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x303E | 0x3041..=0x3130 | 0x3190..=0x31FF | 0x3220..=0x3247 | 0x3250..=0x4DBF
+        | 0x4E00..=0xA4CF | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF01..=0xFF9F | 0xFFE0..=0xFFE6
+        | 0x20000..=0x3FFFD)
 }

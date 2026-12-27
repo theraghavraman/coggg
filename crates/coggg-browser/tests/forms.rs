@@ -79,6 +79,7 @@ fn form(body: &str) -> Option<PostData> {
     Some(PostData {
         content_type: "application/x-www-form-urlencoded".into(),
         body: body.as_bytes().to_vec(),
+        uploads: Vec::new(),
     })
 }
 

@@ -145,7 +145,7 @@ pub(super) fn follow(
     if had || !names.is_empty() {
         let list: Vec<Wanted> = names.iter().map(|w| w.0.clone()).collect();
         let frames = |name: &str| {
-            let k = cascade.keyframes.get(name)?;
+            let k = cascade.ready.keyframes.get(name)?;
             let easing = names
                 .iter()
                 .find(|(w, _)| w.name == name)

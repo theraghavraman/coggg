@@ -45,6 +45,24 @@ impl Document {
         self.top.iter().any(|s| s.node == node && s.modal)
     }
 
+    /// Where `node` is in the layer over the page, counted from the bottom:
+    /// what was opened first, and last the element that fills the screen.
+    pub fn top_place(&self, node: NodeId) -> Option<usize> {
+        if self.full == Some(node) {
+            return Some(self.top.len());
+        }
+        self.top.iter().position(|s| s.node == node)
+    }
+
+    /// Let `node` fill the screen, or nothing if `None`. Whether that
+    /// changed anything.
+    pub fn set_full(&mut self, node: Option<NodeId>) -> bool {
+        let node = node.filter(|n| self.element(*n).is_some());
+        let changed = self.full != node;
+        self.full = node;
+        changed
+    }
+
     /// `node` or the nearest ancestor that is an open popover.
     fn popover_around(&self, node: NodeId) -> Option<Shown> {
         let mut cur = Some(node);

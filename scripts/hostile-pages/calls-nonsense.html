@@ -1,0 +1,26 @@
+<!DOCTYPE html><title>calls-nonsense</title><script>
+// Descriptions with parts missing, twice or far too long.
+(async () => {
+  const p = new RTCPeerConnection(); p.addTransceiver("audio"); p.createDataChannel("x");
+  const { sdp } = await p.createOffer(), lines = sdp.split("\r\n");
+  for (let n = 0; ; n++) {
+    const l = lines.slice();
+    for (let k = 0; k < 4; k++) {
+      const i = 1 + Math.floor(Math.random() * (l.length - 1)), how = Math.floor(Math.random() * 5);
+      if (how === 0) l.splice(i, 1);
+      else if (how === 1) l.splice(i, 0, l[1 + Math.floor(Math.random() * (l.length - 1))]);
+      else if (how === 2) l[i] = l[i].slice(0, Math.random() * l[i].length);
+      else if (how === 3) l[i] = l[i].replace(/\d+/g, () => String(Math.floor(Math.random() * 1e12)));
+      else l[i] += "9".repeat(Math.random() * 3000);
+    }
+    const q = new RTCPeerConnection();
+    try {
+      await q.setRemoteDescription({ type: "offer", sdp: l.join("\r\n") });
+      q.addIceCandidate({ candidate: "candidate:" + "1 ".repeat(Math.random() * 9) + "udp 1 127.0.0.1 9 typ host", sdpMid: "0" }).catch(() => {});
+      await q.setLocalDescription();
+      await q.getStats();
+    } catch (e) {}
+    q.close();
+  }
+})();
+</script>

@@ -321,6 +321,7 @@ pub fn unpack(
         format: internal,
         srgb,
         texels,
+        mark: Default::default(),
     })
 }
 
@@ -342,6 +343,7 @@ pub fn blank(internal: u32, [w, h, d]: [usize; 3]) -> Option<Level> {
         format: internal,
         srgb,
         texels,
+        mark: Default::default(),
     })
 }
 

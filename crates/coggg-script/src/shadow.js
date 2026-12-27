@@ -49,22 +49,15 @@ globalThis.__c_shadowed = function (nat, page) {
     setHTMLUnsafe(v) { put(this, v); }
     getHTML(o) { return markup(this, o); }
     get activeElement() { const e = retarget(page.focused(), this); return e && topOf(e) === this ? e : null; }
-    get fullscreenElement() { return null; }
+    get fullscreenElement() { const e = retarget(page.full(), this); return e && topOf(e) === this ? e : null; }
     get pointerLockElement() { return null; }
     get pictureInPictureElement() { return null; }
-    elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] || null; }
-    elementsFromPoint(x, y) { return under(this, x, y); }
     get styleSheets() { return page.sheetsIn(this); }
     get adoptedStyleSheets() { return adoptedIn(this); }
     set adoptedStyleSheets(v) { adoptAll(this, v); }
     get [Symbol.toStringTag]() { return "ShadowRoot"; }
   }
   // The elements at a point, as a tree sees them.
-  const under = (tree, x, y) => {
-    const l = [], first = wrap(nat.at(Number(x), Number(y)));
-    for (let e = first; e; e = around(e)) { const t = retarget(e, tree); if (t && topOf(t) === tree && l[l.length - 1] !== t && !l.includes(t)) l.push(t); }
-    return l;
-  };
   const HOSTS = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
   const put = (n, html) => { nat.setInnerHTML(n[ID], String(html)); if (n.localName !== "template") { nat.shadow("declare", n[ID]); any(); } comeUnder(n[ID]); };
   // As HTML, with the shadow trees that may be, or are asked for.
@@ -142,8 +135,6 @@ globalThis.__c_shadowed = function (nat, page) {
     },
   });
   define(Document, {
-    elementFromPoint(x, y) { return this === document ? retarget(wrap(nat.at(Number(x), Number(y))), document) : null; },
-    elementsFromPoint(x, y) { return this === document ? under(document, x, y) : []; },
     get adoptedStyleSheets() { return adoptedIn(this); }, set adoptedStyleSheets(v) { adoptAll(this, v); },
   });
 
@@ -550,7 +541,7 @@ globalThis.__c_shadowed = function (nat, page) {
   };
 
   return {
-    ShadowRoot, CustomElementRegistry, moved, construct, send, composedPath, around, retarget, finish, any, isShadow, hostOf, focusIn,
+    ShadowRoot, CustomElementRegistry, moved, construct, send, composedPath, around, retarget, sees: (a, b) => isAround(topOf(a), b), finish, any, isShadow, hostOf, focusIn,
     stateOf: (el) => customs.get(el), adoptedBy: (sheet) => { for (const t of sheet._trees || []) if (trees.get(t)?.real.includes(sheet)) show(t); else sheet._trees.delete(t); },
     enqueue, react, facesIn, formOf, isOff,
     // Whether `parent` is inside of `n`, over the borders of trees.

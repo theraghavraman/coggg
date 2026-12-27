@@ -189,7 +189,14 @@ pub fn is_focusable(doc: &Document, node: NodeId) -> bool {
             .parent(node)
             .is_some_and(|p| doc.first_summary(p) == Some(node)),
         "audio" | "video" => e.attr("controls").is_some(),
-        _ => edits.is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true")),
+        _ => {
+            let on = |v: &str| {
+                v.is_empty()
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("plaintext-only")
+            };
+            edits.is_some_and(on)
+        }
     }
 }
 
@@ -293,7 +300,7 @@ pub fn select_options(doc: &Document, select: NodeId) -> Vec<SelectOption> {
             node: n,
             label,
             value,
-            selected: el.attr("selected").is_some(),
+            selected: doc.is_on(n, "selected"),
             disabled,
             group,
         });
@@ -342,17 +349,17 @@ pub fn choose_option(doc: &mut Document, select: NodeId, index: usize) {
     }
     if is_multiple(doc, select) {
         if o.selected {
-            doc.remove_attr(o.node, "selected");
+            doc.switch(o.node, "selected", false);
         } else {
-            doc.set_attr(o.node, "selected", "");
+            doc.switch(o.node, "selected", true);
         }
         return;
     }
     for (i, opt) in opts.iter().enumerate() {
         if i == index {
-            doc.set_attr(opt.node, "selected", "");
+            doc.switch(opt.node, "selected", true);
         } else {
-            doc.remove_attr(opt.node, "selected");
+            doc.switch(opt.node, "selected", false);
         }
     }
 }
@@ -415,25 +422,24 @@ pub fn set_value(doc: &mut Document, node: NodeId, value: &str) {
 }
 
 pub fn is_checked(doc: &Document, node: NodeId) -> bool {
-    doc.element(node)
-        .is_some_and(|e| e.attr("checked").is_some())
+    doc.is_on(node, "checked")
 }
 
 /// Tick or untick a checkbox or radio button. Ticking a radio button
 /// unticks the others in its group (same name, same form).
 pub fn set_checked(doc: &mut Document, node: NodeId, on: bool) {
     if !on {
-        doc.remove_attr(node, "checked");
+        doc.switch(node, "checked", false);
         return;
     }
     if control_type(doc, node) == Some(ControlType::Radio) {
         for other in radio_group(doc, node) {
             if other != node {
-                doc.remove_attr(other, "checked");
+                doc.switch(other, "checked", false);
             }
         }
     }
-    doc.set_attr(node, "checked", "");
+    doc.switch(node, "checked", true);
 }
 
 /// The radio buttons in `node`'s group, including itself.
@@ -493,6 +499,42 @@ pub fn button_label(doc: &Document, node: NodeId) -> String {
 /// The shown name of a file input with nothing chosen.
 pub const NO_FILE: &str = "No file chosen";
 
+/// A file the user chose for a file input (3.8). The page knows it by its
+/// number: the window keeps where it is and reads it for the page.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PickedFile {
+    pub token: u64,
+    pub name: String,
+    pub size: u64,
+    /// Its type, from its name (`image/png`), or empty.
+    pub mime: String,
+    /// When it was last changed, in milliseconds since 1970.
+    pub modified: i64,
+    /// Of a file in a chosen folder: its path from there (`webkitdirectory`).
+    pub relative: String,
+}
+
+/// What a file input shows beside its button.
+pub fn file_label(doc: &Document, node: NodeId) -> String {
+    match doc.picked.get(&node).map(Vec::as_slice) {
+        None | Some([]) => NO_FILE.into(),
+        Some([one]) => one.name.clone(),
+        Some(many) => format!("{} files", many.len()),
+    }
+}
+
+/// The button's word: one file or several.
+pub fn file_button(doc: &Document, node: NodeId) -> &'static str {
+    let several = doc
+        .element(node)
+        .is_some_and(|e| e.attr("multiple").is_some() || e.attr("webkitdirectory").is_some());
+    if several {
+        "Choose Files"
+    } else {
+        "Choose File"
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -507,9 +549,11 @@ pub struct Submission {
     pub action: String,
     /// The form data set: (name, value) pairs in tree order.
     pub pairs: Vec<(String, String)>,
-    /// Which of the pairs are file fields (always empty: CoGgg can't
-    /// choose files yet).
+    /// Which of the pairs are file fields: their value is the file's name.
     pub files: Vec<usize>,
+    /// The chosen files among them: the pair, the window's number for the
+    /// file, and its type.
+    pub uploads: Vec<(usize, u64, String)>,
     /// `application/x-www-form-urlencoded`, `multipart/form-data` or
     /// `text/plain`.
     pub enctype: String,
@@ -549,7 +593,10 @@ pub fn submission(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Su
         method,
         action: attr("action", "formaction").unwrap_or_default(),
         files: (0..data.len()).filter(|&i| data[i].2).collect(),
-        pairs: data.into_iter().map(|(k, v, _)| (k, v)).collect(),
+        uploads: (0..data.len())
+            .filter_map(|i| data[i].3.clone().map(|(t, m)| (i, t, m)))
+            .collect(),
+        pairs: data.into_iter().map(|(k, v, _, _)| (k, v)).collect(),
         enctype,
         accept_charset: fel
             .and_then(|e| e.attr("accept-charset"))
@@ -563,17 +610,21 @@ pub fn submission(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Su
 pub fn form_data(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
     form_entries(doc, form, submitter)
         .into_iter()
-        .map(|(k, v, _)| (k, v))
+        .map(|(k, v, _, _)| (k, v))
         .collect()
 }
 
-/// (name, value, whether it is a file field) for each entry.
+/// A file in a form: the window's number for it and its type.
+type Upload = Option<(u64, String)>;
+
+/// (name, value, whether it is a file field, the chosen file) for each
+/// entry.
 fn form_entries(
     doc: &Document,
     form: NodeId,
     submitter: Option<NodeId>,
-) -> Vec<(String, String, bool)> {
-    let mut out = Vec::new();
+) -> Vec<(String, String, bool, Upload)> {
+    let mut out: Vec<(String, String, bool, Upload)> = Vec::new();
     for c in form_controls(doc, form) {
         if is_disabled(doc, c) {
             continue;
@@ -590,8 +641,8 @@ fn form_entries(
                 } else {
                     format!("{name}.")
                 };
-                out.push((format!("{p}x"), "0".into(), false));
-                out.push((format!("{p}y"), "0".into(), false));
+                out.push((format!("{p}x"), "0".into(), false, None));
+                out.push((format!("{p}y"), "0".into(), false, None));
             }
             continue;
         }
@@ -601,32 +652,44 @@ fn form_entries(
         match ty {
             ControlType::Submit | ControlType::Reset | ControlType::Button => {
                 if ty == ControlType::Submit && Some(c) == submitter {
-                    out.push((name, value(doc, c), false));
+                    out.push((name, value(doc, c), false, None));
                 }
             }
             ControlType::Checkbox | ControlType::Radio => {
                 if is_checked(doc, c) {
-                    out.push((name, value(doc, c), false));
+                    out.push((name, value(doc, c), false, None));
                 }
             }
             ControlType::Select => {
                 for o in select_options(doc, c) {
                     if o.selected && !o.disabled {
-                        out.push((name.clone(), o.value, false));
+                        out.push((name.clone(), o.value, false, None));
                     }
                 }
             }
-            ControlType::File => out.push((name, String::new(), true)),
+            ControlType::File => match doc.picked.get(&c).filter(|p| !p.is_empty()) {
+                Some(files) => {
+                    for f in files {
+                        out.push((
+                            name.clone(),
+                            f.name.clone(),
+                            true,
+                            Some((f.token, f.mime.clone())),
+                        ));
+                    }
+                }
+                None => out.push((name, String::new(), true, None)),
+            },
             ControlType::TextArea => {
                 // Newlines are normalised to CRLF on submission.
                 let v = value(doc, c).replace("\r\n", "\n").replace('\n', "\r\n");
-                out.push((name, v, false));
+                out.push((name, v, false, None));
             }
             _ => {
                 if name == "_charset_" && ty == ControlType::Hidden {
-                    out.push((name, "UTF-8".into(), false));
+                    out.push((name, "UTF-8".into(), false, None));
                 } else {
-                    out.push((name, value(doc, c), false));
+                    out.push((name, value(doc, c), false, None));
                 }
             }
         }
@@ -685,7 +748,7 @@ impl FormDefaults {
                     doc.descendants(c)
                         .into_iter()
                         .filter(|&o| doc.tag(o) == Some("option"))
-                        .map(|o| doc.element(o).is_some_and(|e| e.attr("selected").is_some()))
+                        .map(|o| doc.is_on(o, "selected"))
                         .collect(),
                 ),
                 Some(ControlType::TextArea) => Saved::Value(Some(value(doc, c))),
@@ -701,41 +764,68 @@ impl FormDefaults {
         FormDefaults { saved }
     }
 
+    /// `to` is a longer copy of the page `from`, whose first state this is:
+    /// put what the user changed in `from` into it.
+    pub fn carry(&self, from: &Document, to: &mut Document) {
+        let now = FormDefaults::snapshot(from);
+        let fresh = FormDefaults::snapshot(to);
+        let named = |d: &Document, n: NodeId| {
+            let of = |a| d.element(n).and_then(|e| e.attr(a)).map(str::to_string);
+            (d.tag(n).map(str::to_string), of("name"), of("id"))
+        };
+        let mut changed: Vec<NodeId> = now
+            .saved
+            .iter()
+            .filter(|(n, s)| self.saved.get(n).is_some_and(|was| was != *s))
+            .map(|(n, _)| *n)
+            // The same control, in both.
+            .filter(|&n| fresh.saved.contains_key(&n) && named(from, n) == named(to, n))
+            .collect();
+        changed.sort();
+        for n in changed {
+            now.put_back(to, n);
+        }
+    }
+
     /// Put every control of `form` back as the page had it.
     pub fn reset(&self, doc: &mut Document, form: NodeId) {
         for c in form_controls(doc, form) {
-            match self.saved.get(&c) {
-                Some(Saved::Checked(on)) => {
-                    if *on {
-                        doc.set_attr(c, "checked", "");
-                    } else {
-                        doc.remove_attr(c, "checked");
-                    }
+            self.put_back(doc, c);
+        }
+    }
+
+    fn put_back(&self, doc: &mut Document, c: NodeId) {
+        match self.saved.get(&c) {
+            Some(Saved::Checked(on)) => {
+                if *on {
+                    doc.switch(c, "checked", true);
+                } else {
+                    doc.switch(c, "checked", false);
                 }
-                Some(Saved::Options(sel)) => {
-                    let opts: Vec<NodeId> = doc
-                        .descendants(c)
-                        .into_iter()
-                        .filter(|&o| doc.tag(o) == Some("option"))
-                        .collect();
-                    for (o, on) in opts.into_iter().zip(sel) {
-                        if *on {
-                            doc.set_attr(o, "selected", "");
-                        } else {
-                            doc.remove_attr(o, "selected");
-                        }
-                    }
-                }
-                Some(Saved::Value(Some(v))) => set_value(doc, c, v),
-                Some(Saved::Value(None)) => {
-                    if control_type(doc, c) == Some(ControlType::TextArea) {
-                        doc.set_text_children(c, "");
-                    } else {
-                        doc.remove_attr(c, "value");
-                    }
-                }
-                None => {}
             }
+            Some(Saved::Options(sel)) => {
+                let opts: Vec<NodeId> = doc
+                    .descendants(c)
+                    .into_iter()
+                    .filter(|&o| doc.tag(o) == Some("option"))
+                    .collect();
+                for (o, on) in opts.into_iter().zip(sel) {
+                    if *on {
+                        doc.switch(o, "selected", true);
+                    } else {
+                        doc.switch(o, "selected", false);
+                    }
+                }
+            }
+            Some(Saved::Value(Some(v))) => set_value(doc, c, v),
+            Some(Saved::Value(None)) => {
+                if control_type(doc, c) == Some(ControlType::TextArea) {
+                    doc.set_text_children(c, "");
+                } else {
+                    doc.remove_attr(c, "value");
+                }
+            }
+            None => {}
         }
     }
 }

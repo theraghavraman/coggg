@@ -190,6 +190,275 @@ start page as "Images (v0.3)").
   their callbacks (no shadow trees, no `is=`); elements by their `id` as
   names; `<meta http-equiv="refresh">`.
 
+**New in 5.1: voice calls.**
+- **What scripts see** (`coggg-script/src/webrtc.js`): tracks, streams, `mediaDevices`,
+  `RTCPeerConnection`. Offers and answers (SDP) are written and read there: one connection
+  for all parts (BUNDLE), sound and messages; parts with video are refused. A
+  page's receiver has its track before both sides agree what its packets are called.
+- **The connection** (`coggg-browser/src/calls/`), in `coggg --network`: `str0m` does ICE,
+  DTLS, SRTP and SCTP; the sockets, STUN, TURN (UDP, TCP, TLS), names ending in `.local` and
+  proxies are CoGgg's own. Each connection has a thread.
+- **Sound** (`coggg-shell/src/calls/voices.rs`), in the page's process: a thread that every ten
+  thousandths of a second packs what goes out and unpacks what is due (`opus-pure`).
+  `coggg-media/src/voice/` has the queue that evens out late packets (`jitter.rs`), the echo
+  canceller (`echo.rs`, a filter of 213 thousandths of a second in the frequencies) and
+  the rest of the cleaning (`clean.rs`).
+- **Echo** needs to know what is heard when. Each audio graph says when its next piece will be
+  heard; `Place` turns that, and the arrival of the microphone's sound, into places on one line
+  of time without jumps.
+- **The microphone** (`coggg-shell/src/calls/microphone.rs`): `coggg --microphone`, started by the
+  window for the rooms the user allowed. `COGGG_FAKE_MICROPHONE=tone:440`, or a file of 32-bit
+  values at 48 kHz, takes its place in tests.
+- **The mixer** (`coggg-media/src/system/mixer.rs`) waits a little for a sound that comes piece by
+  piece instead of playing silence in between.
+
+**New in 5.0: for daily use.**
+- **The network's process** (`coggg-browser/src/http/far.rs`, `coggg-shell/src/network.rs`).
+  `http::Client` sends a request the same way whether the connection is here or in
+  `coggg --network`. The window puts in the cookies and decides what may be asked for; the
+  process has the names, the connections and the certificates. A body comes in pieces, and only
+  as fast as it is read. If the process stops, what was under way fails and the next request
+  starts another. The headless tools and `--one-process` connect themselves.
+  `COGGG_NETWORK_PROGRAM=PROGRAM` makes tests go through it.
+- **What is sealed** (`seal.rs`): AES-256-GCM, with the file's purpose as the part that is only
+  checked, so that one file can't be put in place of another. If the key can't be had,
+  nothing is written over what it would open.
+- **Passkeys** (`passkeys.rs`, `credentials.js`, `app/asking.rs`): ES256, the "none"
+  statement. The sheet in the window is made for other questions too.
+- **Dangerous sites** (`safety.rs`): a name is brought to its bare looks (letters that look alike
+  are made the same) and compared with known names, the bookmarks and often visited
+  sites. A list, if one is chosen, may be of names or in the way of a hosts file.
+- **Sound by scripts** (`coggg-media/src/synth/`): a graph of nodes worked out in blocks of 128
+  moments, in the page's process; a thread keeps it 50 ms ahead of the loudspeaker, which
+  `coggg --media` has. 200 nodes take about a tenth of one processor.
+- **Updates** (`updates.rs`, `coggg-shell/src/update.rs`): the signed list, the way to the
+  profile's `updates` folder, and the change of programs at the next start. Every
+  window holds `running.lock`; only when nobody else does is the program replaced.
+- **In a room the toolbar isn't there** for presses, menus and the mouse, not only for the
+  eye.
+
+**New in 4.3: 3D pictures by the graphics card, and shared memory.**
+- **Who does what.** `coggg-gl::Context` keeps everything a page can ask about, and
+  checks every call. If it was given a `Card` (`card.rs`), drawing, wiping, copying
+  and reading become `Order`s for that (`carded.rs`). Each picture has a mark that says
+  whether the card, the processor or both have it as it is now. What a card can't do
+  (textures with whole numbers, points by a list of numbers) makes the context fetch
+  everything back and go on with the processor, for good.
+- **Shaders** are compiled as before, by `coggg-gl`, to its own simple code. From that
+  comes WGSL (`wgsl.rs`), with every loop counted, every index kept inside, and what
+  a division by zero gives said. No text of a page's gets to the card's driver.
+- **The process** (`coggg-shell/src/graphics/`): `coggg --graphics`, one for each
+  room, started by the window when the room has its first 3D picture. It is given
+  orders by the room, through the window, which only passes them on. `drawer.rs`
+  checks each and does it with `wgpu`. Before and after it goes into its sandbox it
+  draws a small picture whose right pixels are known; if they are wrong it isn't used.
+  `COGGG_GPU_ERRORS=1` prints what a card complains about.
+- **When it stops** in the middle, the drawing it was at is lost; the room goes on with
+  the processor and what it still has.
+- **Shared memory** (`room/shared.rs`): two pieces of 128 MB for each room, without a
+  name, handed on when a process is started. One is for the room's pictures of its
+  page, the other for the 3D pictures. Who writes says which part, and doesn't use it
+  again until it was told that it has been read. What is read is copied before it is
+  looked at, so that a room can't change it in between. Without it (another system, or
+  `COGGG_NO_SHARED_MEMORY=1`) pictures go through the pipe.
+- **How fast** (1280 by 720, Mesa's driver that draws with the processor): 25 balls with
+  light and reflections take 71 ms a picture instead of 299; an empty scene 16 ms both
+  ways, which is the time between two pictures.
+- **Drawing the page itself with the card** was looked at and left: a changed word or a
+  turn of the wheel takes the processor about 2 ms, less than bringing the page's
+  letters and pictures to the card would.
+
+**New in 4.2: layout as in other browsers.**
+- **Sizes** (`coggg-engine/src/layout/size.rs`): how wide a box is, at least, at
+  most and by its content, and its height once the height around it is known.
+  A box whose content waits for that height is measured, then fitted
+  (`fit_height`).
+- **Flexible boxes** (`flex.rs`), **grids** (`grid.rs` places the items,
+  `tracks.rs` sizes rows and columns), and what they share (`align.rs`).
+- **Lines** (`inline.rs`): the text of a block becomes words, spaces, tabs, edges
+  and places where a line may end; `Breaker` makes lines of them, beside floats if
+  there are any. `shape.rs` knows where a line may end within a word (`Rules`).
+  Balanced lines are made by trying narrower and narrower ones.
+- **`-webkit-line-clamp`** is applied to a block that is finished otherwise
+  (`inline::clamp`).
+- **Inline boxes** have the height of their own font and are found even when there is
+  nothing in them (`ItemKind::Here`, `LayoutTree::empty_rect`).
+- **Measuring and scrolling** (`coggg-script/src/measure.js`): everything in
+  CSSOM View that scripts call. Boxes on their way somewhere are moved with each
+  frame; whoever scrolls meanwhile takes over. `hit::hit_all` finds everything at a
+  point.
+- Tests: `coggg-engine/tests/layouts.rs` (written by hand, and 550 random layouts
+  in `tests/layouts/`), `lines.rs`, `coggg-shell/tests/measuring.rs`.
+
+**New in 4.1: typing into the page.**
+- **Where a caret can stand** (`coggg-engine/src/caret.rs`): `Rows` puts the
+  letters of the layout next to the places in the document they come from, in
+  UTF-16 units as scripts count, and moves a caret by letters, words and
+  lines or to a point. In a long text only the paragraph around the caret
+  is looked at, as long as that is enough.
+- **What a key does** (`coggg-script/src/edit.js`): inserting, deleting,
+  joining and splitting paragraphs, lists, looks, `execCommand` and the
+  `queryCommand…` family. Each change goes through four small steps (a node
+  comes, a node goes, a text or an attribute changes), and each step knows how to take
+  itself back: that is all there is to undo. The page hears `beforeinput`
+  first, with the ranges it is about, and may do it its own way.
+- **One selection** (`dom.js`, `carets.rs`, `coggg-shell/src/app/editing.rs`):
+  scripts and the window share it. What the mouse marks, `getSelection()`
+  says; what a script marks is drawn, and can be copied. Marking something that
+  can be edited gives it the keyboard, as in Chrome.
+- **Input methods:** unfinished text stands in the page, underlined, with
+  `compositionstart`, `compositionupdate` and `compositionend`. Backspace
+  takes one sign of a Hindi letter, and a whole emoji.
+- **HTML on the clipboard**, both ways (`clipboard.rs`). What is pasted keeps
+  its bold, lists and links; scripts, event handlers, style sheets and
+  `javascript:` links stay behind.
+- **The parser** (`html/`): see "The HTML parser".
+- Tests: `coggg-engine/tests/caret.rs`, `html5lib.rs`,
+  `coggg-shell/tests/editing.rs` (`EDIT_ROUNDS` says how many rounds of random
+  edits), `editors.rs` with editors that others wrote.
+
+**New in 4.0: only what changed is done again.**
+- **What changed** (`coggg-engine/src/changes.rs`): the document writes down
+  each change (an attribute, a text, children come or gone).
+  `Document::index()` keeps lists of elements by tag and `id`.
+- **Styles** (`style/reach.rs`, `style/quick.rs`): from its selectors a style
+  sheet knows how far a class, an attribute, an `id` or a state can reach:
+  the element itself, what is in it, what follows it, or (for `:has()`)
+  what is around it. Only those are matched again, and an element's
+  children only when something they inherit is different.
+- **Layout** (`layout/memo.rs`, `layout/kids.rs`): each block remembers its
+  finished box and what it was laid out for (the space, the floats beside it,
+  the margins above). Boxes are shared, and a box that only moved is put in its
+  place when somebody looks at it.
+- **The display list** (`display.rs`): small boxes keep their paint commands.
+- **The picture** (`coggg-shell/src/app/keep.rs`): the display lists of the last
+  drawing and of this one are compared; the parts that differ, and everything
+  that shadows, blurs or filters over them, are drawn again. A page in a
+  frame is still drawn as a whole.
+- **Early pages** (`coggg-browser/src/early.rs`): after a quarter of a second
+  a thread builds a page of the text that has come so far, and again now and
+  then. It waits for the style sheets the text names, runs no scripts, and gives way
+  to the whole page. In a room the window passes the bytes on as they come.
+- **The checking mode:** `COGGG_CHECK_QUICK=1`, for the tests or the browser.
+  `tests/quick.rs` and `coggg-shell/tests/keep.rs` make random pages and
+  changes; `QUICK_COUNT` and `KEEP_COUNT` say how many.
+
+**New in 3.9: what ordinary pages need.**
+- **Sideways** (`layout/mod.rs`, `coggg-shell/src/app/view.rs`): each axis has
+  its own `overflow`. `LayoutTree::width` is how far the page reaches to the
+  right; every scroller has both offsets. Where one axis scrolls or hides,
+  `visible` on the other counts as `auto`, as the standard says; on `<html>`
+  and `<body>` it is the page's. Boxes in text that runs from right to left
+  start at their right end, and `scrollLeft` is 0 or less there. A wheel
+  that a box can't use goes on to the page.
+- **The right picture** (`coggg-engine/src/choice.rs`): `srcset`, `sizes`
+  (with `calc()` and viewport units), `<picture>` with `media` and `type`.
+  The choice is made for the width of the page and the screen's density, and
+  again when the window changes; a picture that is sharp enough stays. Media
+  conditions are those of style sheets, so `orientation` and `resolution`
+  don't match.
+- **AVIF** (`coggg-browser/src/avif.rs`): the container is read by CoGgg
+  (items, `iloc`, `ipma`, grids, alpha, `irot`, `imir`), the frames by
+  `re_rav1d`. Colours by the matrix the file names; wide colours and HDR are
+  shown as if they were ordinary ones.
+- **Copy and paste** (`prelude.js`, `scripting.rs`): `navigator.clipboard`,
+  `ClipboardItem`, `execCommand("copy" | "cut")` and the clipboard events.
+- **Policies** (`coggg-browser/src/csp.rs`): the page's fetcher carries them,
+  so everything it loads passes one check, each redirect too. What is
+  written into the page (scripts, handlers, `<style>`) is asked of
+  `dom::Guard`. `style` attributes go when the page is read. `integrity` is
+  in the same file, `Strict-Transport-Security` in `hsts.rs`.
+- **One name** (`coggg-engine/src/identity.rs`) for servers and scripts.
+
+**New in 3.8: uploading files, printing and screen readers.**
+- **Uploading** (`coggg-shell/src/app/uploads.rs`, `coggg-browser/src/uploads.rs`):
+  `<input type=file>` with `multiple`, `accept` and `webkitdirectory` asks
+  the window for the system's dialog (`rfd`), only after a click or a key.
+  The window keeps the paths; the page gets a number for each file, its
+  name, size, type and time. `FileList`, `File`, `Blob`, `FileReader`,
+  `FormData` and `showPicker()` read the files through the window, which
+  checks that the page's site was given them. A form sends them as
+  `multipart/form-data`: the room writes where each file goes, and the
+  window puts the file in as it sends, from a mapped file, without reading
+  it whole. Files dropped on a file input are its files; dropped elsewhere,
+  the page hears `dragenter`, `dragover` and `drop` with
+  `dataTransfer.files`.
+- **Printing** (`coggg-engine/src/paper.rs`, `coggg-shell/src/print.rs`): the
+  page is laid out again at the paper's width with `@media print`, and
+  `@page` sets the size and margins. It is cut where a sheet is full: not
+  through a line, a picture or a row, keeping `orphans` and `widows`, with
+  `break-before`, `break-after` and `break-inside` (and the `page-break-`
+  names). A table cut in two gets its `<thead>` again on the next sheet.
+  Backgrounds are left out unless asked for, as other browsers do.
+- **The PDF writer** is CoGgg's own: each face in use becomes a Type 3 font
+  with only the letters used, drawn from the face's outlines, and a table of
+  the characters each letter stands for, so text can be found and copied.
+  Links stay links; pictures keep what can be seen through them; gradients
+  are shadings. Shadows, filters, films, frames of other pages and WebGL are
+  left out. Streams are packed with Deflate.
+- Ctrl+P (Cmd+P) writes the PDF and gives it to the system's PDF viewer to
+  print; Ctrl+Shift+P, or the menu's **Save as PDF**, saves it.
+  `window.print()` does the same after a click or a key, with
+  `beforeprint` and `afterprint`. A page in a room writes its PDF there; the
+  window saves it only when it asked or the page was just clicked.
+- **Screen readers** (`coggg-engine/src/access.rs`,
+  `coggg-shell/src/app/access.rs`): the room works out the page's parts
+  from its HTML and ARIA: roles, names (`aria-labelledby`, `aria-label`,
+  labels, `alt`, content, `title`), values, states, `aria-live`, places on
+  the page; what isn't shown, `aria-hidden` and what is behind a modal
+  dialog are left out, and elements that only group others go. Frames of
+  the same process are read in their place. Only while the system asks, and
+  only what changed, goes to the window, which adds its own parts and tells
+  AccessKit. Clicks, the keyboard, new values and showing go back to the
+  page. F6 goes from the page to the address field and the toolbar, whose
+  buttons Tab goes through with a ring to show where the keyboard is.
+
+**New in 3.7: the window on the graphics card.**
+- **Showing the window** (`coggg-shell/src/gpu.rs`): `wgpu` with Metal,
+  Direct3D 12, Vulkan or OpenGL. Two pictures go to the card: the window's
+  own parts, with the page's part left clear, and the picture a room sent of
+  its page. The window sends only the rows that differ from the last
+  picture, the room's rows as they arrive. The card copies pixels without
+  filtering and puts the window's parts over the page as tiny-skia does, so
+  both ways give the same picture; only soft edges over the page (shadows of
+  menus) can differ by a step or two.
+- A driver that draws with the processor (llvmpipe, WARP) is not used: on
+  llvmpipe a picture of the window took 16 ms against 2.4 ms by CoGgg's own
+  drawing. `COGGG_GPU_SOFTWARE=1` uses it anyway, for tests.
+- The page itself, transforms, filters, blending, frames and films (and until 4.2
+  WebGL) are still drawn with the processor, in the room. Scrolling and animations of
+  `transform` and `opacity` draw the page again in the room.
+- The headless tools never use the card.
+
+**New in 3.6: films and sounds, and full screen.**
+- **Files** (`coggg-media`): MP4, WebM, Ogg, MP3, AAC, FLAC and WAV are read
+  by CoGgg's own code, from a file of which only parts are loaded; it says
+  which bytes it needs next. Requests for films go the way scripts' requests
+  go, with `Range`. More than 512 MB from a server without `Range` is
+  refused.
+- **Decoders** (`coggg-media/src/system/`): the system's own. macOS:
+  VideoToolbox, AudioToolbox, AudioQueue. Windows: Media Foundation and
+  WASAPI. Linux: GStreamer, loaded with `dlopen` when it is there, and sound
+  through PulseAudio, PipeWire or ALSA. Vorbis is CoGgg's own (`vorbis.rs`).
+  VP8 plays only on Linux, AV1 where the system has a decoder.
+- **`coggg --media`** (`coggg-shell/src/media/`) unpacks and plays; the sound
+  is the clock. A page's process feeds it through the window when the page is
+  in a room. It has a sandbox of its own: see SECURITY.md.
+- **What scripts see** (`media.js`, `captions.js`, `pieces.js`):
+  `HTMLMediaElement` with its events and the rule that a page makes no sound
+  before a click or a key, `canPlayType()` from what the system can decode,
+  `MediaSource` and `SourceBuffer`, `<track>` with WebVTT and text tracks.
+  Not there: `audioTracks`, `videoTracks`, `ManagedMediaSource`,
+  `MediaSource` in workers, `MediaStream`, `controlsList`, picture in picture,
+  `AudioContext`. Times are whole millionths of a second.
+- **Controls** (`app/films.rs`) by mouse and keyboard, also with scripts off;
+  `object-fit` and the poster (`film.rs`, `layout/replaced.rs`).
+- **Full screen** (`top.rs`, `dom.js`, `app/full.rs`): `requestFullscreen()`
+  after a click or a key, `exitFullscreen()`, `fullscreenElement`,
+  `fullscreenchange` and `fullscreenerror`, `:fullscreen`, `::backdrop`, the
+  `webkit` names. The element is drawn in the top layer and the window hides
+  its toolbar and tabs. Elements in frames can't fill the screen yet.
+
 **New in 3.5: moving styles, components, other scripts and HTTP/2.**
 - **Network** (`coggg-browser/src/http/`): HTTP/2 and HTTP/1.1 by CoGgg's own
   code over `rustls`; up to six connections to a server with 1.1, one with 2.
@@ -253,7 +522,7 @@ start page as "Images (v0.3)").
   opened in a tab has an engine of its own, so even one of the same site can
   only be sent messages.
 - **What frames may.** `sandbox` with its `allow-…` words, `X-Frame-Options`,
-  `frame-ancestors`; no other parts of a Content-Security-Policy. Storage,
+  `frame-ancestors`; since 3.9 `frame-src` too. Storage,
   cookies and channels are kept apart for each site around a frame
   (`framed.rs`).
 - **Canvas** (`crates/coggg-canvas`): the whole of `CanvasRenderingContext2D`
@@ -279,8 +548,8 @@ start page as "Images (v0.3)").
 **New in 3.0: a JavaScript engine of its own.**
 - **The language** is run by [CoGgg JS](https://github.com/theraghavraman/coggg-js),
   which has a repository of its own; its README says what it passes and how
-  fast it is, its DESIGN how it works. Differences to other browsers: no
-  `Temporal`, `Intl` only for American English.
+  fast it is, its DESIGN how it works. Since 4.3 `Temporal`, and `Intl` for 449
+  languages and regions.
 - **Machine code** (3.1) for functions that run often; `--no-jit` turns it off.
   Since 3.5 WebAssembly and regular expressions become machine code, too.
 - **WebAssembly** with everything in version 3.0 of its standard, and
@@ -355,7 +624,8 @@ start page as "Images (v0.3)").
   on screen, and elements marked `hidden` were drawn. Navigation bars came
   out as bulleted lists, collapsed menus filled narrow windows and hidden
   notices showed. Fixtures: `fixtures/rendering/`.
-- **Slow pages show up sooner, and can be stopped or retried.** A page's
+- **Slow pages show up sooner, and can be stopped or retried** (since 4.0
+  also while they arrive, see above). A page's
   style sheets and scripts are fetched six at a time instead of one after
   another; after 8 seconds the page is shown without any still loading, and
   the status bar says so (Reload tries again; Esc stops a load). With
@@ -370,11 +640,10 @@ start page as "Images (v0.3)").
   paint and images. Addresses are printed without their query.
 
 **New in 2.0: ready to hand out.**
-- **Update check, only when you ask.** `coggg://update` (linked from the
+- **Update check.** `coggg://update` (linked from the
   start page as "Check for updates") shows your version; **Check now** asks
   the project's GitHub Releases once whether a newer version is out and
-  links to it. CoGgg never checks in the background and never downloads or
-  installs anything by itself.
+  links to it. Since 5.0 a build made with an update key also does this by itself.
 - **Signed builds when you add the keys.** The GitHub Actions build signs
   the Windows `.exe`, and signs and notarizes the Mac app, when the signing
   secrets are set in the repository; without them it builds unsigned as
@@ -562,7 +831,8 @@ images.**
   in `z-index` order (negative ones below it). `fixed` is placed like
   `absolute` against the page and `sticky` like `relative` without offsets.
 - **Overflow.** `overflow: hidden` (and `scroll`, `auto`, `clip`) clips the
-  content to the padding box; CoGgg doesn't scroll inside boxes.
+  content to the padding box. Boxes with `scroll` and `auto` scroll down since
+  2.0 and sideways since 3.9.
 - **Rounded corners.** `border-radius` (and its longhands) rounds
   backgrounds and borders.
 - **Background images.** `background-image: url(...)` (PNG and JPEG),
@@ -697,6 +967,10 @@ renderer and inspector on a machine with no display:
 
 # v0.9: click a field, type, press Enter (the form is sent; the screenshot shows the answer)
 ./target/release/coggg --screenshot sent.png --click 260,327 --type "rust browsers" --key Enter coggg://demo/forms.html
+
+# 3.8: the tour as a PDF on Letter paper, turned, with its backgrounds
+./target/release/coggg --print-to-pdf tour.pdf --paper letter-landscape --print-backgrounds
+pdftotext tour.pdf - | head
 ```
 
 Headless runs load a page's images before rendering, so screenshots and
@@ -805,7 +1079,7 @@ work everywhere); "Option" means Option on macOS and Ctrl elsewhere.
 crates/
   coggg-engine/   rendering engine, no window or network code, runs headless
   coggg-canvas/   2D drawing for scripts
-  coggg-gl/       WebGL: shaders and triangles, on the processor
+  coggg-gl/       WebGL: shaders and triangles, by the processor or as orders for a card
   coggg-script/   the page as scripts see it, on that engine
   coggg-browser/  networking, bundled demo, page loading, history
   coggg-shell/    the window, custom-drawn controls and the inspector panel (binary: coggg)
@@ -826,6 +1100,9 @@ HTML text ─ html::parse ─────────────▶ dom::Docume
           ─ layout::layout_document ─▶ layout::LayoutTree   (block boxes, line boxes, fragments)
           ─ display::build_display_list ▶ display::DisplayList (paint commands)
 ```
+
+When something changes, each stage starts from its last result (see "New in
+4.0"); what comes out has to be the same as from the start.
 
 `hit::hit_test` maps a point to a `NodeId` using the layout tree;
 `inspect::explain` reads `Styles` (each property's `Source`: the winning
@@ -1025,13 +1302,14 @@ resize it across about 730px wide (Inspect closed) or 1150px (Inspect open).
 
 ## Supported HTML and CSS (v0.6)
 
-**HTML.** A WHATWG-style tokenizer (tags, attributes in all quoting styles,
-comments, doctype, character references: numeric plus a common named subset,
-raw text in `style`, `script`, `title`, `textarea`) and a reduced tree builder:
-implied `html`/`head`/`body`; implied end tags for `p`, `li`, `dt`/`dd`,
-headings, table cells and rows, `option`; void elements; nested `a` closed;
-stray end tags ignored; nesting capped at 200 levels. Any input produces a
-tree. Rendered elements: headings, paragraphs, `div` and the sectioning
+**HTML.** The tokenizer and the tree builder follow the HTML standard: all
+named characters, all insertion modes, misplaced end tags (`<b><i></b></i>`),
+content that doesn't fit in a table, `<template>`, framesets, SVG and MathML
+inside a page, and reading HTML as the content of a given element
+(`innerHTML`). `crates/coggg-engine/tests/html5lib.rs` runs the public
+html5lib tests and lists the few where the standard has changed since they
+were written. Nesting is capped at 200 levels: deeper elements become
+siblings. Any input produces a tree. Rendered elements: headings, paragraphs, `div` and the sectioning
 elements, links, `ul`/`ol`/`li` (with `ol start`), `dl`/`dt`/`dd`, `pre`,
 `blockquote`, `br`, `hr`, inline formatting (`strong`, `b`, `em`, `code`,
 `span`, `small`, `mark`, `u`, `s`, …). `<img>` is rendered as an image (see
@@ -1118,7 +1396,7 @@ inspector names the source and line of every declaration.
 | `z-index` | integer, `auto` | no |
 | `float` | `none`, `left`, `right` | no |
 | `clear` | `none`, `left`, `right`, `both` | no |
-| `overflow` (and `overflow-x`/`-y`) | `visible`, `hidden`; `scroll`, `auto` and `clip` clip like `hidden` | no |
+| `overflow`, `overflow-x`, `overflow-y` | `visible`, `hidden`, `clip`, `scroll`, `auto`; each axis by itself (3.9) | no |
 | `border-radius` and its longhands | lengths, % (the first value of an elliptical radius) | no |
 | `background-image` | `none`, `url(...)` (PNG, JPEG) | no |
 | `background-repeat` | `repeat`, `repeat-x`, `repeat-y`, `no-repeat` | no |
@@ -1224,8 +1502,8 @@ align="bottom">`.
 **Formats.** PNG (all colour types and bit depths, palette and
 transparency, interlaced; the first frame of an animated PNG) and baseline
 and progressive JPEG (grayscale, RGB, CMYK). Files are recognised by their
-first bytes, not by their name or content type. Anything else (GIF, WebP,
-SVG, AVIF, BMP, ICO) fails with "not a PNG or JPEG image".
+first bytes, not by their name or content type. GIF, WebP and SVG came with
+0.8, AVIF with 3.9. Anything else (BMP, ICO, TIFF) fails, with a reason.
 
 **Loading.** `src` is resolved against the page's base URL (`<base href>`
 when present), exactly like links. `http:`, `https:`, `file:` and the bundled
@@ -1274,18 +1552,15 @@ transparency; or the failure reason), intrinsic size, the HTML attributes,
 the rendered content size, where the width and height came from, each
 sizing step (overrides, ratio, clamps) and the alt-text fallback.
 
-**Not supported:** `srcset`, `sizes`, `<picture>`, `<source>`, `loading`,
-`decoding`, `crossorigin`, `usemap`, image maps, EXIF orientation, colour profiles and gamma, animation,
-progressive display while downloading, and caching images across pages or
-restarts.
+**Not supported:** `loading`, `decoding`, `crossorigin`, `usemap`, image maps,
+EXIF orientation, colour profiles and gamma, and progressive display while
+downloading.
 
 ## Not in this release
 
-WebGPU, shadow
-trees, container queries, CSS nesting inside unusual rules, sync between devices, importing from other browsers,
-media playback, uploading files from forms, AVIF and other image formats beyond
-PNG, JPEG, GIF, WebP and SVG (and the image features listed above), sideways scrolling inside boxes, `subgrid`,
-multiple background layers,
+WebGPU, `beforeinput` in form fields, dragging text about, spell checking,
+moving through text of mixed directions in the order it is seen in, CSS nesting inside unusual rules, sync between devices,
+image formats beyond PNG, JPEG, GIF, WebP, AVIF and SVG (and the image features listed above),
 the few flexbox details listed above as unsupported, table column
 backgrounds, `empty-cells`, `counter()` in generated content,
 media features other than min-/max-width, complex text shaping
@@ -1293,8 +1568,9 @@ and right-to-left text (characters outside the bundled fonts need a system
 font that has them), selecting image alt text or list markers, find across separate blocks or
 in image alt text, text shadows, transforms other than `translate()`, animations, and broad website
 compatibility. CoGgg stores only its own profile folder (see 0.7 above)
-and never reads, moves or changes
-any other browser's profile data.
+(another
+browser's bookmarks are read when you ask to import them), and never moves or changes
+any other browser's data.
 
 ## License
 

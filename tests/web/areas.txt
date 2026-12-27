@@ -23,6 +23,7 @@
 /html/dom/ 60
 /html/semantics/forms/ 130
 /html/semantics/embedded-content/media-elements/ 60
+/media-source/
 /html/semantics/document-metadata/ 30
 /html/semantics/links/ 30
 /html/browsers/ 40
@@ -52,6 +53,12 @@
 /css/css-ui/ 40
 /css/css-sizing/ 60
 /css/css-scoping/
+# New in 3.9: no results are expected of these yet.
+/css/css-overflow/ 60
+/html/semantics/embedded-content/the-img-element/ 60
+/content-security-policy/ 100
+/subresource-integrity/ 20
+/clipboard-apis/ 20
 
 # Not for a browser without a window, or never over.
 -/dom/nodes/moveBefore/

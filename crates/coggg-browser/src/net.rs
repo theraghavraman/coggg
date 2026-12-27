@@ -10,15 +10,20 @@ use crate::caches::Caches;
 use crate::charset;
 use crate::clients::{Client, Guide, Wanted};
 use crate::cookies::{same_site, CookieJar, SentBy};
+use crate::csp::{Csp, Own};
 use crate::databases::Databases;
 use crate::extensions::rules::{Header, Question, Verdict};
 use crate::extensions::{Extensions, SCHEME};
 use crate::framed::{FrameRules, Framed};
+use crate::hsts::{secured, Hsts};
 use crate::http::{Client as Http, HttpError, Kind, Request};
+use crate::passkeys::Passkeys;
 use crate::place::Place;
 use crate::profile::{self, ProfileData};
 use crate::referrer::{Asker, Policy};
+use crate::safety::Safety;
 use crate::scriptnet::How;
+use crate::seal::Seal;
 use crate::settings::Settings;
 use crate::sitedata::SiteStorage;
 use std::collections::HashMap;
@@ -29,7 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use url::Url;
 
-pub const USER_AGENT: &str = concat!("CoGgg/", env!("CARGO_PKG_VERSION"), " (independent engine)");
+pub use coggg_engine::identity::USER_AGENT;
 pub const MAX_REDIRECTS: usize = 10;
 /// Put above the welcome on a private window's first page.
 const PRIVATE_NOTE: &str = "<section class=\"card\" id=\"private\"><h2>This is a private window</h2><p>History, cookies and everything else about this visit are forgotten when you close it. Files you download stay, and your network and the sites you visit can still see you.</p></section><section class=\"card\" id=\"welcome\">";
@@ -159,6 +164,18 @@ pub(crate) fn resolve(host: &str) -> std::io::Result<Vec<std::net::SocketAddr>> 
     if is_test_name(name) {
         let port = port.parse().map_err(std::io::Error::other)?;
         return Ok(vec![([127, 0, 0, 1], port).into()]);
+    }
+    // Names below `localhost` are this computer's too, whoever answers
+    // questions about names (5.0).
+    if let Some((name, port)) = host.rsplit_once(':') {
+        let below = name.trim_end_matches('.').to_ascii_lowercase();
+        if let (true, Ok(port)) = (below.ends_with(".localhost"), port.parse()) {
+            let own = [
+                std::net::IpAddr::from([127, 0, 0, 1]),
+                std::net::Ipv6Addr::LOCALHOST.into(),
+            ];
+            return Ok(own.map(|ip| (ip, port).into()).to_vec());
+        }
     }
     host.to_socket_addrs().map(Iterator::collect)
 }
@@ -321,8 +338,27 @@ pub struct FetchOptions {
     pub base: Option<Url>,
     /// What it is for, as service workers are told: `document`, `style` …
     pub destination: &'static str,
+    /// What the element that brings a script or sheet says of it (3.9).
+    pub own: Own,
+    /// The policies of the page that wrote `text`.
+    pub csp: Option<Arc<Csp>>,
     /// How service workers call the page that is loaded.
     pub new_client: String,
+    /// For [`crate::load_page_for`]: shows the page while it is still
+    /// arriving (4.0).
+    pub early: Option<ShowEarly>,
+    /// Hears of a page's bytes as they come.
+    pub arrivals: Option<crate::early::Listener>,
+}
+
+/// Takes what there is of a page so far (see [`crate::early`]).
+#[derive(Clone)]
+pub struct ShowEarly(pub crate::early::Show);
+
+impl std::fmt::Debug for ShowEarly {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("ShowEarly")
+    }
 }
 
 /// The body of a POST request.
@@ -330,7 +366,38 @@ pub struct FetchOptions {
 pub struct PostData {
     pub content_type: String,
     pub body: Vec<u8>,
+    /// Files chosen by the user that go into the body (3.8): where in it,
+    /// and the window's number for each. Their contents aren't in `body`.
+    pub uploads: Vec<(u64, u64)>,
 }
+
+/// A [`PostData`] as it goes between processes.
+pub type WirePost = (String, crate::wire::Bytes, Vec<(u64, u64)>);
+
+impl PostData {
+    pub fn wire(self) -> WirePost {
+        (
+            self.content_type,
+            crate::wire::Bytes(self.body),
+            self.uploads,
+        )
+    }
+
+    pub fn unwire((content_type, body, uploads): WirePost) -> PostData {
+        PostData {
+            content_type,
+            body: body.0,
+            uploads,
+        }
+    }
+}
+
+/// The sites to be reached only by `https`, in the profile.
+const HSTS_FILE: &str = "https-only.txt";
+
+/// Why something isn't loaded.
+pub(crate) const AGAINST_POLICY: &str =
+    "The site's own security policy (CSP) doesn't let its pages load this.";
 
 /// State shared by every clone of a [`Fetcher`]: the cookie jar, the HTTP
 /// cache and the profile (history and bookmarks).
@@ -340,9 +407,16 @@ pub struct NetState {
     /// What other sites have allowed scripts to ask, and until when.
     pub(crate) allowed: Mutex<HashMap<String, std::time::Instant>>,
     cookies: Mutex<CookieJar>,
+    /// Sites to be reached only by `https`.
+    hsts: Mutex<Hsts>,
     cache: Mutex<HttpCache>,
     profile: Mutex<ProfileData>,
-    cookie_file: Option<PathBuf>,
+    /// What private things are written with.
+    seal: Seal,
+    /// The profile whose cookies are kept, if they can be.
+    cookie_dir: Option<PathBuf>,
+    passkeys: Mutex<Passkeys>,
+    safety: Safety,
     profile_dir: Option<PathBuf>,
     /// Where page loads that aren't displayable are saved; `None` shows an
     /// error page instead (headless runs, unless asked).
@@ -367,6 +441,10 @@ pub struct NetState {
     /// In the window: its rooms, for `coggg://processes` (none in
     /// one-process mode).
     processes: Mutex<Option<Vec<crate::settings::ProcessRow>>>,
+    /// What shows the window: the graphics card or the processor (3.7).
+    drawing: Mutex<String>,
+    /// Files the user chose to upload (3.8).
+    picks: crate::uploads::Picks,
 }
 
 /// A [`Broker`] in a [`NetState`].
@@ -393,6 +471,11 @@ pub struct Fetcher {
     /// The page or worker whose requests these are, if a service worker may
     /// have a say in them; see [`crate::clients`].
     pub(crate) client: Option<Arc<Client>>,
+    /// What the page whose requests these are may load; see [`crate::csp`].
+    pub(crate) csp: Option<Arc<Csp>>,
+    /// Where the page being loaded keeps its style sheets and scripts, and
+    /// whether this is for a page shown early.
+    pub(crate) gathered: Option<(Arc<crate::early::Gathered>, bool)>,
 }
 
 /// What a [`Fetcher`] can be made from again, as long as somebody else has
@@ -422,9 +505,13 @@ impl Fetcher {
             http: Http::default(),
             allowed: Default::default(),
             cookies: Mutex::new(CookieJar::new()),
+            hsts: Default::default(),
             cache: Mutex::new(HttpCache::memory()),
             profile: Mutex::new(ProfileData::ephemeral()),
-            cookie_file: None,
+            seal: Seal::none(),
+            cookie_dir: None,
+            passkeys: Default::default(),
+            safety: Default::default(),
             profile_dir: None,
             download_dir: Mutex::new(None),
             downloads: Mutex::new(Vec::new()),
@@ -438,6 +525,8 @@ impl Fetcher {
             scripts: std::sync::atomic::AtomicBool::new(true),
             link: OnceLock::new(),
             processes: Mutex::new(None),
+            drawing: Mutex::new(String::new()),
+            picks: Default::default(),
             room: OnceLock::new(),
         })
     }
@@ -447,17 +536,31 @@ impl Fetcher {
     pub fn with_profile(dir: &Path) -> Fetcher {
         let now = profile::now();
         profile::create_private_dir(dir);
-        let cookie_file = dir.join(profile::COOKIES_FILE);
-        let jar = std::fs::read_to_string(&cookie_file)
-            .map(|t| CookieJar::from_text(&t, now))
-            .unwrap_or_default();
+        let own = profile::default_dir().is_some_and(|d| d == dir);
+        let mut seal = Seal::of(dir, own);
+        let jar = seal.read(dir, profile::COOKIES_FILE, Some(profile::OLD_COOKIES_FILE));
+        let cookie_dir = match &jar {
+            Ok(_) => seal.works().then(|| dir.to_path_buf()),
+            Err(why) => {
+                // Nothing is written over what can't be read.
+                seal.trouble.get_or_insert_with(|| why.clone());
+                None
+            }
+        };
+        let jar = String::from_utf8(jar.unwrap_or_default()).unwrap_or_default();
+        let jar = CookieJar::from_text(&jar, now);
+        let hsts = std::fs::read_to_string(dir.join(HSTS_FILE)).unwrap_or_default();
         Fetcher::with_state(NetState {
             http: Http::default(),
             allowed: Default::default(),
             cookies: Mutex::new(jar),
+            hsts: Mutex::new(Hsts::from_text(&hsts, now)),
             cache: Mutex::new(HttpCache::with_dir(&dir.join(profile::CACHE_DIR))),
             profile: Mutex::new(ProfileData::load(dir)),
-            cookie_file: Some(cookie_file),
+            safety: Safety::in_dir(dir),
+            passkeys: Mutex::new(Passkeys::load(dir, &seal)),
+            seal,
+            cookie_dir,
             profile_dir: Some(dir.to_path_buf()),
             download_dir: Mutex::new(None),
             downloads: Mutex::new(crate::downloads::load_list(dir)),
@@ -471,6 +574,8 @@ impl Fetcher {
             scripts: std::sync::atomic::AtomicBool::new(true),
             link: OnceLock::new(),
             processes: Mutex::new(None),
+            drawing: Mutex::new(String::new()),
+            picks: Default::default(),
             room: OnceLock::new(),
         })
     }
@@ -486,7 +591,28 @@ impl Fetcher {
             idle,
             framed: None,
             client: None,
+            csp: None,
+            gathered: None,
         }
+    }
+
+    /// The same for a page with these policies.
+    pub fn with_csp(&self, csp: Option<Arc<Csp>>) -> Fetcher {
+        Fetcher {
+            csp,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn gathering(&self, all: &Arc<crate::early::Gathered>, early: bool) -> Fetcher {
+        Fetcher {
+            gathered: Some((all.clone(), early)),
+            ..self.clone()
+        }
+    }
+
+    pub fn csp(&self) -> Option<&Arc<Csp>> {
+        self.csp.as_ref()
     }
 
     /// A fetcher for a room (3.4): cookies, the cache, site data and the
@@ -508,9 +634,13 @@ impl Fetcher {
             http: Http::default(),
             allowed: Default::default(),
             cookies: Mutex::new(CookieJar::new()),
+            hsts: Default::default(),
             cache: Mutex::new(HttpCache::memory()),
             profile: Mutex::new(ProfileData::ephemeral()),
-            cookie_file: None,
+            seal: Seal::none(),
+            cookie_dir: None,
+            passkeys: Default::default(),
+            safety: Default::default(),
             profile_dir: None,
             download_dir: Mutex::new(None),
             downloads: Mutex::new(Vec::new()),
@@ -524,6 +654,8 @@ impl Fetcher {
             scripts: std::sync::atomic::AtomicBool::new(true),
             link: OnceLock::new(),
             processes: Mutex::new(None),
+            drawing: Mutex::new(String::new()),
+            picks: Default::default(),
             room: OnceLock::new(),
         });
         let _ = f.state.link.set(Linked(link));
@@ -717,7 +849,7 @@ impl Fetcher {
 
     /// Whether this fetcher writes to a profile folder.
     pub fn is_persistent(&self) -> bool {
-        self.state.cookie_file.is_some()
+        self.state.profile_dir.is_some()
     }
 
     /// What sites keep with `localStorage` and `sessionStorage`.
@@ -806,6 +938,52 @@ impl Fetcher {
             .unwrap_or_else(|e| e.into_inner()) = rows;
     }
 
+    /// Keep files the user chose in a page of `site` (in the window).
+    pub fn add_picks(
+        &self,
+        files: Vec<(std::path::PathBuf, String)>,
+        site: &str,
+    ) -> Vec<coggg_engine::forms::PickedFile> {
+        self.state.picks.add(files, site)
+    }
+
+    /// Leave out of a form's body the files that weren't chosen in a page
+    /// of `site` (from a room, which says which files it sends).
+    pub fn keep_own_uploads(&self, post: &mut PostData, site: &str) {
+        post.uploads
+            .retain(|&(_, token)| self.state.picks.belongs(token, site));
+    }
+
+    /// Files chosen in the window: for [`crate::broker`].
+    pub(crate) fn picks(&self) -> &crate::uploads::Picks {
+        &self.state.picks
+    }
+
+    /// `len` bytes of a chosen file from `start`; in a room the window
+    /// reads them.
+    pub fn read_pick(&self, token: u64, start: u64, len: u64) -> Option<Vec<u8>> {
+        match self.link() {
+            Some(link) => match link.ask(Ask::Pick { token, start, len }) {
+                crate::broker::Answer::File { bytes } => Some(bytes.0),
+                _ => None,
+            },
+            None => self.state.picks.read(token, start, len),
+        }
+    }
+
+    /// Say what shows the window, for `coggg://processes`.
+    pub fn set_drawing(&self, what: &str) {
+        *self.state.drawing.lock().unwrap_or_else(|e| e.into_inner()) = what.to_string();
+    }
+
+    pub fn drawing(&self) -> String {
+        self.state
+            .drawing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn processes(&self) -> Option<Vec<crate::settings::ProcessRow>> {
         self.state
             .processes
@@ -822,6 +1000,7 @@ impl Fetcher {
     pub fn clear_browsing_data(&self) {
         self.profile().clear_history();
         self.cookies().clear();
+        self.hsts().clear();
         self.cache().clear();
         self.storage().clear();
         self.databases().clear();
@@ -834,6 +1013,7 @@ impl Fetcher {
         if let Some(dir) = &self.state.profile_dir {
             let _ = std::fs::remove_dir_all(dir.join(crate::crash::REPORTS_DIR));
             let _ = std::fs::remove_file(dir.join(SESSION_FILE));
+            let _ = std::fs::remove_file(dir.join(HSTS_FILE));
         }
     }
 
@@ -917,6 +1097,12 @@ impl Fetcher {
                 if let Some(u) = value("remove").filter(|_| host == "bookmarks") {
                     self.profile().remove_bookmark(u);
                 }
+                if let Some(p) = post.filter(|_| host == "bookmarks") {
+                    if let Some(said) = self.import_bookmarks(p, value("from")) {
+                        let html = self.profile().bookmarks_html(Some(&said));
+                        return Some(Step::ok("text/html", html.as_bytes()));
+                    }
+                }
                 let s = self.settings();
                 let html = self
                     .profile()
@@ -946,7 +1132,7 @@ impl Fetcher {
                                 return Some(Step::ok(
                                     "text/html",
                                     self.settings()
-                                        .page_html(Some(Err(&e)), self.is_persistent())
+                                        .page_html(Some(Err(&e)), self.seal(), &self.list_status())
                                         .as_bytes(),
                                 ))
                             }
@@ -954,7 +1140,8 @@ impl Fetcher {
                     }
                     _ => None,
                 };
-                self.settings().page_html(note, self.is_persistent())
+                self.settings()
+                    .page_html(note, self.seal(), &self.list_status())
             }
             "go" => {
                 // The new tab page's box.
@@ -1011,12 +1198,119 @@ impl Fetcher {
                 };
                 crate::extensions::list_html(all, note)
             }
+            "warning" => {
+                if let Some(to) = value("open").and_then(|t| Url::parse(t).ok()) {
+                    self.state.safety.trust(&to);
+                    return Some(Step::Redirect(to.into(), 302, None));
+                }
+                let q = |k: &str| {
+                    let mut all = url.query_pairs();
+                    all.find(|(n, _)| n == k).map(|(_, v)| v.into_owned())
+                };
+                let to = q("to").and_then(|t| Url::parse(&t).ok())?;
+                crate::safety::warning_html(&to, q("like").as_deref())
+            }
+            "passkeys" => {
+                let mut p = self.passkeys();
+                if let Some(id) = value("remove") {
+                    p.remove(id, self.seal());
+                }
+                if value("clear") == Some("all") {
+                    p.clear(self.seal());
+                }
+                crate::passkeys::page_html(&p)
+            }
             "help" => crate::settings::help_html(),
-            "processes" => crate::settings::processes_html(&self.processes()),
+            "processes" => crate::settings::processes_html(&self.processes(), &self.drawing()),
             "licenses" => crate::settings::licenses_html(),
             _ => return None,
         };
         Some(Step::ok("text/html", html.as_bytes()))
+    }
+
+    fn list_status(&self) -> String {
+        self.state.safety.status(&self.settings().dangers)
+    }
+
+    /// Whether going to `url` needs a warning: the page with it. An error if
+    /// something that a page wants from there isn't to be loaded.
+    fn danger(&self, url: &Url, destination: &str) -> Result<Option<Url>, NavError> {
+        if !matches!(url.scheme(), "http" | "https") || self.state.safety.trusts(url) {
+            return Ok(None);
+        }
+        let list = self.settings().dangers.clone();
+        if self.state.safety.listed(url, &list) {
+            if destination == "document" {
+                return Ok(Some(crate::safety::warning(url, None)));
+            }
+            return Err(NavError::Blocked(
+                "The site is on your list of dangerous sites.".into(),
+            ));
+        }
+        if destination != "document" {
+            return Ok(None);
+        }
+        let host = url.host_str().unwrap_or("");
+        // Sites the user goes to: those bookmarked, and those seen on
+        // several days.
+        let mine = || {
+            let p = self.profile();
+            let host = |u: &str| Url::parse(u).ok()?.host_str().map(str::to_string);
+            let mut days = std::collections::HashMap::new();
+            for v in &p.visits {
+                if let Some(h) = host(&v.url) {
+                    let d: &mut (u64, u32) = days.entry(h).or_default();
+                    if d.0 != v.time / 86400 {
+                        *d = (v.time / 86400, d.1 + 1);
+                    }
+                }
+            }
+            let often = days.into_iter().filter(|(_, d)| d.1 >= 3).map(|(h, _)| h);
+            let marked = p.bookmarks.iter().filter_map(|b| host(&b.url));
+            marked.chain(often).collect()
+        };
+        let like = crate::safety::looks_like(host, mine);
+        Ok(like.map(|l| crate::safety::warning(url, Some(&l))))
+    }
+
+    /// Take in the bookmarks that a form of `coggg://bookmarks` names: `from`
+    /// one of [`crate::import::sources`], or a chosen file. What to say of it.
+    fn import_bookmarks(&self, post: &PostData, from: Option<&str>) -> Option<String> {
+        let (all, whose) = if let Some(from) = from {
+            // By number, and its name so that it is still the same one.
+            let (i, name) = from.split_once(' ')?;
+            let s = crate::import::sources().into_iter().nth(i.parse().ok()?)?;
+            if s.name != name {
+                return None;
+            }
+            (crate::import::from_path(&s.file), s.name)
+        } else if post.content_type.starts_with("multipart/") {
+            let Some((_, token)) = post.uploads.first() else {
+                return Some("Choose a file first.".into());
+            };
+            // Chosen in this window, in a page of CoGgg's own.
+            if !self.state.picks.belongs(*token, "") {
+                return None;
+            }
+            let b = self.state.picks.read(*token, 0, u64::MAX)?;
+            (crate::import::from_bytes(&b), "the file".into())
+        } else {
+            return None;
+        };
+        Some(match all {
+            Err(why) => format!("Nothing came from {whose}. {why}"),
+            Ok(all) => {
+                let (n, new) = (all.len(), self.profile().import_bookmarks(all));
+                let s = if new == 1 { "" } else { "s" };
+                match n - new {
+                    0 => format!("Brought {new} bookmark{s} over from {whose}."),
+                    _ if new == 0 => format!("You had everything from {whose} already."),
+                    old => format!(
+                        "Brought {new} bookmark{s} over from {whose}. You had {old} already."
+                    ),
+                }
+            }
+        })
     }
 
     /// Write down the cookies, which somebody changed.
@@ -1024,13 +1318,54 @@ impl Fetcher {
         self.save_cookies();
     }
 
+    fn hsts(&self) -> MutexGuard<'_, Hsts> {
+        self.state.hsts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `url` has to be reached by `https`.
+    pub(crate) fn only_secure(&self, url: &Url) -> bool {
+        self.hsts().covers(url, profile::now())
+    }
+
+    /// Take in what an answer from `url` says of that. Only of sites the
+    /// user goes to: what others say could be used to know them again.
+    pub(crate) fn learn_secure(&self, url: &Url, page: Option<&Url>, said: Option<&str>) {
+        let Some(said) = said.filter(|_| page.is_none_or(|p| same_site(p, url))) else {
+            return;
+        };
+        let mut all = self.hsts();
+        if all.learn(url, said, profile::now()) {
+            if let Some(dir) = &self.state.profile_dir {
+                profile::write_private(&dir.join(HSTS_FILE), &all.to_text(profile::now()));
+            }
+        }
+    }
+
     pub(crate) fn save_cookies(&self) {
-        if let Some(path) = &self.state.cookie_file {
+        if let Some(dir) = &self.state.cookie_dir {
             // Held while writing: two pages finishing at once must not
             // leave the older list on disk.
             let jar = self.cookies();
-            profile::write_private(path, &jar.to_text(profile::now()));
+            let text = jar.to_text(profile::now());
+            let (seal, name) = (&self.state.seal, profile::COOKIES_FILE);
+            seal.write(dir, name, text.as_bytes());
         }
+    }
+
+    /// The user's passkeys as they are on disk now: another CoGgg may have
+    /// made one.
+    pub fn passkeys(&self) -> MutexGuard<'_, Passkeys> {
+        let p = &self.state.passkeys;
+        let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = &self.state.profile_dir {
+            *p = Passkeys::load(dir, &self.state.seal);
+        }
+        p
+    }
+
+    /// What private things of the profile are written with.
+    pub fn seal(&self) -> &Seal {
+        &self.state.seal
     }
 
     /// A request to `url` as this fetcher sends it: for the site `partition`,
@@ -1058,6 +1393,7 @@ impl Fetcher {
             connect_timeout: CONNECT_TIMEOUT.min(self.idle.max(Duration::from_millis(100))),
             idle: self.idle,
             proxied: !loopback,
+            known: &[],
         }
     }
 
@@ -1137,7 +1473,7 @@ impl Fetcher {
             limit,
             (
                 "image",
-                "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,image/*;q=0.8,*/*;q=0.1",
+                "image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.1",
             ),
             opts,
         )
@@ -1186,6 +1522,18 @@ impl Fetcher {
         loop {
             if let Some(page) = &opts.first_party {
                 current = check_subresource(page, current)?;
+                let kind = crate::csp::Kind::of_destination(opts.destination);
+                if let (Some(csp), Some(kind)) = (&self.csp, kind) {
+                    if csp.upgrades()
+                        && current.scheme() == "http"
+                        && !crate::scriptnet::is_private_host(&current)
+                    {
+                        current = secured(&current);
+                    }
+                    if !csp.allows(kind, &current, !redirects.is_empty(), &opts.own) {
+                        return Err(NavError::Blocked(AGAINST_POLICY.into()));
+                    }
+                }
             }
             // A form that changes the settings of a router or a program on
             // this computer; a redirect can lead there too.
@@ -1218,6 +1566,13 @@ impl Fetcher {
                 HopResult::Go(to) => {
                     if redirects.len() >= MAX_REDIRECTS {
                         return Err(NavError::TooManyRedirects);
+                    }
+                    // In a room the window goes on with another site.
+                    if self.link().is_some()
+                        && opts.destination == "document"
+                        && crate::broker::room_site(&to) != crate::broker::room_site(url)
+                    {
+                        return Err(NavError::OtherSite(to.to_string()));
                     }
                     redirects.push(current);
                     current = to;
@@ -1266,6 +1621,12 @@ impl Fetcher {
                     body,
                     frame_rules,
                 } => {
+                    if status < 400 && !crate::csp::is_whole(&opts.own.integrity, &body) {
+                        return Err(NavError::Blocked(
+                            "The file isn't the one the page expects (its integrity is wrong)."
+                                .into(),
+                        ));
+                    }
                     return Ok(FetchedBytes {
                         requested,
                         final_url: current,
@@ -1276,7 +1637,7 @@ impl Fetcher {
                         download: None,
                         frame_rules,
                         referer: opts.referer.clone(),
-                    })
+                    });
                 }
                 Step::Downloaded(d) => {
                     return Ok(FetchedBytes {
@@ -1315,8 +1676,8 @@ impl Fetcher {
                 return s.map(HopResult::Step);
             }
             return match current.scheme() {
-                "http" | "https" | "file" | SCHEME => link
-                    .ask(Ask::Hop {
+                "http" | "https" | "file" | SCHEME => {
+                    let ask = Ask::Hop {
                         url: current.clone(),
                         limit,
                         accept: accept.to_string(),
@@ -1324,14 +1685,22 @@ impl Fetcher {
                         origin: origin.to_string(),
                         hops: hops as u32,
                         from: from.cloned(),
-                    })
-                    .into_step(),
+                    };
+                    match &opts.arrivals {
+                        Some(l) => crate::broker::hop_by_parts(&**link, ask, current, &*l.0),
+                        None => link.ask(ask),
+                    }
+                    .into_step()
+                }
                 "data" => fetch_data(current, limit).map(HopResult::Step),
                 "about" if current.path() == "blank" => {
                     Ok(HopResult::Step(Step::ok("text/html", b"")))
                 }
                 s => Err(NavError::UnsupportedScheme(s.to_string())),
             };
+        }
+        if let Some(warning) = self.danger(current, opts.destination)? {
+            return Ok(HopResult::Go(warning));
         }
         // Extensions may keep a request from being sent, or send it
         // somewhere else.
@@ -1350,7 +1719,6 @@ impl Fetcher {
             None => match current.scheme() {
                 "coggg" => match current.host_str() {
                     Some("update") => {
-                        // Checks only when asked (`?check=1`), never by itself.
                         let asked = current.query_pairs().any(|(k, v)| k == "check" && v == "1");
                         let result = if asked {
                             match Url::parse(&crate::updates::api_url()) {
@@ -1374,6 +1742,9 @@ impl Fetcher {
                 "file" => fetch_file(current, limit),
                 "data" => fetch_data(current, limit),
                 "about" if current.path() == "blank" => Ok(Step::ok("text/html", b"")),
+                "http" if self.only_secure(current) => {
+                    Ok(Step::Redirect(secured(current).to_string(), 307, None))
+                }
                 "http" | "https" => self.fetch_http(current, limit, accept, opts, origin, &verdict),
                 s => Err(NavError::UnsupportedScheme(s.to_string())),
             },
@@ -1587,10 +1958,26 @@ impl Fetcher {
                 }
             }
         }
-        req.body = opts.post.as_ref().map(|p| &p.body[..]);
+        // Chosen files go into the body as it is sent.
+        // Chosen in this window (no site), or in a page of the site that
+        // sends the form.
+        let sender = opts.initiator.as_ref().map(|a| &a.url);
+        let sent_by = |site: &str| {
+            site.is_empty() || sender.is_some_and(|u| crate::broker::site_owns(site, u))
+        };
+        let whole = opts
+            .post
+            .as_ref()
+            .map(|p| self.state.picks.body(&p.body, &p.uploads, sent_by));
+        req.body = whole.as_deref();
         let sent = self.client_http().send(&req);
         let resp = sent.map_err(|e| explain(&e, url, self.idle))?;
         let status = resp.status;
+        self.learn_secure(
+            url,
+            opts.first_party.as_ref(),
+            resp.header("strict-transport-security"),
+        );
         let set_cookies: Vec<String> = resp
             .all("set-cookie")
             .iter()
@@ -1673,6 +2060,11 @@ impl Fetcher {
                 return Ok(Step::Downloaded(d));
             }
         }
+        let arrivals = opts.arrivals.as_ref().map(|l| &l.0);
+        let arrivals = arrivals.filter(|_| crate::early::suits(status, &content_type));
+        if let Some(a) = arrivals {
+            a.begins(url, &content_type, &frame_rules);
+        }
         let mut bytes = Vec::new();
         let mut reader = resp.body.take(limit + 1);
         let mut buf = [0u8; 16 * 1024];
@@ -1681,6 +2073,9 @@ impl Fetcher {
                 Ok(0) => break,
                 Ok(n) => {
                     bytes.extend_from_slice(&buf[..n]);
+                    if let Some(a) = arrivals {
+                        a.more(&buf[..n]);
+                    }
                     // Silence is the connection's to notice; this is for a
                     // server that goes on for ever.
                     if started.elapsed() > deadline {
@@ -1876,6 +2271,7 @@ fn fetch_file(url: &Url, limit: u64) -> Result<Step, NavError> {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "avif" => "image/avif",
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",
         "ico" => "image/x-icon",

@@ -236,6 +236,7 @@ pub(crate) struct Maker {
     host_tab: u64,
     may: May,
     fetcher: Fetcher,
+    csp: Option<Arc<coggg_browser::csp::Csp>>,
     javascript: bool,
     zoom: f32,
     mail: Arc<crate::mail::Mailbox>,
@@ -261,7 +262,11 @@ impl Maker {
             scripts: may.scripts,
             alone: !may.same_origin,
         });
-        let fetcher = self.fetcher.framed(Some(framed.clone()));
+        // What the page around writes into it is under that page's policies.
+        let fetcher = self
+            .fetcher
+            .framed(Some(framed.clone()))
+            .with_csp(self.csp.clone());
         let window = office().frame(self.window, node.0);
         let scripts = self.javascript && may.scripts;
         let mut app = BrowserApp::bare(fetcher, scripts, self.zoom, Rc::new(Seat(window)));
@@ -340,6 +345,10 @@ impl BrowserApp {
             },
             may: within.map_or(ALL, |w| w.may),
             fetcher: self.fetcher.clone(),
+            csp: match &self.page {
+                Some(p) => p.csp.clone(),
+                None => self.bench.as_ref().and_then(|b| b.borrow().0.csp.clone()),
+            },
             javascript: self.javascript,
             zoom: self.zoom,
             mail: self.mail.clone(),
@@ -583,6 +592,15 @@ impl BrowserApp {
             || self.frame_to_go(back).is_some()
     }
 
+    /// The user does something in the page.
+    pub(crate) fn touch(&mut self) {
+        self.touched_at = Some(Instant::now());
+        let site = self.page.as_ref().map(|p| p.url.site_text());
+        if self.touched_site != site {
+            self.touched_site = site;
+        }
+    }
+
     /// Whether the user has just done something in the page.
     pub(crate) fn by_hand(&self) -> bool {
         self.touched_at.is_some_and(|t| t.elapsed() < BY_HAND)
@@ -736,6 +754,10 @@ impl BrowserApp {
     /// See to it that there is a frame for each `<iframe>` in the page, with
     /// the page it asks for.
     pub(crate) fn sync_frames(&mut self) {
+        // Pages in frames are loaded for the whole page, not before (4.0).
+        if self.loading.as_ref().is_some_and(|l| l.shown.is_some()) {
+            return;
+        }
         let Some(page) = &self.page else {
             return self.drop_frames();
         };
@@ -838,7 +860,11 @@ impl BrowserApp {
             url.scheme(),
             "http" | "https" | "data" | "file" | "coggg" | coggg_browser::extensions::SCHEME
         );
-        if again || !known || check_reach(&owner, &url).is_err() {
+        let refused = page.csp.as_ref().is_some_and(|c| {
+            use coggg_browser::csp::Kind;
+            !c.allows(Kind::Frame, &url, false, &Default::default())
+        });
+        if again || !known || refused || check_reach(&owner, &url).is_err() {
             return f.app.show_nothing(owner, base);
         }
         // The first page is there instead of nothing; Back doesn't undo it.
@@ -860,6 +886,7 @@ impl BrowserApp {
         if let Some(job) = &mut self.pending_fetch {
             job.text = Some(text.into());
             job.base = Some(base);
+            job.csp = self.fetcher.csp().cloned();
         }
     }
 
@@ -875,6 +902,7 @@ impl BrowserApp {
             request: NavRequest::Go(owner.clone()),
             url: owner,
             from: None,
+            shown: None,
         });
         self.finish_load(self.generation, page);
     }
@@ -898,7 +926,7 @@ impl BrowserApp {
         }
         let pr = self.page_rect();
         let all = self.seen_rect();
-        let (z, scroll) = (self.zoom, self.scroll_y);
+        let (z, scroll) = (self.zoom, (self.scroll_x, self.scroll_y));
         let key = (self.layout_serial, scroll, z, pr, all);
         if self.frames_placed == Some(key) {
             return;
@@ -909,12 +937,12 @@ impl BrowserApp {
         };
         let mut places: Vec<(NodeId, Rect, Rect)> = Vec::new();
         let items = r.display.items.iter().map(|i| (i, scroll));
-        for (item, up) in items.chain(r.display.fixed.iter().map(|i| (i, 0.0))) {
+        for (item, up) in items.chain(r.display.fixed.iter().map(|i| (i, (0.0, 0.0)))) {
             let (Paint::Frame { rect }, Some(node)) = (&item.paint, item.node) else {
                 continue;
             };
             let there = |q: &Rect| {
-                let (x, y) = (pr.x + q.x * z, pr.y + (q.y - up) * z);
+                let (x, y) = (pr.x + (q.x - up.0) * z, pr.y + (q.y - up.1) * z);
                 Rect::new(x, y, q.width * z, q.height * z)
             };
             let place = there(rect);

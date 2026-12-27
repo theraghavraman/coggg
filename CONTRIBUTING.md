@@ -13,7 +13,7 @@ CSS or HTML feature behind it and fix that, with a small page in the tests.
 | `crates/coggg-engine` | HTML, CSS, layout, the display list, hit testing, the inspector's explanations |
 | `crates/coggg-browser` | Network, cookies, cache, images, downloads, settings, CoGgg's own pages |
 | `crates/coggg-canvas` | What scripts draw on: shapes, pictures and letters on a `<canvas>` |
-| `crates/coggg-gl` | WebGL: the compiler for shaders, and the rasterizer |
+| `crates/coggg-gl` | WebGL: the compiler for shaders, the rasterizer, and orders for a graphics card |
 | `crates/coggg-script` | What pages' scripts see: the DOM, events, `fetch` and the rest, on that engine |
 | `crates/coggg-shell` | The window, menus, tabs, the inspector panel and the command line |
 | `demo/` | The built-in tour, `coggg://demo/…` |
@@ -60,9 +60,13 @@ its files, which you can take over.
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+COGGG_CHECK_QUICK=1 cargo test --workspace
 scripts/licenses.py        # after changing dependencies
 ```
+
+`COGGG_CHECK_QUICK=1` compares every quick result (only what changed is done
+again) with one from the start and stops at the first difference. It works for
+the browser and `scripts/web-tests.py` too, where it makes everything slow.
 
 `coggg --screenshot out.png --size 1280x900 page.html` draws a page without a
 window, and `coggg --explain ID page.html` says how an element was laid out.

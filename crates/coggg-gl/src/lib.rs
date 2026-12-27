@@ -12,6 +12,8 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 mod build;
+pub mod card;
+pub mod carded;
 pub mod context;
 pub mod exec;
 pub mod format;
@@ -24,6 +26,7 @@ mod parse;
 pub mod raster;
 pub mod tex;
 pub mod ty;
+pub mod wgsl;
 
 pub use context::{Context, Wishes, CALLS};
 pub use lex::Wrong;

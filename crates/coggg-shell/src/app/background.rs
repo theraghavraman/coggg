@@ -98,6 +98,22 @@ impl BrowserApp {
         self.sync_extensions();
     }
 
+    /// Tell the page's script something with the number `id`.
+    pub(crate) fn page_news(
+        &mut self,
+        id: u64,
+        kind: &'static str,
+        values: &[coggg_script::Datum],
+    ) {
+        if self.script.is_none() || self.page.is_none() {
+            return;
+        }
+        let out = self.with_scripts(|ps, doc, env| ps.news(doc, env, id, kind, values));
+        if let Some(out) = out {
+            self.apply_script_outcome(out);
+        }
+    }
+
     fn hand_over(&mut self, l: Letter) {
         let own = |c: &Hold| c.as_ref().is_some_and(|c| c.borrow().home.page == l.page);
         let world = self.worlds.iter().find(|w| own(&w.crew)).map(|w| w.number);

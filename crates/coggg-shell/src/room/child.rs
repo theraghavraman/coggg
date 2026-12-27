@@ -3,6 +3,7 @@
 //! output, runs the pages of one site and draws them, and asks the window for
 //! everything outside the process.
 
+use super::shared::Lane;
 use super::{command, load, mouse, FrameNews, FromRoom, Spot, ToRoom};
 use crate::app::guests::GuestWish;
 use crate::app::room_mode::{RoomOut, TabSummary};
@@ -53,6 +54,8 @@ const PATIENCE: Duration = Duration::from_secs(150);
 enum Event {
     Msg(ToRoom),
     Loaded(u64, Box<Page>),
+    /// What there is so far of a page that is still arriving.
+    Early(u64, Box<Page>),
     Script(Box<ScriptJob>, ScriptFile),
     ScriptFetch(Arc<ScriptFetchJob>, Arc<Mutex<Vec<ScriptPart>>>),
     Image(u64, Url, ImageStatus),
@@ -129,7 +132,15 @@ fn gone() -> Answer {
 fn ends(a: &Answer) -> bool {
     matches!(
         a,
-        Answer::End {} | Answer::Refused { .. } | Answer::Failed { .. } | Answer::Text { .. }
+        Answer::End {}
+            | Answer::Refused { .. }
+            | Answer::Failed { .. }
+            | Answer::Text { .. }
+            // Of a page that was told of as it came.
+            | Answer::Done { .. }
+            | Answer::Redirect { .. }
+            | Answer::Downloaded { .. }
+            | Answer::Go { .. }
     )
 }
 
@@ -237,7 +248,25 @@ impl Clipboard for RoomClipboard {
     }
     fn set_text(&mut self, text: &str) -> bool {
         matches!(
-            self.0.ask(Ask::SetClipboardText { text: text.into() }),
+            self.0.ask(Ask::SetClipboardText {
+                text: text.into(),
+                html: None
+            }),
+            Answer::Ok {}
+        )
+    }
+    fn get_html(&mut self) -> Option<String> {
+        match self.0.ask(Ask::ClipboardHtml {}) {
+            Answer::Text { text } => Some(text).filter(|t| !t.is_empty()),
+            _ => None,
+        }
+    }
+    fn set_html(&mut self, html: &str, text: &str) -> bool {
+        matches!(
+            self.0.ask(Ask::SetClipboardText {
+                text: text.into(),
+                html: Some(html.into())
+            }),
             Answer::Ok {}
         )
     }
@@ -277,6 +306,12 @@ pub fn run() -> i32 {
         return 0;
     };
     let size = (width, height, scale);
+    // Memory for pictures: for the window, and from the graphics card.
+    let mut memory = super::shared::handed().into_iter();
+    let lane = memory.next().map(|m| Arc::new(Lane::new(m)));
+    if let Some(m) = memory.next() {
+        crate::graphics::line::see(m);
+    }
     coggg_engine::text::set_font_source(Box::new(Fonts(link.clone(), Mutex::new(None))));
     let fetcher = Fetcher::for_room(link.clone(), &site, keeps);
     let walls = if sandbox {
@@ -290,6 +325,7 @@ pub fn run() -> i32 {
     {
         let link = link.clone();
         let tx = tx.clone();
+        let lane = lane.clone();
         std::thread::Builder::new()
             .name("from the window".into())
             .spawn(move || {
@@ -297,6 +333,17 @@ pub fn run() -> i32 {
                 while let Ok(Some(frame)) = read_frame(&mut input) {
                     match from_bytes::<ToRoom>(&frame) {
                         Ok(ToRoom::Answer { id, answer }) => link.deliver(id, answer),
+                        Ok(ToRoom::Film { news }) => crate::media::line::heard(&news.0),
+                        Ok(ToRoom::Seen { turn }) => {
+                            if let Some(l) = &lane {
+                                l.free(turn);
+                            }
+                        }
+                        Ok(ToRoom::Pictures { news }) => crate::graphics::line::heard(&news.0),
+                        Ok(ToRoom::Call { call, news }) => crate::calls::line::heard(call, &news.0),
+                        Ok(ToRoom::Microphone { news }) => {
+                            crate::calls::line::microphone_heard(&news.0)
+                        }
                         Ok(m) => {
                             if tx.send(Event::Msg(m)).is_err() {
                                 break;
@@ -312,6 +359,35 @@ pub fn run() -> i32 {
                 let _ = tx.send(Event::Gone);
             })
             .expect("thread");
+    }
+    // The process that plays films is started by the window.
+    {
+        let out = out.clone();
+        crate::media::line::go_through(Box::new(move |b| {
+            let order = Bytes(b);
+            out.send(&FromRoom::Film { order });
+        }));
+    }
+    // So are the connections of calls and the microphone.
+    {
+        let (one, two) = (out.clone(), out.clone());
+        crate::calls::line::go_through(crate::calls::line::Ways {
+            call: Box::new(move |call, b| {
+                let order = Bytes(b);
+                one.send(&FromRoom::Call { call, order });
+            }),
+            microphone: Box::new(move |on| {
+                two.send(&FromRoom::Microphone { on });
+            }),
+        });
+    }
+    // And the one that draws 3D canvases with the graphics card.
+    {
+        let out = out.clone();
+        crate::graphics::line::go_through(Box::new(move |b| {
+            let order = Bytes(b);
+            out.send(&FromRoom::Pictures { order });
+        }));
     }
     // What extensions' scripts in the room's pages ask is for the window.
     {
@@ -353,6 +429,7 @@ pub fn run() -> i32 {
         tx,
         link.clone(),
     );
+    room.lane = lane;
     out.send(&FromRoom::Ready {
         pid: std::process::id(),
         sandbox: walls,
@@ -418,8 +495,17 @@ impl Guest {
     }
 }
 
+/// Parts of the rows of `now`, by their first row and how many they are.
+fn cut(now: &[u8], strips: Vec<(u32, u32)>, row: usize) -> Vec<(u32, u32, Bytes)> {
+    let part = |(y, n): (u32, u32)| {
+        let from = y as usize * row;
+        (y, n, Bytes(now[from..from + n as usize * row].to_vec()))
+    };
+    strips.into_iter().map(part).collect()
+}
+
 /// The rows of `now` that are not as in `last`, which it becomes.
-fn changed_rows(now: &[u8], last: &mut Vec<u8>, row: usize) -> Vec<(u32, u32, Bytes)> {
+fn changed_rows(now: &[u8], last: &mut Vec<u8>, row: usize) -> Vec<(u32, u32)> {
     let same_size = last.len() == now.len();
     let h = now.len() / row;
     let changed = |y: usize| {
@@ -437,13 +523,13 @@ fn changed_rows(now: &[u8], last: &mut Vec<u8>, row: usize) -> Vec<(u32, u32, By
         while y < h && changed(y) {
             y += 1;
         }
-        let rows = Bytes(now[start * row..y * row].to_vec());
-        strips.push((start as u32, (y - start) as u32, rows));
+        strips.push((start as u32, (y - start) as u32));
     }
     if same_size {
-        for (y, _, px) in &strips {
+        for (y, n) in &strips {
             let at = *y as usize * row;
-            last[at..at + px.0.len()].copy_from_slice(&px.0);
+            let r = at..at + *n as usize * row;
+            last[r.clone()].copy_from_slice(&now[r]);
         }
     } else {
         last.clear();
@@ -464,7 +550,11 @@ struct Room {
     /// The window's numbers of the tabs, by the app's.
     windows: HashMap<u64, u64>,
     shown: Option<u64>,
+    /// The tab whose parts were last sent for screen readers.
+    access_tab: Option<u64>,
     last: Vec<u8>,
+    /// Memory that the window sees too, for pictures.
+    lane: Option<Arc<Lane>>,
     sent: HashMap<u64, FromRoom>,
     live: Arc<Mutex<Vec<u64>>>,
     dirty: bool,
@@ -522,7 +612,9 @@ impl Room {
             size,
             windows: HashMap::new(),
             shown: None,
+            access_tab: None,
             last: Vec::new(),
+            lane: None,
             sent: HashMap::new(),
             live: Default::default(),
             dirty: true,
@@ -664,6 +756,9 @@ impl Room {
             Event::Loaded(n, page) => {
                 self.deliver(|a| a.knows(n), |a| a.finish_load(n, *page));
             }
+            Event::Early(n, page) => {
+                self.deliver(|a| a.knows(n), |a| a.show_early(n, *page));
+            }
             Event::Mail => {
                 self.dirty = true;
                 self.app.read_mail();
@@ -780,10 +875,7 @@ impl Room {
                     session,
                     size,
                 };
-                let post = post.map(|(content_type, b)| PostData {
-                    content_type,
-                    body: b.0,
-                });
+                let post = post.map(PostData::unwire);
                 self.guest_page(tab, wish, url, replace, post, initiator);
             }
             ToRoom::GuestSpot { tab, size } => {
@@ -847,10 +939,7 @@ impl Room {
                     load::RELOAD => NavRequest::Reload,
                     _ => NavRequest::Go(url),
                 };
-                let post = post.map(|(t, b)| PostData {
-                    content_type: t,
-                    body: b.0,
-                });
+                let post = post.map(PostData::unwire);
                 self.app.load_as(req, post, initiator);
                 if self.shown.is_none() {
                     self.shown = Some(tab);
@@ -1027,7 +1116,7 @@ impl Room {
                     _ => {}
                 }
             }
-            ToRoom::Wheel { dy } => self.app.wheel(dy),
+            ToRoom::Wheel { dx, dy } => self.app.wheel_both(dx, dy),
             ToRoom::Key {
                 key,
                 mods,
@@ -1053,6 +1142,12 @@ impl Room {
                     self.for_guest(i, |app| app.room_picked(menu, item));
                 }
             }
+            // Heard on another thread, where the film is.
+            ToRoom::Film { .. }
+            | ToRoom::Pictures { .. }
+            | ToRoom::Call { .. }
+            | ToRoom::Microphone { .. }
+            | ToRoom::Seen { .. } => {}
             ToRoom::Focus { on } => self.app.window_focus(on),
             ToRoom::Redraw {} => self.last.clear(),
         }
@@ -1103,6 +1198,44 @@ impl Room {
                 self.out.send(&FromRoom::Evaluated { tab, value });
             }
             command::CRASH => std::process::abort(),
+            command::LEAVE_FULL => self.app.leave_page_full(),
+            command::FILES => self.app.files_came(crate::app::uploads::unwire(arg)),
+            command::PASSKEY => {
+                let mut p = arg.splitn(3, '\t');
+                let id = p.next().and_then(|i| i.parse().ok());
+                if let (Some(id), Some(name), Some(text)) = (id, p.next(), p.next()) {
+                    self.app.passkey_came(id, name, text);
+                }
+            }
+            command::MICROPHONE => {
+                let mut p = arg.splitn(3, '\t');
+                let id = p.next().and_then(|i| i.parse().ok());
+                if let (Some(id), Some(name), Some(text)) = (id, p.next(), p.next()) {
+                    self.app.microphone_came(id, name, text);
+                }
+            }
+            command::PRINT => self.app.print_page(false),
+            command::ACCESS => {
+                self.app.set_accessibility(arg == "1");
+                self.dirty = true;
+            }
+            command::DROPPED => {
+                if let Some((at, files)) = arg.split_once('\n') {
+                    let mut xy = at.split(' ').filter_map(|v| v.parse::<f32>().ok());
+                    if let (Some(x), Some(y)) = (xy.next(), xy.next()) {
+                        self.app.mouse_move(x, y);
+                        self.app.drop_files(crate::app::uploads::unwire(files));
+                    }
+                }
+            }
+            command::ACCESS_DO => {
+                let mut parts = arg.splitn(3, ' ');
+                let node = parts.next().and_then(|n| n.parse().ok());
+                let what = parts.next().unwrap_or("");
+                if let Some(node) = node {
+                    self.app.access_do(node, what, parts.next().unwrap_or(""));
+                }
+            }
             _ => {}
         }
     }
@@ -1183,6 +1316,7 @@ impl Room {
             let p = &g.canvas.pixmap;
             let (width, height) = (p.width(), p.height());
             let strips = changed_rows(p.data(), &mut g.last, width as usize * 4);
+            let strips = cut(p.data(), strips, width as usize * 4);
             if !strips.is_empty() {
                 self.out.send(&FromRoom::GuestIs {
                     tab: g.id,
@@ -1199,7 +1333,7 @@ impl Room {
     }
 
     fn hand_over(&mut self, o: RoomOut) {
-        let post = |p: Option<PostData>| p.map(|p| (p.content_type, Bytes(p.body)));
+        let post = |p: Option<PostData>| p.map(PostData::wire);
         let m = match o {
             RoomOut::Navigate {
                 tab,
@@ -1258,6 +1392,7 @@ impl Room {
                 selection,
             },
             RoomOut::Order { what, arg } => FromRoom::Order { what, arg },
+            RoomOut::Printed { pdf } => FromRoom::Printed { pdf: Bytes(pdf) },
             RoomOut::Frame { tab, frame, act } => FromRoom::Frame {
                 // Of a frame that goes with its tab, that is gone by now.
                 tab: self.window_of(tab).unwrap_or(tab),
@@ -1277,6 +1412,11 @@ impl Room {
             CursorKind::Text => 2,
         };
         let active = self.app.active_tab();
+        let typing = self.app.text_area().or_else(|| {
+            let typing = self.app.page_takes_text();
+            typing.then(Default::default)
+        });
+        let typing = typing.map(|r| (r.x, r.y, r.width, r.height));
         for i in 0..self.app.tab_count() {
             let Some(TabSummary {
                 id,
@@ -1304,6 +1444,7 @@ impl Room {
                 error,
                 back: i == active && self.app.frame_goes(true),
                 forward: i == active && self.app.frame_goes(false),
+                typing: typing.filter(|_| i == active),
             };
             if self.sent.get(&tab) != Some(&m) {
                 self.out.send(&m);
@@ -1323,12 +1464,45 @@ impl Room {
         }
         self.dirty = false;
         self.app.draw(&mut self.canvas);
+        if self.access_tab != Some(tab) {
+            // Another tab: all of its parts are news.
+            self.access_tab = Some(tab);
+            self.app.access.sent_page = None;
+        }
+        if let Some(news) = self.app.access_news() {
+            self.out.send(&FromRoom::Access { tab, news });
+        }
         let w = self.canvas.pixmap.width();
         let h = self.canvas.pixmap.height();
         let strips = changed_rows(self.canvas.pixmap.data(), &mut self.last, w as usize * 4);
         if strips.is_empty() {
             return;
         }
+        let (now, row) = (self.canvas.pixmap.data(), w as usize * 4);
+        let rows: usize = strips.iter().map(|s| s.1 as usize).sum();
+        let place = self
+            .lane
+            .as_ref()
+            .and_then(|l| Some((l, l.take(rows * row)?)));
+        if let Some((lane, (turn, mut at))) = place {
+            let mut shown = Vec::with_capacity(strips.len());
+            for (y, n) in strips {
+                let from = y as usize * row;
+                let part = &now[from..from + n as usize * row];
+                lane.memory.write(at, part);
+                shown.push((y, n, at));
+                at += part.len() as u64;
+            }
+            self.out.send(&FromRoom::Shown {
+                tab,
+                width: w,
+                height: h,
+                turn,
+                strips: shown,
+            });
+            return;
+        }
+        let strips = cut(now, strips, row);
         self.out.send(&FromRoom::Strips {
             tab,
             width: w,
@@ -1364,7 +1538,12 @@ impl Room {
                 .name("page".into())
                 .stack_size(PAGE_STACK)
                 .spawn(move || {
-                    let page = load_page_for(&fetcher, &job.url, &job.options());
+                    let (early, n) = (Mutex::new(tx.clone()), job.generation);
+                    let opts = job.options_with(move |page| {
+                        let early = early.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = early.send(Event::Early(n, Box::new(page)));
+                    });
+                    let page = load_page_for(&fetcher, &job.url, &opts);
                     let _ = tx.send(Event::Loaded(job.generation, Box::new(page)));
                 });
         }

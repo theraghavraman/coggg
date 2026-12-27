@@ -28,6 +28,8 @@ pub struct FontSpec {
     /// and after every space, in px.
     pub letter: f32,
     pub word: f32,
+    /// How wide a tab is where it stands. It is always a text of its own.
+    pub tab: f32,
     /// The text is written from right to left.
     pub rtl: bool,
 }
@@ -43,6 +45,7 @@ impl FontSpec {
         web: 0,
         letter: 0.0,
         word: 0.0,
+        tab: 0.0,
         rtl: false,
     };
 
@@ -112,6 +115,9 @@ pub struct FixedMeasurer;
 
 impl TextMeasurer for FixedMeasurer {
     fn width(&self, text: &str, font: &FontSpec) -> f32 {
+        if text == "\t" {
+            return font.tab;
+        }
         text.chars().map(|c| font.size * 0.5 + font.extra(c)).sum()
     }
     fn metrics(&self, font: &FontSpec) -> VMetrics {
@@ -924,6 +930,9 @@ impl FontSet {
     /// exactly where layout measured. Spaces have none.
     pub fn letters(&self, text: &str, font: &FontSpec) -> Vec<Placed> {
         let mut out = Vec::with_capacity(text.len());
+        if text == "\t" {
+            return out;
+        }
         if self.is_shaped(text, font) {
             let mut pen = 0.0;
             self.parts(text, font, |t, at, rtl| {
@@ -1022,6 +1031,9 @@ impl FontSet {
 
 impl TextMeasurer for FontSet {
     fn width(&self, text: &str, font: &FontSpec) -> f32 {
+        if text == "\t" {
+            return font.tab;
+        }
         if self.is_shaped(text, font) {
             let mut w = 0.0;
             self.parts(text, font, |t, _, rtl| w += self.width_of(t, font, rtl));
@@ -1044,6 +1056,14 @@ impl TextMeasurer for FontSet {
     }
 
     fn stops(&self, text: &str, font: &FontSpec) -> Vec<(usize, f32)> {
+        if text == "\t" {
+            let ends = if font.rtl {
+                (font.tab, 0.0)
+            } else {
+                (0.0, font.tab)
+            };
+            return vec![(0, ends.0), (1, ends.1)];
+        }
         if !self.is_shaped(text, font) {
             let (all, end) = self.simple(text, font);
             let starts = all.into_iter().map(|(i, _, x, _)| (i, x));

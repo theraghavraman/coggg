@@ -215,7 +215,9 @@ fn display_list_keeps_node_ids_and_paint_order() {
     // background, 4 border sides, text
     assert_eq!(items.len(), 6);
     assert!(matches!(items[0].paint, coggg_engine::Paint::Rect { .. }));
-    assert!(matches!(items[5].paint, coggg_engine::Paint::Text { ref text, .. } if text == "hi"));
+    assert!(
+        matches!(items[5].paint, coggg_engine::Paint::Text { ref text, .. } if &**text == "hi")
+    );
 }
 
 #[test]

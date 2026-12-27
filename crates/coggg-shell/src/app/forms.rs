@@ -131,6 +131,12 @@ impl BrowserApp {
         if let Some(g) = &self.guest {
             return g.typing;
         }
+        if let Some(r) = &self.remote {
+            return r.typing.is_some();
+        }
+        if self.edited().is_some() {
+            return true;
+        }
         self.control_focus
             .as_ref()
             .is_some_and(|f| f.kind.is_text_entry())
@@ -226,7 +232,7 @@ impl BrowserApp {
     }
 
     /// A click without the mouse.
-    fn click_node(&mut self, node: NodeId) {
+    pub(crate) fn click_node(&mut self, node: NodeId) {
         if !self.script_event(node, "click", Default::default()) && self.doc_ok() {
             self.activate_from_script(node);
         }
@@ -314,7 +320,7 @@ impl BrowserApp {
         }
     }
 
-    fn scroll_control_into_view(&mut self, node: NodeId) {
+    pub(crate) fn scroll_control_into_view(&mut self, node: NodeId) {
         let known = self.control_boxes(node).map(|b| b.0);
         let bb = known.or_else(|| {
             let r = self.rendering()?;
@@ -329,6 +335,12 @@ impl BrowserApp {
             self.scroll_y = (bb.y - 20.0).max(0.0);
         } else if bb.bottom() > self.scroll_y + h {
             self.scroll_y = bb.bottom() + 20.0 - h;
+        }
+        let w = self.view_rect().width;
+        if bb.x < self.scroll_x {
+            self.scroll_x = (bb.x - 20.0).max(0.0);
+        } else if bb.right() > self.scroll_x + w && bb.width < w {
+            self.scroll_x = bb.right() + 20.0 - w;
         }
         self.clamp_scroll();
     }
@@ -391,7 +403,10 @@ impl BrowserApp {
         if disabled {
             return true;
         }
-        self.clear_page_selection();
+        // A button leaves alone what is marked.
+        if !kind.is_button() {
+            self.clear_page_selection();
+        }
         let at = (!via_label).then_some((doc_x, doc_y));
         self.control_press = Some(ControlPress {
             node,
@@ -561,9 +576,7 @@ impl BrowserApp {
                     }
                 }
             }
-            ControlType::File => {
-                self.status_message = Some("CoGgg can't choose files to upload yet".into());
-            }
+            ControlType::File => self.choose_files(node),
             ControlType::Color => {
                 self.status_message = Some("CoGgg has no colour picker yet".into());
             }
@@ -653,7 +666,7 @@ impl BrowserApp {
         let pr = self.view_rect();
         let rows = d.options.len().min(MAX_ROWS);
         let h = rows as f32 * ROW_H + 2.0;
-        let x = pr.x + d.anchor.x;
+        let x = pr.x + d.anchor.x - self.scroll_x;
         let below = pr.y + d.anchor.bottom() - self.scroll_y;
         let y = if below + h > pr.bottom() && below - d.anchor.height - h > pr.y {
             below - d.anchor.height - h
@@ -811,26 +824,49 @@ impl BrowserApp {
         };
         let (node, kind) = (f.node, f.kind);
         if kind.is_text_entry() {
-            let clip = &mut self.clipboard;
-            let f = self.control_focus.as_mut().unwrap();
-            if kind == ControlType::TextArea {
-                let paste =
-                    matches!(key, Key::Char(c) if mods.primary() && c.eq_ignore_ascii_case("v"));
-                if *key == Key::Enter || paste {
-                    let text = if paste {
-                        clip.get_text().unwrap_or_default()
+            let shortcut = match key {
+                Key::Char(c) if mods.primary() => c.to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            let does = match shortcut.as_str() {
+                "c" => "copy",
+                "x" => "cut",
+                "v" => "paste",
+                _ => "",
+            };
+            if kind == ControlType::Password && matches!(does, "copy" | "cut") {
+                // Never copy a password out of its field.
+                return true;
+            }
+            if !does.is_empty() {
+                let text = match does {
+                    "paste" => self.clipboard.get_text().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let html = (does == "paste").then(|| self.clipboard.get_html());
+                let html = html.flatten().unwrap_or_default();
+                if self.script_clip_with(does, &text, &html) {
+                    return true;
+                }
+                // Its script may have taken the keyboard elsewhere.
+                let Some(f) = self.control_focus.as_mut().filter(|f| f.node == node) else {
+                    return true;
+                };
+                if does == "paste" {
+                    if kind == ControlType::TextArea {
+                        f.field.insert_multiline(&text);
                     } else {
-                        "\n".into()
-                    };
-                    f.field.insert_multiline(&text);
+                        f.field.paste(&text);
+                    }
                     self.commit_text();
                     return true;
                 }
             }
-            if kind == ControlType::Password
-                && matches!(key, Key::Char(c) if mods.primary() && matches!(c.to_ascii_lowercase().as_str(), "c" | "x"))
-            {
-                // Never copy a password out of its field.
+            let clip = &mut self.clipboard;
+            let f = self.control_focus.as_mut().unwrap();
+            if kind == ControlType::TextArea && *key == Key::Enter {
+                f.field.insert_multiline("\n");
+                self.commit_text();
                 return true;
             }
             if *key == Key::Tab {
@@ -1038,6 +1074,13 @@ impl BrowserApp {
         }
         if let Err(e) = coggg_browser::net::check_reach(&page.url, &url) {
             self.status_message = Some(e.to_string());
+            return;
+        }
+        let policy = coggg_browser::csp::Kind::FormAction;
+        let csp = page.csp.as_ref();
+        if csp.is_some_and(|c| !c.allows(policy, &url, false, &Default::default())) {
+            self.status_message =
+                Some("The site's security policy doesn't let this form be sent there".into());
             return;
         }
         let encoding = page.encoding;

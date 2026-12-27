@@ -4,16 +4,23 @@
 //! tests).
 
 pub mod app;
+pub mod calls;
 pub mod canvas;
 pub mod clipboard;
 pub mod compose;
 pub mod crew;
 pub mod extensions;
+pub mod gpu;
+pub mod graphics;
 pub mod mail;
+pub mod media;
+pub mod network;
 pub mod panel;
+pub mod print;
 pub mod room;
 pub mod service;
 pub mod textfield;
+pub mod update;
 pub mod webtests;
 
 pub mod headless {
@@ -38,17 +45,20 @@ pub mod headless {
     /// other, without waiting for them.
     pub fn wait(app: &mut BrowserApp, fetcher: &Fetcher, ms: f64) {
         let mut left = ms;
-        // The background scripts of extensions have clocks of their own.
-        if !fetcher.extensions().active().is_empty() {
-            let end = Instant::now() + Duration::from_secs_f64(ms / 1000.0);
-            while Instant::now() < end {
+        for _ in 0..MAX_WAITS {
+            // The background scripts of extensions have clocks of their own,
+            // and so have films.
+            if !fetcher.extensions().active().is_empty() || app.mail().is_ticking() {
+                let begun = Instant::now();
                 settle(app, fetcher);
                 app.run_script_timers();
                 std::thread::sleep(Duration::from_millis(5));
+                left -= begun.elapsed().as_secs_f64() * 1000.0;
+                if left <= 0.0 {
+                    return;
+                }
+                continue;
             }
-            left = 0.0;
-        }
-        for _ in 0..MAX_WAITS {
             let next = app.next_script_timer_in().map(|d| d.as_millis() as f64);
             let Some(step) = next.map(|t| t.max(1.0)).filter(|t| *t < left) else {
                 break;
@@ -148,10 +158,11 @@ pub mod headless {
             }
             // Threads beside the page: an answer may be on its way.
             if app.has_beside() && begun.elapsed() < PATIENCE {
-                let most = if app.mail().is_expected() {
-                    PATIENCE
-                } else {
-                    QUIET
+                let most = match app.mail().is_expected() {
+                    true => PATIENCE,
+                    // It is never quiet while a film plays.
+                    false if app.mail().is_ticking() => break,
+                    false => QUIET,
                 };
                 if app.mail().wait(most) || most == PATIENCE {
                     steps -= 1;

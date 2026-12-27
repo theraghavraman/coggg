@@ -9,6 +9,7 @@
 use crate::cookies::{escape_field, unescape_field};
 use crate::net::{parse_address, NavError};
 use crate::profile::{esc, page, write_private};
+use crate::seal::{Keeper, Seal};
 use std::path::Path;
 use url::Url;
 
@@ -64,6 +65,10 @@ pub struct Settings {
     pub javascript: bool,
     /// Zoom of new tabs, in percent.
     pub zoom: u16,
+    /// The address of a list of dangerous sites (5.0), or nothing.
+    pub dangers: String,
+    /// Get new versions of CoGgg by itself (5.0), if this build can.
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +80,8 @@ impl Default for Settings {
             home: String::new(),
             javascript: true,
             zoom: 100,
+            dangers: String::new(),
+            updates: true,
         }
     }
 }
@@ -103,6 +110,8 @@ impl Settings {
                 if self.javascript { "on" } else { "off" }.into(),
             ),
             ("zoom", self.zoom.to_string()),
+            ("dangers", self.dangers.clone()),
+            ("updates", if self.updates { "on" } else { "off" }.into()),
         ]
         .iter()
         .map(|(k, v)| format!("{k}\t{}\n", escape_field(v)))
@@ -114,6 +123,20 @@ impl Settings {
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
         let v = value.trim();
         match key {
+            "updates" => self.updates = v == "on",
+            "dangers" => {
+                let fine = |u: &Url| {
+                    u.scheme() == "https"
+                        || u.scheme() == "http" && crate::scriptnet::is_private_host(u)
+                };
+                if !v.is_empty() && !Url::parse(v).is_ok_and(|u| fine(&u)) {
+                    return Err(
+                        "The list of dangerous sites needs an address that begins with https://."
+                            .into(),
+                    );
+                }
+                self.dangers = v.into();
+            }
             "search" => {
                 if v != "custom" && !SEARCH_ENGINES.iter().any(|(id, ..)| *id == v) {
                     return Err("Unknown search engine.".into());
@@ -168,6 +191,7 @@ impl Settings {
     pub fn apply_form(&mut self, pairs: &[(String, String)]) -> Result<(), String> {
         let mut next = self.clone();
         next.javascript = false;
+        next.updates = crate::updates::UPDATE_KEY.is_none() && self.updates;
         for (k, v) in pairs {
             if k != "action" {
                 next.set(k, v)?;
@@ -229,7 +253,21 @@ impl Settings {
         })
     }
 
-    pub(crate) fn page_html(&self, note: Option<Result<&str, &str>>, keeps_data: bool) -> String {
+    pub(crate) fn page_html(
+        &self,
+        note: Option<Result<&str, &str>>,
+        seal: &Seal,
+        list: &str,
+    ) -> String {
+        let kept = match (seal.keeper, &seal.trouble) {
+            (Keeper::None, _) => String::new(),
+            (_, Some(why)) => format!(
+                "<p class=\"note bad\" id=\"seal\">Your saved cookies can't be opened now, so sites forget you when CoGgg closes. The old ones are left as they are. ({})</p>",
+                esc(why)
+            ),
+            (Keeper::System, _) => "<p id=\"seal\">Cookies are written down encrypted. Your system keeps the key.</p>".into(),
+            (Keeper::File, _) => "<p id=\"seal\">Cookies are written down encrypted. The key is a file in the same profile, because no system keyring keeps it.</p>".into(),
+        };
         let pick = |on: bool| if on { " selected" } else { "" };
         let mut engines: String = SEARCH_ENGINES
             .iter()
@@ -272,7 +310,7 @@ impl Settings {
             Some(Err(t)) => format!("<p class=\"note bad\" id=\"note\">{}</p>", esc(t)),
             None => String::new(),
         };
-        let private = if keeps_data {
+        let private = if seal.keeper != Keeper::None {
             ""
         } else {
             "<p class=\"note\">This is a private window: changes here last until you close it.</p>"
@@ -294,10 +332,16 @@ impl Settings {
 <p><label><input type="checkbox" name="javascript" id="javascript" value="on"{js}> Run JavaScript on pages</label><br><span class="hint">Many sites need it. Turning it off makes pages faster and quieter.</span></p>
 <p><label for="zoom">Zoom of new tabs</label><br><select name="zoom" id="zoom">{zooms}</select></p>
 </section>
-<p><button type="submit" class="main" id="save">Save</button></p>
+<section class="card"><h2>Dangerous sites</h2>
+<p>CoGgg warns you about addresses that only look like those of well-known sites or yours. It can also warn about the sites on a list that you choose.</p>
+<p><label for="dangers">Address of a list of dangerous sites</label><br><input type="text" size="60" name="dangers" id="dangers" placeholder="https://example.com/list.txt" value="{dangers}"><br><span class="hint">A text file with one site to a line, or in the form of a hosts file. CoGgg fetches it once a day and tells nobody which sites you open. {list}</span></p>
+</section>
+{updates}<p><button type="submit" class="main" id="save">Save</button></p>
 </form>
 <section class="card"><h2>Your data</h2>
-<p>History, cookies, the cache and the list of downloads are kept only on this computer. Bookmarks and downloaded files stay when you clear them.</p>
+<p><a href="coggg://passkeys">Passkeys</a> · <a href="coggg://bookmarks">Bookmarks, and bringing them over from another browser</a></p>
+<p>History, cookies, the cache and the list of downloads are kept only on this computer. Bookmarks, passkeys and downloaded files stay when you clear them.</p>
+{kept}
 <form method="post" action="coggg://settings"><button type="submit" name="action" value="clear" id="clear">Clear browsing data</button></form>
 <p class="hint">Third-party cookies are always blocked. CoGgg sends nothing about you to its makers.</p>
 </section>
@@ -305,6 +349,15 @@ impl Settings {
 <p>CoGgg {version}. <a href="coggg://update">Check for updates</a> · <a href="coggg://help">Keyboard shortcuts</a> · <a href="coggg://licenses">Open-source licences</a></p>
 </section>"#,
                 custom = esc(&self.custom_search),
+                dangers = esc(&self.dangers),
+                updates = match crate::updates::UPDATE_KEY {
+                    None => String::new(),
+                    Some(_) => format!(
+                        "<section class=\"card\"><h2>Updates</h2><p><label><input type=\"checkbox\" name=\"updates\" id=\"updates\" value=\"on\"{}> Get new versions of CoGgg by itself</label><br><span class=\"hint\">It asks GitHub once a day, takes only what CoGgg's makers have signed, and uses it at the next start.</span></p></section>\n",
+                        if self.updates { " checked" } else { "" }
+                    ),
+                },
+                list = esc(list),
                 home = esc(&self.home),
                 js = if self.javascript { " checked" } else { "" },
                 version = crate::updates::VERSION,
@@ -480,30 +533,57 @@ pub struct ProcessRow {
 }
 
 /// `coggg://processes`: the window and its rooms.
-pub(crate) fn processes_html(rows: &Option<Vec<ProcessRow>>) -> String {
+pub(crate) fn processes_html(rows: &Option<Vec<ProcessRow>>, drawing: &str) -> String {
+    let drawn = match drawing {
+        "" => String::new(),
+        d => format!("<p>The window is drawn with {}.</p>", esc(d)),
+    };
     let Some(rows) = rows else {
         return page(
             "Processes",
-            "<p>Every page runs in the window's own process (started with <code>--one-process</code>), with no sandbox.</p>",
+            &format!("<p>Every page runs in the window's own process (started with <code>--one-process</code>), with no sandbox.</p>{drawn}"),
         );
     };
-    let mut body = format!(
+    let mut body = drawn + &format!(
         "<p>Each site's pages run in a process of their own, a room, which asks the window for everything outside it. The window is process {}.</p><table><tr><th>Site</th><th>Process</th><th>Pages</th><th>Sandbox</th></tr>",
         std::process::id()
     );
+    if let Some((pid, walls)) = crate::http::far::process() {
+        body += &format!(
+            "<tr><td>The network: all connections</td><td>{pid}</td><td></td><td>{}</td></tr>",
+            esc(&walls)
+        );
+    }
     for r in rows {
-        let site = if r.site == "file:" {
+        // Helpers of a room rather than a room.
+        let helps = [
+            ("films:", "Films and sounds of"),
+            ("graphics:", "3D pictures of"),
+        ];
+        let helps = helps
+            .iter()
+            .find_map(|(kind, name)| Some((r.site.strip_prefix(kind)?, *name)));
+        let site = helps.map_or(r.site.as_str(), |h| h.0);
+        let site = if site == "file:" {
             "Files on this computer".to_string()
-        } else if r.site.starts_with("opaque:") {
+        } else if site.starts_with("opaque:") {
             "A page of no site (data:)".to_string()
         } else {
-            r.site.clone()
+            site.to_string()
+        };
+        let site = match helps {
+            Some((_, name)) => format!("{name} {site}"),
+            None => site,
+        };
+        let tabs = match helps {
+            Some(_) => String::new(),
+            None => r.tabs.to_string(),
         };
         body += &format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(&site),
             r.pid,
-            r.tabs,
+            tabs,
             esc(&r.sandbox)
         );
     }

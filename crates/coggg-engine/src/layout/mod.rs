@@ -7,6 +7,8 @@
 //! [`NodeId`] it came from, and block boxes keep human-readable notes about
 //! the sizing decisions that were made, for the inspector.
 
+pub(crate) mod align;
+mod check;
 mod columns;
 mod control;
 mod flex;
@@ -14,13 +16,24 @@ mod float;
 mod grid;
 pub use grid::grid_template_areas;
 mod inline;
+pub mod kids;
+mod memo;
 mod moves;
 mod replaced;
+pub(crate) mod size;
+pub(crate) use replaced::is_replaced;
+pub(crate) use size::shrink_to_fit;
 mod sticky;
 mod table;
 mod tracks;
 
+pub use kids::{Kid, Kids};
+pub use memo::Memo;
 pub use moves::Turned;
+
+use align::{Put, StaticAt};
+use memo::Told;
+use std::sync::Arc;
 
 pub use control::{control_name, ControlPaint, PLACEHOLDER, SELECT_ARROW_W};
 pub use flex::FlexItemInfo;
@@ -30,7 +43,7 @@ use crate::css::values::Color;
 use crate::dom::{Document, NodeData, NodeId};
 use crate::style::{
     fmt_size, format_px as px, Clear, ComputedStyle, Display, ListStyle, Overflow, Position, Size,
-    Styles, TextDecoration,
+    SizeKey, Styles, TextDecoration,
 };
 use crate::text::{FontSpec, TextMeasurer};
 
@@ -195,6 +208,8 @@ pub struct LineBox {
     pub inline_boxes: Vec<InlineBox>,
     /// How the line ended, so copied text can rebuild the source's breaks.
     pub end: LineEnd,
+    /// The line break that ended it: a `<br>`, or the text it is in.
+    pub cut: Option<NodeId>,
 }
 
 /// Why a line box ended.
@@ -216,7 +231,7 @@ pub struct LayoutBox {
     pub node: Option<NodeId>,
     pub kind: BoxKind,
     pub dims: Dimensions,
-    pub children: Vec<LayoutBox>,
+    pub children: Kids,
     pub lines: Vec<LineBox>,
     pub marker: Option<Marker>,
     /// Sizing and positioning decisions, in plain words.
@@ -232,16 +247,15 @@ pub struct LayoutBox {
     pub layer: Layer,
     /// How far `position: sticky` has moved the box from where it was laid
     /// out.
-    pub stuck: f32,
+    pub stuck: (f32, f32),
     /// How far `transform` has.
     pub moved: (f32, f32),
     /// It goes on in the column before (its top is cut off), or after.
     pub cut: (bool, bool),
     /// Where lines go between its columns.
     pub rules: Vec<Rect>,
-    /// Its element's place in the document. Boxes on the same layer are
-    /// painted in this order, wherever layout has put them.
-    pub order: u32,
+    /// What is known of it and all that is in it.
+    pub(crate) whole: kids::Whole,
     /// The top and bottom of its grid area, for a grid item.
     pub(crate) area: Option<(f32, f32)>,
     /// For giving the box another height later.
@@ -252,10 +266,17 @@ pub struct LayoutBox {
 /// [`fit_height`]).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Fit {
+    /// Which of the boxes that are kept this is, if it is one ([`Memo`]).
+    pub(super) tag: u64,
     /// The content height the box has by itself.
     pub own: f32,
+    /// The height of what is in it.
+    pub natural: f32,
     /// The content height its contents are arranged for.
     pub done: f32,
+    /// Children have sizes that are parts of the box's height, and it wasn't
+    /// known when they were laid out.
+    open: bool,
     /// How many of the box's children are in its flow. The others are
     /// absolutely positioned against it.
     pub(super) flow: usize,
@@ -263,11 +284,13 @@ pub(crate) struct Fit {
     pending: Vec<AbsPending>,
     /// Where in the box's notes those about its flex or grid layout are.
     notes: (usize, usize),
+    /// It makes its own block formatting context.
+    pub apart: bool,
     /// The margin below the box, when that of its last block came out.
     below: Option<Margins>,
     /// Where absolutely positioned boxes would be if they were not. The box
     /// can move after they were put on the list of their containing block.
-    pub(super) statics: Vec<(NodeId, f32, f32)>,
+    pub(super) statics: Vec<StaticAt>,
 }
 
 /// Painting layer of a box: floats paint over the in-flow blocks around
@@ -312,6 +335,24 @@ impl LineBox {
 }
 
 impl Ctx<'_> {
+    /// Pass on what laying out a box has told.
+    fn tell(&self, told: &Arc<Told>) {
+        if !told.is_empty() {
+            if let Some(t) = self.told.borrow_mut().last_mut() {
+                // What was told before comes before.
+                if !t.images.is_empty() || !t.tracks.is_empty() {
+                    let own = Told {
+                        images: std::mem::take(&mut t.images),
+                        tracks: std::mem::take(&mut t.tracks),
+                        inner: Vec::new(),
+                    };
+                    t.inner.push(Arc::new(own));
+                }
+                t.inner.push(told.clone());
+            }
+        }
+    }
+
     /// Put a box that is out of the flow on the list of what it is placed
     /// against.
     pub(crate) fn wait(&self, pending: AbsPending) {
@@ -333,6 +374,29 @@ impl Ctx<'_> {
 }
 
 impl LayoutBox {
+    /// Nothing at all.
+    pub(crate) fn blank() -> LayoutBox {
+        LayoutBox {
+            node: None,
+            kind: BoxKind::Anonymous,
+            dims: Dimensions::default(),
+            children: Kids::default(),
+            lines: Vec::new(),
+            marker: None,
+            notes: Vec::new(),
+            flex_item: None,
+            border_colors: None,
+            layer: Layer::Normal,
+            stuck: (0.0, 0.0),
+            moved: (0.0, 0.0),
+            cut: (false, false),
+            rules: Vec::new(),
+            whole: Default::default(),
+            area: None,
+            fit: Fit::default(),
+        }
+    }
+
     /// Move the box and everything in it by (`dx`, `dy`).
     pub fn translate(&mut self, dx: f32, dy: f32) {
         self.dims.content.x += dx;
@@ -351,26 +415,22 @@ impl LayoutBox {
             m.rect.y += dy;
         }
         for p in &mut self.fit.pending {
-            p.static_x += dx;
-            p.static_y += dy;
+            p.at.shift(dx, dy);
         }
         for s in &mut self.fit.statics {
-            s.1 += dx;
-            s.2 += dy;
+            s.shift(dx, dy);
         }
         for r in &mut self.rules {
             r.x += dx;
             r.y += dy;
         }
-        for c in &mut self.children {
-            c.translate(dx, dy);
-        }
-    }
-
-    fn number(&mut self, order: &[u32]) {
-        self.order = self.node.map_or(0, |n| order[n.0]);
-        for c in &mut self.children {
-            c.number(order);
+        self.children.translate(dx, dy);
+        if let Some(m) = &mut self.whole.most {
+            m.left += dx;
+            m.seen.0 += dy;
+            m.seen.1 += dy;
+            m.right += dx;
+            m.bottom += dy;
         }
     }
 
@@ -393,20 +453,27 @@ impl LayoutBox {
         if let Some(l) = self.lines.first() {
             return Some(l.baseline);
         }
-        self.children.iter().find_map(|c| c.first_baseline())
+        let mut kids = self.children.kids().iter();
+        kids.find_map(|k| Some(k.arc().first_baseline()? + k.by().1))
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct LayoutTree {
     pub root: Option<LayoutBox>,
+    /// Each element's place in the document. Boxes on the same layer are
+    /// painted in this order, wherever layout has put them.
+    pub order: std::sync::Arc<Vec<u32>>,
     pub viewport_width: f32,
     /// Height of the window the page was laid out for.
     pub viewport_height: f32,
     /// Height of the laid-out document (bottom of the root margin box).
     pub height: f32,
+    /// How far to the right the page can be seen: the window's width, or
+    /// more where something sticks out (3.9).
+    pub width: f32,
     /// How each `<img>` was sized, keyed by element.
-    pub images: std::collections::HashMap<NodeId, ImageLayoutInfo>,
+    pub images: std::collections::HashMap<NodeId, std::sync::Arc<ImageLayoutInfo>>,
     /// Loaded background images, keyed by element.
     pub backgrounds: std::collections::HashMap<NodeId, std::sync::Arc<crate::image::RgbaImage>>,
     /// Boxes whose content scrolls (`overflow: auto` or `scroll`), parents
@@ -423,8 +490,10 @@ pub struct LayoutTree {
     pub tracks: std::collections::HashMap<NodeId, (String, String)>,
     /// What `clip-path` leaves of boxes.
     pub outlines: std::collections::HashMap<NodeId, crate::style::visual::Outline>,
+    /// Elements that need a look when something moves, and all around them.
+    pub(crate) around: Arc<std::collections::HashSet<NodeId>>,
     /// Elements the mouse goes through.
-    pub intangible: std::collections::HashSet<NodeId>,
+    pub intangible: std::sync::Arc<std::collections::HashSet<NodeId>>,
 }
 
 /// A box whose content can scroll, after layout.
@@ -437,14 +506,61 @@ pub struct Scroller {
     pub offset: f32,
     /// The furthest it can scroll.
     pub max: f32,
+    /// The same from side to side: `min_x` is below 0 where the text runs
+    /// from right to left, and `max_x` is 0 there.
+    pub offset_x: f32,
+    pub min_x: f32,
+    pub max_x: f32,
+    /// Whether the reader can scroll it across and down. What is `hidden`
+    /// only scripts can move.
+    pub by_hand: (bool, bool),
+}
+
+/// Less than this sticks out of a box by rounding, not because there is more.
+const STICKS_OUT: f32 = 1.0;
+
+/// Extend `sides` (left, right) to what of `b` can be seen beside it.
+fn reach_across(b: &LayoutBox, clips: &dyn Fn(NodeId) -> bool, sides: &mut (f32, f32)) {
+    for l in &b.lines {
+        let parts = l.fragments.iter().map(|f| f.rect);
+        for r in parts.chain(l.inline_boxes.iter().map(|i| i.rect)) {
+            *sides = (sides.0.min(r.x), sides.1.max(r.right()));
+        }
+    }
+    for c in &b.children {
+        // Nothing in it reaches further, whatever cuts it off.
+        let near = |m: kids::Most| m.left >= sides.0 && m.right <= sides.1;
+        if matches!(c.layer, Layer::Fixed { .. }) || c.whole.most.is_some_and(near) {
+            continue;
+        }
+        let r = c.dims.border_box();
+        if r.width > 0.0 {
+            *sides = (sides.0.min(r.x), sides.1.max(r.right()));
+        }
+        if !c.node.is_some_and(clips) {
+            reach_across(c, clips, sides);
+        }
+    }
 }
 
 /// Measure every scrolling box and move its content up by the document's
 /// scroll offset for it.
-fn apply_box_scroll(doc: &Document, styles: &Styles, b: &mut LayoutBox, out: &mut Vec<Scroller>) {
+fn apply_box_scroll(
+    doc: &Document,
+    styles: &Styles,
+    b: &mut LayoutBox,
+    around: Around,
+    out: &mut Vec<Scroller>,
+) {
     let st = b.node.and_then(|n| styles.get(n));
     if let (Some(node), Some(st)) = (b.node, st) {
-        if st.overflow == crate::style::Overflow::Scroll {
+        let page = matches!(doc.tag(node), Some("html" | "body"));
+        let held = |o| match o {
+            Overflow::Scroll => true,
+            Overflow::Hidden => !page,
+            _ => false,
+        };
+        if held(st.overflow_x) || held(st.overflow_y) {
             let pb = b.dims.padding_box();
             let mut bottom = pb.y;
             for c in &b.children {
@@ -456,16 +572,41 @@ fn apply_box_scroll(doc: &Document, styles: &Styles, b: &mut LayoutBox, out: &mu
                 bottom = bottom.max(l.rect.bottom());
             }
             let max = (bottom + b.dims.padding.bottom - pb.bottom()).max(0.0);
+            let mut sides = (pb.x, pb.right());
+            let cut = |n| {
+                styles
+                    .get(n)
+                    .is_some_and(|s| s.overflow_x != Overflow::Visible)
+            };
+            reach_across(b, &cut, &mut sides);
+            // The padding at the end is part of what scrolls.
+            let (mut min_x, mut max_x) = if st.rtl {
+                ((sides.0 - pb.x).min(0.0), 0.0)
+            } else {
+                (0.0, (sides.1 - pb.right()).max(0.0))
+            };
+            if max_x > STICKS_OUT {
+                max_x += b.dims.padding.right;
+            } else {
+                max_x = 0.0;
+            }
+            if min_x < -STICKS_OUT {
+                min_x -= b.dims.padding.left;
+            } else {
+                min_x = 0.0;
+            }
+            let offset_x = doc.scroll_x.get(&node).copied().unwrap_or(0.0);
+            let offset_x = offset_x.clamp(min_x, max_x);
             let offset = doc
                 .scroll
                 .get(&node)
                 .copied()
                 .unwrap_or(0.0)
                 .clamp(0.0, max);
-            if offset > 0.0 {
+            if offset > 0.0 || offset_x != 0.0 {
                 let dims = b.dims;
                 let marker = b.marker.clone();
-                b.translate(0.0, -offset);
+                b.translate(-offset_x, -offset);
                 // The box itself stays; only what is inside it moves.
                 b.dims = dims;
                 b.marker = marker;
@@ -475,17 +616,68 @@ fn apply_box_scroll(doc: &Document, styles: &Styles, b: &mut LayoutBox, out: &mu
                 rect: pb,
                 offset,
                 max,
+                offset_x,
+                min_x,
+                max_x,
+                by_hand: (
+                    st.overflow_x == Overflow::Scroll,
+                    st.overflow_y == Overflow::Scroll,
+                ),
             });
         }
     }
-    for c in &mut b.children {
-        apply_box_scroll(doc, styles, c, out);
+    for i in around.of(b) {
+        apply_box_scroll(doc, styles, b.children.edit(i), around, out);
     }
 }
 
 impl LayoutTree {
+    /// Where in the document the element of a box is.
+    pub fn place(&self, b: &LayoutBox) -> u32 {
+        let of = |n: NodeId| self.order.get(n.0).copied();
+        b.node.and_then(of).unwrap_or(0)
+    }
+
     pub fn find(&self, node: NodeId) -> Option<&LayoutBox> {
         self.root.as_ref()?.find(node)
+    }
+
+    /// Where an inline element is that has no box, because there is nothing
+    /// in it and nothing beside it: at the start of the line that would be
+    /// there.
+    pub fn empty_rect(&self, doc: &Document, styles: &Styles, node: NodeId) -> Option<Rect> {
+        let st = styles.get(node)?;
+        if st.display != Display::Inline || st.hidden || !doc.is_attached(node) {
+            return None;
+        }
+        let font = st.font_size;
+        let line = |x: f32, y: f32| Rect::new(x, y, 0.0, font * 1.15);
+        // Below the box before it, or at the top of the one it is in.
+        let mut n = node;
+        loop {
+            let up = doc.flat_parent(n)?;
+            let beside = doc.flat_children(up);
+            let own = beside.iter().position(|b| *b == n).unwrap_or(0);
+            for &b in beside[..own].iter().rev() {
+                let flows = styles
+                    .get(b)
+                    .is_some_and(|s| !s.is_out_of_flow() && !s.is_floated());
+                if let Some(b) = self.find(b).filter(|_| flows) {
+                    let r = b.dims.border_box();
+                    return Some(line(b.dims.margin_box().x, r.bottom()));
+                }
+                if let Some(r) = self.inline_rects(b).last() {
+                    return Some(line(r.right(), r.y));
+                }
+            }
+            n = up;
+            if styles.get(n)?.display == Display::None {
+                return None;
+            }
+            if let Some(b) = self.find(n) {
+                return Some(line(b.dims.content.x, b.dims.content.y));
+            }
+        }
     }
 
     /// All line fragments and inline boxes belonging to an inline element.
@@ -511,7 +703,7 @@ impl LayoutTree {
 
 #[derive(Debug, Clone)]
 pub(crate) enum BuildChild {
-    Block(BuildBlock),
+    Block(Arc<BuildBlock>),
     Inline(Vec<InlineItem>),
 }
 
@@ -537,7 +729,7 @@ pub(crate) enum ItemKind {
     Replaced,
     /// An `inline-block` (or `inline-flex`, `inline-table`): a block laid
     /// out on its own and placed on the line as one box.
-    InlineBlock(Box<BuildBlock>),
+    InlineBlock(Arc<BuildBlock>),
     /// The start or end edge of an inline element with horizontal margin,
     /// padding or border: `pad` covers padding + border (inside the
     /// element's box), otherwise it is the margin (outside it).
@@ -552,6 +744,18 @@ pub(crate) enum ItemKind {
     Mark {
         block: bool,
     },
+    /// A float among the text: it goes beside the line it is met on, or
+    /// below that.
+    Float(Arc<BuildBlock>),
+    /// Where an inline element is that has nothing in it.
+    Here,
+}
+
+impl ItemKind {
+    /// It takes no room and doesn't make a line.
+    pub(crate) fn is_nothing(&self) -> bool {
+        matches!(self, ItemKind::Mark { .. } | ItemKind::Here)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -569,12 +773,40 @@ fn is_block_level(d: Display) -> bool {
     ) || d.is_table_part()
 }
 
-fn build_block(doc: &Document, styles: &Styles, node: NodeId) -> BuildBlock {
+/// The box of an element that nothing has changed in is still there.
+fn build_block(
+    doc: &Document,
+    styles: &Styles,
+    node: NodeId,
+    memo: Known<'_, '_>,
+) -> Arc<BuildBlock> {
+    if let Some(b) = memo.borrow_mut().node(node).build.clone() {
+        return b;
+    }
+    let b = Arc::new(make_block(doc, styles, node, memo));
+    memo.borrow_mut().node(node).build = Some(b.clone());
+    b
+}
+
+type Known<'a, 'm> = &'a std::cell::RefCell<&'m mut Memo>;
+
+fn make_block(doc: &Document, styles: &Styles, node: NodeId, memo: Known<'_, '_>) -> BuildBlock {
     // A form control draws its own content (a button's label included).
     // So does a drawing: its shapes are not boxes.
     // What is inside a canvas or a frame is for browsers without them.
-    let own = matches!(doc.tag(node), Some("svg" | "canvas" | "iframe"));
+    let own = doc
+        .tag(node)
+        .is_some_and(|t| t != "img" && replaced::is_replaced(t));
     if own || crate::forms::draws_itself(doc, styles, node) {
+        return BuildBlock {
+            node,
+            children: Vec::new(),
+            anon_table: false,
+            anon_cell: None,
+        };
+    }
+    let skips = |s: &ComputedStyle| s.visual.as_ref().is_some_and(|v| v.skips);
+    if styles.get(node).is_some_and(skips) {
         return BuildBlock {
             node,
             children: Vec::new(),
@@ -596,8 +828,18 @@ fn build_block(doc: &Document, styles: &Styles, node: NodeId) -> BuildBlock {
             kind: ItemKind::MarkerSpace,
         });
     }
-    collect(doc, styles, node, &[], &mut children, &mut run, blockify);
+    let to = (&mut children, &mut run);
+    collect(doc, styles, node, &[], to, blockify, memo);
     flush_run(styles, &mut children, &mut run);
+    // Something to edit has room for a line of text from the beginning.
+    if children.is_empty() && !blockify && doc.editing_host(node) == Some(node) {
+        children.push(BuildChild::Inline(vec![InlineItem {
+            source: node,
+            owner: node,
+            path: Vec::new(),
+            kind: ItemKind::Break,
+        }]));
+    }
     // Stray table parts (a row or cell whose parent isn't the matching table
     // part) get an anonymous table around each consecutive run.
     let in_table_structure = matches!(display, Some(d) if d == Display::Table || d.is_row_group() || d == Display::TableRow);
@@ -664,23 +906,23 @@ fn wrap_stray_table_parts(
             group.push(c);
         } else {
             if !group.is_empty() {
-                out.push(BuildChild::Block(BuildBlock {
+                out.push(BuildChild::Block(Arc::new(BuildBlock {
                     node,
                     children: std::mem::take(&mut group),
                     anon_table: true,
                     anon_cell: None,
-                }));
+                })));
             }
             out.push(c);
         }
     }
     if !group.is_empty() {
-        out.push(BuildChild::Block(BuildBlock {
+        out.push(BuildChild::Block(Arc::new(BuildBlock {
             node,
             children: group,
             anon_table: true,
             anon_cell: None,
-        }));
+        })));
     }
     out
 }
@@ -692,7 +934,7 @@ fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineIte
     let only_collapsible_space = run.iter().all(|it| match &it.kind {
         ItemKind::Break | ItemKind::Replaced | ItemKind::InlineBlock(_) => false,
         ItemKind::Edge { .. } | ItemKind::MarkerSpace => false,
-        ItemKind::Mark { .. } => true,
+        ItemKind::Mark { .. } | ItemKind::Here | ItemKind::Float(_) => true,
         ItemKind::Text(t) => {
             let collapses = styles
                 .get(it.owner)
@@ -704,6 +946,34 @@ fn flush_run(styles: &Styles, out: &mut Vec<BuildChild>, run: &mut Vec<InlineIte
         }
     });
     let mut items = std::mem::take(run);
+    // Floats before anything else are at the top of the first line.
+    let blank = |it: &InlineItem| match &it.kind {
+        ItemKind::Text(t) => {
+            let st = styles.get(it.owner);
+            let folds = |s: &crate::style::ComputedStyle| {
+                s.white_space.collapses_spaces() && !s.white_space.preserves_newlines()
+            };
+            t.is_empty()
+                || st.is_none_or(folds)
+                    && t.chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+        }
+        ItemKind::Edge { .. } | ItemKind::Mark { .. } | ItemKind::Here | ItemKind::Float(_) => true,
+        _ => false,
+    };
+    if items.iter().any(|i| matches!(i.kind, ItemKind::Float(_))) {
+        let mut first = true;
+        items.retain(|it| {
+            first &= blank(it);
+            match &it.kind {
+                ItemKind::Float(b) if first || only_collapsible_space => {
+                    out.push(BuildChild::Block(b.clone()));
+                    false
+                }
+                _ => true,
+            }
+        });
+    }
     if only_collapsible_space {
         // Only the marks of boxes that would be in the middle or at the end
         // of the empty line say something new.
@@ -727,7 +997,7 @@ fn flush_run_keep(
     _styles: &Styles,
     out: &mut Vec<BuildChild>,
     _run: &mut [InlineItem],
-    b: BuildBlock,
+    b: Arc<BuildBlock>,
 ) {
     out.push(BuildChild::Block(b));
 }
@@ -748,9 +1018,9 @@ fn collect(
     styles: &Styles,
     parent: NodeId,
     path: &[NodeId],
-    out: &mut Vec<BuildChild>,
-    run: &mut Vec<InlineItem>,
+    (out, run): (&mut Vec<BuildChild>, &mut Vec<InlineItem>),
     blockify: bool,
+    memo: Known<'_, '_>,
 ) {
     // A closed `<details>` shows nothing but its first `<summary>`.
     let closed = doc
@@ -775,7 +1045,7 @@ fn collect(
                     t.clone()
                 };
                 let text = match st.map(|s| s.text_transform) {
-                    Some(tt) if tt != crate::style::TextTransform::None => {
+                    Some(tt) if !tt.is_none() => {
                         let word_start = match run.last().map(|it| &it.kind) {
                             Some(ItemKind::Text(prev)) => {
                                 prev.chars().last().is_none_or(char::is_whitespace)
@@ -801,16 +1071,25 @@ fn collect(
                     _ if st.hidden => {}
                     Display::None => {}
                     // No box of its own: its children take its place.
-                    Display::Contents => collect(doc, styles, child, path, out, run, blockify),
+                    Display::Contents => {
+                        collect(doc, styles, child, path, (out, run), blockify, memo)
+                    }
                     // Floats and absolutely positioned elements are
                     // blockified and leave the line they're on: when they
                     // sit in inline content, the run around them stays one
-                    // piece and they are placed at its start.
+                    // piece.
                     _ if st.is_floated() || st.is_out_of_flow() => {
-                        if run.is_empty() && path.is_empty() {
-                            out.push(BuildChild::Block(build_block(doc, styles, child)));
+                        if st.is_floated() && !blockify {
+                            run.push(InlineItem {
+                                source: child,
+                                owner: parent,
+                                path: path.to_vec(),
+                                kind: ItemKind::Float(build_block(doc, styles, child, memo)),
+                            });
+                        } else if run.is_empty() && path.is_empty() {
+                            out.push(BuildChild::Block(build_block(doc, styles, child, memo)));
                         } else {
-                            flush_run_keep(styles, out, run, build_block(doc, styles, child));
+                            flush_run_keep(styles, out, run, build_block(doc, styles, child, memo));
                         }
                         if st.is_out_of_flow() && !blockify {
                             let block = is_block_level(st.display) && !st.inline_level;
@@ -829,12 +1108,12 @@ fn collect(
                             source: child,
                             owner: child,
                             path: path.to_vec(),
-                            kind: ItemKind::InlineBlock(Box::new(build_block(doc, styles, child))),
+                            kind: ItemKind::InlineBlock(build_block(doc, styles, child, memo)),
                         });
                     }
                     d if is_block_level(d) || blockify => {
                         flush_run(styles, out, run);
-                        out.push(BuildChild::Block(build_block(doc, styles, child)));
+                        out.push(BuildChild::Block(build_block(doc, styles, child, memo)));
                     }
                     _ => {
                         let mut p = path.to_vec();
@@ -846,7 +1125,7 @@ fn collect(
                                 path: p,
                                 kind: ItemKind::Break,
                             }),
-                            "img" | "svg" | "canvas" | "iframe" => run.push(InlineItem {
+                            t if replaced::is_replaced(t) => run.push(InlineItem {
                                 source: child,
                                 owner: child,
                                 path: p,
@@ -857,9 +1136,7 @@ fn collect(
                                 source: child,
                                 owner: child,
                                 path: path.to_vec(),
-                                kind: ItemKind::InlineBlock(Box::new(build_block(
-                                    doc, styles, child,
-                                ))),
+                                kind: ItemKind::InlineBlock(build_block(doc, styles, child, memo)),
                             }),
                             "input" | "textarea" | "select" => {
                                 let drawn = crate::forms::draws_itself(doc, styles, child);
@@ -868,9 +1145,9 @@ fn collect(
                                         source: child,
                                         owner: child,
                                         path: path.to_vec(),
-                                        kind: ItemKind::InlineBlock(Box::new(build_block(
-                                            doc, styles, child,
-                                        ))),
+                                        kind: ItemKind::InlineBlock(build_block(
+                                            doc, styles, child, memo,
+                                        )),
                                     });
                                 } else if drawn {
                                     run.push(InlineItem {
@@ -895,7 +1172,15 @@ fn collect(
                                 if has_pad {
                                     run.push(edge(true, true, &p));
                                 }
-                                collect(doc, styles, child, &p, out, run, false);
+                                let before = (out.len(), run.len());
+                                collect(doc, styles, child, &p, (out, run), false, memo);
+                                if before == (out.len(), run.len()) && !has_pad {
+                                    // Nothing in it, but it is somewhere.
+                                    run.push(InlineItem {
+                                        kind: ItemKind::Here,
+                                        ..edge(true, false, &p)
+                                    });
+                                }
                                 if has_pad {
                                     run.push(edge(false, true, &p));
                                 }
@@ -921,7 +1206,11 @@ pub(crate) struct Ctx<'a> {
     pub measurer: &'a dyn TextMeasurer,
     pub images: &'a crate::image::ImageSet,
     /// Sizing results per `<img>`; the last layout of an element wins.
-    pub image_info: std::cell::RefCell<std::collections::HashMap<NodeId, ImageLayoutInfo>>,
+    /// (and the tracks of grids) for the boxes being laid out, innermost
+    /// last.
+    pub(crate) told: std::cell::RefCell<Vec<Told>>,
+    /// What is known from the layout before, and for the next one.
+    pub(crate) memo: std::cell::RefCell<&'a mut Memo>,
     /// Floats of the block formatting contexts being laid out, innermost
     /// last.
     pub(crate) floats: std::cell::RefCell<Vec<float::FloatCtx>>,
@@ -931,8 +1220,6 @@ pub(crate) struct Ctx<'a> {
     /// Which of these lists are of boxes that fixed ones are placed
     /// against, too.
     pub(crate) holders: std::cell::RefCell<Vec<usize>>,
-    /// The sizes of each grid's columns and rows, as scripts read them.
-    pub(crate) tracks: std::cell::RefCell<std::collections::HashMap<NodeId, (String, String)>>,
     /// The tracks that subgrids lie in.
     pub(crate) subgrids: std::cell::RefCell<std::collections::HashMap<NodeId, grid::Subgrid>>,
     /// Inline-blocks placed by `inline::layout_lines`, waiting for the box
@@ -949,8 +1236,11 @@ pub(crate) struct Ctx<'a> {
     pub(crate) heights: std::cell::RefCell<Vec<Option<f32>>>,
     /// The content height the next box laid out must have.
     pub(crate) given: std::cell::Cell<Option<(NodeId, f32)>>,
+    /// The box that is laid out as a whole again because its height is known
+    /// now.
+    pub(crate) again: std::cell::Cell<Option<NodeId>>,
     /// What [`Ctx::mark`] was told since the box around it asked.
-    pub(crate) marked: std::cell::RefCell<Vec<(NodeId, f32, f32)>>,
+    pub(crate) marked: std::cell::RefCell<Vec<StaticAt>>,
     /// The next box laid out is a block in the normal flow of another.
     pub(crate) in_flow: std::cell::Cell<bool>,
     /// How many more boxes may be arranged again for another height, and how
@@ -962,6 +1252,9 @@ pub(crate) struct Ctx<'a> {
     /// level its boxes are nested.
     pub(crate) widths: std::cell::RefCell<std::collections::HashMap<WidthKey, f32>>,
     pub(crate) regrids: std::cell::Cell<u32>,
+    /// The next height given by [`fit_height`] isn't one that percentages
+    /// can be of.
+    pub(crate) soft: std::cell::Cell<bool>,
 }
 
 /// What a measured width belongs to.
@@ -994,6 +1287,8 @@ impl WidthKey {
             ItemKind::MarkerSpace => 4,
             ItemKind::Edge { start, pad } => 5 + start as u8 + 2 * pad as u8,
             ItemKind::Mark { .. } => 9,
+            ItemKind::Here => 10,
+            ItemKind::Float(_) => 10,
         };
         Some(WidthKey::Run(first.source, kind, items.len(), max))
     }
@@ -1006,9 +1301,8 @@ const MAX_REFITS: u32 = 50_000;
 /// position (where it would have been in normal flow).
 #[derive(Clone, Debug)]
 pub(crate) struct AbsPending {
-    pub block: BuildBlock,
-    pub static_x: f32,
-    pub static_y: f32,
+    pub block: Arc<BuildBlock>,
+    pub at: StaticAt,
 }
 
 impl Ctx<'_> {
@@ -1019,6 +1313,14 @@ impl Ctx<'_> {
 
     /// A width from [`Ctx::widths`], measured first if it isn't there yet.
     pub(crate) fn width_of(&self, key: Option<WidthKey>, measure: impl FnOnce() -> f32) -> f32 {
+        if let Some(WidthKey::Box(n, 0, max)) = key {
+            let known = self.memo.borrow_mut().node(n).widths[usize::from(max)];
+            return known.unwrap_or_else(|| {
+                let w = measure();
+                self.memo.borrow_mut().node(n).widths[usize::from(max)] = Some(w);
+                w
+            });
+        }
         if let Some(w) = key.and_then(|k| self.widths.borrow().get(&k).copied()) {
             return w;
         }
@@ -1033,19 +1335,13 @@ impl Ctx<'_> {
     /// block whose height is known.
     pub(crate) fn known_height(&self, s: &Size) -> Option<f32> {
         match s {
-            Size::Auto => None,
+            Size::Auto | Size::Key(_) | Size::FitIn(_) => None,
             Size::Px(h) => Some(*h),
             Size::Percent(_) | Size::Calc(..) | Size::Math(_) => {
                 let around = self.heights.borrow().last().copied().flatten()?;
                 s.resolve_size(around)
             }
         }
-    }
-
-    /// `h` within `min-height` and `max-height`.
-    pub(crate) fn clamp_height(&self, st: &ComputedStyle, h: f32) -> f32 {
-        let h = self.known_height(&st.max_height).map_or(h, |m| h.min(m));
-        self.known_height(&st.min_height).map_or(h, |m| h.max(m))
     }
 
     /// The inline-blocks placed since `mark`.
@@ -1059,19 +1355,35 @@ impl Ctx<'_> {
     /// CoGgg draws.
     /// Where an absolutely positioned element would have been, now that the
     /// line it is in is known.
-    pub fn mark(&self, n: NodeId, x: f32, y: f32) {
-        self.marked.borrow_mut().push((n, x, y));
+    pub fn mark(&self, at: StaticAt) {
+        self.marked.borrow_mut().push(at);
         for list in self.abs.borrow_mut().iter_mut().rev() {
-            if let Some(p) = list.iter_mut().rev().find(|p| p.block.node == n) {
-                (p.static_x, p.static_y) = (x, y);
+            if let Some(p) = list.iter_mut().rev().find(|p| p.block.node == at.node) {
+                p.at = at;
                 return;
             }
         }
     }
 
     pub fn is_image(&self, n: NodeId) -> bool {
-        matches!(self.doc.tag(n), Some("img" | "svg" | "canvas" | "iframe"))
+        self.doc.tag(n).is_some_and(replaced::is_replaced)
             || crate::forms::draws_itself(self.doc, self.styles, n)
+    }
+
+    /// Whether it keeps its own size where other boxes fill the space they
+    /// are given: pictures and the like do, and the small controls.
+    pub fn keeps_size(&self, n: NodeId) -> bool {
+        self.doc.tag(n).is_some_and(replaced::is_replaced) || self.is_small_control(n)
+    }
+
+    /// Boxes to tick and the like, which are as large as the browser makes
+    /// them.
+    pub fn is_small_control(&self, n: NodeId) -> bool {
+        use crate::forms::{control_type, draws_itself, ControlType as T};
+        matches!(
+            control_type(self.doc, n),
+            Some(T::Checkbox | T::Radio | T::Color)
+        ) && draws_itself(self.doc, self.styles, n)
     }
 
     /// Size an image and remember the result for the inspector.
@@ -1082,13 +1394,24 @@ impl Ctx<'_> {
         forced: Option<f32>,
     ) -> ImageLayoutInfo {
         let tag = self.doc.tag(n);
-        let info = if matches!(tag, Some("img" | "svg" | "canvas" | "iframe")) {
+        let info = if tag.is_some_and(replaced::is_replaced) {
             replaced::size_image(self, n, cb_width, forced)
         } else {
-            control::size_control(self, n, cb_width, forced)
+            let mut info = control::size_control(self, n, cb_width, forced);
+            let st = self.style(n);
+            let c = st.contained();
+            if c.width && forced.is_none() && st.width == Size::Auto {
+                info.width = c.own.0.unwrap_or(0.0);
+            }
+            if c.height && st.height == Size::Auto {
+                info.height = c.own.1.unwrap_or(0.0);
+            }
+            info
         };
         if cb_width.is_some() || forced.is_some() {
-            self.image_info.borrow_mut().insert(n, info.clone());
+            if let Some(t) = self.told.borrow_mut().last_mut() {
+                t.images.push((n, Arc::new(info.clone())));
+            }
         }
         info
     }
@@ -1132,17 +1455,41 @@ impl Ctx<'_> {
 /// Lay out the document for a viewport `(width, height)`.
 pub fn layout_document(
     doc: &Document,
-    styles: &Styles,
+    styles: &Arc<Styles>,
     viewport: (f32, f32),
     measurer: &dyn TextMeasurer,
     images: &crate::image::ImageSet,
 ) -> LayoutTree {
+    layout_again(
+        doc,
+        styles,
+        viewport,
+        measurer,
+        images,
+        &mut Memo::default(),
+    )
+}
+
+/// The same, with what `memo` has of the layout before: only what has
+/// changed is laid out again (4.0).
+pub fn layout_again(
+    doc: &Document,
+    styles: &Arc<Styles>,
+    viewport: (f32, f32),
+    measurer: &dyn TextMeasurer,
+    images: &crate::image::ImageSet,
+    memo: &mut Memo,
+) -> LayoutTree {
+    let letters = measurer as *const dyn TextMeasurer as *const () as usize;
+    memo.prepare(doc, styles, viewport, letters, images);
+    let styles = &**styles;
     let viewport_width = viewport.0;
     let Some(html) = doc.document_element() else {
         return LayoutTree {
             root: None,
             viewport_width,
             viewport_height: viewport.1,
+            width: viewport_width,
             height: 0.0,
             images: Default::default(),
             backgrounds: Default::default(),
@@ -1153,6 +1500,8 @@ pub fn layout_document(
             outlines: Default::default(),
             tracks: Default::default(),
             intangible: Default::default(),
+            order: Default::default(),
+            around: Default::default(),
         };
     };
     let ctx = Ctx {
@@ -1160,12 +1509,12 @@ pub fn layout_document(
         styles,
         measurer,
         images,
-        image_info: Default::default(),
+        told: std::cell::RefCell::new(vec![Told::default()]),
+        memo: std::cell::RefCell::new(&mut *memo),
         floats: Default::default(),
         abs: Default::default(),
         holders: Default::default(),
         subgrids: Default::default(),
-        tracks: Default::default(),
         inline_blocks: Default::default(),
         quirks: doc.quirks_mode(),
         plain: ComputedStyle {
@@ -1175,13 +1524,15 @@ pub fn layout_document(
         viewport,
         heights: std::cell::RefCell::new(vec![Some(viewport.1)]),
         given: Default::default(),
+        again: Default::default(),
         in_flow: Default::default(),
         marked: Default::default(),
         refits: std::cell::Cell::new(MAX_REFITS),
         widths: Default::default(),
         regrids: Default::default(),
+        soft: Default::default(),
     };
-    let build = build_block(doc, styles, html);
+    let build = build_block(doc, styles, html, &ctx.memo);
     let mut root = layout_block(&ctx, &build, 0.0, viewport_width, 0.0, 0, None);
     root.notes.insert(
         0,
@@ -1190,49 +1541,76 @@ pub fn layout_document(
             px(viewport_width)
         ),
     );
-    let (turned, outlines) = moves::apply(styles, &mut root);
-    let mut order = vec![0; doc.nodes.len()];
-    for (i, n) in doc.flat_descendants(doc.root()).into_iter().enumerate() {
-        order[n.0] = i as u32;
-    }
-    root.number(&order);
+    let told = ctx.told.take();
+    drop(ctx);
+    // Everything goes where it belongs. From here on boxes are changed only
+    // on the way to those that need it.
+    let mut root = root;
+    let around = Around(&memo.around);
+    let (turned, outlines) = moves::apply(styles, &mut root, around);
     let mut scrollers = Vec::new();
-    apply_box_scroll(doc, styles, &mut root, &mut scrollers);
+    apply_box_scroll(doc, styles, &mut root, around, &mut scrollers);
     let mut clips = std::collections::HashMap::new();
-    root.walk(&mut |b| {
+    around.walk(&root, &mut |b| {
         let Some(n) = b.node else { return };
         // `hidden` on the page itself is about the window, not about the
         // box: a body without height still shows its positioned content.
         let page = matches!(doc.tag(n), Some("html" | "body"));
-        let cuts = match styles.get(n).map_or(Overflow::Visible, |s| s.overflow) {
+        let cuts = match styles.get(n).map_or(Overflow::Visible, |s| s.overflow()) {
             Overflow::Visible => false,
             Overflow::Hidden | Overflow::Clip => !page,
             Overflow::Scroll => true,
         };
         if cuts {
-            clips.insert(n, b.dims.padding_box());
+            let mut r = b.dims.padding_box();
+            // `clip` on one axis leaves the other alone.
+            if let Some(s) = styles.get(n).filter(|_| !page) {
+                if s.overflow_x == Overflow::Visible {
+                    (r.x, r.width) = (r.x - ENDLESS, r.width + 2.0 * ENDLESS);
+                }
+                if s.overflow_y == Overflow::Visible {
+                    (r.y, r.height) = (r.y - ENDLESS, r.height + 2.0 * ENDLESS);
+                }
+            }
+            clips.insert(n, r);
         }
     });
     // Content can reach further down than the root element itself, for
     // instance on a page with `html { height: 100% }`.
     let mut height = root.dims.margin_box().bottom();
     reach(&root, &clips, &mut height);
+    // And further to the right than the window, unless the page forbids it.
+    let shut = |n: Option<NodeId>| {
+        let o = n.and_then(|n| styles.get(n)).map(|s| s.overflow_x);
+        matches!(o, Some(Overflow::Hidden | Overflow::Clip))
+    };
+    let mut width = viewport_width;
+    if !shut(doc.document_element()) && !shut(doc.body()) {
+        let mut sides = (0.0, root.dims.border_box().right().max(viewport_width));
+        reach_across(&root, &|n| clips.contains_key(&n), &mut sides);
+        if sides.1 > viewport_width + STICKS_OUT {
+            width = sides.1;
+        }
+    }
+    let (mut sizes, mut tracks) = Default::default();
+    for t in &told {
+        t.read(&mut sizes, &mut tracks);
+    }
     let mut tree = LayoutTree {
         turned,
         outlines,
-        tracks: ctx.tracks.take(),
+        tracks,
         sticky: false,
-        intangible: (0..doc.nodes.len())
-            .map(NodeId)
-            .filter(|&n| styles.get(n).is_some_and(|s| s.untouchable || s.invisible))
-            .collect(),
+        intangible: memo.intangible.clone(),
+        order: memo.order.clone(),
         clips,
         scrollers,
         root: Some(root),
         viewport_width,
         viewport_height: viewport.1,
         height,
-        images: ctx.image_info.into_inner(),
+        width,
+        images: sizes,
         backgrounds: images
             .backgrounds
             .iter()
@@ -1241,10 +1619,52 @@ pub fn layout_document(
                 _ => None,
             })
             .collect(),
+        around: Default::default(),
     };
-    tree.stick(doc, styles, 0.0, viewport.1);
+    tree.around = Arc::new(memo.around.clone());
+    tree.stick(doc, styles, (0.0, 0.0), viewport);
     tree
 }
+
+/// The elements that need a look after layout, and all that they are in.
+#[derive(Clone, Copy)]
+pub(crate) struct Around<'a>(&'a std::collections::HashSet<NodeId>);
+
+impl Around<'_> {
+    /// Whether one of them is `b` or in it.
+    pub fn has(self, b: &LayoutBox) -> bool {
+        match b.node {
+            Some(n) => self.0.contains(&n),
+            None => {
+                b.children.iter().any(|c| self.has(c))
+                    || (b.lines.iter())
+                        .flat_map(|l| &l.fragments)
+                        .any(|f| self.0.contains(&f.owner))
+            }
+        }
+    }
+
+    /// Those of a box's children, by their number.
+    pub fn of(self, b: &LayoutBox) -> Vec<usize> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let all = b.children.iter().enumerate();
+        all.filter(|(_, c)| self.has(c)).map(|(i, _)| i).collect()
+    }
+
+    pub fn walk(self, b: &LayoutBox, f: &mut dyn FnMut(&LayoutBox)) {
+        if self.has(b) {
+            f(b);
+            for c in &b.children {
+                self.walk(c, f);
+            }
+        }
+    }
+}
+
+/// Further than any page reaches.
+const ENDLESS: f32 = 1e6;
 
 /// Extend `bottom` to the lowest edge in `b` that can be scrolled to.
 fn reach(b: &LayoutBox, clips: &std::collections::HashMap<NodeId, Rect>, bottom: &mut f32) {
@@ -1259,7 +1679,10 @@ fn reach(b: &LayoutBox, clips: &std::collections::HashMap<NodeId, Rect>, bottom:
         *bottom = bottom.max(l.rect.bottom());
     }
     for c in &b.children {
-        reach(c, clips, bottom);
+        // Nothing in it reaches further, whatever cuts it off.
+        if c.whole.most.is_none_or(|m| m.bottom > *bottom) {
+            reach(c, clips, bottom);
+        }
     }
 }
 
@@ -1285,14 +1708,36 @@ impl Margins {
 /// `clip` doesn't, and what `<body>` says is meant for the window, unless
 /// `<html>` says something too.
 fn holds_flow(ctx: &Ctx, node: NodeId, st: &ComputedStyle) -> bool {
-    if !matches!(st.overflow, Overflow::Hidden | Overflow::Scroll) {
+    if st.contained().flow || shares_height(ctx, node, st) {
+        return true;
+    }
+    if !matches!(st.overflow(), Overflow::Hidden | Overflow::Scroll) {
         return false;
     }
     let html = match ctx.doc.tag(node) {
         Some("body") => ctx.doc.parent(node),
         _ => None,
     };
-    html.is_none_or(|h| ctx.style(h).overflow != Overflow::Visible)
+    html.is_none_or(|h| ctx.style(h).overflow() != Overflow::Visible)
+}
+
+/// Whether the content of a block can be elsewhere than at its top: that of
+/// a button is in the middle, and `align-content` can say so of others.
+fn shares_height(ctx: &Ctx, node: NodeId, st: &ComputedStyle) -> bool {
+    is_button(ctx, node)
+        || st.align_content != crate::style::ContentAlign::Normal
+            && matches!(st.display, Display::Block | Display::ListItem)
+}
+
+/// How far down the content of such a block is, with `free` pixels left
+/// beside it.
+fn place_down(ctx: &Ctx, node: NodeId, st: &ComputedStyle, free: f32) -> f32 {
+    use crate::style::ContentAlign as A;
+    if st.align_content == A::Normal && is_button(ctx, node) {
+        return free / 2.0;
+    }
+    let safety = st.safeties.of(crate::style::Property::AlignContent);
+    align::content(st.align_content, safety, align::Sides::DOWN, free, 1).0
 }
 
 /// Whether the margins of what is in this block of the normal flow can't
@@ -1314,8 +1759,7 @@ fn is_open(st: &ComputedStyle, side: usize, cb_w: f32) -> bool {
 }
 
 fn only_marks(items: &[InlineItem]) -> bool {
-    let mark = |i: &InlineItem| matches!(i.kind, ItemKind::Mark { .. });
-    items.iter().all(mark)
+    items.iter().all(|i| i.kind.is_nothing())
 }
 
 /// The margin above a block, with those of its first blocks that come out
@@ -1332,6 +1776,8 @@ fn margin_above(ctx: &Ctx, b: &BuildBlock, cb_w: f32, depth: usize) -> (Margins,
         return (all, None);
     }
     let mut floats = false;
+    // Percentages are of the block's own width.
+    let mut inner = None;
     for c in &b.children {
         let c = match c {
             BuildChild::Block(c) => c,
@@ -1352,15 +1798,17 @@ fn margin_above(ctx: &Ctx, b: &BuildBlock, cb_w: f32, depth: usize) -> (Margins,
                 return (all, None);
             }
         }
-        match margin_above(ctx, c, cb_w, depth + 1) {
+        let inner = *inner.get_or_insert_with(|| size::block_width(ctx, b, cb_w, depth));
+        match margin_above(ctx, c, inner, depth + 1) {
             (_, Some(m)) => all = all.and(m),
             (m, None) => return (all.and(m), None),
         }
     }
     let empty = st.display != Display::ListItem
         && is_open(st, 2, cb_w)
-        && matches!(st.height, Size::Auto | Size::Px(0.0))
-        && matches!(st.min_height, Size::Auto | Size::Px(0.0));
+        && st.aspect_ratio.is_none()
+        && ctx.no_height(&st.height)
+        && ctx.no_height(&st.min_height);
     (all, empty.then(|| all.and(own(2))))
 }
 
@@ -1390,10 +1838,116 @@ pub(crate) fn layout_block(
     depth: usize,
     forced_width: Option<(f32, String)>,
 ) -> LayoutBox {
+    lay(ctx, b, (cb_x, y), cb_w, depth, forced_width).into_box()
+}
+
+/// Whether floats outside of a box have nothing to do with what is in it.
+fn keeps_floats(ctx: &Ctx, b: &BuildBlock, st: &ComputedStyle, forced: bool) -> bool {
+    is_button(ctx, b.node)
+        || st.inline_level
+        || st.flow_root
+        || forced
+        || st.is_floated()
+        || st.is_out_of_flow()
+        || holds_flow(ctx, b.node, st)
+        || matches!(st.display, Display::Flex | Display::Grid | Display::Table)
+        || st.visual.as_ref().is_some_and(|v| v.columns.is_some())
+        || ctx.is_image(b.node)
+}
+
+/// Lay out a box at `at`, or take the one that is kept from the last time
+/// if nothing about it is new ([`memo`]).
+fn lay(
+    ctx: &Ctx,
+    b: &BuildBlock,
+    at: (f32, f32),
+    cb_w: f32,
+    depth: usize,
+    forced: Option<(f32, String)>,
+) -> Kid {
+    let itself = |forced| Kid::new(lay_out(ctx, b, at.0, cb_w, at.1, depth, forced));
+    if b.anon_table
+        || b.anon_cell.is_some()
+        || depth == 0
+        || ctx.refits.get() == 0
+        || ctx.subgrids.borrow().contains_key(&b.node)
+    {
+        return itself(forced);
+    }
+    let floats = || ctx.floats.borrow().last().map_or(0, |f| f.boxes.len());
+    let apart = keeps_floats(ctx, b, ctx.style(b.node), forced.is_some());
+    if !apart && floats() > 0 {
+        return itself(forced);
+    }
+    let given = ctx.given.take();
+    let key = memo::Key {
+        width: cb_w,
+        given: given.filter(|g| g.0 == b.node).map(|g| g.1),
+        in_flow: ctx.in_flow.take(),
+        height: ctx.heights.borrow().last().copied().flatten(),
+        depth,
+        regrids: ctx.regrids.get(),
+        forced,
+    };
+    let known = {
+        let mut memo = ctx.memo.borrow_mut();
+        let all = memo.node(b.node).entries.iter();
+        all.rev().find(|e| e.key == key).cloned()
+    };
+    if let Some(e) = known {
+        let by = (at.0 - e.at.0, at.1 - e.at.1);
+        ctx.tell(&e.told);
+        for p in &e.waits {
+            let mut p = p.clone();
+            p.at.shift(by.0, by.1);
+            ctx.wait(p);
+        }
+        return Kid::shared(e.made.clone(), by);
+    }
+
+    let waiting: Vec<usize> = ctx.abs.borrow().iter().map(Vec::len).collect();
+    let before = (floats(), ctx.marked.borrow().len(), ctx.inline_mark());
+    ctx.given.set(given);
+    ctx.in_flow.set(key.in_flow);
+    ctx.told.borrow_mut().push(Told::default());
+    let mut lb = lay_out(ctx, b, at.0, cb_w, at.1, depth, key.forced.clone());
+    let told = Arc::new(ctx.told.borrow_mut().pop().unwrap_or_default());
+    ctx.tell(&told);
+    let after = (floats(), ctx.marked.borrow().len(), ctx.inline_mark());
+    if before != after {
+        return Kid::new(lb);
+    }
+    let waits = (ctx.abs.borrow().iter().zip(waiting))
+        .flat_map(|(list, n)| list[n..].to_vec())
+        .collect();
+    let mut memo = ctx.memo.borrow_mut();
+    memo.count += 1;
+    lb.fit.tag = memo.count;
+    let kid = Kid::new(lb);
+    memo.node(b.node).keep(Arc::new(memo::Entry {
+        key,
+        made: kid.arc().clone(),
+        at,
+        told,
+        waits,
+    }));
+    kid
+}
+
+fn lay_out(
+    ctx: &Ctx,
+    b: &BuildBlock,
+    cb_x: f32,
+    cb_w: f32,
+    y: f32,
+    depth: usize,
+    forced_width: Option<(f32, String)>,
+) -> LayoutBox {
     let given_h = ctx.given.take().filter(|g| g.0 == b.node).map(|g| g.1);
     let in_flow = ctx.in_flow.take();
     if b.anon_table {
-        return table::layout_table(
+        ctx.floats.borrow_mut().push(Default::default());
+        let lb = table::layout_table(
             ctx,
             table::TableSrc::Anonymous {
                 parent: b.node,
@@ -1405,10 +1959,14 @@ pub(crate) fn layout_block(
             depth,
             None,
         );
+        ctx.floats.borrow_mut().pop();
+        return lb;
     }
     let st = ctx.box_style(b);
     if st.display == Display::Table && !ctx.is_image(b.node) {
-        return table::layout_table(
+        // Floats outside have nothing to do with what is in a table.
+        ctx.floats.borrow_mut().push(Default::default());
+        let lb = table::layout_table(
             ctx,
             table::TableSrc::Element(b),
             cb_x,
@@ -1417,6 +1975,8 @@ pub(crate) fn layout_block(
             depth,
             forced_width,
         );
+        ctx.floats.borrow_mut().pop();
+        return lb;
     }
     // The width rules, the height rules and the notes about a child run in
     // closures of their own, so their temporaries live in short-lived stack
@@ -1425,6 +1985,7 @@ pub(crate) fn layout_block(
     #[allow(clippy::redundant_closure_call)]
     let (mut notes, pad, border, margin, replaced, content_w) = (|| {
         let mut notes = Vec::new();
+        let sz = st.sizes(cb_w);
 
         let pad: [f32; 4] =
             std::array::from_fn(|i| st.padding[i].resolve_size(cb_w).unwrap_or(0.0));
@@ -1432,6 +1993,8 @@ pub(crate) fn layout_block(
         let mut margin: [Option<f32>; 4] = std::array::from_fn(|i| st.margin[i].resolve(cb_w));
         let horiz_extra = pad[1] + pad[3] + border[1] + border[3];
 
+        let room = (cb_w, size::free_width(st, cb_w));
+        let mut by_ratio = false;
         // Replaced element: the image sizing rules give the content size.
         let replaced = if ctx.is_image(b.node) {
             // The space for its content, once its own edges are taken off.
@@ -1450,7 +2013,9 @@ pub(crate) fn layout_block(
         } else if forced_width.is_some() {
             None
         } else {
-            st.width.resolve_size(cb_w).or_else(|| width_from_ratio(st))
+            let set = size::width_for(ctx, b, &sz.width, room, depth);
+            by_ratio = set.is_none() && st.aspect_ratio.is_some();
+            set.or_else(|| size::width_from_height(ctx, b, &sz, cb_w, depth))
         };
         let mut content_w;
         match (explicit_w, &forced_width) {
@@ -1487,17 +2052,16 @@ pub(crate) fn layout_block(
                         px(cb_w)
                     ),
                     Size::Px(_) => format!("Width {}: set by the width property", px(w)),
+                    s => format!("Width {}: width is {}", px(w), fmt_size(s, "auto")),
                 });
             }
-            (None, None) if st.width_keyword.is_some() || is_button(ctx, b.node) => {
-                content_w = content_width(ctx, b, cb_w, depth);
-                notes.push(match st.width_keyword {
-                    Some(k) => format!("Width {}: {} of its content", px(content_w), k.css()),
-                    None => format!(
-                        "Width {}: a button with width auto is as wide as its content needs",
-                        px(content_w)
-                    ),
-                });
+            (None, None) if is_button(ctx, b.node) => {
+                let fit = Size::Key(SizeKey::Fit);
+                content_w = size::width_for(ctx, b, &fit, room, depth).unwrap_or(0.0);
+                notes.push(format!(
+                    "Width {}: a button with width auto is as wide as its content needs",
+                    px(content_w)
+                ));
             }
             (None, None) => {
                 let ml = margin[3].unwrap_or(0.0);
@@ -1514,42 +2078,31 @@ pub(crate) fn layout_block(
             }
         }
         let mut clamped = false;
-        if let Some(mx) = st
-            .max_width
-            .resolve_size(cb_w)
-            .filter(|_| forced_width.is_none())
-        {
-            if content_w > mx {
+        if forced_width.is_none() && replaced.is_none() {
+            let w = size::clamp_width(ctx, b, &sz, content_w, room, by_ratio, depth);
+            if w != content_w {
                 notes.push(format!(
-                    "max-width clamps the width from {} to {}",
+                    "{} the width from {} to {}",
+                    if w < content_w {
+                        "max-width clamps"
+                    } else {
+                        "min-width raises"
+                    },
                     px(content_w),
-                    px(mx)
+                    px(w)
                 ));
-                content_w = mx;
-                clamped = true;
-            }
-        }
-        if let Some(mn) = st
-            .min_width
-            .resolve_size(cb_w)
-            .filter(|_| forced_width.is_none() && replaced.is_none())
-        {
-            if content_w < mn {
-                notes.push(format!(
-                    "min-width raises the width from {} to {}",
-                    px(content_w),
-                    px(mn)
-                ));
-                content_w = mn;
+                content_w = w;
                 clamped = true;
             }
         }
         if (explicit_w.is_some() && forced_width.is_none())
             || clamped
-            || (forced_width.is_none() && (st.width_keyword.is_some() || is_button(ctx, b.node)))
+            || (forced_width.is_none() && is_button(ctx, b.node))
         {
             let used = content_w + horiz_extra;
             match (margin[3], margin[1]) {
+                // Nothing for a float.
+                _ if st.is_floated() => {}
                 (None, None) => {
                     let each = ((cb_w - used) / 2.0).max(0.0);
                     margin[3] = Some(each);
@@ -1560,7 +2113,7 @@ pub(crate) fn layout_block(
                     ));
                 }
                 (None, Some(r)) => {
-                    let l = cb_w - used - r;
+                    let l = (cb_w - used - r).max(0.0);
                     margin[3] = Some(l);
                     notes.push(format!(
                         "margin-left is auto and takes the remaining {}",
@@ -1568,7 +2121,7 @@ pub(crate) fn layout_block(
                     ));
                 }
                 (Some(l), None) => {
-                    let r = cb_w - used - l;
+                    let r = (cb_w - used - l).max(0.0);
                     margin[1] = Some(r);
                     notes.push(format!(
                         "margin-right is auto and takes the remaining {}",
@@ -1585,9 +2138,15 @@ pub(crate) fn layout_block(
     let x = cb_x + margin[3] + border[3] + pad[3];
     let content_y = y + margin[0] + border[0] + pad[0];
     // The content height, when it doesn't depend on the content.
+    let sz = st.sizes(cb_w);
+    let set_h = ctx.height_for(st, &sz.height, cb_w);
+    let ratio_h = match set_h.is_none() && replaced.is_none() {
+        true => size::ratio_height(st, cb_w, content_w),
+        false => None,
+    };
     let definite_h = given_h.or_else(|| {
-        ctx.known_height(&st.height)
-            .map(|h| ctx.clamp_height(st, h))
+        let h = set_h.or(ratio_h)?;
+        Some(ctx.clamp_height(st, &sz, h, h, cb_w))
     });
 
     // A block formatting context keeps its own floats; a positioned box is
@@ -1619,7 +2178,9 @@ pub(crate) fn layout_block(
     ctx.heights.borrow_mut().push(definite_h);
 
     let mut flow_notes = (0, 0);
-    let mut children = Vec::new();
+    let mut natural = None;
+    let mut areas: Vec<(NodeId, [f32; 4])> = Vec::new();
+    let mut children = Kids::default();
     let mut lines = Vec::new();
     let mut cursor = content_y;
     // What is in a block of the normal flow can share its margins.
@@ -1639,42 +2200,32 @@ pub(crate) fn layout_block(
     if let Some(c) = columns {
         let at = Rect::new(x, content_y, content_w, 0.0);
         let out = columns::layout_columns(ctx, b, st, c, at, definite_h, depth);
-        children = out.children;
+        children = out.children.into();
         rules = out.rules;
         cursor = content_y + out.height;
         notes.extend(out.notes);
     } else if is_grid {
-        let mut out = grid::layout_grid(ctx, b, x, content_y, content_w, definite_h, depth);
-        for c in &mut out.children {
-            place_positioned_item(ctx, c, content_w);
-        }
-        children = out.children;
+        let out = grid::layout_grid(ctx, b, x, content_y, content_w, definite_h, depth);
+        natural = Some(out.natural);
+        children = out.children.into();
+        areas = out.areas;
         cursor = content_y + out.content_height;
         flow_notes = (notes.len(), out.notes.len());
         notes.extend(out.notes);
     } else if is_flex {
         let at = Rect::new(x, content_y, content_w, 0.0);
         let mut out = flex::layout_flex(ctx, b, at, definite_h, depth, Vec::new());
+        natural = Some(out.natural);
         for c in &mut out.children {
             place_positioned_item(ctx, c, content_w);
         }
-        children = out.children;
+        children = out.children.into();
         cursor = content_y + out.content_height;
         flow_notes = (notes.len(), out.notes.len());
         notes.extend(out.notes);
     }
 
-    let mut statics: Vec<(NodeId, f32, f32)> = Vec::new();
-    if is_flex {
-        for c in &b.children {
-            match c {
-                BuildChild::Block(c) if !c.anon_table && ctx.style(c.node).is_out_of_flow() => {
-                    statics.push((c.node, x, content_y));
-                }
-                _ => {}
-            }
-        }
-    }
+    let mut statics: Vec<StaticAt> = Vec::new();
     for child in b.children.iter().filter(|_| !is_flex && columns.is_none()) {
         match child {
             BuildChild::Block(cb) => {
@@ -1685,13 +2236,16 @@ pub(crate) fn layout_block(
                 if !cb.anon_table && cst.is_out_of_flow() {
                     // Laid out once its containing block is done; fixed
                     // boxes belong to the root.
-                    let pending = AbsPending {
-                        block: cb.clone(),
-                        static_x: x,
-                        static_y: cursor,
+                    let at = StaticAt {
+                        w: content_w,
+                        across: Put::at(if st.rtl { 1.0 } else { 0.0 }),
+                        ..StaticAt::point(cb.node, x, cursor)
                     };
-                    ctx.wait(pending);
-                    statics.push((cb.node, x, cursor));
+                    ctx.wait(AbsPending {
+                        block: cb.clone(),
+                        at,
+                    });
+                    statics.push(at);
                     continue;
                 }
                 if !cb.anon_table && cst.is_floated() {
@@ -1699,7 +2253,7 @@ pub(crate) fn layout_block(
                     continue;
                 }
                 #[allow(clippy::redundant_closure_call)]
-                let (y_start, cx, cw, clearance_note, collapsed, empty) = (|| {
+                let (y_start, cmt, by_floats, clearance_note, collapsed, empty) = (|| {
                     let cmt = if cb.anon_table {
                         0.0
                     } else {
@@ -1748,39 +2302,43 @@ pub(crate) fn layout_block(
                     // beside floats rather than under them.
                     let child_bfc = cb.anon_table
                         || cst.flow_root
+                        || ctx.is_image(cb.node)
+                        || is_button(ctx, cb.node)
                         || holds_flow(ctx, cb.node, cst)
+                        || cst.visual.as_ref().is_some_and(|v| v.columns.is_some())
                         || matches!(cst.display, Display::Flex | Display::Grid | Display::Table);
-                    let (cx, cw) = if child_bfc {
-                        let (off, w) = ctx.float_band(top, 1.0, x, content_w);
-                        (x + off, w)
-                    } else {
-                        (x, content_w)
-                    };
-                    (y_start, cx, cw, clearance_note, collapsed, empty)
-                })();
-                ctx.in_flow.set(true);
-                let mut lb = layout_block(ctx, cb, cx, cw, y_start, depth + 1, None);
-                if st.rtl {
+                    let by_floats =
+                        child_bfc && ctx.float_band(top, 1.0, x, content_w).1 < content_w;
+                    (y_start, cmt, by_floats, clearance_note, collapsed, empty)
+                })(
+                );
+                let (mut kid, beside) = if by_floats {
+                    lay_beside(ctx, cb, (x, y_start, cmt), content_w, st.rtl, depth + 1)
+                } else {
+                    ctx.in_flow.set(true);
+                    (lay(ctx, cb, (x, y_start), content_w, depth + 1, None), None)
+                };
+                let dims = kid.arc().dims;
+                if st.rtl && beside.is_none() {
                     // Blocks begin at the right.
-                    let dx = cx + cw - lb.dims.margin_box().right();
+                    let dx = x + content_w - (dims.margin_box().right() + kid.by().0);
                     if dx.abs() > 0.01 {
-                        lb.translate(dx, 0.0);
+                        kid.translate(dx, 0.0);
                     }
                 }
                 #[allow(clippy::redundant_closure_call)]
                 (|| {
-                    if cw < content_w - 0.5 {
-                        lb.notes.push(format!(
+                    let mut told: Vec<String> = Vec::new();
+                    if let Some(w) = beside {
+                        told.push(format!(
                             "Placed beside floats: it makes its own formatting context, so it gets the {} left between them",
-                            px(cw)
+                            px(w)
                         ));
                     }
-                    if let Some(n) = clearance_note {
-                        lb.notes.push(n);
-                    }
+                    told.extend(clearance_note);
                     if let Some((a, b2, c)) = collapsed {
                         if a != 0.0 && b2 != 0.0 {
-                            lb.notes.push(format!(
+                            told.push(format!(
                                 "Top margin ({}) collapsed with the previous sibling's bottom margin ({}): the gap is {}",
                                 px(b2),
                                 px(a),
@@ -1789,28 +2347,30 @@ pub(crate) fn layout_block(
                         }
                     }
                     if empty.is_none() {
-                        let below = Margins::of(lb.dims.margin.bottom);
-                        let below = lb.fit.below.unwrap_or(below);
-                        cursor = lb.dims.border_box().bottom() + below.total();
+                        let below = Margins::of(dims.margin.bottom);
+                        let below = kid.arc().fit.below.unwrap_or(below);
+                        cursor = dims.border_box().bottom() + kid.by().1 + below.total();
                         prev_mb = Some(below);
                         at_top = false;
                     }
+                    let mut layer = None;
                     if !cb.anon_table && cst.is_positioned() {
                         // Relative offsets move the box after layout; the space
                         // it takes in the flow stays where it was.
                         let (dx, dy) = relative_offset(ctx, cst, content_w);
                         if cst.position == Position::Relative && (dx != 0.0 || dy != 0.0) {
-                            lb.translate(dx, dy);
-                            lb.notes.push(format!(
+                            kid.translate(dx, dy);
+                            told.push(format!(
                                 "position: relative moves it by ({}, {}) without changing the space it takes",
                                 px(dx),
                                 px(dy)
                             ));
                         }
-                        lb.layer = Layer::Positioned { z: cst.level() };
+                        layer = Some(Layer::Positioned { z: cst.level() });
                     }
+                    kid.add(told, layer);
                 })();
-                children.push(lb);
+                children.push_kid(kid);
             }
             BuildChild::Inline(items) => {
                 #[allow(clippy::redundant_closure_call)]
@@ -1827,7 +2387,7 @@ pub(crate) fn layout_block(
                     );
                     let blocks = ctx.take_inline_blocks(mark);
                     for m in ctx.marked.take() {
-                        statics.retain(|s| s.0 != m.0);
+                        statics.retain(|s| s.node != m.node);
                         statics.push(m);
                     }
                     if direct_inline {
@@ -1841,18 +2401,18 @@ pub(crate) fn layout_block(
                                 content: Rect::new(x, cursor, content_w, h),
                                 ..Default::default()
                             },
-                            children: blocks,
+                            children: blocks.into(),
                             lines: ls,
                             marker: None,
                             notes: vec!["Anonymous block wrapping inline content".into()],
                             flex_item: None,
                             border_colors: None,
                             layer: Layer::Normal,
-                            stuck: 0.0,
+                            stuck: (0.0, 0.0),
                             moved: (0.0, 0.0),
                             cut: (false, false),
                             rules: Vec::new(),
-                            order: 0,
+                            whole: Default::default(),
                             area: None,
                             fit: Fit::default(),
                         });
@@ -1867,21 +2427,51 @@ pub(crate) fn layout_block(
         }
     }
 
+    if is_flex {
+        // Where its absolutely positioned children would be; how high the
+        // box is comes later.
+        for c in &b.children {
+            if let BuildChild::Block(c) = c {
+                if !c.anon_table && ctx.style(c.node).is_out_of_flow() {
+                    let mut at = flex::static_place(ctx, st, ctx.style(c.node));
+                    (at.node, at.x, at.y, at.w) = (c.node, x, content_y, content_w);
+                    at.area = areas.iter().find(|a| a.0 == c.node).map(|a| a.1);
+                    statics.push(at);
+                }
+            }
+        }
+    }
     ctx.heights.borrow_mut().pop();
+    if st.old_flex && !is_flex {
+        // The lines after the last one that shows take no room.
+        let most = st.visual.as_ref().and_then(|v| v.clamp);
+        if let Some(y) = most.and_then(|n| inline::clamp(ctx, &mut children, &mut lines, n)) {
+            notes.push("-webkit-line-clamp cuts it off after its last line that shows".into());
+            cursor = y;
+            prev_mb = None;
+        }
+    }
+    let contained = st.contained();
+    if contained.height && replaced.is_none() {
+        // As if there was nothing in it.
+        cursor = content_y + contained.own.1.unwrap_or(0.0);
+        prev_mb = None;
+        natural = natural.map(|_| cursor - content_y);
+    }
     // The last block's margin comes out at the bottom of this one, if
     // nothing holds it in.
     let own_mb = Margins::of(margin[2]);
     let below = prev_mb.filter(|_| {
-        shares
-            && given_h.is_none()
-            && is_open(st, 2, cb_w)
-            && matches!(st.height, Size::Auto)
-            && st.aspect_ratio.is_none()
+        shares && given_h.is_none() && is_open(st, 2, cb_w) && set_h.is_none() && ratio_h.is_none()
     });
     let below = below.filter(|m| {
-        // Unless `min-height` makes room for it.
-        let least = ctx.known_height(&st.min_height).unwrap_or(0.0);
-        cursor - m.total() - content_y >= least
+        // Unless `min-height` makes the block longer: then it is lost.
+        let least = ctx.height_for(st, &sz.min_height, cb_w).unwrap_or(0.0);
+        let keep = cursor - m.total() - content_y >= least - 0.01;
+        if !keep {
+            cursor -= m.total();
+        }
+        keep
     });
     if let Some(m) = below {
         cursor -= m.total();
@@ -1895,12 +2485,14 @@ pub(crate) fn layout_block(
     }
     // The height of the content alone.
     let mut own_h = 0.0;
+    let mut floats = 0.0_f32;
     #[allow(clippy::redundant_closure_call)]
     let content_h = (|| {
         if establishes_bfc {
             let fc = ctx.floats.borrow_mut().pop().unwrap_or_default();
-            if let Some(fb) = fc.bottom() {
-                if fb > cursor && definite_h.is_none() && replaced.is_none() {
+            if let Some(fb) = fc.bottom().filter(|_| !contained.height) {
+                floats = fb - content_y;
+                if fb > cursor + 0.01 && definite_h.is_none() && replaced.is_none() {
                     notes.push(format!(
                         "Its floats reach {} further down than its content: as a block formatting context it grows to contain them",
                         px(fb - cursor)
@@ -1911,9 +2503,10 @@ pub(crate) fn layout_block(
         }
         // Negative margins can't make it less than nothing.
         let mut content_h = (cursor - content_y).max(0.0);
-        own_h = content_h;
+        own_h = content_h.max(floats);
         if let Some(r) = &replaced {
             content_h = r.height;
+            own_h = r.height;
             notes.push(format!(
                 "Height {}: {} (image sizing)",
                 px(r.height),
@@ -1927,65 +2520,63 @@ pub(crate) fn layout_block(
             ));
             content_h = h;
         } else {
-            match st.height {
-                Size::Px(h) => {
-                    notes.push(format!(
-                        "Height {}: set by the height property (content needs {})",
-                        px(h),
-                        px(content_h)
-                    ));
-                    content_h = h;
-                }
-                Size::Percent(_) | Size::Calc(..) | Size::Math(_) if ctx.known_height(&st.height).is_some() => {
-                    let h = ctx.known_height(&st.height).unwrap_or(content_h);
-                    notes.push(format!(
-                        "Height {}: the height property's percentage of the containing block's height (content needs {})",
-                        px(h),
-                        px(content_h)
-                    ));
-                    content_h = h;
-                }
-                Size::Percent(_) | Size::Calc(..) | Size::Math(_) => notes.push(format!(
-                "Height {}: percentage height ignored because the containing block's height is auto",
-                px(content_h)
-            )),
-                Size::Auto => match height_from_ratio(st, content_w, pad, border) {
-                    // Content that needs more room still gets it, unless
-                    // the box clips.
-                    Some(h) if h >= content_h || st.overflow != Overflow::Visible => {
-                        notes.push(format!(
-                            "Height {}: the width ({}) divided by the aspect-ratio",
+            let own = content_h;
+            match (set_h, ratio_h) {
+                (Some(h), _) => {
+                    notes.push(match &st.height {
+                        Size::Px(_) => format!(
+                            "Height {}: set by the height property (content needs {})",
                             px(h),
-                            px(content_w)
-                        ));
-                        content_h = h;
-                    }
-                    _ => notes.push(format!(
-                        "Height {}: height is auto, so it is the height of the content",
-                        px(content_h)
-                    )),
-                },
-            }
-            if let Some(mx) = ctx.known_height(&st.max_height) {
-                if content_h > mx {
-                    notes.push(format!(
-                        "max-height clamps the height from {} to {}",
-                        px(content_h),
-                        px(mx)
-                    ));
-                    content_h = mx;
+                            px(own)
+                        ),
+                        Size::Key(_) => format!(
+                            "Height {}: height is stretch, so it fills the containing block (content needs {})",
+                            px(h),
+                            px(own)
+                        ),
+                        _ => format!(
+                            "Height {}: the height property's percentage of the containing block's height (content needs {})",
+                            px(h),
+                            px(own)
+                        ),
+                    });
+                    content_h = h;
                 }
-            }
-            if let Some(mn) = ctx.known_height(&st.min_height) {
-                if content_h < mn {
+                // Content that needs more room still gets it, unless the box
+                // clips or `min-height` says otherwise.
+                (None, Some(h))
+                    if h >= own || !size::shows_all(st) || sz.min_height != Size::Auto =>
+                {
                     notes.push(format!(
-                        "min-height raises the height from {} to {}",
-                        px(content_h),
-                        px(mn)
+                        "Height {}: the width ({}) divided by the aspect-ratio",
+                        px(h),
+                        px(content_w)
                     ));
-                    content_h = mn;
+                    content_h = h;
                 }
+                _ if st.height.is_relative() => notes.push(format!(
+                    "Height {}: percentage height ignored because the containing block's height is auto",
+                    px(own)
+                )),
+                _ => notes.push(format!(
+                    "Height {}: height is auto, so it is the height of the content",
+                    px(own)
+                )),
             }
+            let h = ctx.clamp_height(st, &sz, content_h, own, cb_w);
+            if (h - content_h).abs() > 0.01 {
+                notes.push(format!(
+                    "{} the height from {} to {}",
+                    if h < content_h {
+                        "max-height clamps"
+                    } else {
+                        "min-height raises"
+                    },
+                    px(content_h),
+                    px(h)
+                ));
+            }
+            content_h = h;
         }
         content_h
     })();
@@ -2013,11 +2604,11 @@ pub(crate) fn layout_block(
         flex_item: None,
         border_colors: None,
         layer: Layer::Normal,
-        stuck: 0.0,
+        stuck: (0.0, 0.0),
         moved: (0.0, 0.0),
         cut: (false, false),
         rules,
-        order: 0,
+        whole: Default::default(),
         area: None,
         fit: Fit::default(),
     };
@@ -2025,21 +2616,31 @@ pub(crate) fn layout_block(
         lb.marker = Some(make_marker(ctx, b.node, &lb));
     }
     lb.fit = Fit {
+        tag: 0,
         own: content_h,
         done: definite_h.unwrap_or(own_h),
+        natural: natural.unwrap_or(own_h),
+        open: definite_h.is_none() && waits_for_height(ctx, b),
         flow: lb.children.len(),
         pending: Vec::new(),
         notes: flow_notes,
         below: below.map(|m| m.and(own_mb)),
+        apart: establishes_bfc,
         statics,
     };
-    if is_button(ctx, b.node) && !is_flex {
+    if shares_height(ctx, b.node, st) && !is_flex {
         // Laid out from the top; what it has is centred next.
         lb.fit.done = own_h;
     }
-    if is_flex || is_button(ctx, b.node) {
+    if is_flex {
+        for at in &mut lb.fit.statics {
+            at.h = content_h;
+        }
+    }
+    if is_flex || shares_height(ctx, b.node, st) {
         // `min-height` and the like: centre and stretch within the height
         // the box really has.
+        ctx.soft.set(definite_h.is_none());
         fit_height(ctx, b, &mut lb, content_h, depth);
     }
     if abs_cb {
@@ -2056,7 +2657,7 @@ pub(crate) fn layout_block(
             ctx.abs.borrow_mut().push(Vec::new());
             ctx.holders.borrow_mut().push(0);
             while let Some(p) = pending.pop() {
-                let child = layout_abs(ctx, &p, window, depth + 1, true);
+                let child = layout_abs(ctx, &p, (window, st.rtl), depth + 1, true);
                 // Fixed boxes in it are placed against the window too.
                 let mut inner = match ctx.abs.borrow_mut().last_mut() {
                     Some(list) => std::mem::take(list),
@@ -2092,14 +2693,19 @@ fn settle(lb: &LayoutBox, pending: &mut Vec<AbsPending>) {
     keep.reverse();
     let mut keep = keep.into_iter();
     pending.retain(|_| keep.next().unwrap_or(true));
-    let mut todo = vec![lb];
-    while let Some(b) = todo.pop() {
-        for (node, x, y) in &b.fit.statics {
-            if let Some(p) = pending.iter_mut().find(|p| p.block.node == *node) {
-                (p.static_x, p.static_y) = (*x, *y);
+    let mut todo = vec![(lb, (0.0, 0.0))];
+    while let Some((b, by)) = todo.pop() {
+        for at in &b.fit.statics {
+            if let Some(p) = pending.iter_mut().find(|p| p.block.node == at.node) {
+                p.at = *at;
+                p.at.shift(by.0, by.1);
+                if !std::ptr::eq(b, lb) {
+                    p.at.area = None;
+                }
             }
         }
-        todo.extend(&b.children);
+        let kids = b.children.kids().iter();
+        todo.extend(kids.map(|k| (&**k.arc(), (by.0 + k.by().0, by.1 + k.by().1))));
     }
 }
 
@@ -2107,9 +2713,13 @@ fn settle(lb: &LayoutBox, pending: &mut Vec<AbsPending>) {
 /// containing block.
 fn place_pending(ctx: &Ctx, lb: &mut LayoutBox, depth: usize) {
     let pb = lb.dims.padding_box();
+    let rtl = lb.node.is_some_and(|n| ctx.style(n).rtl);
     let pending = std::mem::take(&mut lb.fit.pending);
     for p in &pending {
-        lb.children.push(layout_abs(ctx, p, pb, depth + 1, false));
+        let area = p.at.area.map(|a| Rect::new(a[0], a[1], a[2], a[3]));
+        let within = (area.unwrap_or(pb), rtl);
+        lb.children
+            .push(layout_abs(ctx, p, within, depth + 1, false));
     }
     lb.fit.pending = pending;
 }
@@ -2119,9 +2729,76 @@ fn place_pending(ctx: &Ctx, lb: &mut LayoutBox, depth: usize) {
 /// with a percentage height and absolutely positioned boxes. Widths don't
 /// change, so everything else stays as it is.
 pub(crate) fn fit_height(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, h: f32, depth: usize) {
+    let soft = ctx.soft.take();
+    ctx.soft.set(soft);
+    let tag = lb.fit.tag;
+    let as_is = (lb.fit.done - h).abs() < 0.01 && (soft || !lb.fit.open);
+    if tag == 0 || b.anon_table || b.anon_cell.is_some() || as_is {
+        return fit_anew(ctx, b, lb, h, depth);
+    }
+    let regrids = ctx.regrids.get();
+    let known = {
+        let mut memo = ctx.memo.borrow_mut();
+        let mut all = memo.node(b.node).fitted.iter();
+        let same = |f: &&Arc<memo::Fitted>| {
+            f.of == tag
+                && f.height == h
+                && f.depth == depth
+                && f.regrids == regrids
+                && f.soft == soft
+        };
+        all.find(same).cloned()
+    };
+    if let Some(f) = known {
+        ctx.soft.set(false);
+        ctx.tell(&f.told);
+        let c = &mut lb.dims.content;
+        c.height = h;
+        let by = (c.x - f.at.0, c.y - f.at.1);
+        let mut part = LayoutBox {
+            children: f.children.clone(),
+            lines: f.lines.clone(),
+            fit: f.fit.clone(),
+            ..LayoutBox::blank()
+        };
+        part.translate(by.0, by.1);
+        let (from, n) = lb.fit.notes;
+        lb.notes.splice(from..from + n, f.notes.iter().cloned());
+        (lb.children, lb.lines, lb.fit) = (part.children, part.lines, part.fit);
+        return;
+    }
+    ctx.told.borrow_mut().push(Told::default());
+    fit_anew(ctx, b, lb, h, depth);
+    let told = Arc::new(ctx.told.borrow_mut().pop().unwrap_or_default());
+    ctx.tell(&told);
+    if ctx.refits.get() == 0 {
+        lb.fit.tag = 0;
+        return;
+    }
+    let mut memo = ctx.memo.borrow_mut();
+    memo.count += 1;
+    lb.fit.tag = memo.count;
+    let (from, n) = lb.fit.notes;
+    memo.node(b.node).keep_fitted(Arc::new(memo::Fitted {
+        of: tag,
+        height: h,
+        depth,
+        regrids,
+        soft,
+        at: (lb.dims.content.x, lb.dims.content.y),
+        children: lb.children.clone(),
+        lines: lb.lines.clone(),
+        fit: lb.fit.clone(),
+        notes: lb.notes[from..from + n].to_vec(),
+        told,
+    }));
+}
+
+fn fit_anew(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, h: f32, depth: usize) {
+    let soft = ctx.soft.take();
     lb.dims.content.height = h;
     let before = lb.fit.done;
-    if b.anon_table || (before - h).abs() < 0.01 {
+    if b.anon_table || ((before - h).abs() < 0.01 && (soft || !lb.fit.open)) {
         return;
     }
     let st = ctx.style(b.node);
@@ -2130,49 +2807,84 @@ pub(crate) fn fit_height(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, h: f32, 
     }
     ctx.refits.set(ctx.refits.get() - 1);
     lb.fit.done = h;
+    lb.fit.open &= soft;
+    if matches!(st.display, Display::Flex | Display::Grid) {
+        for at in &mut lb.fit.statics {
+            at.h = h;
+        }
+    }
     // Boxes waiting for a containing block further out are already on its
     // list.
     let marks: Vec<usize> = ctx.abs.borrow().iter().map(Vec::len).collect();
     ctx.floats.borrow_mut().push(Default::default());
-    ctx.heights.borrow_mut().push(Some(h));
+    ctx.heights.borrow_mut().push((!soft).then_some(h));
     let at = lb.dims.content;
     lb.children.truncate(lb.fit.flow);
     match st.display {
         Display::Flex | Display::Grid => {
             let out = if st.display == Display::Flex {
-                let old = std::mem::take(&mut lb.children);
+                let old = std::mem::take(&mut lb.children).into();
                 let out = flex::layout_flex(ctx, b, at, Some(h), depth, old);
                 Some((out.children, out.notes))
             } else if ctx.regrids.get() < 2 {
                 ctx.regrids.set(ctx.regrids.get() + 1);
                 let out = grid::layout_grid(ctx, b, at.x, at.y, at.width, Some(h), depth);
                 ctx.regrids.set(ctx.regrids.get() - 1);
+                for s in &mut lb.fit.statics {
+                    let area = out.areas.iter().find(|a| a.0 == s.node);
+                    s.area = area.map(|a| a.1).or(s.area);
+                }
                 Some((out.children, out.notes))
             } else {
                 None
             };
             if let Some((mut children, notes)) = out {
-                for c in &mut children {
+                for c in children.iter_mut().filter(|_| st.display == Display::Flex) {
                     place_positioned_item(ctx, c, at.width);
                 }
-                lb.children = children;
+                lb.children = children.into();
                 let (from, n) = lb.fit.notes;
                 lb.fit.notes = (from, notes.len());
                 lb.notes.splice(from..from + n, notes);
             }
         }
-        _ if is_button(ctx, b.node) => {
-            let dy = (h - before) / 2.0;
-            for l in &mut lb.lines {
-                l.translate(0.0, dy);
+        _ => {
+            let again = ctx.again.get() == Some(b.node);
+            if !soft && !again && b.children.iter().any(|c| waits_in_line(ctx, c)) {
+                let outer = ctx.again.replace(Some(b.node));
+                let w = at.width;
+                ctx.given.set(Some((b.node, h)));
+                let why = "as before".to_string();
+                let mut new = layout_block(ctx, b, 0.0, w, 0.0, depth, Some((w, why)));
+                ctx.again.set(outer);
+                let from = new.dims.content;
+                new.translate(at.x - from.x, at.y - from.y);
+                new.children.truncate(new.fit.flow);
+                (lb.children, lb.lines, lb.fit.statics) =
+                    (new.children, new.lines, new.fit.statics);
+            } else {
+                fit_children(ctx, b, lb, depth);
             }
-            for c in &mut lb.children {
-                c.translate(0.0, dy);
+            if shares_height(ctx, b.node, st) {
+                let own = lb.fit.natural;
+                let at = |h: f32| place_down(ctx, b.node, st, h - own);
+                let dy = at(h) - at(before);
+                for l in &mut lb.lines {
+                    l.translate(0.0, dy);
+                }
+                for s in &mut lb.fit.statics {
+                    s.shift(0.0, dy);
+                }
+                lb.children.translate(0.0, dy);
             }
         }
-        _ => fit_children(ctx, b, lb, h, depth),
     }
     lb.fit.flow = lb.children.len();
+    if !lb.fit.pending.is_empty() {
+        let mut pending = std::mem::take(&mut lb.fit.pending);
+        settle(lb, &mut pending);
+        lb.fit.pending = pending;
+    }
     place_pending(ctx, lb, depth);
     ctx.heights.borrow_mut().pop();
     ctx.floats.borrow_mut().pop();
@@ -2183,12 +2895,13 @@ pub(crate) fn fit_height(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, h: f32, 
 
 /// The part of [`fit_height`] for an ordinary block: children whose height
 /// is a percentage of its own, and what comes after them.
-fn fit_children(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, h: f32, depth: usize) {
+fn fit_children(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, depth: usize) {
     if matches!(b.children[..], [BuildChild::Inline(_)]) {
         return;
     }
-    let mut boxes = lb.children.iter_mut();
+    let mut next = 0;
     let mut moved = 0.0;
+    let lb_w = lb.dims.content.width;
     for child in &b.children {
         let block = match child {
             BuildChild::Block(cb) if cb.anon_table => None,
@@ -2198,54 +2911,92 @@ fn fit_children(ctx: &Ctx, b: &BuildBlock, lb: &mut LayoutBox, h: f32, depth: us
         if block.is_some_and(|(_, st)| st.is_out_of_flow()) {
             continue;
         }
-        let Some(c) = boxes.next() else { return };
+        let i = next;
+        next += 1;
+        if i >= lb.children.len() {
+            return;
+        }
         if moved != 0.0 {
-            c.translate(0.0, moved);
+            lb.children.translate_one(i, 0.0, moved);
         }
         let Some((cb, st)) = block else { continue };
-        let relative = [&st.height, &st.min_height, &st.max_height]
-            .iter()
-            .any(|s| s.is_relative());
-        if !relative || ctx.is_image(cb.node) || c.node != Some(cb.node) {
+        let relative = by_height(st);
+        if !relative || lb.children[i].node != Some(cb.node) {
             continue;
         }
-        let wanted = st.height.resolve_size(h).unwrap_or(c.fit.own);
-        let wanted = ctx.clamp_height(st, wanted.max(0.0));
+        if ctx.is_image(cb.node) {
+            // Its width can follow from its height.
+            let old = lb.children[i].dims.margin_box();
+            let mut new = layout_block(ctx, cb, old.x, lb_w, old.y, depth + 1, None);
+            place_positioned_item(ctx, &mut new, lb_w);
+            new.layer = lb.children[i].layer;
+            let tall = new.dims.margin_box().height;
+            *lb.children.edit(i) = new;
+            lb.children.done(i);
+            if !st.is_floated() {
+                moved += tall - old.height;
+            }
+            continue;
+        }
+        let c = lb.children.edit(i);
+        let wanted = again_height(ctx, st, c, lb_w);
         let was = c.dims.content.height;
         fit_height(ctx, cb, c, wanted, depth + 1);
+        lb.children.done(i);
         if !st.is_floated() {
             moved += wanted - was;
         }
     }
 }
 
-/// `aspect-ratio` with a fixed height and `width: auto`: the content width.
-fn width_from_ratio(st: &ComputedStyle) -> Option<f32> {
-    match (st.aspect_ratio, &st.width, &st.height) {
-        (Some(r), Size::Auto, Size::Px(h)) => Some(h * r.ratio),
-        _ => None,
+/// Whether something in a box is a part of its height.
+fn waits_for_height(ctx: &Ctx, b: &BuildBlock) -> bool {
+    let st = ctx.style(b.node);
+    if st.display == Display::Grid && grid::waits_for_height(st) {
+        return true;
     }
+    b.children.iter().any(|c| match c {
+        BuildChild::Block(c) if !c.anon_table => by_height(ctx.style(c.node)),
+        c => waits_in_line(ctx, c),
+    })
 }
 
-/// `aspect-ratio` with `height: auto`: the content height for a width.
-/// With `box-sizing: border-box` the ratio is the border box's.
-fn height_from_ratio(
-    st: &ComputedStyle,
-    content_w: f32,
-    pad: [f32; 4],
-    border: [f32; 4],
-) -> Option<f32> {
-    let r = st.aspect_ratio?;
-    if !st.border_box {
-        return Some(content_w / r.ratio);
-    }
-    let w = content_w + pad[1] + pad[3] + border[1] + border[3];
-    Some((w / r.ratio - pad[0] - pad[2] - border[0] - border[2]).max(0.0))
+/// The same for the pictures and boxes in lines of text.
+fn waits_in_line(ctx: &Ctx, c: &BuildChild) -> bool {
+    let BuildChild::Inline(items) = c else {
+        return false;
+    };
+    items.iter().any(|i| {
+        let boxed = matches!(i.kind, ItemKind::Replaced | ItemKind::InlineBlock(_));
+        boxed && by_height(ctx.style(i.source))
+    })
+}
+
+/// Whether a box's height follows that of its containing block.
+pub(crate) fn by_height(st: &ComputedStyle) -> bool {
+    let sizes = [&st.height, &st.min_height, &st.max_height];
+    let follows = |s: &&Size| s.is_relative() || **s == Size::Key(SizeKey::Stretch);
+    sizes.iter().any(follows)
+}
+
+/// The content height of a box that is laid out already, now that more is
+/// known about its containing block, whose width is `cb_w`.
+pub(crate) fn again_height(ctx: &Ctx, st: &ComputedStyle, lb: &LayoutBox, cb_w: f32) -> f32 {
+    let sz = st.sizes(cb_w);
+    let own = lb.fit.natural;
+    let set = ctx.height_for(st, &sz.height, cb_w);
+    let h = set.unwrap_or_else(
+        || match size::ratio_height(st, cb_w, lb.dims.content.width) {
+            Some(h) if h >= own || !size::shows_all(st) || sz.min_height != Size::Auto => h,
+            _ => own,
+        },
+    );
+    ctx.clamp_height(st, &sz, h, own, cb_w)
 }
 
 /// `position: relative` (or `sticky`) on a flex or grid item: move it by
 /// its offsets and paint it with the positioned boxes.
-fn place_positioned_item(ctx: &Ctx, lb: &mut LayoutBox, cb_w: f32) {
+pub(crate) fn place_positioned_item(ctx: &Ctx, lb: &mut LayoutBox, cb_w: f32) {
     let Some(st) = lb.node.map(|n| ctx.style(n)) else {
         return;
     };
@@ -2277,46 +3028,97 @@ fn relative_offset(ctx: &Ctx, st: &ComputedStyle, cb_w: f32) -> (f32, f32) {
     (dx, dy)
 }
 
-/// Shrink-to-fit width (content box) for floats and absolutely positioned
-/// boxes with `width: auto`: their max-content width, but no wider than the
-/// space available and no narrower than their min-content width.
-pub(crate) fn shrink_to_fit(ctx: &Ctx, b: &BuildBlock, avail: f32, depth: usize) -> f32 {
-    let st = ctx.box_style(b);
-    if let Some(w) = width_from_ratio(st).filter(|_| !b.anon_table) {
-        return w;
-    }
-    let (extras, margins) = horizontal_extras(st, avail);
-    let pref = flex::max_content_width(ctx, b, depth);
-    let min = min_content_width(ctx, b, depth);
-    let w = pref.min((avail - extras - margins).max(min)).max(0.0);
-    if b.anon_table {
-        return w;
-    }
-    let w = st.max_width.resolve_size(avail).map_or(w, |m| w.min(m));
-    st.min_width.resolve_size(avail).map_or(w, |m| w.max(m))
-}
-
-/// The content width of a box with `width: min-content`, `max-content` or
-/// `fit-content` (which is also what a button does by itself).
-pub(crate) fn content_width(ctx: &Ctx, b: &BuildBlock, avail: f32, depth: usize) -> f32 {
-    use crate::style::ContentWidth as K;
-    match ctx.box_style(b).width_keyword {
-        Some(K::Min) => min_content_width(ctx, b, depth),
-        Some(K::Max) => flex::max_content_width(ctx, b, depth),
-        Some(K::Fit) | None => shrink_to_fit(ctx, b, avail, depth),
-    }
-}
-
-/// A content width within the `min-width` and `max-width` given in pixels.
-pub(crate) fn clamp_px(st: &ComputedStyle, w: f32) -> f32 {
-    let w = match st.max_width {
-        Size::Px(m) => w.min(m),
-        _ => w,
+/// Lay out a block that keeps clear of the floats around it, whose top is at
+/// `y` (below its margin of `mt`): as high as there is room for it beside
+/// them. The second value is how much room that is, unless it is below all
+/// of them.
+fn lay_beside(
+    ctx: &Ctx,
+    b: &BuildBlock,
+    (x, y, mt): (f32, f32, f32),
+    cb_w: f32,
+    rtl: bool,
+    depth: usize,
+) -> (Kid, Option<f32>) {
+    let st = (!b.anon_table).then(|| ctx.style(b.node));
+    let margin = |i: usize| match st {
+        Some(s) => s.margin[i].resolve(cb_w),
+        None => Some(0.0),
     };
-    match st.min_width {
-        Size::Px(m) => w.max(m),
-        _ => w,
+    let (ml, mr) = (margin(3), margin(1));
+    let (l, r) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
+    let table = st.is_none_or(|s| s.display == Display::Table);
+    let fills = !ctx.is_image(b.node)
+        && !is_button(ctx, b.node)
+        && st.is_none_or(|s| s.width == Size::Auto && s.aspect_ratio.is_none());
+    let mut top = y + mt;
+    let mut tall = 1.0;
+    for _ in 0..200 {
+        let (from, to, next) = {
+            let floats = ctx.floats.borrow();
+            let Some(f) = floats.last() else { break };
+            let (a, z) = f.gap(top, top + tall, x, x + cb_w);
+            if a <= x + 0.01 && z >= x + cb_w - 0.01 {
+                break;
+            }
+            (a.max(x + l), z.min(x + cb_w - r), f.next_end(top))
+        };
+        let room = to - from;
+        if room > 0.0 {
+            // As wide as the room between the floats, if its width is auto.
+            let (within, forced) = match (st, fills) {
+                _ if fills && table => (room + l + r, None),
+                (Some(s), true) => {
+                    let sz = s.sizes(cb_w);
+                    let extras = horizontal_extras(s, cb_w).0;
+                    let w = (room - extras).max(0.0);
+                    let w = size::clamp_width(ctx, b, &sz, w, (cb_w, w), false, depth);
+                    let why = "width is auto, so the box fills the room between the floats";
+                    (cb_w, Some((w, why.to_string())))
+                }
+                _ => (cb_w, None),
+            };
+            ctx.in_flow.set(true);
+            let mut kid = lay(ctx, b, (x, top - mt), within, depth, forced);
+            let at = kid.arc().dims.border_box();
+            let clear = {
+                let floats = ctx.floats.borrow();
+                let gap = floats
+                    .last()
+                    .map(|f| f.gap(top, top + at.height, x, x + cb_w));
+                gap.is_none_or(|(a, z)| z.min(x + cb_w - r) - a.max(x + l) >= room - 0.01)
+            };
+            if at.width <= room + 0.01 && clear {
+                let free = room - at.width;
+                let to_left = match (ml, mr) {
+                    (None, None) => free / 2.0,
+                    (None, _) => free,
+                    (_, None) => 0.0,
+                    _ if rtl => free,
+                    _ => 0.0,
+                };
+                kid.translate(from + to_left - at.x - kid.by().0, 0.0);
+                return (kid, Some(room));
+            }
+            if at.width <= room + 0.01 && tall < at.height {
+                // It is higher than the room is: look for that much.
+                tall = at.height;
+                continue;
+            }
+        }
+        match next {
+            Some(n) => top = n,
+            None => break,
+        }
+        tall = 1.0;
     }
+    ctx.in_flow.set(true);
+    let mut kid = lay(ctx, b, (x, top - mt), cb_w, depth, None);
+    if rtl {
+        let right = kid.arc().dims.margin_box().right() + kid.by().0;
+        kid.translate(x + cb_w - right, 0.0);
+    }
+    (kid, None)
 }
 
 /// Lay out a float and place it in the current formatting context.
@@ -2328,6 +3130,19 @@ fn layout_float(
     cursor: f32,
     depth: usize,
 ) -> LayoutBox {
+    let lb = float_box(ctx, b, cb_w, depth);
+    place_float(ctx, b, lb, (cb_x, cb_w), cursor)
+}
+
+/// Put a float that is laid out beside its line, whose top is at `cursor`,
+/// or below that.
+fn place_float(
+    ctx: &Ctx,
+    b: &BuildBlock,
+    mut lb: LayoutBox,
+    (cb_x, cb_w): (f32, f32),
+    cursor: f32,
+) -> LayoutBox {
     let st = ctx.style(b.node);
     let left = st.float == crate::style::Float::Left;
     let below = match st.clear {
@@ -2335,20 +3150,6 @@ fn layout_float(
         c => ctx.floats.borrow().last().and_then(|f| f.clear_y(c)),
     };
     let cursor = below.map_or(cursor, |y| y.max(cursor));
-    let forced = if ctx.is_image(b.node)
-        || st.display == Display::Table
-        || st.width.resolve_size(cb_w).is_some()
-    {
-        None
-    } else {
-        let w = shrink_to_fit(ctx, b, cb_w, depth);
-        Some((
-            w,
-            "shrink-to-fit: a float with width auto is as wide as its content needs, up to the containing block".to_string(),
-        ))
-    };
-    let mut lb = layout_block(ctx, b, cb_x, cb_w, cursor, depth, forced);
-    // A float's auto margins are zero.
     let mb = lb.dims.margin_box();
     let (fx, fy) = {
         let mut floats = ctx.floats.borrow_mut();
@@ -2380,99 +3181,174 @@ fn layout_float(
     lb
 }
 
+/// A float, before it is known where it goes.
+fn float_box(ctx: &Ctx, b: &BuildBlock, cb_w: f32, depth: usize) -> LayoutBox {
+    let st = ctx.style(b.node);
+    let forced = if ctx.is_image(b.node)
+        || st.display == Display::Table
+        || st.width.resolve_size(cb_w).is_some()
+    {
+        None
+    } else {
+        let w = shrink_to_fit(ctx, b, cb_w, depth);
+        Some((
+            w,
+            "shrink-to-fit: a float with width auto is as wide as its content needs, up to the containing block".to_string(),
+        ))
+    };
+    layout_block(ctx, b, 0.0, cb_w, 0.0, depth, forced)
+}
+
 /// Lay out an absolutely positioned box against its containing block's
-/// padding box `cb`.
-fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) -> LayoutBox {
+/// padding box `cb` (CSS Positioned Layout 3, 4).
+fn layout_abs(
+    ctx: &Ctx,
+    p: &AbsPending,
+    (cb, rtl): (Rect, bool),
+    depth: usize,
+    root_cb: bool,
+) -> LayoutBox {
     let b = &p.block;
     let st = ctx.style(b.node);
+    let sz = st.sizes(cb.width);
     let left = st.left.resolve(cb.width);
     let right = st.right.resolve(cb.width);
     let top = st.top.resolve(cb.height);
     let bottom = st.bottom.resolve(cb.height);
-    let (extras, margins) = horizontal_extras(st, cb.width);
-    let forced = if ctx.is_image(b.node)
-        || st.display == Display::Table
-        || st.width.resolve_size(cb.width).is_some()
-    {
-        None
-    } else if let Some(k) = st.width_keyword {
-        let avail = cb.width - left.unwrap_or(0.0) - right.unwrap_or(0.0);
-        let w = content_width(ctx, b, avail, depth);
-        Some((w, format!("{} of its content", k.css())))
-    } else if let (Some(l), Some(r)) = (left, right) {
-        Some((
-            (cb.width - l - r - extras - margins).max(0.0),
-            "left and right are both set, so the box fills the space between them".to_string(),
-        ))
-    } else {
-        let avail = cb.width - left.unwrap_or(0.0) - right.unwrap_or(0.0);
-        Some((
-            shrink_to_fit(ctx, b, avail, depth),
-            "shrink-to-fit: an absolutely positioned box with width auto is as wide as its content needs".to_string(),
-        ))
-    };
+    let image = ctx.is_image(b.node);
+    // A form field with both sides given is as large as the space between
+    // them, unlike a picture.
+    let field = crate::forms::is_rendered_control(ctx.doc, b.node);
+    let margin: [Option<f32>; 4] = std::array::from_fn(|i| st.margin[i].resolve(cb.width));
+    let m = |i: usize| margin[i].unwrap_or(0.0);
+    let (across, down) = st.inner_edges(cb.width);
+
+    // The room it is in, on each axis: between the sides that are given, or
+    // from where it would have been.
+    let room =
+        |a: Option<f32>, z: Option<f32>, size: f32, put: Put, from: f32, len: f32| match (a, z) {
+            (None, None) => {
+                let at = from + put.share * len;
+                let (before, after) = (at, size - at);
+                if put.share == 0.0 {
+                    after
+                } else if put.share == 1.0 {
+                    before
+                } else {
+                    2.0 * before.min(after)
+                }
+            }
+            (a, z) => size - a.unwrap_or(0.0) - z.unwrap_or(0.0),
+        };
+    let room_w = room(left, right, cb.width, p.at.across, p.at.x - cb.x, p.at.w);
+    let room_h = room(top, bottom, cb.height, p.at.down, p.at.y - cb.y, p.at.h);
+    let free = (cb.width, room_w - m(1) - m(3) - across);
+    let free_h = room_h - m(0) - m(2) - down;
+
+    use crate::style::ItemAlign as A;
+    let safe = |prop| st.safeties.of(prop);
+    let justify = st.justify_self.unwrap_or(A::Normal);
+    let align = st.align_self.unwrap_or(A::Normal);
+    let fills = |a: A| matches!(a, A::Normal | A::Stretch);
+
+    // How high, if that doesn't go by the content.
     ctx.heights.borrow_mut().push(Some(cb.height));
-    let as_is = ctx.is_image(b.node) || st.height_of_content;
-    if let (Some(t), Some(bo), Size::Auto, false) = (top, bottom, &st.height, as_is) {
-        let part = |s: &Size| s.resolve(cb.width).unwrap_or(0.0);
-        let border = st.used_border();
-        let v_extra = part(&st.padding[0]).max(0.0)
-            + part(&st.padding[2]).max(0.0)
-            + part(&st.margin[0])
-            + part(&st.margin[2])
-            + border[0]
-            + border[2];
-        let h = (cb.height - t - bo - v_extra).max(0.0);
-        ctx.given.set(Some((b.node, ctx.clamp_height(st, h))));
+    let stretched = sz.height == Size::Key(SizeKey::Stretch);
+    let between = top.is_some() && bottom.is_some() && sz.height == Size::Auto && fills(align);
+    let wide = left.is_some() && right.is_some() && fills(justify) && sz.width == Size::Auto;
+    let shaped = st.aspect_ratio.is_some() && (wide || sz.width != Size::Auto);
+    let given = (!image && (stretched || between && !shaped)).then(|| free_h.max(0.0));
+    let given = given.map(|h| ctx.clamp_height(st, &sz, h, h, cb.width));
+
+    let forced = if image || st.display == Display::Table {
+        None
+    } else {
+        let set = size::width_for(ctx, b, &sz.width, free, depth);
+        let shape = || match given {
+            Some(h) if !wide => size::ratio_width(st, cb.width, h),
+            _ if wide => None,
+            _ => size::width_from_height(ctx, b, &sz, cb.width, depth),
+        };
+        let (w, why, by_ratio) = if let Some(w) = set {
+            let why = format!("width is {}", fmt_size(&st.width, "auto"));
+            (w, why, false)
+        } else if let Some(w) = shape() {
+            (w, "its height times the aspect-ratio".to_string(), true)
+        } else if wide {
+            (
+                free.1.max(0.0),
+                "left and right are both set, so the box fills the space between them".to_string(),
+                false,
+            )
+        } else {
+            let fit = Size::Key(SizeKey::Fit);
+            (
+                size::width_for(ctx, b, &fit, free, depth).unwrap_or(0.0),
+                "shrink-to-fit: an absolutely positioned box with width auto is as wide as its content needs".to_string(),
+                st.aspect_ratio.is_some(),
+            )
+        };
+        let w = size::clamp_width(ctx, b, &sz, w, free, by_ratio, depth);
+        Some((w, why))
+    };
+    if let Some(h) = given {
+        ctx.given.set(Some((b.node, h)));
     }
     let mut lb = layout_block(ctx, b, 0.0, cb.width, 0.0, depth, forced);
     ctx.heights.borrow_mut().pop();
-    // A form field with both sides given is as large as the space between
-    // them, unlike a picture.
-    if crate::forms::is_rendered_control(ctx.doc, b.node) {
-        let bb = lb.dims.border_box();
-        let part = |s: &Size| s.resolve(cb.width).unwrap_or(0.0);
-        if let (Some(l), Some(r), Size::Auto) = (left, right, &st.width) {
-            let w = cb.width - l - r - part(&st.margin[1]) - part(&st.margin[3]);
-            lb.dims.content.width = (lb.dims.content.width + w - bb.width).max(0.0);
+    if field {
+        if wide {
+            lb.dims.content.width = free.1.max(0.0);
         }
-        if let (Some(t), Some(bo), Size::Auto) = (top, bottom, &st.height) {
-            let h = cb.height - t - bo - part(&st.margin[0]) - part(&st.margin[2]);
-            lb.dims.content.height = (lb.dims.content.height + h - bb.height).max(0.0);
+        if between {
+            lb.dims.content.height = free_h.max(0.0);
         }
     }
-    // `margin: auto` between two given sides takes the room that is left.
-    let share = |before: &Size, after: &Size, free: f32, below_zero: bool| {
-        let free = if below_zero { free } else { free.max(0.0) };
-        let part = |s: &Size| s.resolve(cb.width);
-        match (part(before), part(after)) {
-            (None, None) => (free / 2.0, free / 2.0),
-            (None, Some(a)) => (free - a, a),
-            (Some(b), None) => (b, free - b),
-            (Some(b), Some(a)) => (b, a),
+    // `margin: auto` between two given sides takes the room that is left;
+    // elsewhere it is nothing.
+    let bb = lb.dims.border_box();
+    let share = |i: usize, z: usize, free: Option<f32>, below_zero: bool| {
+        let Some(free) = free else {
+            return (m(i), m(z));
+        };
+        let less = free - m(i) - m(z);
+        match (margin[i], margin[z]) {
+            (None, None) if less < 0.0 && !below_zero => (0.0, less),
+            (None, None) => (less / 2.0, less / 2.0),
+            (None, Some(z)) => (less, z),
+            (Some(i), None) => (i, less),
+            (Some(i), Some(z)) => (i, z),
         }
     };
-    let bb = lb.dims.border_box();
-    if let (Some(l), Some(r)) = (left, right) {
-        let free = cb.width - l - r - bb.width;
-        let (before, after) = share(&st.margin[3], &st.margin[1], free, false);
-        (lb.dims.margin.left, lb.dims.margin.right) = (before, after);
+    let both = |a: Option<f32>, z: Option<f32>, size: f32| Some(size - a? - z?);
+    let gap_w = both(left, right, cb.width).map(|w| w - bb.width);
+    let gap_h = both(top, bottom, cb.height).map(|h| h - bb.height);
+    let edges = &mut lb.dims.margin;
+    (edges.left, edges.right) = share(3, 1, gap_w, false);
+    if rtl && gap_w.is_some_and(|w| w < 0.0) && margin[1].is_none() && margin[3].is_none() {
+        (edges.left, edges.right) = (edges.right, edges.left);
     }
-    if let (Some(t), Some(bo)) = (top, bottom) {
-        let free = cb.height - t - bo - bb.height;
-        let (before, after) = share(&st.margin[0], &st.margin[2], free, true);
-        (lb.dims.margin.top, lb.dims.margin.bottom) = (before, after);
-    }
+    (edges.top, edges.bottom) = share(0, 2, gap_h, true);
     let mb = lb.dims.margin_box();
+    let sides = align::Sides::across(rtl, st.rtl);
     let x = match (left, right) {
+        (Some(l), Some(_)) => {
+            let put = align::item(justify, safe(crate::style::Property::JustifySelf), sides);
+            cb.x + l + put.offset(gap_w.unwrap_or(0.0) + bb.width - mb.width)
+        }
         (Some(l), _) => cb.x + l,
         (None, Some(r)) => cb.right() - r - mb.width,
-        _ => p.static_x,
+        _ => p.at.x + p.at.across.offset(p.at.w - mb.width),
     };
     let y = match (top, bottom) {
+        (Some(t), Some(_)) => {
+            let safety = safe(crate::style::Property::AlignSelf);
+            let put = align::item(align, safety, align::Sides::DOWN);
+            cb.y + t + put.offset(gap_h.unwrap_or(0.0) + bb.height - mb.height)
+        }
         (Some(t), _) => cb.y + t,
         (None, Some(bo)) => cb.bottom() - bo - mb.height,
-        _ => p.static_y,
+        _ => p.at.y + p.at.down.offset(p.at.h - mb.height),
     };
     lb.translate(x - mb.x, y - mb.y);
     let cb_name = if root_cb {
@@ -2511,79 +3387,6 @@ fn layout_abs(ctx: &Ctx, p: &AbsPending, cb: Rect, depth: usize, root_cb: bool) 
         Layer::Positioned { z: st.level() }
     };
     lb
-}
-
-/// Min-content width of a block's content box: the narrowest it can be
-/// without overflowing (its longest word, widest image or widest
-/// unbreakable line).
-pub(crate) fn min_content_width(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 {
-    ctx.width_of(Some(WidthKey::block(b, false)), || {
-        measure_min_content(ctx, b, depth)
-    })
-}
-
-fn measure_min_content(ctx: &Ctx, b: &BuildBlock, depth: usize) -> f32 {
-    if b.anon_table {
-        return table::table_intrinsic(
-            ctx,
-            &table::TableSrc::Anonymous {
-                parent: b.node,
-                children: &b.children,
-            },
-            depth,
-        )
-        .0;
-    }
-    if ctx.is_image(b.node) {
-        // An image sized by a percentage (`max-width: 100%` and the like)
-        // can be squeezed to nothing: its minimum contribution is 0
-        // (CSS Sizing 3, compressible replaced elements).
-        let st = ctx.style(b.node);
-        if st.width.is_relative() || st.max_width.is_relative() {
-            return 0.0;
-        }
-        return ctx.size_image(b.node, None, None).width;
-    }
-    let st = ctx.box_style(b);
-    if st.display == Display::Table {
-        let (ex, _) = horizontal_extras(st, 0.0);
-        return (table::table_intrinsic(ctx, &table::TableSrc::Element(b), depth).0 - ex).max(0.0);
-    }
-    if let Size::Px(w) = st.width {
-        return clamp_px(st, w);
-    }
-    if depth > crate::html::MAX_DEPTH {
-        return 0.0;
-    }
-    if st.display == Display::Grid {
-        return clamp_px(st, grid::intrinsic_width(ctx, b, depth, false));
-    }
-    let mut widths = Vec::new();
-    for child in &b.children {
-        match child {
-            BuildChild::Block(cb) if !cb.anon_table && ctx.style(cb.node).is_out_of_flow() => {}
-            BuildChild::Block(cb) => {
-                let (extras, margins) = if cb.anon_table {
-                    (0.0, 0.0)
-                } else {
-                    horizontal_extras(ctx.style(cb.node), 0.0)
-                };
-                widths.push(min_content_width(ctx, cb, depth + 1) + extras + margins);
-            }
-            BuildChild::Inline(items) => widths.push(inline::min_content_width(ctx, items)),
-        }
-    }
-    let gaps = if st.display == Display::Flex
-        && st.flex_direction.is_row()
-        && st.flex_wrap == crate::style::FlexWrap::NoWrap
-    {
-        // A single-line flex row can't wrap: its minimum is its items side by side.
-        let gaps = st.gaps(0.0, None).1 * widths.len().saturating_sub(1) as f32;
-        return clamp_px(st, widths.iter().sum::<f32>() + gaps);
-    } else {
-        0.0
-    };
-    clamp_px(st, widths.into_iter().fold(0.0, f32::max) + gaps)
 }
 
 fn roman(mut n: usize) -> String {

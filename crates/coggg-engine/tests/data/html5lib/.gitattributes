@@ -1,0 +1,2 @@
+# The tests count every byte: line ends stay as they are.
+* -text

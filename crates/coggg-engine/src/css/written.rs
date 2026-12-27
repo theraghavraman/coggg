@@ -348,8 +348,18 @@ fn together(name: &str, v: &[String]) -> Option<String> {
         }
         (_, 4) if SIDED.iter().any(|s| s.0 == name) => four(v),
         (
-            "gap" | "overflow" | "place-content" | "place-items" | "place-self" | "margin-inline"
-            | "margin-block" | "padding-inline" | "padding-block" | "inset-inline" | "inset-block",
+            "gap"
+            | "overflow"
+            | "contain-intrinsic-size"
+            | "place-content"
+            | "place-items"
+            | "place-self"
+            | "margin-inline"
+            | "margin-block"
+            | "padding-inline"
+            | "padding-block"
+            | "inset-inline"
+            | "inset-block",
             2,
         ) => {
             if v[0] == v[1] {
@@ -394,6 +404,20 @@ fn together(name: &str, v: &[String]) -> Option<String> {
             }
             l.join(" / ")
         }
+        ("white-space", 2) => match (v[0].as_str(), v[1].as_str()) {
+            ("collapse", "wrap") => "normal".into(),
+            ("collapse", "nowrap") => "nowrap".into(),
+            ("preserve", "nowrap") => "pre".into(),
+            ("preserve", "wrap") => "pre-wrap".into(),
+            ("preserve-breaks", "wrap") => "pre-line".into(),
+            (a, "wrap") => a.into(),
+            (a, b) => format!("{a} {b}"),
+        },
+        ("text-wrap", 2) => match (v[0].as_str(), v[1].as_str()) {
+            (a, "auto") => a.into(),
+            ("wrap", b) => b.into(),
+            (a, b) => format!("{a} {b}"),
+        },
         ("container", 2) => {
             if v[1] == "normal" {
                 v[0].clone()

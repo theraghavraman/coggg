@@ -39,6 +39,8 @@ pub struct FrameRules {
     pub ancestors: Vec<String>,
     /// `Referrer-Policy`: what servers may know of the page.
     pub policy: Option<Policy>,
+    /// Each `Content-Security-Policy`, whole; see [`crate::csp`].
+    pub csp: Vec<String>,
 }
 
 impl FrameRules {
@@ -58,7 +60,8 @@ impl FrameRules {
         };
         let options = options.into_iter().flat_map(list);
         let mut ancestors = Vec::new();
-        for policy in policies.into_iter().flat_map(list) {
+        let csp: Vec<String> = policies.into_iter().flat_map(list).collect();
+        for policy in &csp {
             let of = policy.split(';').find_map(|d| {
                 let (name, rest) = d
                     .trim()
@@ -75,11 +78,15 @@ impl FrameRules {
             options: options.map(|o| o.to_ascii_lowercase()).collect(),
             ancestors,
             policy: None,
+            csp: csp.into_iter().filter(|p| !p.is_empty()).collect(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.options.is_empty() && self.ancestors.is_empty() && self.policy.is_none()
+        self.options.is_empty()
+            && self.ancestors.is_empty()
+            && self.policy.is_none()
+            && self.csp.is_empty()
     }
 
     /// One line, for the cache; and back.
@@ -87,15 +94,17 @@ impl FrameRules {
         let one = |v: &[String]| v.join(", ").replace(['\n', '\r', '|'], " ");
         let policy = self.policy.map_or("", Policy::name);
         format!(
-            "{} | {} | {policy}",
+            "{} | {} | {policy} | {}",
             one(&self.options),
-            one(&self.ancestors)
+            one(&self.ancestors),
+            one(&self.csp)
         )
     }
 
     pub fn from_line(line: &str) -> FrameRules {
         let (o, a) = line.split_once('|').unwrap_or((line, ""));
         let (a, p) = a.split_once('|').unwrap_or((a, ""));
+        let (p, c) = p.split_once('|').unwrap_or((p, ""));
         let list = |t: &str| {
             let parts = t.split(',').map(|v| v.trim().to_string());
             parts.filter(|v| !v.is_empty()).collect::<Vec<_>>()
@@ -103,7 +112,8 @@ impl FrameRules {
         FrameRules {
             options: list(o),
             ancestors: list(a),
-            policy: Policy::named(p),
+            policy: Policy::named(p.trim()),
+            csp: list(c),
         }
     }
 

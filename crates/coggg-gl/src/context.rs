@@ -1,6 +1,7 @@
 //! What WebGL remembers between calls, and the calls. Things that scripts
 //! hold (buffers, textures …) go by numbers; 0 is none.
 
+use crate::carded::{stamp, Carded};
 use crate::exec::{run, slot, Patience};
 use crate::format::*;
 use crate::ir::*;
@@ -29,10 +30,10 @@ const MOST_CORNERS: usize = 1 << 22;
 /// Most bytes one context may keep.
 const MOST_BYTES: usize = 1 << 30;
 
-type Does<T = ()> = Result<T, u32>;
+pub(crate) type Does<T = ()> = Result<T, u32>;
 
 #[derive(Default)]
-struct Shader {
+pub(crate) struct Shader {
     vertex: bool,
     source: String,
     code: Option<Arc<Code>>,
@@ -56,51 +57,55 @@ pub struct Attrib {
     pub name: String,
     pub ty: Ty,
     pub location: u32,
-    cols: Vec<Col>,
+    pub(crate) cols: Vec<Col>,
 }
 
 #[derive(Default)]
-struct Program {
+pub(crate) struct Program {
     shaders: [u32; 2],
     asked: HashMap<String, u32>,
     log: String,
     linked: Option<Linked>,
 }
 
-struct Linked {
-    code: [Arc<Code>; 2],
-    attribs: Vec<Attrib>,
-    uniforms: Vec<Uni>,
+pub(crate) struct Linked {
+    pub(crate) code: [Arc<Code>; 2],
+    pub(crate) attribs: Vec<Attrib>,
+    pub(crate) uniforms: Vec<Uni>,
     /// A location is one uniform or one of an array.
-    locations: Vec<(usize, usize)>,
-    values: [Vec<u32>; 2],
+    pub(crate) locations: Vec<(usize, usize)>,
+    pub(crate) values: [Vec<u32>; 2],
     /// Columns with constants and uniforms in place, while nothing changed.
-    ready: [Vec<Column>; 2],
-    changed: bool,
-    blocks: Vec<(String, u32, [Option<usize>; 2])>,
-    bindings: Vec<u32>,
-    inputs: Inputs,
+    pub(crate) ready: [Vec<Column>; 2],
+    pub(crate) changed: bool,
+    pub(crate) blocks: Vec<(String, u32, [Option<usize>; 2])>,
+    pub(crate) bindings: Vec<u32>,
+    pub(crate) inputs: Inputs,
     /// Of the vertex shader, what goes on.
-    sent: Vec<Col>,
+    pub(crate) sent: Vec<Col>,
+    /// Of its two shaders, for the card.
+    pub(crate) numbers: [u64; 2],
 }
 
 #[derive(Default)]
-struct Buffer {
-    data: Vec<u8>,
-    index: bool,
+pub(crate) struct Buffer {
+    pub(crate) data: Vec<u8>,
+    pub(crate) index: bool,
+    /// Another with each change.
+    pub(crate) stamp: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Pointer {
-    on: bool,
-    buffer: u32,
-    size: u32,
-    ty: u32,
-    normal: bool,
-    whole: bool,
-    stride: u32,
-    from: usize,
-    divisor: u32,
+pub(crate) struct Pointer {
+    pub(crate) on: bool,
+    pub(crate) buffer: u32,
+    pub(crate) size: u32,
+    pub(crate) ty: u32,
+    pub(crate) normal: bool,
+    pub(crate) whole: bool,
+    pub(crate) stride: u32,
+    pub(crate) from: usize,
+    pub(crate) divisor: u32,
 }
 
 impl Default for Pointer {
@@ -120,20 +125,20 @@ impl Default for Pointer {
 }
 
 #[derive(Default, Clone)]
-struct Arrays {
-    pointers: [Pointer; ATTRIBS],
-    elements: u32,
+pub(crate) struct Arrays {
+    pub(crate) pointers: [Pointer; ATTRIBS],
+    pub(crate) elements: u32,
 }
 
-struct Render {
-    level: Level,
-    samples: usize,
+pub(crate) struct Render {
+    pub(crate) level: Level,
+    pub(crate) samples: usize,
     /// With more than one sample there are more texels than the size says.
-    stencil: Option<Vec<u8>>,
+    pub(crate) stencil: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-enum Attached {
+pub(crate) enum Attached {
     #[default]
     None,
     Render(u32),
@@ -142,12 +147,12 @@ enum Attached {
 }
 
 #[derive(Clone)]
-struct Frame {
-    colors: [Attached; TARGETS],
-    depth: Attached,
-    stencil: Attached,
-    draws: [u32; TARGETS],
-    reads: u32,
+pub(crate) struct Frame {
+    pub(crate) colors: [Attached; TARGETS],
+    pub(crate) depth: Attached,
+    pub(crate) stencil: Attached,
+    pub(crate) draws: [u32; TARGETS],
+    pub(crate) reads: u32,
 }
 
 impl Default for Frame {
@@ -178,57 +183,59 @@ pub struct Wishes {
 
 pub struct Context {
     pub wishes: Wishes,
-    screen: Target,
+    pub(crate) screen: Target,
     /// The picture was shown: the next one begins empty.
-    shown: bool,
+    pub(crate) shown: bool,
     /// Something was drawn on the screen since it was shown last.
     pub fresh: bool,
-    error: u32,
-    last: u32,
-    bytes: usize,
-    shaders: HashMap<u32, Shader>,
-    programs: HashMap<u32, Program>,
-    buffers: HashMap<u32, Buffer>,
-    textures: HashMap<u32, Texture>,
-    samplers: HashMap<u32, How>,
-    renders: HashMap<u32, Render>,
-    frames: HashMap<u32, Frame>,
-    arrays: HashMap<u32, Arrays>,
-    program: u32,
-    array: u32,
-    bound: HashMap<u32, u32>,
+    pub(crate) error: u32,
+    pub(crate) last: u32,
+    pub(crate) bytes: usize,
+    pub(crate) shaders: HashMap<u32, Shader>,
+    pub(crate) programs: HashMap<u32, Program>,
+    pub(crate) buffers: HashMap<u32, Buffer>,
+    pub(crate) textures: HashMap<u32, Texture>,
+    pub(crate) samplers: HashMap<u32, How>,
+    pub(crate) renders: HashMap<u32, Render>,
+    pub(crate) frames: HashMap<u32, Frame>,
+    pub(crate) arrays: HashMap<u32, Arrays>,
+    pub(crate) program: u32,
+    pub(crate) array: u32,
+    pub(crate) bound: HashMap<u32, u32>,
     /// Uniform buffers: which, from where, how much.
-    ranges: Vec<(u32, usize, usize)>,
-    unit: usize,
-    units: Vec<[u32; 4]>,
-    unit_samplers: [u32; UNITS],
-    empty: [Texture; 4],
-    draw_frame: u32,
-    read_frame: u32,
-    render: u32,
-    constants: [[u32; 4]; ATTRIBS],
+    pub(crate) ranges: Vec<(u32, usize, usize)>,
+    pub(crate) unit: usize,
+    pub(crate) units: Vec<[u32; 4]>,
+    pub(crate) unit_samplers: [u32; UNITS],
+    pub(crate) empty: [Texture; 4],
+    pub(crate) draw_frame: u32,
+    pub(crate) read_frame: u32,
+    pub(crate) render: u32,
+    pub(crate) constants: [[u32; 4]; ATTRIBS],
     pub rows: Rows,
     pub pack: Rows,
-    on: HashMap<u32, bool>,
-    viewport: [i32; 4],
-    scissor: [i32; 4],
-    range: [f32; 2],
-    clear_color: [f32; 4],
-    clear_depth: f32,
-    clear_stencil: u8,
-    mask: [bool; 4],
-    depth_mask: bool,
-    depth_func: u32,
-    cull: u32,
-    front: u32,
-    offset: [f32; 2],
-    blend: Blend,
-    faces: [Face; 2],
-    line: f32,
+    pub(crate) on: HashMap<u32, bool>,
+    pub(crate) viewport: [i32; 4],
+    pub(crate) scissor: [i32; 4],
+    pub(crate) range: [f32; 2],
+    pub(crate) clear_color: [f32; 4],
+    pub(crate) clear_depth: f32,
+    pub(crate) clear_stencil: u8,
+    pub(crate) mask: [bool; 4],
+    pub(crate) depth_mask: bool,
+    pub(crate) depth_func: u32,
+    pub(crate) cull: u32,
+    pub(crate) front: u32,
+    pub(crate) offset: [f32; 2],
+    pub(crate) blend: Blend,
+    pub(crate) faces: [Face; 2],
+    pub(crate) line: f32,
     /// Whether anything was drawn, for those who asked.
     pub any_drawn: bool,
     /// Something took far too long; nothing is drawn any more.
-    tired: bool,
+    pub(crate) tired: bool,
+    /// The graphics card, if one draws.
+    pub(crate) card: Option<Box<Carded>>,
 }
 
 fn screen(w: u32, h: u32, how: &Wishes) -> Target {
@@ -311,12 +318,23 @@ impl Context {
             line: 1.0,
             any_drawn: false,
             tired: false,
+            card: None,
             wishes,
         }
     }
 
+    /// The same, drawn by a graphics card if there is one.
+    pub fn quick(w: u32, h: u32, wishes: Wishes) -> Context {
+        let mut c = Context::new(w, h, wishes);
+        if let Some(card) = crate::card::find() {
+            c.use_card(card);
+        }
+        c
+    }
+
     /// The canvas has another size, or the same again: it is empty.
     pub fn resize(&mut self, w: u32, h: u32) {
+        self.renew_screen();
         self.screen = screen(w, h, &self.wishes);
         self.fresh = true;
         self.shown = false;
@@ -330,6 +348,9 @@ impl Context {
     /// by their opacity.
     pub fn show(&mut self) -> Vec<u8> {
         self.fresh = false;
+        if let Some(b) = self.show_by_card() {
+            return b;
+        }
         self.shown = !self.wishes.keep;
         let (w, h, n) = (self.screen.width, self.screen.height, self.screen.samples);
         let mut out = Vec::with_capacity(w * h * 4);
@@ -379,7 +400,7 @@ impl Context {
         self.last
     }
 
-    fn is_on(&self, what: u32) -> bool {
+    pub(crate) fn is_on(&self, what: u32) -> bool {
         self.on.get(&what).copied().unwrap_or(false)
     }
 
@@ -633,6 +654,7 @@ impl Context {
             self.room(data.map_or(size, <[u8]>::len))?;
             let b = self.buffer_at(target)?;
             b.index = target == 0x8893;
+            b.stamp = stamp();
             b.data = data.map_or_else(|| vec![0; size], <[u8]>::to_vec);
             self.uniforms_changed();
             Ok(())
@@ -643,6 +665,7 @@ impl Context {
     pub fn buffer_part(&mut self, target: u32, from: usize, data: &[u8]) {
         let r = (|| {
             let b = self.buffer_at(target)?;
+            b.stamp = stamp();
             let to = b
                 .data
                 .get_mut(from..from + data.len())
@@ -678,6 +701,28 @@ impl Context {
         }
         let t = self.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
         Ok((t, side))
+    }
+
+    /// What only the card has of the texture bound there comes back.
+    fn fetch_at(&mut self, target: u32) {
+        if let Some((dim, _)) = target_of(target) {
+            self.fetch(self.units[self.unit][dim as usize]);
+        }
+    }
+
+    fn halve(&mut self, target: u32) -> Does {
+        let (dim, _) = target_of(target).ok_or(INVALID_ENUM)?;
+        let id = self.units[self.unit][dim as usize];
+        if let Some(r) = self.halve_by_card(id) {
+            return r;
+        }
+        self.fetch(id);
+        let (t, _) = self.texture_at(target)?;
+        if t.level(0, t.base).is_none() {
+            return Err(INVALID_OPERATION);
+        }
+        t.halve();
+        Ok(())
     }
 
     /// `texImage2D` and `texImage3D`: a new picture for a level. `shape` is
@@ -737,6 +782,7 @@ impl Context {
         rows: Option<Rows>,
     ) {
         let rows = rows.unwrap_or(self.rows);
+        self.fetch_at(target);
         let r = (|| {
             let (t, side) = self.texture_at(target)?;
             let l = t.level(side, level).ok_or(INVALID_OPERATION)?;
@@ -816,7 +862,7 @@ impl Context {
     // --------------------------------------------------------- framebuffers
 
     /// Size, samples, and whether all is there. 0x8cd5 is well.
-    fn status(&self, id: u32) -> (u32, usize, usize, usize) {
+    pub(crate) fn status(&self, id: u32) -> (u32, usize, usize, usize) {
         if id == 0 {
             return (
                 0x8cd5,
@@ -976,6 +1022,17 @@ impl Context {
         Ok(r)
     }
 
+    /// The colours that reading goes to, at least where it is asked for;
+    /// and where the first one is.
+    fn reading_at(&mut self, at: Option<[i32; 4]>) -> Does<(Level, [i32; 2])> {
+        if self.status(self.read_frame).0 == 0x8cd5 {
+            if let Some(Some(l)) = self.read_by_card(at) {
+                return Ok(l);
+            }
+        }
+        self.reading().map(|l| (l.0, [0; 2]))
+    }
+
     /// The colours that reading goes to, one sample a pixel.
     fn reading(&mut self) -> Does<(Level, bool)> {
         let (status, w, h, n) = self.status(self.read_frame);
@@ -1008,6 +1065,7 @@ impl Context {
             format,
             srgb,
             texels: resolved(texels, n),
+            mark: Default::default(),
         };
         Ok((l, n > 1))
     }
@@ -1029,11 +1087,11 @@ impl Context {
 
     pub fn read_pixels(&mut self, [x, y, w, h]: [i32; 4], shape: (u32, u32), out: &mut [u8]) {
         let r = (|| {
-            let (l, _) = self.reading()?;
             let pixel = pixel_size(shape.0, shape.1).ok_or(INVALID_ENUM)?;
             if w < 0 || h < 0 {
                 return Err(INVALID_VALUE);
             }
+            let (l, [left, low]) = self.reading_at(Some([x, y, w, h]))?;
             let rows = self.pack;
             let need = rows.needs(w as usize, h as usize, 1, pixel);
             if out.len() < need {
@@ -1048,7 +1106,7 @@ impl Context {
             let first = rows.skip_rows * row + rows.skip_pixels * pixel;
             for j in 0..h {
                 for i in 0..w {
-                    let (px, py) = (x + i, y + j);
+                    let (px, py) = (x + i - left, y + j - low);
                     if px < 0 || py < 0 || px >= l.width as i32 || py >= l.height as i32 {
                         continue;
                     }
@@ -1074,6 +1132,7 @@ impl Context {
         }
         if let Ok(b) = self.buffer_at(0x88eb) {
             b.data = data;
+            b.stamp = stamp();
         }
     }
 
@@ -1086,7 +1145,20 @@ impl Context {
         to: [i32; 3],
         [x, y, w, h]: [i32; 4],
     ) -> Does {
-        let (from, _) = self.reading()?;
+        if internal.is_none() {
+            let (dim, side) = target_of(target).ok_or(INVALID_ENUM)?;
+            let id = self.units[self.unit][dim as usize];
+            if self
+                .textures
+                .get(&id)
+                .is_some_and(|t| t.level(side, level).is_some())
+            {
+                if let Some(r) = self.copy_by_card(id, (level, side), to, [x, y, w, h]) {
+                    return r;
+                }
+            }
+        }
+        let (from, _) = self.reading_at(None)?;
         let format = match internal {
             Some(i) => sized(i, BYTE),
             None => {
@@ -1107,6 +1179,7 @@ impl Context {
                 }
             }
         }
+        self.fetch_at(target);
         let (t, side) = self.texture_at(target)?;
         match internal {
             Some(_) => t.put(side, level, new),
@@ -1130,6 +1203,9 @@ impl Context {
         depth: Option<f32>,
         stencil: Option<u8>,
     ) -> Does {
+        if let Some(r) = self.wipe_by_card(only, color, depth, stencil) {
+            return r;
+        }
         let scissor = self.is_on(0xc11).then_some(self.scissor);
         let (mask, depth_mask) = (self.mask, self.depth_mask);
         let write = self.faces[0].write;
@@ -1164,6 +1240,9 @@ impl Context {
     }
 
     fn blit(&mut self, from: [i32; 4], to: [i32; 4], what: u32, smooth: bool) -> Does {
+        if let Some(r) = self.blit_by_card(from, to, what, smooth) {
+            return r;
+        }
         let place = |p: [i32; 4]| {
             let (x, y) = (
                 [p[0].min(p[2]), p[0].max(p[2])],
@@ -1195,8 +1274,12 @@ impl Context {
             ])
         };
         if what & 0x4000 != 0 {
-            let (l, _) = self.reading()?;
+            let (mut l, _) = self.reading()?;
             let (w, h) = (l.width as i32, l.height as i32);
+            if let (true, Texels::Byte(v)) = (l.srgb, &l.texels) {
+                // As light, not as it is kept.
+                l.texels = Texels::Float((0..v.len()).map(|i| l.color(i)).collect());
+            }
             self.drawing(|_, t| {
                 for s in t.colors.iter_mut().flatten() {
                     for y in dy[0].max(0)..dy[1].min(t.height as i32) {
@@ -1209,6 +1292,11 @@ impl Context {
                                 l.between(u - 0.5, v - 0.5)
                             } else {
                                 l.bits(v as usize * w as usize + u as usize)
+                            };
+                            let c = if s.srgb && matches!(s.texels, Texels::Byte(_)) {
+                                crate::format::srgb(c.map(f32::from_bits)).map(f32::to_bits)
+                            } else {
+                                c
                             };
                             let at = (y as usize * t.width + x as usize) * t.samples;
                             (at..at + t.samples).for_each(|i| s.set_bits(i, c));
@@ -1261,6 +1349,7 @@ impl Context {
         let mut level = blank(kept, [w, h, n]).ok_or(INVALID_ENUM)?;
         level.depth = 1;
         level.format = kept;
+        level.mark = Mark::new();
         let new = Render {
             level,
             samples: n,
@@ -1275,7 +1364,7 @@ impl Context {
 
     // -------------------------------------------------------------- drawing
 
-    fn state(&self) -> State {
+    pub(crate) fn state(&self) -> State {
         let on = |w| self.is_on(w);
         State {
             viewport: self.viewport,
@@ -1334,6 +1423,23 @@ impl Context {
             return Ok(());
         }
         let arrays = self.arrays.get(&self.array).cloned().unwrap_or_default();
+        if self.card.is_some() {
+            self.prepare()?;
+            let program = self.program;
+            let p = self.programs.get_mut(&program);
+            if let Some(p) = p.and_then(|p| p.linked.take()) {
+                let range = (first, count);
+                let r = self.by_card(|gl, c| {
+                    gl.draw_by_card(c, &p, &arrays, mode, range, elements, instances)
+                });
+                if let Some(x) = self.programs.get_mut(&program) {
+                    x.linked = Some(p);
+                }
+                if let Some(r) = r {
+                    return r;
+                }
+            }
+        }
         // Not too many corners at once, where one shape has nothing to do
         // with the one before.
         let apart = matches!(mode, 0 | 1 | 4);
@@ -1722,11 +1828,11 @@ impl Context {
     }
 }
 
-const RED_ONE: u32 = 0x1903;
+pub(crate) const RED_ONE: u32 = 0x1903;
 
 /// One value of a corner's attribute.
 #[inline(always)]
-fn part(p: &Pointer, d: &[u8], k: usize, size: usize) -> u32 {
+pub(crate) fn part(p: &Pointer, d: &[u8], k: usize, size: usize) -> u32 {
     if matches!(p.ty, 0x8368 | 0x8d9f) {
         let v = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
         let bits = if k == 3 { 2 } else { 10 };
@@ -1773,7 +1879,7 @@ fn part(p: &Pointer, d: &[u8], k: usize, size: usize) -> u32 {
     }
 }
 
-enum Shapes {
+pub(crate) enum Shapes {
     Points(Vec<u32>),
     Lines(Vec<[u32; 2]>),
     Triangles(Vec<[u32; 3]>),
@@ -1789,7 +1895,7 @@ impl Shapes {
     }
 }
 
-fn shapes(mode: u32, list: &[u32], place: &dyn Fn(u32) -> u32) -> Shapes {
+pub(crate) fn shapes(mode: u32, list: &[u32], place: &dyn Fn(u32) -> u32) -> Shapes {
     let runs = || {
         list.split(|i| *i == u32::MAX)
             .map(|r| r.iter().map(|i| place(*i)).collect::<Vec<_>>())
@@ -2081,6 +2187,7 @@ fn link(code: [Arc<Code>; 2], asked: &HashMap<String, u32>) -> Result<Linked, St
         inputs: Inputs { cols, point },
         sent,
         code,
+        numbers: [stamp(), stamp()],
     })
 }
 
@@ -2222,11 +2329,11 @@ pub const CALLS: &[(&str, Call)] = &[
     ("createProgram", |c, _| { let i = c.id(); c.programs.insert(i, Program::default()); i as f64 }),
     ("createShader", |c, n| { let vertex = n[0] == 35633.0; if !vertex && n[0] != 35632.0 { c.fail(INVALID_ENUM); return 0.0; } let i = c.id(); c.shaders.insert(i, Shader { vertex, ..Default::default() }); i as f64 }),
     ("deleteBuffer", |c, n| { let i = n[0] as u32; if let Some(b) = c.buffers.remove(&i) { c.bytes = c.bytes.saturating_sub(b.data.len()) } c.bound.values_mut().filter(|b| **b == i).for_each(|b| *b = 0); 0.0 }),
-    ("deleteTexture", |c, n| { let i = n[0] as u32; if let Some(t) = c.textures.remove(&i) { let n: usize = t.levels.iter().flatten().flatten().map(|l| l.texels.len() * 4).sum(); c.bytes = c.bytes.saturating_sub(n) } c.units.iter_mut().flatten().filter(|t| **t == i).for_each(|t| *t = 0); 0.0 }),
+    ("deleteTexture", |c, n| { let i = n[0] as u32; c.dropped_texture(i); if let Some(t) = c.textures.remove(&i) { let n: usize = t.levels.iter().flatten().flatten().map(|l| l.texels.len() * 4).sum(); c.bytes = c.bytes.saturating_sub(n) } c.units.iter_mut().flatten().filter(|t| **t == i).for_each(|t| *t = 0); 0.0 }),
     ("deleteSampler", |c, n| { let i = n[0] as u32; c.samplers.remove(&i); c.unit_samplers.iter_mut().filter(|t| **t == i).for_each(|t| *t = 0); 0.0 }),
     ("deleteFramebuffer", |c, n| { let i = n[0] as u32; c.frames.remove(&i); if c.draw_frame == i { c.draw_frame = 0; }
         if c.read_frame == i { c.read_frame = 0 } 0.0 }),
-    ("deleteRenderbuffer", |c, n| { let i = n[0] as u32; if let Some(r) = c.renders.remove(&i) { c.bytes = c.bytes.saturating_sub(r.level.texels.len() * 4) }
+    ("deleteRenderbuffer", |c, n| { let i = n[0] as u32; c.dropped_render(i); if let Some(r) = c.renders.remove(&i) { c.bytes = c.bytes.saturating_sub(r.level.texels.len() * 4) }
         if c.render == i { c.render = 0 } 0.0 }),
     ("deleteVertexArray", |c, n| { let i = n[0] as u32; if i != 0 { c.arrays.remove(&i); }
         if c.array == i { c.array = 0 } 0.0 }),
@@ -2260,7 +2367,7 @@ pub const CALLS: &[(&str, Call)] = &[
     ("getTexParameter", |c, n| c.tex_parameter_of(n[0] as u32, n[1] as u32)),
     ("samplerParameter", |c, n| { let r = c.samplers.get_mut(&(n[0] as u32)).map_or(Err(INVALID_OPERATION), |s| parameter(s, n[1] as u32, n[2])); c.done(r); 0.0 }),
     ("getSamplerParameter", |c, n| c.samplers.get(&(n[0] as u32)).map_or(0.0, |s| parameter_of(s, n[1] as u32))),
-    ("generateMipmap", |c, n| { let r = c.texture_at(n[0] as u32).and_then(|(t, _)| { if t.level(0, t.base).is_none() { return Err(INVALID_OPERATION) } t.halve(); Ok(()) }); c.done(r); 0.0 }),
+    ("generateMipmap", |c, n| { let r = c.halve(n[0] as u32); c.done(r); 0.0 }),
     ("texStorage", |c, n| { c.tex_storage(n[0] as u32, n[1] as usize, n[2] as u32, [n[3] as usize, n[4] as usize, n[5] as usize]); 0.0 }),
     ("copyTexImage2D", |c, n| { let r = c.copy_tex(n[0] as u32, n[1] as usize, Some(n[2] as u32), [0; 3], [n[3] as i32, n[4] as i32, n[5] as i32, n[6] as i32]); c.done(r); 0.0 }),
     ("copyTexSubImage", |c, n| { let r = c.copy_tex(n[0] as u32, n[1] as usize, None, [n[2] as i32, n[3] as i32, n[4] as i32], [n[5] as i32, n[6] as i32, n[7] as i32, n[8] as i32]); c.done(r); 0.0 }),

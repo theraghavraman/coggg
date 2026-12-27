@@ -15,6 +15,7 @@
 pub mod child;
 pub mod host;
 pub mod sandbox;
+pub mod shared;
 
 use crate::app::{Key, Mods};
 use coggg_browser::broker::{Answer, Ask};
@@ -59,7 +60,7 @@ pub enum ToRoom {
         tab: u64,
         url: Url,
         kind: u8,
-        post: Option<(String, Bytes)>,
+        post: Option<coggg_browser::net::WirePost>,
         initiator: Option<Asker>,
         /// The window's number for the window whose page opened this tab,
         /// if one did (0 if not).
@@ -85,6 +86,7 @@ pub enum ToRoom {
         mods: WireMods,
     },
     Wheel {
+        dx: f32,
         dy: f32,
     },
     Key {
@@ -110,6 +112,30 @@ pub enum ToRoom {
     Picked {
         menu: u64,
         item: u32,
+    },
+    /// What `coggg --media` says to the room's films:
+    /// [`crate::media::News`]. The window doesn't look into it.
+    Film {
+        news: Bytes,
+    },
+    /// What `coggg --graphics` says to the room's 3D canvases:
+    /// [`crate::graphics::News`], as it is.
+    Pictures {
+        news: Bytes,
+    },
+    /// News of the room's call `call`: a `CallNews` as it is (5.1).
+    Call {
+        call: u64,
+        news: Bytes,
+    },
+    /// What `coggg --microphone` says: [`crate::calls::MicNews`].
+    Microphone {
+        news: Bytes,
+    },
+    /// The picture sent as [`FromRoom::Shown`] with this number was looked
+    /// at: its memory is free again.
+    Seen {
+        turn: u64,
     },
     /// The window has the keyboard, or lost it.
     Focus {
@@ -166,7 +192,7 @@ pub enum ToRoom {
         tab: u64,
         url: Url,
         replace: bool,
-        post: Option<(String, Bytes)>,
+        post: Option<coggg_browser::net::WirePost>,
         initiator: Option<Asker>,
         /// The pages around it, the nearest first.
         around: Vec<Url>,
@@ -204,7 +230,7 @@ pub enum ToRoom {
         window: u64,
         url: Url,
         replace: bool,
-        post: Option<(String, Bytes)>,
+        post: Option<coggg_browser::net::WirePost>,
         initiator: Option<Asker>,
     },
     /// What was said at the other end of a port that is in another room.
@@ -231,12 +257,17 @@ wire_enum!(ToRoom {
     Close { tab },
     Size { width, height, scale },
     Mouse { what, x, y, mods },
-    Wheel { dy },
+    Wheel { dx, dy },
     Key { key, mods, place, held, up },
     Preedit { text },
     Commit { text },
     Command { what, arg },
     Picked { menu, item },
+    Film { news },
+    Pictures { news },
+    Call { call, news },
+    Microphone { news },
+    Seen { turn },
     Focus { on },
     Answer { id, answer },
     Redraw {},
@@ -303,6 +334,8 @@ pub enum FrameNews {
         /// It can scroll further up and down, and go back and forward.
         up: bool,
         down: bool,
+        left: bool,
+        right: bool,
         back: bool,
         forward: bool,
         /// What has the keyboard there takes text.
@@ -316,7 +349,7 @@ pub enum FrameNews {
 }
 wire_enum!(FrameNews {
     Picture { top, width, height, strips },
-    State { loading, cursor, up, down, back, forward, typing, link, origin },
+    State { loading, cursor, up, down, left, right, back, forward, typing, link, origin },
     Gone { why },
 });
 
@@ -328,7 +361,7 @@ pub enum FrameAct {
     Load {
         url: Url,
         replace: bool,
-        post: Option<(String, Bytes)>,
+        post: Option<coggg_browser::net::WirePost>,
         initiator: Option<Asker>,
         /// The room's own pages around it, the nearest first.
         around: Vec<Url>,
@@ -388,6 +421,28 @@ pub mod command {
     pub const EVAL: u8 = 14;
     /// Crash on purpose (tests).
     pub const CRASH: u8 = 15;
+    /// Nothing of the page fills the screen any more.
+    pub const LEAVE_FULL: u8 = 16;
+    /// The files the user chose for the file input that asked (3.8): see
+    /// [`crate::app::uploads`]. Empty: they chose none.
+    pub const FILES: u8 = 17;
+    /// Print the page shown: the room answers with [`FromRoom::Printed`].
+    pub const PRINT: u8 = 18;
+    /// "1": a screen reader asks, send the page's parts and their changes;
+    /// "0": it stopped.
+    pub const ACCESS: u8 = 19;
+    /// What a screen reader asks the page: "NODE click|focus|value|show
+    /// VALUE".
+    pub const ACCESS_DO: u8 = 20;
+    /// Files dropped on the page: "X Y" where the mouse is, a line break,
+    /// and the files as for [`FILES`].
+    pub const DROPPED: u8 = 21;
+    /// What came of a passkey the page asked for (5.0): its number, an
+    /// error's name or nothing, and JSON or the error's words, between tabs.
+    pub const PASSKEY: u8 = 22;
+    /// The answer to a page that asked for the microphone (5.1), in the same
+    /// form.
+    pub const MICROPHONE: u8 = 23;
 }
 
 /// What a room tells the window.
@@ -398,6 +453,27 @@ pub enum FromRoom {
         pid: u32,
         sandbox: String,
     },
+    /// For `coggg --media`, which the window starts for the room: a
+    /// [`crate::media::Order`], or nothing when it isn't needed any more.
+    Film {
+        order: Bytes,
+    },
+    /// Orders for `coggg --graphics`, which the window starts for the room;
+    /// nothing when it isn't needed any more.
+    Pictures {
+        order: Bytes,
+    },
+    /// An order for the room's call `call` (a `CallOrder`); nothing ends it
+    /// (5.1).
+    Call {
+        call: u64,
+        order: Bytes,
+    },
+    /// The room wants to hear the microphone, or doesn't any more. It gets
+    /// it only after the user has said yes.
+    Microphone {
+        on: bool,
+    },
     /// Parts of the picture of tab `tab`, in screen pixels: each strip is
     /// its first row, its number of rows and their pixels (RGBA, a whole
     /// row each).
@@ -406,6 +482,16 @@ pub enum FromRoom {
         width: u32,
         height: u32,
         strips: Vec<(u32, u32, Bytes)>,
+    },
+    /// The same, but the pixels are in the memory that the room shares with
+    /// the window: each strip is its first row, its number of rows and
+    /// where they begin there.
+    Shown {
+        tab: u64,
+        width: u32,
+        height: u32,
+        turn: u64,
+        strips: Vec<(u32, u32, u64)>,
     },
     /// What the toolbar and the tab strip show of tab `tab`, and its
     /// history in the room.
@@ -421,6 +507,9 @@ pub enum FromRoom {
         /// A frame of the page has another page to go back or forward to.
         back: bool,
         forward: bool,
+        /// What has the keyboard takes text: where in the room's picture
+        /// (left, top, width and height), for input methods.
+        typing: Option<(f32, f32, f32, f32)>,
     },
     /// The tab has to go to a page of another site (or one of the window's
     /// own pages): the window moves it.
@@ -428,7 +517,7 @@ pub enum FromRoom {
         tab: u64,
         url: Url,
         replace: bool,
-        post: Option<(String, Bytes)>,
+        post: Option<coggg_browser::net::WirePost>,
         initiator: Option<Asker>,
     },
     /// Back or forward past what the room has.
@@ -463,6 +552,15 @@ pub enum FromRoom {
     Order {
         what: u8,
         arg: String,
+    },
+    /// The page shown as a PDF, for the window to save (3.8).
+    Printed {
+        pdf: Bytes,
+    },
+    /// What changed in the shown page's parts, for screen readers (3.8).
+    Access {
+        tab: u64,
+        news: crate::app::access::AccessNews,
     },
     Ask {
         id: u64,
@@ -536,19 +634,26 @@ pub enum FromRoom {
         far: u64,
         url: Url,
         replace: bool,
-        post: Option<(String, Bytes)>,
+        post: Option<coggg_browser::net::WirePost>,
         initiator: Option<Asker>,
     },
 }
 
 wire_enum!(FromRoom {
     Ready { pid, sandbox },
+    Film { order },
+    Pictures { order },
+    Call { call, order },
+    Microphone { on },
     Strips { tab, width, height, strips },
-    State { tab, url, title, loading, entries, index, cursor, error, back, forward },
+    Shown { tab, width, height, turn, strips },
+    State { tab, url, title, loading, entries, index, cursor, error, back, forward, typing },
     Navigate { tab, url, replace, post, initiator },
     HistoryStep { tab, step },
     OpenTab { tab, url, background, initiator, opened, opener },
     Menu { tab, menu, x, y, items, link, selection },
+    Printed { pdf },
+    Access { tab, news },
     Order { what, arg },
     Ask { id, ask },
     SocketOrder { id, order },
@@ -569,11 +674,20 @@ pub mod order {
     /// Open one of CoGgg's own pages in a new tab.
     pub const OPEN_INTERNAL: u8 = 0;
     pub const STATUS: u8 = 1;
+    /// `1`: an element of the page fills the screen; `0`: none does.
     pub const FULLSCREEN: u8 = 2;
     /// A message from a page to a page of another site (see `postMessage`).
     pub const POST: u8 = 3;
     /// The room no longer wants the answers to the question numbered `arg`.
     pub const CANCEL: u8 = 4;
+    /// A file input wants the system's dialog for choosing files (3.8):
+    /// `multiple`, `folder` and `accept`, between tabs.
+    pub const PICK_FILES: u8 = 5;
+    /// The page wants a passkey (5.0): its number, address and JSON,
+    /// between tabs.
+    pub const PASSKEY: u8 = 6;
+    /// A page asks for the microphone (5.1): its number and address.
+    pub const MICROPHONE: u8 = 7;
 }
 
 /// A script's value as it travels.
@@ -668,6 +782,7 @@ const KEYS: &[Key] = &[
     Key::F12,
     Key::Tab,
     Key::Other,
+    Key::F6,
 ];
 
 impl Wire for WireKey {
@@ -737,3 +852,13 @@ mod tests {
         assert!(back.alt && !back.ctrl);
     }
 }
+
+coggg_browser::wire_struct!(AccessNews {
+    root,
+    focus,
+    scroll,
+    zoom,
+    caret,
+    changed
+});
+use crate::app::access::AccessNews;

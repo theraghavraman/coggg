@@ -205,7 +205,7 @@ fn the_profile_is_only_readable_by_its_owner() {
         .record_visit("https://example.com/", "Example", 1);
     assert_eq!(mode(&dir.join("history.tsv")), 0o600);
     assert_eq!(mode(&dir), 0o700);
-    assert_eq!(mode(&dir.join("cookies.tsv")), 0o600);
+    assert_eq!(mode(&dir.join("cookies.sealed")), 0o600);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -230,6 +230,7 @@ fn another_site_cant_use_your_sign_in_to_post_a_form() {
         Some(coggg_browser::PostData {
             content_type: "application/x-www-form-urlencoded".into(),
             body: b"to=mallory&amount=100".to_vec(),
+            uploads: Vec::new(),
         })
     };
     let go = |from: Option<&str>, post| {
@@ -282,6 +283,7 @@ fn a_redirected_form_doesnt_vouch_for_the_site_that_sent_it() {
         post: Some(coggg_browser::PostData {
             content_type: "text/plain".into(),
             body: b"x".to_vec(),
+            uploads: Vec::new(),
         }),
         ..Default::default()
     };
@@ -320,6 +322,7 @@ fn internet_pages_cant_send_forms_to_the_local_network() {
             post: post.then(|| coggg_browser::PostData {
                 content_type: "application/x-www-form-urlencoded".into(),
                 body: b"dns=6.6.6.6".to_vec(),
+                uploads: Vec::new(),
             }),
             ..Default::default()
         };

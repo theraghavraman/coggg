@@ -274,7 +274,7 @@ fn cell_attributes_become_styles() {
     let st = r.styles.get(id(&s, "a")).unwrap();
     assert_eq!(st.text_align, coggg_engine::style::TextAlign::Right);
     assert_eq!(st.vertical_align, coggg_engine::style::VerticalAlign::Top);
-    assert_eq!(st.white_space, coggg_engine::style::WhiteSpace::NoWrap);
+    assert!(!st.white_space.wraps());
     assert_eq!(
         st.background_color,
         coggg_engine::css::values::Color::rgb(0xff, 0x66, 0)

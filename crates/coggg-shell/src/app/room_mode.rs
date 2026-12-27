@@ -41,6 +41,8 @@ pub enum RoomOut {
     },
     /// See [`crate::room::order`].
     Order { what: u8, arg: String },
+    /// The page shown, printed (3.8).
+    Printed { pdf: Vec<u8> },
     /// About a frame whose page is of another site.
     Frame {
         tab: u64,

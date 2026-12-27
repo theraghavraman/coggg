@@ -217,6 +217,7 @@ fn settings_are_saved_from_the_page_and_used() {
     app.scroll_by(400.0);
     let (x, y) = spot(&mut app, "javascript");
     headless::click(&mut app, &f, x, y);
+    app.scroll_by(10_000.0);
     let (x, y) = spot(&mut app, "save");
     headless::click(&mut app, &f, x, y);
     assert!(app

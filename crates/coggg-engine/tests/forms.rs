@@ -109,11 +109,11 @@ fn controls_lay_out_as_replaced_boxes() {
     // Text: size × the width of "0" (13.333px font → 6.67px a character).
     let t = info("t").unwrap();
     assert!((t.width - 66.67).abs() < 0.1, "{}", t.width);
-    let tc = t.control.unwrap();
+    let tc = t.control.as_ref().unwrap();
     assert!(tc.placeholder);
     assert_eq!(tc.lines[0].0, "Your name");
     assert_eq!(info("c").unwrap().width, 13.0);
-    assert!(info("c").unwrap().control.unwrap().checked);
+    assert!(info("c").unwrap().control.as_ref().unwrap().checked);
     let sel = info("s").unwrap();
     assert_eq!(sel.control.as_ref().unwrap().lines[0].0, "Short");
     assert!(sel.width > 20.0 * 6.66, "widest option sets the width");

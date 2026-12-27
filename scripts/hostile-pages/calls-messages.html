@@ -1,0 +1,10 @@
+<!DOCTYPE html><title>calls-messages</title><script>
+// A connection of the page with itself, and messages as fast as they go.
+(async () => {
+  const a = new RTCPeerConnection(), b = new RTCPeerConnection(), c = a.createDataChannel("x"), big = "x".repeat(60000);
+  a.onicecandidate = (e) => b.addIceCandidate(e.candidate); b.onicecandidate = (e) => a.addIceCandidate(e.candidate);
+  b.ondatachannel = (e) => { e.channel.onmessage = (m) => { for (let i = 0; i < 9; i++) try { e.channel.send(m.data); } catch (e) {} }; };
+  c.onopen = c.onmessage = () => { for (let i = 0; i < 100; i++) try { c.send(big); } catch (e) {} };
+  await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
+})();
+</script>

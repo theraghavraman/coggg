@@ -109,7 +109,9 @@ pub enum MediaQuery {
     /// Media type (`screen`/`all` match, `print` and the rest don't) and
     /// width features, all of which must match.
     Supported {
-        type_matches: bool,
+        /// 0: any medium (`all`), 1: `screen`, 2: `print`, 3: one CoGgg
+        /// never is (`speech`, `tv` …).
+        kind: u8,
         features: Vec<MediaFeature>,
     },
     /// `not` followed by a supported query: matches when it doesn't.
@@ -119,13 +121,50 @@ pub enum MediaQuery {
     Unsupported(String),
 }
 
+thread_local! {
+    static PRINTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BACKGROUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether styles are worked out for paper now (3.8): `@media print`
+/// matches and `@media screen` doesn't.
+pub fn printing() -> bool {
+    PRINTING.with(|p| p.get())
+}
+
+/// Work out styles for paper while `f` runs.
+pub fn for_paper<R>(f: impl FnOnce() -> R) -> R {
+    print_while(true, f)
+}
+
+/// Like [`for_paper`]; without `backgrounds` nothing paints the colours and
+/// pictures of backgrounds, which saves ink, as other browsers do.
+pub fn print_while<R>(backgrounds: bool, f: impl FnOnce() -> R) -> R {
+    let was = PRINTING.with(|p| p.replace(true));
+    let had = BACKGROUNDS.with(|b| b.replace(backgrounds));
+    let r = f();
+    PRINTING.with(|p| p.set(was));
+    BACKGROUNDS.with(|b| b.set(had));
+    r
+}
+
+/// Whether backgrounds are left out: printing, and not asked for.
+pub fn plain_paper() -> bool {
+    printing() && !BACKGROUNDS.with(|b| b.get())
+}
+
 impl MediaQuery {
     pub fn matches(&self, viewport_width: f32) -> bool {
         match self {
-            MediaQuery::Supported {
-                type_matches,
-                features,
-            } => *type_matches && features.iter().all(|f| f.matches(viewport_width)),
+            MediaQuery::Supported { kind, features } => {
+                let on = match kind {
+                    0 => true,
+                    1 => !printing(),
+                    2 => printing(),
+                    _ => false,
+                };
+                on && features.iter().all(|f| f.matches(viewport_width))
+            }
             MediaQuery::Not(q) => !q.matches(viewport_width),
             MediaQuery::Unsupported(_) => false,
         }
@@ -185,6 +224,9 @@ pub struct Stylesheet {
     pub containers: Vec<container::ContainerRule>,
     pub keyframes: Vec<KeyframesRule>,
     pub properties: Vec<PropertyRule>,
+    /// What `@page` rules say of every sheet of paper (3.8): `size` and
+    /// margins. Rules for first, left or right sheets are left out.
+    pub page: Vec<Declaration>,
     /// The shadow root it belongs to: its rules are for that tree only.
     pub scope: Option<crate::dom::NodeId>,
     /// How many shadow trees that tree is in, filled in by the cascade.
@@ -463,7 +505,7 @@ pub fn parse_media_query_list(prelude: &str) -> Vec<MediaQuery> {
     let text = prelude.trim().to_ascii_lowercase();
     if text.is_empty() {
         return vec![MediaQuery::Supported {
-            type_matches: true,
+            kind: 0,
             features: Vec::new(),
         }];
     }
@@ -516,7 +558,7 @@ fn parse_media_query(q: &str) -> MediaQuery {
         }
     }
     let mut i = 0;
-    let mut type_matches = true;
+    let mut kind = 0;
     if tokens.first().map(String::as_str) == Some("only") {
         i += 1;
     }
@@ -530,10 +572,12 @@ fn parse_media_query(q: &str) -> MediaQuery {
         }
         Some("not") => return unsupported(),
         Some(t) if !t.starts_with('(') => {
-            type_matches = match t {
-                "all" | "screen" => true,
-                "print" | "speech" | "tty" | "tv" | "projection" | "handheld" | "braille"
-                | "embossed" | "aural" => false,
+            kind = match t {
+                "all" => 0,
+                "screen" => 1,
+                "print" => 2,
+                "speech" | "tty" | "tv" | "projection" | "handheld" | "braille" | "embossed"
+                | "aural" => 3,
                 _ => return unsupported(),
             };
             i += 1;
@@ -563,10 +607,7 @@ fn parse_media_query(q: &str) -> MediaQuery {
             i += 1;
         }
     }
-    MediaQuery::Supported {
-        type_matches,
-        features,
-    }
+    MediaQuery::Supported { kind, features }
 }
 
 fn parse_media_feature(group: &str) -> Option<Vec<MediaFeature>> {
@@ -881,6 +922,8 @@ fn supports_in_parens(tok: &str) -> Option<bool> {
                 | "none"
                 | "flex"
                 | "inline-flex"
+                | "-webkit-box"
+                | "-webkit-inline-box"
                 | "grid"
                 | "inline-grid"
                 | "flow-root"
@@ -1150,6 +1193,7 @@ impl Stylesheet {
             containers: Vec::new(),
             keyframes: Vec::new(),
             properties: Vec::new(),
+            page: Vec::new(),
             scope: None,
             depth: 0,
             layers: Vec::new(),
@@ -1455,6 +1499,10 @@ fn parse_rules(
                             ..within.clone()
                         };
                         parse_rules(&own(block), block_line, &inner, sheet, depth + 1);
+                    } else if name == "page" && condition.trim().is_empty() {
+                        sheet
+                            .page
+                            .extend(parse_declaration_block(&block, block_line));
                     } else if name == "font-face" {
                         let d = parse_declaration_block(&block, block_line);
                         sheet.font_faces.extend(parse_font_face(&d));
@@ -1637,7 +1685,7 @@ fn physical_name(p: &str) -> Option<String> {
     let sizes = [("inline-size", "width"), ("block-size", "height")];
     for (logical, physical) in sizes {
         if let Some(pre) = p.strip_suffix(logical) {
-            if matches!(pre, "" | "min-" | "max-") {
+            if matches!(pre, "" | "min-" | "max-" | "contain-intrinsic-") {
                 return Some(format!("{pre}{physical}"));
             }
         }
@@ -1663,7 +1711,9 @@ fn physical_name(p: &str) -> Option<String> {
         };
         return match (pre, post) {
             ("inset-", "") => Some(side.to_string()),
-            ("margin-" | "padding-" | "border-", "") => Some(format!("{pre}{side}")),
+            ("margin-" | "padding-" | "border-" | "scroll-margin-" | "scroll-padding-", "") => {
+                Some(format!("{pre}{side}"))
+            }
             ("border-", "-width" | "-style" | "-color") => Some(format!("{pre}{side}{post}")),
             _ => None,
         };
@@ -1697,6 +1747,10 @@ fn expand_moving(d: &Declaration) -> Vec<Declaration> {
             ("column-rule-style", "none"),
             ("column-rule-color", "currentcolor"),
         ],
+        "contain-intrinsic-size" => &[
+            ("contain-intrinsic-width", "none"),
+            ("contain-intrinsic-height", "none"),
+        ],
         _ => &[("container-name", "none"), ("container-type", "normal")],
     };
     let lower = d.value.trim().to_ascii_lowercase();
@@ -1710,6 +1764,32 @@ fn expand_moving(d: &Declaration) -> Vec<Declaration> {
             .collect();
     }
     let bad = || vec![d.clone()];
+    if d.property == "contain-intrinsic-size" {
+        // One size for both, or two; each can have `auto` before it.
+        let words: Vec<&str> = d.value.split_whitespace().collect();
+        let mut sizes: Vec<String> = Vec::new();
+        let mut auto = false;
+        for w in &words {
+            if w.eq_ignore_ascii_case("auto") && !auto {
+                auto = true;
+            } else {
+                sizes.push(if auto {
+                    format!("auto {w}")
+                } else {
+                    w.to_string()
+                });
+                auto = false;
+            }
+        }
+        if auto || sizes.is_empty() || sizes.len() > 2 {
+            return bad();
+        }
+        let (a, b) = (&sizes[0], sizes.last().unwrap());
+        return vec![
+            longhand(d, "contain-intrinsic-width", a),
+            longhand(d, "contain-intrinsic-height", b),
+        ];
+    }
     if d.property == "container" {
         let (name, kind) = d.value.split_once('/').unwrap_or((&d.value, "normal"));
         return vec![
@@ -1817,7 +1897,8 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
     // Older sites still write masks with the prefix only.
     if d.property.starts_with("-webkit-") {
         let plain = &d.property["-webkit-".len()..];
-        const OLD: [&str; 14] = [
+        const OLD: [&str; 15] = [
+            "user-select",
             "mask",
             "transform",
             "animation",
@@ -1839,7 +1920,12 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
     }
     if matches!(
         d.property.as_str(),
-        "animation" | "transition" | "columns" | "column-rule" | "container"
+        "animation"
+            | "transition"
+            | "columns"
+            | "column-rule"
+            | "container"
+            | "contain-intrinsic-size"
     ) {
         return expand_moving(&d);
     }
@@ -1852,6 +1938,65 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
             };
             let name = d.property["page-".len()..].to_string();
             return vec![longhand(&d, &name, &v)];
+        }
+        "white-space" => {
+            let (mut spaces, mut wraps) = (None, None);
+            for w in d.value.split_whitespace() {
+                let w = w.to_ascii_lowercase();
+                let (s, m) = match w.as_str() {
+                    "inherit" | "initial" | "unset" | "revert" | "revert-layer" => {
+                        (Some(w.clone()), Some(w.clone()))
+                    }
+                    "normal" => (Some("collapse".into()), Some("wrap".into())),
+                    "pre" => (Some("preserve".into()), Some("nowrap".into())),
+                    "pre-wrap" => (Some("preserve".into()), Some("wrap".into())),
+                    "pre-line" => (Some("preserve-breaks".into()), Some("wrap".into())),
+                    "wrap" | "nowrap" => (None, Some(w.clone())),
+                    "collapse" | "preserve" | "preserve-breaks" | "preserve-spaces"
+                    | "break-spaces" => (Some(w.clone()), None),
+                    _ => return vec![d],
+                };
+                if s.is_some() && spaces.is_some() || m.is_some() && wraps.is_some() {
+                    return vec![d];
+                }
+                (spaces, wraps) = (spaces.or(s), wraps.or(m));
+            }
+            if spaces.is_none() && wraps.is_none() {
+                return vec![d];
+            }
+            return vec![
+                longhand(
+                    &d,
+                    "white-space-collapse",
+                    spaces.as_deref().unwrap_or("collapse"),
+                ),
+                longhand(&d, "text-wrap-mode", wraps.as_deref().unwrap_or("wrap")),
+            ];
+        }
+        "text-wrap" => {
+            let (mut mode, mut style) = (None, None);
+            for w in d.value.split_whitespace() {
+                let w = w.to_ascii_lowercase();
+                let slot = match w.as_str() {
+                    "inherit" | "initial" | "unset" | "revert" | "revert-layer" => {
+                        style = Some(w.clone());
+                        &mut mode
+                    }
+                    "wrap" | "nowrap" => &mut mode,
+                    "auto" | "balance" | "stable" | "pretty" => &mut style,
+                    _ => return vec![d],
+                };
+                if slot.replace(w).is_some() {
+                    return vec![d];
+                }
+            }
+            if mode.is_none() && style.is_none() {
+                return vec![d];
+            }
+            return vec![
+                longhand(&d, "text-wrap-mode", mode.as_deref().unwrap_or("wrap")),
+                longhand(&d, "text-wrap-style", style.as_deref().unwrap_or("auto")),
+            ];
         }
         "word-wrap" => return vec![longhand(&d, "overflow-wrap", &d.value)],
         "all" => {
@@ -1913,15 +2058,23 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
                 None => vec![d],
             }
         }
-        "inset-inline" | "inset-block" | "margin-inline" | "margin-block" | "padding-inline"
-        | "padding-block" => {
+        "inset-inline"
+        | "inset-block"
+        | "margin-inline"
+        | "margin-block"
+        | "padding-inline"
+        | "padding-block"
+        | "scroll-margin-inline"
+        | "scroll-margin-block"
+        | "scroll-padding-inline"
+        | "scroll-padding-block" => {
             let (first, second) = match &parts[..] {
                 _ if keyword => (&d.value, &d.value),
                 [one] => (one, one),
                 [a, b] => (a, b),
                 _ => return vec![d],
             };
-            let (what, axis) = d.property.split_once('-').unwrap_or_default();
+            let (what, axis) = d.property.rsplit_once('-').unwrap_or_default();
             let (a, b) = if axis == "inline" {
                 ("left", "right")
             } else {
@@ -1956,7 +2109,7 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
                 })
                 .collect()
         }
-        "margin" | "padding" => {
+        "margin" | "padding" | "scroll-margin" | "scroll-padding" => {
             let vals = if keyword {
                 Some([0; 4].map(|_| d.value.clone()))
             } else {
@@ -2146,7 +2299,18 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
                 None => vec![d],
             }
         }
-        "overflow-x" | "overflow-y" => vec![longhand(&d, "overflow", &d.value)],
+        "overflow" => {
+            let (x, y) = match parts.len() {
+                _ if keyword => (d.value.clone(), d.value.clone()),
+                1 => (parts[0].clone(), parts[0].clone()),
+                2 => (parts[0].clone(), parts[1].clone()),
+                _ => return vec![d],
+            };
+            vec![
+                longhand(&d, "overflow-x", &x),
+                longhand(&d, "overflow-y", &y),
+            ]
+        }
         "list-style" => {
             let types = [
                 "disc",

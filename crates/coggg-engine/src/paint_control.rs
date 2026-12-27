@@ -387,9 +387,9 @@ pub(crate) fn paint_control(
                     part: Vec::new(),
                 },
             );
-            text(out, b.x + 6.0, one_baseline, "Choose File", c.color);
-            if let Some((s, _)) = c.lines.first() {
-                text(out, b.right() + 6.0, one_baseline, s, c.color);
+            if let [(button, _), (name, _)] = c.lines.as_slice() {
+                text(out, b.x + 6.0, one_baseline, button, c.color);
+                text(out, b.right() + 6.0, one_baseline, name, c.color);
             }
         }
         ControlType::Hidden => {}

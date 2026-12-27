@@ -2,11 +2,10 @@
 //! go, what they show, and what is sent to them.
 
 use super::*;
-use crate::room::host::{apply_strips, FarTarget, News, Remote, Rooms};
+use crate::room::host::{apply_shown, apply_strips, FarTarget, News, Remote, Rooms};
 use crate::room::{command, load, mouse, FromRoom, ToRoom, WireKey};
 use coggg_browser::broker::Answer;
 use coggg_browser::referrer::Asker;
-use coggg_browser::wire::Bytes;
 
 impl BrowserApp {
     /// Whether this app is a window whose pages run in rooms.
@@ -123,7 +122,7 @@ impl BrowserApp {
                             tab: self.tab_id,
                             url,
                             kind: if replace { load::REPLACE } else { load::GO },
-                            post: post.clone().map(|p| (p.content_type, Bytes(p.body))),
+                            post: post.clone().map(PostData::wire),
                             initiator: initiator.clone(),
                             opener: 0,
                         },
@@ -207,7 +206,7 @@ impl BrowserApp {
                 } else {
                     kind
                 },
-                post: post.map(|p| (p.content_type, Bytes(p.body))),
+                post: post.map(PostData::wire),
                 initiator,
                 opener: match self.pending_opener.take() {
                     Some(far) => {
@@ -316,7 +315,21 @@ impl BrowserApp {
                     tabs,
                 },
             );
-        self.fetcher.set_processes(Some(rows.collect()));
+        // And the processes that play their films (`coggg --media`).
+        let row = |kind: &'static str| {
+            move |(site, pid, sandbox): (String, u32, String)| coggg_browser::settings::ProcessRow {
+                site: format!("{kind}:{site}"),
+                pid,
+                sandbox,
+                tabs: 0,
+            }
+        };
+        let films = rooms.films().into_iter().map(row("films"));
+        // And those that draw 3D canvases (`coggg --graphics`).
+        let pictures = rooms.pictures().into_iter().map(row("graphics"));
+        let ears = rooms.ears().into_iter().map(row("microphone"));
+        let more = films.chain(pictures).chain(ears);
+        self.fetcher.set_processes(Some(rows.chain(more).collect()));
     }
 
     fn room_said(&mut self, room: u64, m: FromRoom) {
@@ -341,10 +354,23 @@ impl BrowserApp {
                 height,
                 strips,
             } => {
-                let strips = strips.into_iter().map(|(y, n, b)| (y, n, b.0)).collect();
                 if let Some(r) = self.remote_of(tab).filter(|r| r.room == room) {
-                    apply_strips(r, width, height, strips);
+                    apply_strips(r, width, height, &strips);
                 }
+            }
+            FromRoom::Shown {
+                tab,
+                width,
+                height,
+                turn,
+                strips,
+            } => {
+                let memory = rooms.with_room(room, |r| r.memory.clone()).flatten();
+                let r = self.remote_of(tab).filter(|r| r.room == room);
+                if let (Some(r), Some(m)) = (r, memory) {
+                    apply_shown(r, width, height, &strips, &m);
+                }
+                rooms.send(room, &ToRoom::Seen { turn });
             }
             FromRoom::State {
                 tab,
@@ -357,6 +383,7 @@ impl BrowserApp {
                 error,
                 back,
                 forward,
+                typing,
             } => {
                 let Some(i) = self.index_of_tab(tab) else {
                     return;
@@ -371,6 +398,7 @@ impl BrowserApp {
                     r.cursor = cursor;
                     r.error = error;
                     (r.back, r.forward) = (back, forward);
+                    r.typing = typing;
                     if !entries.is_empty() {
                         r.len = entries.len();
                         let start = r.start;
@@ -397,15 +425,21 @@ impl BrowserApp {
                 let Some(i) = self.index_of_tab(tab) else {
                     return;
                 };
-                let post = post.map(|(t, b)| PostData {
-                    content_type: t,
-                    body: b.0,
-                });
+                let mut post = post.map(PostData::unwire);
+                if let (Some(p), Some(site)) =
+                    (post.as_mut(), rooms.with_room(room, |r| r.site.clone()))
+                {
+                    self.fetcher.keep_own_uploads(p, &site);
+                }
                 let req = if replace {
                     NavRequest::Replace(url)
                 } else {
                     NavRequest::Go(url)
                 };
+                // The one page of CoGgg's own that a web page may lead to.
+                let warned = matches!(&req, NavRequest::Go(u) | NavRequest::Replace(u)
+                    if u.scheme() == "coggg" && u.host_str() == Some("warning"));
+                let initiator = initiator.filter(|_| !warned);
                 self.with_tab(i, |app| app.request_with(req, post, initiator));
             }
             FromRoom::HistoryStep { tab, step } => {
@@ -460,6 +494,14 @@ impl BrowserApp {
                 meant,
                 values,
             } => self.room_word(&rooms, room, far, from, origin, meant, values),
+            // The room's reader has passed these on already.
+            FromRoom::Film { .. } | FromRoom::Pictures { .. } | FromRoom::Call { .. } => {}
+            FromRoom::Microphone { on: true } if rooms.hears(room) => {
+                self.hearing.rooms.insert(room);
+            }
+            FromRoom::Microphone { .. } => {
+                self.hearing.rooms.remove(&room);
+            }
             FromRoom::Menu {
                 tab,
                 menu,
@@ -488,20 +530,40 @@ impl BrowserApp {
                 let (dx, dy) = self.hosted_offset(tab);
                 self.show_room_menu(items, (x + dx, y + dy + top));
             }
+            FromRoom::Printed { pdf } => self.room_printed(room, pdf.0),
+            FromRoom::Access { tab, news } => {
+                if tab == self.tab_id && self.remote.as_ref().is_some_and(|r| r.room == room) {
+                    self.access_came(news);
+                }
+            }
             FromRoom::Order { what, arg } => match what {
                 crate::room::order::OPEN_INTERNAL => self.open_internal(&arg),
                 crate::room::order::STATUS => self.status_message = Some(arg),
-                crate::room::order::FULLSCREEN => {
-                    self.host_commands.push(HostCommand::ToggleFullscreen)
-                }
+                crate::room::order::FULLSCREEN => match arg.as_str() {
+                    // Only the page in front may fill the screen.
+                    "1" | "0" if self.remote.as_ref().map(|r| r.room) == Some(room) => {
+                        self.page_full_changed(arg == "1")
+                    }
+                    "1" | "0" => {}
+                    _ => self.host_commands.push(HostCommand::ToggleFullscreen),
+                },
+                crate::room::order::PICK_FILES => self.room_wants_files(room, &arg),
+                crate::room::order::PASSKEY => self.room_wants_passkey(room, &arg),
+                crate::room::order::MICROPHONE => self.room_wants_microphone(room, &arg),
                 _ => {}
             },
             FromRoom::Ask { id, ask } => {
                 let answer = match ask {
-                    coggg_browser::broker::Ask::ClipboardText {} => {
+                    ask @ (coggg_browser::broker::Ask::ClipboardText {}
+                    | coggg_browser::broker::Ask::ClipboardHtml {}) => {
                         if rooms.may_paste(room) {
+                            let html = ask == coggg_browser::broker::Ask::ClipboardHtml {};
+                            let text = match html {
+                                true => self.clipboard.get_html(),
+                                false => self.clipboard.get_text(),
+                            };
                             Answer::Text {
-                                text: self.clipboard.get_text().unwrap_or_default(),
+                                text: text.unwrap_or_default(),
                             }
                         } else {
                             Answer::Refused {
@@ -509,10 +571,13 @@ impl BrowserApp {
                             }
                         }
                     }
-                    coggg_browser::broker::Ask::SetClipboardText { text } => {
+                    coggg_browser::broker::Ask::SetClipboardText { text, html } => {
                         // Only from what the user copies (the room's own
-                        // check), and only text.
-                        self.clipboard.set_text(&text);
+                        // check), and only text and HTML.
+                        match html {
+                            Some(html) => self.clipboard.set_html(&html, &text),
+                            None => self.clipboard.set_text(&text),
+                        };
                         Answer::Ok {}
                     }
                     _ => Answer::Refused {
@@ -607,6 +672,7 @@ impl BrowserApp {
 
     /// A room's process ended: its tabs show what happened, the rest go on.
     fn room_gone(&mut self, room: u64, why: &str) {
+        self.hearing.rooms.remove(&room);
         self.room_extensions_gone(room);
         let tabs: Vec<usize> = (0..self.tabs.len())
             .filter(|&i| {
@@ -725,9 +791,40 @@ impl BrowserApp {
             if dy >= ph {
                 break;
             }
-            let src = &r.pixels[y * row..y * row + copy];
-            data[dy * pw * 4..dy * pw * 4 + copy].copy_from_slice(src);
+            let to = &mut data[dy * pw * 4..dy * pw * 4 + copy];
+            if self.gpu_page {
+                // The card puts the page there.
+                to.fill(0);
+            } else {
+                to.copy_from_slice(&r.pixels[y * row..y * row + copy]);
+            }
         }
+    }
+
+    /// The picture of the page in a room, for the graphics card, with the
+    /// rows that changed since it was last asked for.
+    pub fn page_layer(&mut self) -> Option<crate::gpu::Layer<'_>> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let y = (self.chrome_height() * self.scale).round().max(0.0) as u32;
+        let r = self.remote.as_mut()?;
+        if r.width == 0 || r.height == 0 {
+            return None;
+        }
+        if r.id == 0 {
+            r.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            r.changed = None;
+        }
+        let changed = r.changed.take().or(Some((0, 0)));
+        let r = self.remote.as_ref()?;
+        Some(crate::gpu::Layer {
+            id: r.id,
+            x: 0,
+            y,
+            width: r.width,
+            height: r.height,
+            pixels: &r.pixels,
+            changed: if r.pictures == 0 { None } else { changed },
+        })
     }
 
     /// Whether the point is over the room's part of the window.
@@ -788,6 +885,9 @@ impl BrowserApp {
             }
         }
         self.address.blur();
+        if what == mouse::DOWN {
+            self.room_input_at = Some(std::time::Instant::now());
+        }
         self.room_send(ToRoom::Mouse {
             what,
             x,
@@ -798,12 +898,12 @@ impl BrowserApp {
     }
 
     /// The wheel over the room's part goes to the room.
-    pub(crate) fn remote_wheel(&mut self, dy: f32) -> bool {
+    pub(crate) fn remote_wheel(&mut self, dx: f32, dy: f32) -> bool {
         let (x, y) = self.mouse;
         if !self.over_room(x, y) {
             return false;
         }
-        self.room_send(ToRoom::Wheel { dy });
+        self.room_send(ToRoom::Wheel { dx, dy });
         true
     }
 
@@ -820,6 +920,9 @@ impl BrowserApp {
                     }
                 }
             }
+        }
+        if !up {
+            self.room_input_at = Some(std::time::Instant::now());
         }
         self.room_send(ToRoom::Key {
             key: WireKey(key.clone()),

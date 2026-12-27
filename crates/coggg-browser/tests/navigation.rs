@@ -227,7 +227,7 @@ fn linked_stylesheet_is_fetched_and_cascaded() {
         panic!("declared");
     };
     assert_eq!(
-        page.styled.styles.location(&ns.matched[i]),
+        page.styled.styles.location(ns, &ns.matched[i]),
         "style.css, line 1"
     );
 }
@@ -392,7 +392,7 @@ fn resizing_recomputes_media_queries_without_refetching() {
         else {
             panic!("declared");
         };
-        let loc = r.styles.location(&ns.matched[i]);
+        let loc = r.styles.location(ns, &ns.matched[i]);
         assert_eq!(
             loc,
             if horizontal {

@@ -19,3 +19,4 @@ url = "2"
 # The clock's time zone. Elsewhere the engine reads the system's own files.
 [target.'cfg(windows)'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+iana-time-zone = "0.1"

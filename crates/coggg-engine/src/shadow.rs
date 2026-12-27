@@ -4,8 +4,9 @@
 //! The *flat* tree is what is styled and laid out: the content of the shadow
 //! tree under its host, and under each slot what is assigned to it.
 
-use crate::dom::{Document, ElementData, NodeData, NodeId, FRAGMENT_TAG};
+use crate::dom::{Document, ElementData, NodeData, NodeId, Ns, FRAGMENT_TAG};
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 /// The shadow tree of an element.
@@ -211,6 +212,7 @@ impl Document {
         let root = self.create(NodeData::Element(ElementData {
             tag: FRAGMENT_TAG.into(),
             attrs: Vec::new(),
+            ns: Ns::Html,
         }));
         let shadow = Shadow {
             root: Some(root),
@@ -218,6 +220,7 @@ impl Document {
         };
         self.shadows.of.insert(host, shadow);
         self.shadows.hosts.insert(root, host);
+        self.note(host);
         self.unflatten(host);
         root
     }
@@ -390,6 +393,7 @@ impl Document {
         }
         let hosts: Vec<NodeId> = nodes.iter().filter_map(|n| self.parent(*n)).collect();
         self.shadows.given.insert(slot, nodes);
+        self.note(slot);
         self.unflatten(slot);
         for h in hosts {
             self.unflatten(h);
@@ -409,6 +413,47 @@ impl Document {
         while let Some(n) = stack.pop() {
             out.push(n);
             stack.extend(self.flat_children(n).iter().rev());
+        }
+        out
+    }
+
+    /// Every node at or under one of `from`, each once, however they are in
+    /// one another.
+    pub(crate) fn flat_under(&self, from: impl IntoIterator<Item = NodeId>) -> HashSet<NodeId> {
+        let mut out = HashSet::new();
+        let mut stack = Vec::new();
+        for n in from {
+            stack.push(n);
+            while let Some(n) = stack.pop() {
+                if !out.insert(n) {
+                    continue;
+                }
+                if self.has_shadows() {
+                    stack.extend(self.flat_children(n).iter());
+                } else {
+                    stack.extend(self.nodes[n.0].children.iter());
+                }
+            }
+        }
+        out
+    }
+
+    /// Every node at or under one of `from`, each once, with what is in
+    /// shadow trees.
+    pub(crate) fn whole_of(&self, from: impl IntoIterator<Item = NodeId>) -> HashSet<NodeId> {
+        let mut out = HashSet::new();
+        let mut stack = Vec::new();
+        for n in from {
+            stack.push(n);
+            while let Some(n) = stack.pop() {
+                if !out.insert(n) {
+                    continue;
+                }
+                stack.extend(self.nodes[n.0].children.iter());
+                if let Some(r) = self.shadow_root(n) {
+                    stack.extend(self.nodes[r.0].children.iter());
+                }
+            }
         }
         out
     }
@@ -476,10 +521,7 @@ impl Document {
             };
             let root = self.attach_shadow(host, shadow);
             let inside = self.contents.get(&t).copied().unwrap_or(t);
-            for c in self.node(inside).children.clone() {
-                self.detach(c);
-                self.append(root, c);
-            }
+            self.move_children(inside, root);
             self.detach(t);
         }
     }

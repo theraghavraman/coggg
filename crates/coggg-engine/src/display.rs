@@ -8,6 +8,7 @@ use crate::borders::{self, Borders};
 use crate::css::values::Color;
 use crate::dom::{Document, NodeId};
 use crate::image::RgbaImage;
+use crate::layout::kids::{Kid, Painted};
 use crate::layout::{ImageLayoutInfo, Layer, LayoutBox, LayoutTree, Rect, Turned};
 use crate::style::visual::{Filter, Matrix, Outline};
 use crate::style::{BgPos, BgRepeat, BgSize, BorderStyle, ComputedStyle, ObjectFit, Styles};
@@ -24,7 +25,7 @@ pub enum Paint {
     Text {
         x: f32,
         baseline: f32,
-        text: String,
+        text: Arc<str>,
         font: FontSpec,
         color: Color,
     },
@@ -36,6 +37,11 @@ pub enum Paint {
     /// The place of an `<iframe>`'s page, which whoever draws the list
     /// draws there.
     Frame {
+        rect: Rect,
+    },
+    /// The place of a film's captions and controls, which whoever draws the
+    /// list draws there: they change while it plays.
+    Controls {
         rect: Rect,
     },
     /// A filled rectangle with rounded corners (`border-radius`); radii are
@@ -204,12 +210,39 @@ impl DisplayItem {
         }
     }
 
+    /// Whether it is so far above or below that it can't be seen: quicker
+    /// to say than where it is.
+    pub fn is_far(&self, seen: &Rect) -> bool {
+        match &self.paint {
+            Paint::Text { baseline, font, .. } => {
+                let e = font.size * 2.0;
+                baseline + e < seen.y || baseline - e > seen.bottom()
+            }
+            Paint::Rect { rect, .. } => rect.bottom() < seen.y || rect.y > seen.bottom(),
+            _ => false,
+        }
+    }
+
+    /// Around all that it can paint: letters can stick out a little.
+    pub fn reach(&self) -> Rect {
+        let (Paint::Text { font, .. } | Paint::ClippedText { font, .. }) = &self.paint else {
+            return self.bounds();
+        };
+        let r = self.paint_bounds();
+        let e = font.size * 0.6;
+        let r = Rect::new(r.x - e, r.y - e, r.width + 2.0 * e, r.height + 2.0 * e);
+        match &self.clip {
+            Some(c) => r.intersection(c).unwrap_or(Rect::new(r.x, r.y, 0.0, 0.0)),
+            None => r,
+        }
+    }
+
     fn paint_bounds(&self) -> Rect {
         match &self.paint {
             Paint::Rect { rect, .. }
             | Paint::RoundedRect { rect, .. }
             | Paint::RoundedBorder { rect, .. } => *rect,
-            Paint::Image { rect, .. } | Paint::Frame { rect } => *rect,
+            Paint::Image { rect, .. } | Paint::Frame { rect } | Paint::Controls { rect } => *rect,
             Paint::Gradient { rect, .. } => *rect,
             Paint::Shadow {
                 rect,
@@ -296,6 +329,20 @@ pub struct DisplayList {
     pub rounds: Vec<Round>,
 }
 
+impl Default for DisplayList {
+    fn default() -> DisplayList {
+        DisplayList {
+            items: Vec::new(),
+            fixed: Vec::new(),
+            canvas: Color::WHITE,
+            painted: false,
+            width: 0.0,
+            height: 0.0,
+            rounds: Vec::new(),
+        }
+    }
+}
+
 impl DisplayList {
     /// The round corners of a clip, from the outside in.
     pub fn rounds_of(&self, clip: Option<Clip>) -> Vec<u32> {
@@ -315,6 +362,15 @@ impl DisplayList {
 }
 
 pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) -> DisplayList {
+    build(doc, styles, layout, false)
+}
+
+/// The same with nothing taken from the last time.
+pub fn build_anew(doc: &Document, styles: &Styles, layout: &LayoutTree) -> DisplayList {
+    build(doc, styles, layout, true)
+}
+
+fn build(doc: &Document, styles: &Styles, layout: &LayoutTree, anew: bool) -> DisplayList {
     let html = doc.document_element();
     let body = doc.body();
     // The background of the root element, or of the body if that has none,
@@ -329,11 +385,16 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
     let color = skip_bg
         .and_then(|n| styles.get(n))
         .map(|s| s.background_color);
+    let plain = crate::css::plain_paper();
     let canvas = color
-        .filter(|c| !c.is_transparent())
+        .filter(|c| !c.is_transparent() && !plain)
         .unwrap_or(Color::WHITE);
     let painted = skip_bg.is_some();
-    let mut items = Vec::new();
+    // A little more than there are lines and boxes.
+    let much = layout.root.as_ref().map_or(0, |r| {
+        r.children.kids().iter().map(|k| k.arc().whole.weight).sum()
+    });
+    let mut items = Vec::with_capacity(usize::min(much, 1 << 20));
     let mut fixed = Vec::new();
     let mut rounds = Vec::new();
     let mut grouped = Default::default();
@@ -341,7 +402,9 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         let p = Painter {
             styles,
             skip_bg,
+            plain,
             images: &layout.images,
+            layout,
             backgrounds: &layout.backgrounds,
             clips: &layout.clips,
             scrollers: &layout.scrollers,
@@ -351,6 +414,9 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
             outlines: &layout.outlines,
             grouped: Default::default(),
             fade: std::cell::Cell::new(1.0),
+            loose: std::cell::Cell::new(0),
+            anew: anew || plain,
+            page: [html, body],
             doc,
             window: Rect::new(0.0, 0.0, layout.viewport_width, layout.viewport_height),
         };
@@ -364,8 +430,10 @@ pub fn build_display_list(doc: &Document, styles: &Styles, layout: &LayoutTree) 
         layers.sort_by_key(|(z, _)| *z);
         fixed = layers.into_iter().flat_map(|(_, v)| v).collect();
     }
-    apply_visibility_and_opacity(doc, styles, &grouped, &mut items);
-    apply_visibility_and_opacity(doc, styles, &grouped, &mut fixed);
+    let faint = faint(styles, layout, &grouped);
+    for list in [&mut items, &mut fixed] {
+        apply_visibility_and_opacity(doc, styles, (&grouped, faint), list);
+    }
     DisplayList {
         items,
         fixed,
@@ -387,7 +455,7 @@ fn paint_inline_box(
 ) {
     let radii = radii_of(st, bb);
     let rounded = radii.iter().any(|r| *r > 0.0);
-    if !st.background_color.is_transparent() {
+    if !st.background_color.is_transparent() && !crate::css::plain_paper() {
         out.push(DisplayItem {
             node: Some(node),
             paint: if rounded {
@@ -418,11 +486,11 @@ fn paint_inline_box(
 /// the clip that keeps it inside its box.
 fn fit_object(
     st: &ComputedStyle,
-    img: &RgbaImage,
+    (iw, ih): (u32, u32),
     content: Rect,
     clip: Option<Clip>,
 ) -> (Rect, Option<Clip>) {
-    let (iw, ih) = (img.css_size().0 as f32, img.css_size().1 as f32);
+    let (iw, ih) = (iw as f32, ih as f32);
     if st.object_fit == ObjectFit::Fill || iw <= 0.0 || ih <= 0.0 {
         return (content, clip);
     }
@@ -479,9 +547,17 @@ fn paint_image(
         });
         return;
     }
+    let controls = DisplayItem {
+        node: Some(node),
+        paint: Paint::Controls { rect: content },
+        clip,
+    };
     if let Some(img) = &info.pixels {
+        // A film's pictures come in the size they are shown.
+        let live = info.intrinsic.filter(|_| img.live.is_some());
+        let size = live.unwrap_or(img.css_size());
         let (rect, clip) = match styles.get(node) {
-            Some(st) => fit_object(st, img, content, clip),
+            Some(st) => fit_object(st, size, content, clip),
             None => (content, clip),
         };
         out.push(DisplayItem {
@@ -492,8 +568,10 @@ fn paint_image(
             },
             clip,
         });
+        out.extend(info.controls.then_some(controls));
         return;
     }
+    out.extend(info.controls.then_some(controls));
     let Some(text) = &info.fallback_text else {
         return;
     };
@@ -529,7 +607,10 @@ fn paint_image(
 struct Painter<'a> {
     styles: &'a Styles,
     skip_bg: Option<NodeId>,
-    images: &'a HashMap<NodeId, ImageLayoutInfo>,
+    /// Printing without backgrounds.
+    plain: bool,
+    images: &'a HashMap<NodeId, Arc<ImageLayoutInfo>>,
+    layout: &'a LayoutTree,
     backgrounds: &'a HashMap<NodeId, Arc<RgbaImage>>,
     clips: &'a HashMap<NodeId, Rect>,
     scrollers: &'a [crate::layout::Scroller],
@@ -542,6 +623,13 @@ struct Painter<'a> {
     grouped: std::cell::RefCell<std::collections::HashSet<NodeId>>,
     /// The opacity of all groups around what is painted now.
     fade: std::cell::Cell<f32>,
+    /// How often something was painted that can change though its box is the
+    /// same: pictures, controls and scroll bars.
+    loose: std::cell::Cell<usize>,
+    /// Take nothing from the last time.
+    anew: bool,
+    /// `<html>` and `<body>`, whose background may be that of the window.
+    page: [Option<NodeId>; 2],
     doc: &'a Document,
     window: Rect,
 }
@@ -556,13 +644,13 @@ impl Painter<'_> {
         layout: &LayoutTree,
         out: &mut Vec<DisplayItem>,
     ) {
-        let Some(st) = self.styles.get(node) else {
+        let Some(st) = self.styles.get(node).filter(|_| !self.plain) else {
             return;
         };
         let all = Rect::new(
             0.0,
             0.0,
-            layout.viewport_width,
+            layout.width.max(layout.viewport_width),
             layout.height.max(layout.viewport_height),
         );
         let area = root.dims.padding_box();
@@ -900,7 +988,7 @@ impl Painter<'_> {
             for (f, c) in floats {
                 self.paint_stack(f, c, &mut inner);
             }
-            positioned.sort_by_key(|(z, b, _)| (*z, b.order));
+            positioned.sort_by_key(|(z, b, _)| (*z, self.layout.place(b)));
             for (_, p, c) in positioned {
                 let deep = p.node.and_then(|n| self.turned.get(&n));
                 if deep.is_some_and(|t| t.deep) {
@@ -926,18 +1014,21 @@ impl Painter<'_> {
     /// then floats, then positioned boxes by z-index (document order for
     /// equal values).
     fn paint_layers(&self, b: &LayoutBox, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
-        let mut normal = Vec::new();
+        let from = out.len();
         let mut floats: Vec<(&LayoutBox, Option<Clip>)> = Vec::new();
         // Each with the clip where it was found: a positioned box sits under
         // its containing block in the layout tree, so that is the clip of
         // the boxes that really contain it.
         let mut positioned: Vec<(i32, &LayoutBox, Option<Clip>)> = Vec::new();
-        self.paint_flow(b, clip, true, &mut normal, &mut floats, &mut positioned);
-        positioned.sort_by_key(|(z, b, _)| (*z, b.order));
-        for (_, pb, pclip) in positioned.iter().filter(|(z, ..)| *z < 0) {
-            self.paint_stack(pb, *pclip, out);
+        self.paint_flow(b, clip, true, out, &mut floats, &mut positioned);
+        positioned.sort_by_key(|(z, b, _)| (*z, self.layout.place(b)));
+        if positioned.first().is_some_and(|(z, ..)| *z < 0) {
+            let mut normal = out.split_off(from);
+            for (_, pb, pclip) in positioned.iter().filter(|(z, ..)| *z < 0) {
+                self.paint_stack(pb, *pclip, out);
+            }
+            out.append(&mut normal);
         }
-        out.append(&mut normal);
         for (fb, fclip) in floats {
             self.paint_stack(fb, fclip, out);
         }
@@ -995,15 +1086,71 @@ impl Painter<'_> {
                 }
             }
         }
+        let small = b.whole.weight <= FEW && !b.whole.layered && !self.anew;
+        if !small || !b.node.is_some_and(|n| self.is_alone(n)) {
+            return self.paint_box(b, clip, out, floats, positioned);
+        }
+        let (from, first) = (out.len(), self.rounds.borrow().len());
+        let loose = self.loose.get();
+        self.paint_box(b, None, out, floats, positioned);
+        if first == self.rounds.borrow().len() && loose == self.loose.get() {
+            let at = (b.dims.content.x, b.dims.content.y);
+            let items = out[from..].to_vec();
+            let _ = b.whole.paint.set(Painted { at, items });
+        }
+        if clip.is_some() {
+            self.carry(&mut out[from..], first, (0.0, 0.0), clip);
+        }
+    }
+
+    /// Whether nothing but its box says how an element is painted.
+    fn is_alone(&self, n: NodeId) -> bool {
+        !self.page.contains(&Some(n)) && !self.layout.around.contains(&n)
+    }
+
+    /// A small box is painted as it was, if it is the same and maybe in
+    /// another place. What changes by itself is never kept.
+    fn paint_again(&self, k: &Kid, clip: Option<Clip>, out: &mut Vec<DisplayItem>) -> bool {
+        let b = k.arc();
+        let Some(p) = b.whole.paint.get().filter(|_| !self.anew) else {
+            return false;
+        };
+        if b.layer != Layer::Normal || !b.node.is_some_and(|n| self.is_alone(n)) {
+            return false;
+        }
+        let (from, first) = (out.len(), self.rounds.borrow().len());
+        out.extend_from_slice(&p.items);
+        let c = &b.dims.content;
+        let by = (c.x + k.by().0 - p.at.0, c.y + k.by().1 - p.at.1);
+        if clip.is_some() || by != (0.0, 0.0) {
+            self.carry(&mut out[from..], first, by, clip);
+        }
+        true
+    }
+
+    fn paint_box<'b>(
+        &self,
+        b: &'b LayoutBox,
+        clip: Option<Clip>,
+        out: &mut Vec<DisplayItem>,
+        floats: &mut Vec<(&'b LayoutBox, Option<Clip>)>,
+        positioned: &mut Vec<(i32, &'b LayoutBox, Option<Clip>)>,
+    ) {
         let mut child_clip = clip;
         if let Some(node) = b.node {
             let st = self.styles.get(node).expect("styled");
+            // Its picture may still be on its way.
+            let waits = st.background_image.is_some() || st.background_mask().is_some();
+            if waits || self.doc.tag(node).is_some_and(crate::layout::is_replaced) {
+                self.loose.set(self.loose.get() + 1);
+            }
             self.paint_background_and_borders(b, node, st, clip, out);
             if self.images.contains_key(&node) && b.lines.is_empty() && b.children.is_empty() {
+                self.loose.set(self.loose.get() + 1);
                 paint_image(
                     node,
                     b.dims.content,
-                    self.images.get(&node),
+                    self.images.get(&node).map(|i| &**i),
                     self.styles,
                     self.clip_content(clip, node, b.dims.border_box(), b.dims.content),
                     out,
@@ -1015,7 +1162,7 @@ impl Painter<'_> {
                     paint: Paint::Text {
                         x: m.x,
                         baseline: m.baseline,
-                        text: m.text.clone(),
+                        text: m.text.as_str().into(),
                         font: m.font,
                         color: m.color,
                     },
@@ -1029,8 +1176,10 @@ impl Painter<'_> {
                 child_clip = self.clip_round(clip, st, b.dims.border_box(), *r);
             }
         }
-        for c in &b.children {
-            self.paint_flow(c, child_clip, false, out, floats, positioned);
+        for k in b.children.kids() {
+            if !self.paint_again(k, child_clip, out) {
+                self.paint_flow(k.there(), child_clip, false, out, floats, positioned);
+            }
         }
         self.paint_lines(b, child_clip, out);
         self.paint_scroll_thumb(b, clip, out);
@@ -1071,7 +1220,8 @@ impl Painter<'_> {
         let Some(s) = self.scrollers.iter().find(|s| s.node == node) else {
             return;
         };
-        if s.max <= 0.5 || s.rect.height < 12.0 {
+        self.paint_thumb_across(node, s, clip, out);
+        if !s.by_hand.1 || s.max <= 0.5 || s.rect.height < 12.0 {
             return;
         }
         let track = s.rect.height - 4.0;
@@ -1083,6 +1233,39 @@ impl Painter<'_> {
             node: Some(node),
             paint: Paint::RoundedRect {
                 rect: Rect::new(s.rect.right() - 6.0, y, 4.0, len),
+                radii: [2.0; 4],
+                color: Color {
+                    r: 120,
+                    g: 120,
+                    b: 120,
+                    a: 150,
+                },
+            },
+            clip,
+        });
+    }
+
+    /// The same along the bottom, for what is wider than its box.
+    fn paint_thumb_across(
+        &self,
+        node: NodeId,
+        s: &crate::layout::Scroller,
+        clip: Option<Clip>,
+        out: &mut Vec<DisplayItem>,
+    ) {
+        let room = s.max_x - s.min_x;
+        if !s.by_hand.0 || room <= 0.5 || s.rect.width < 12.0 || s.rect.height < 8.0 {
+            return;
+        }
+        let track = s.rect.width - 4.0;
+        let len = (track * s.rect.width / (s.rect.width + room))
+            .max(16.0)
+            .min(track);
+        let x = s.rect.x + 2.0 + (track - len) * ((s.offset_x - s.min_x) / room);
+        out.push(DisplayItem {
+            node: Some(node),
+            paint: Paint::RoundedRect {
+                rect: Rect::new(x, s.rect.bottom() - 6.0, len, 4.0),
                 radii: [2.0; 4],
                 color: Color {
                     r: 120,
@@ -1141,7 +1324,7 @@ impl Painter<'_> {
                 clip,
             });
         }
-        let masked = st.background_mask().is_some();
+        let masked = st.background_mask().is_some() || self.plain;
         if !st.background_color.is_transparent() && !masked && Some(node) != self.skip_bg {
             out.push(DisplayItem {
                 node: Some(node),
@@ -1165,8 +1348,9 @@ impl Painter<'_> {
                 out.push(gradient_item(node, g, bb, radii, clip));
             }
         }
-        let own = Some(node) != self.skip_bg;
+        let own = Some(node) != self.skip_bg && !self.plain;
         if let Some(img) = self.backgrounds.get(&node).filter(|_| own) {
+            self.loose.set(self.loose.get() + 1);
             let b = (b.dims.padding_box(), b.dims.border_box());
             let clip = if rounded {
                 self.clip_round(clip, st, bb, bb)
@@ -1239,7 +1423,7 @@ impl Painter<'_> {
                 paint: Paint::Text {
                     x: f.rect.x + s.dx,
                     baseline: f.baseline + s.dy,
-                    text: f.text.clone(),
+                    text: f.text.as_str().into(),
                     font: f.font,
                     color: s.color,
                 },
@@ -1276,25 +1460,13 @@ impl Painter<'_> {
                 }
                 if let Some(st) = self.styles.get(ib.node) {
                     let bw = st.used_border();
-                    let pt = st.padding[0].resolve_size(0.0).unwrap_or(0.0) + bw[0];
-                    let pb = st.padding[2].resolve_size(0.0).unwrap_or(0.0) + bw[2];
                     let decorated = bw.iter().any(|w| *w > 0.0)
-                        || pt > 0.0
-                        || pb > 0.0
                         || st
                             .border_radius
                             .iter()
                             .any(|r| r.resolve(1.0).is_some_and(|v| v > 0.0));
                     if decorated {
-                        // Vertical padding and borders spread past the
-                        // line's text without moving it (CSS 2 10.6.1).
-                        let rect = Rect::new(
-                            ib.rect.x,
-                            ib.rect.y - pt,
-                            ib.rect.width,
-                            ib.rect.height + pt + pb,
-                        );
-                        paint_inline_box(ib.node, st, rect, clip, out);
+                        paint_inline_box(ib.node, st, ib.rect, clip, out);
                     } else if !st.background_color.is_transparent() {
                         out.push(DisplayItem {
                             node: Some(ib.node),
@@ -1309,6 +1481,7 @@ impl Painter<'_> {
             }
             for f in &line.fragments {
                 if let Some(content) = f.image_content {
+                    self.loose.set(self.loose.get() + 1);
                     // Inline image or control: its background and borders,
                     // then pixels, fallback or the control's content.
                     let dims = crate::layout::Dimensions {
@@ -1325,7 +1498,7 @@ impl Painter<'_> {
                     paint_image(
                         f.owner,
                         content,
-                        self.images.get(&f.owner),
+                        self.images.get(&f.owner).map(|i| &**i),
                         self.styles,
                         self.clip_content(clip_in, f.owner, f.rect, content),
                         &mut own,
@@ -1359,7 +1532,7 @@ impl Painter<'_> {
                     paint: Paint::Text {
                         x: f.rect.x,
                         baseline: f.baseline,
-                        text: f.text.clone(),
+                        text: f.text.as_str().into(),
                         font: f.font,
                         color: f.color,
                     },
@@ -1389,6 +1562,10 @@ impl Painter<'_> {
         }
     }
 }
+
+/// What is painted is kept for boxes with so much in them at most: larger
+/// ones are put together from those in them.
+const FEW: usize = 24;
 
 /// Most tiles one background image may produce.
 const MAX_TILES: usize = 4000;
@@ -1548,12 +1725,34 @@ fn scale_alpha(c: &mut Color, f: f32) {
 /// element and everything inside it. That of boxes is up to their groups;
 /// here it is applied to each paint command of elements without a box,
 /// which looks the same wherever the element's parts don't overlap.
+/// Whether an element's opacity counts that isn't the opacity of a group.
+fn faint(
+    styles: &Styles,
+    layout: &LayoutTree,
+    grouped: &std::collections::HashSet<NodeId>,
+) -> bool {
+    let thin = |n: &&NodeId| styles.get(**n).is_some_and(|s| s.opacity < 1.0);
+    layout
+        .around
+        .iter()
+        .filter(thin)
+        .any(|n| !grouped.contains(n))
+}
+
 fn apply_visibility_and_opacity(
     doc: &Document,
     styles: &Styles,
-    grouped: &std::collections::HashSet<NodeId>,
+    (grouped, faint): (&std::collections::HashSet<NodeId>, bool),
     items: &mut Vec<DisplayItem>,
 ) {
+    let seen = |i: &DisplayItem| {
+        !i.node
+            .and_then(|n| styles.get(n))
+            .is_some_and(|s| s.invisible)
+    };
+    if !faint {
+        return items.retain(seen);
+    }
     let mut cache: HashMap<NodeId, f32> = HashMap::new();
     let mut opacity = |n: NodeId| -> f32 {
         if let Some(v) = cache.get(&n) {
@@ -1573,7 +1772,7 @@ fn apply_visibility_and_opacity(
     items.retain(|it| {
         let hidden = it.node.and_then(|n| styles.get(n));
         // A page in the page is there or not, nothing between.
-        let faded = matches!(it.paint, Paint::Frame { .. });
+        let faded = matches!(it.paint, Paint::Frame { .. } | Paint::Controls { .. });
         hidden.is_none_or(|st| !st.invisible)
             && !(faded && it.node.is_some_and(|n| opacity(n) < 0.02))
     });
@@ -1602,7 +1801,7 @@ fn fade_paint(paint: &mut Paint, f: f32) {
                 scale_alpha(c, f);
             }
         }
-        Paint::Frame { .. } | Paint::Begin(_) | Paint::End => {}
+        Paint::Frame { .. } | Paint::Controls { .. } | Paint::Begin(_) | Paint::End => {}
         Paint::Image { image, .. } => {
             let mut img = (**image).clone();
             for px in img.pixels.as_chunks_mut::<4>().0 {
@@ -1628,7 +1827,11 @@ fn apart(items: &[DisplayItem]) -> bool {
     let plain = |i: &DisplayItem| {
         !matches!(
             i.paint,
-            Paint::Begin(_) | Paint::End | Paint::Image { .. } | Paint::Frame { .. }
+            Paint::Begin(_)
+                | Paint::End
+                | Paint::Image { .. }
+                | Paint::Frame { .. }
+                | Paint::Controls { .. }
         )
     };
     items.iter().all(plain)
@@ -1650,6 +1853,7 @@ fn move_paint(paint: &mut Paint, dx: f32, dy: f32) {
         Paint::Rect { rect, .. }
         | Paint::Image { rect, .. }
         | Paint::Frame { rect }
+        | Paint::Controls { rect }
         | Paint::RoundedRect { rect, .. }
         | Paint::RoundedBorder { rect, .. } => {
             by(rect);

@@ -5,7 +5,7 @@
 globalThis.__c_standards = function (nat, page) {
   "use strict";
   const { ID, wrap, live, wrappers, Node, Element, HTMLElement, Document, DocumentType, DocumentFragment, CharacterData, Text, Comment, Attr, DOMTokenList, DOMException, NodeFilter, xmlNames, namespaces, kinds, classes: C, baseURL, svgNames, changed } = page;
-  const HTML = "http://www.w3.org/1999/xhtml", SVG = "http://www.w3.org/2000/svg", XML = "http://www.w3.org/XML/1998/namespace", XMLNS = "http://www.w3.org/2000/xmlns/", XLINK = "http://www.w3.org/1999/xlink";
+  const HTML = "http://www.w3.org/1999/xhtml", SVG = "http://www.w3.org/2000/svg", MATH = "http://www.w3.org/1998/Math/MathML", XML = "http://www.w3.org/XML/1998/namespace", XMLNS = "http://www.w3.org/2000/xmlns/", XLINK = "http://www.w3.org/1999/xlink";
   const fail = (name, why) => { throw new DOMException(why, name); };
   const define = (cls, from) => {
     const all = Object.getOwnPropertyDescriptors(from);
@@ -355,7 +355,7 @@ globalThis.__c_standards = function (nat, page) {
     createElementNS(ns, name) {
       least(2, "createElementNS", arguments.length);
       const q = qualified(ns, name, false), id = nat.create(q.local);
-      if (q.ns !== HTML) namespaces.set(id, q.ns);
+      if (q.ns !== HTML) { namespaces.set(id, q.ns); if (q.ns === SVG || q.ns === MATH) nat.space(id, q.ns === SVG ? 1 : 2); }
       if (q.name !== q.local.toLowerCase()) { xmlNames.set(id, q.name); namespaces.set(id, q.ns); }
       return belongs(wrap(id), this);
     },

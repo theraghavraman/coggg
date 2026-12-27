@@ -5,18 +5,31 @@
 //! is what lets the inspector connect a painted pixel back to the element and
 //! the decisions that produced it.
 
+use crate::changes::{Change, Log, Nodes};
+use crate::html::{foreign, is_void, quirks};
 use std::fmt::Write as _;
 
 /// Stable identifier of a node in a [`Document`]. Index into the arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
 
+/// The language an element is of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Ns {
+    #[default]
+    Html,
+    Svg,
+    MathMl,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementData {
-    /// Lower-case tag name.
+    /// Lower-case tag name, also of those that SVG writes with capitals
+    /// (see [`crate::html::foreign`]).
     pub tag: String,
     /// Attributes in source order, names lower-cased, duplicates dropped.
     pub attrs: Vec<(String, String)>,
+    pub ns: Ns,
 }
 
 impl ElementData {
@@ -71,6 +84,8 @@ pub struct DynamicState {
     pub focus_visible: bool,
     /// The URL fragment, for `:target`.
     pub target: Option<String>,
+    /// All of the page can be edited (`document.designMode`).
+    pub design: bool,
 }
 
 /// Tag names of the elements CoGgg generates for `::before` and `::after`
@@ -80,19 +95,48 @@ pub const AFTER_TAG: &str = "::after";
 /// What is painted behind an open dialog, when the page has rules for it.
 pub const BACKDROP_TAG: &str = "::backdrop";
 
+/// What a page may bring in its own text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inline {
+    Script,
+    /// `onclick="…"`
+    ScriptAttribute,
+    Style,
+}
+
+/// Decides that, for a page with a content security policy (3.9).
+pub trait Guard: Send + Sync + std::fmt::Debug {
+    fn inline(&self, what: Inline, nonce: &str, text: &str) -> bool;
+    /// Whether scripts may make scripts out of text.
+    fn eval(&self) -> bool;
+}
+
 /// The document tree produced by the HTML tree builder.
 #[derive(Clone, Debug)]
 pub struct Document {
-    pub nodes: Vec<Node>,
+    pub nodes: Nodes,
+    /// What has changed in them.
+    pub log: Log,
+    pub(crate) index: crate::index::Cache,
+    /// Up to where it is known that no element is deeper than that.
+    pub(crate) shallow: Option<(crate::changes::Mark, usize)>,
     /// Pointer, focus and fragment state for dynamic pseudo-classes.
     pub state: DynamicState,
     /// How far each scrolling box (`overflow: auto` or `scroll`) has been
     /// scrolled down, in px. Layout clamps it to the content.
     pub scroll: std::collections::HashMap<NodeId, f32>,
+    /// And how far to the right. Below 0 where the text runs from right to
+    /// left, as scripts count it.
+    pub scroll_x: std::collections::HashMap<NodeId, f32>,
+    /// Where they were when scripts last heard of it.
+    pub scroll_told: std::collections::HashMap<NodeId, (f32, f32)>,
     /// The page's scripts run, so `<noscript>` isn't shown.
     pub scripting: bool,
     /// It came as XHTML: names count as written, and there are no quirks.
     pub xhtml: bool,
+    /// Document types that were so wrong that the page is shown by the old
+    /// rules, whatever they say.
+    pub(crate) odd_doctypes: std::collections::HashSet<NodeId>,
     /// `<script>` elements that have run, or never will.
     pub scripts_run: std::collections::HashSet<NodeId>,
     /// Names of elements that scripts have defined.
@@ -108,6 +152,11 @@ pub struct Document {
     pub shadows: crate::shadow::Shadows,
     /// Open popovers and modal dialogs, the one on top last.
     pub top: Vec<crate::top::Shown>,
+    /// The element that fills the screen (`requestFullscreen`), over all
+    /// that is open.
+    pub full: Option<NodeId>,
+    /// The files the user chose for each `<input type=file>` (3.8).
+    pub picked: std::collections::HashMap<NodeId, Vec<crate::forms::PickedFile>>,
     /// What a script says is wrong with a form field.
     pub custom_errors: std::collections::HashMap<NodeId, String>,
     /// The number fields the page came with, by the value they had then:
@@ -115,12 +164,24 @@ pub struct Document {
     pub first_values: std::collections::HashMap<NodeId, Option<String>>,
     /// `<style>` and `<link>` elements whose style sheet a script turned off.
     pub sheets_off: std::collections::HashSet<NodeId>,
+    /// What the page may bring in its own text; all of it without one.
+    pub guard: Option<std::sync::Arc<dyn Guard>>,
     /// Tick boxes a script shows as neither on nor off.
     pub indeterminate: std::collections::HashSet<NodeId>,
+    /// Boxes and choices that are on or off by now, whatever their `checked`
+    /// or `selected` says: that is only how they begin (4.1).
+    pub(crate) switched: std::collections::HashMap<NodeId, bool>,
     /// What scripts draw in each `<canvas>`.
     pub canvases: std::collections::HashMap<NodeId, crate::image::Live>,
+    /// The films and sounds of `<video>` and `<audio>` elements.
+    pub films: std::collections::HashMap<NodeId, crate::film::Film>,
     /// Whether there ever was an `<iframe>`.
     pub framed: bool,
+    /// Where the page is from, without what follows a `#`: `…#id` with it is
+    /// a place in the page itself.
+    pub address: String,
+    /// Whether there ever was a `<video>` or an `<audio>`.
+    pub filmed: bool,
     /// Everything that moves: animations and transitions.
     pub motion: crate::animate::Motion,
     /// `<img>` elements outside the page whose picture a script asked for.
@@ -138,14 +199,27 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Whether the script or sheet that `text` is, in the element `node`,
+    /// may be used.
+    pub fn may_use(&self, what: Inline, node: NodeId, text: &str) -> bool {
+        self.guard.as_ref().is_none_or(|g| {
+            let nonce = self.element(node).and_then(|e| e.attr("nonce"));
+            g.inline(what, nonce.unwrap_or("").trim(), text)
+        })
+    }
+
     pub fn new() -> Self {
         Document {
-            nodes: vec![Node {
+            nodes: Nodes(vec![Node {
                 parent: None,
                 children: Vec::new(),
                 data: NodeData::Document,
-            }],
+            }]),
+            log: Log::default(),
+            index: Default::default(),
+            shallow: None,
             state: DynamicState::default(),
+            odd_doctypes: Default::default(),
             scripts_run: Default::default(),
             custom_elements: Default::default(),
             scope: None,
@@ -153,15 +227,24 @@ impl Document {
             stocks: Default::default(),
             shadows: Default::default(),
             top: Vec::new(),
+            full: None,
+            picked: std::collections::HashMap::new(),
             custom_errors: Default::default(),
             sheets_off: Default::default(),
+            guard: None,
             first_values: Default::default(),
             indeterminate: Default::default(),
+            switched: Default::default(),
             canvases: Default::default(),
+            films: Default::default(),
+            address: String::new(),
             framed: false,
+            filmed: false,
             motion: Default::default(),
             loose_images: Vec::new(),
             scroll: Default::default(),
+            scroll_x: Default::default(),
+            scroll_told: Default::default(),
             scripting: false,
             xhtml: false,
         }
@@ -181,6 +264,30 @@ impl Document {
             BACKDROP_TAG => Some("backdrop"),
             _ => None,
         }
+    }
+
+    /// The boxes that were scrolled since this was last asked.
+    pub fn newly_scrolled(&mut self) -> Vec<NodeId> {
+        let mut all: Vec<NodeId> = self
+            .scroll
+            .keys()
+            .chain(self.scroll_x.keys())
+            .copied()
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let of = |m: &std::collections::HashMap<NodeId, f32>, n: NodeId| {
+            m.get(&n).copied().unwrap_or(0.0)
+        };
+        let mut moved = Vec::new();
+        for n in all {
+            let now = (of(&self.scroll_x, n), of(&self.scroll, n));
+            let was = self.scroll_told.insert(n, now).unwrap_or_default();
+            if was != now && self.is_attached(n) {
+                moved.push(n);
+            }
+        }
+        moved
     }
 
     /// Whether `id` is in the page, not only made by a script.
@@ -226,15 +333,17 @@ impl Document {
         let el = self.create(NodeData::Element(ElementData {
             tag: tag.to_string(),
             attrs: Vec::new(),
+            ns: Ns::Html,
         }));
         let text = self.create(NodeData::Text(String::new()));
         self.append(el, text);
-        self.nodes[el.0].parent = Some(host);
+        self.nodes.0[el.0].parent = Some(host);
         if which == "before" {
-            self.nodes[host.0].children.insert(0, el);
+            self.nodes.0[host.0].children.insert(0, el);
         } else {
-            self.nodes[host.0].children.push(el);
+            self.nodes.0[host.0].children.push(el);
         }
+        self.log.add(Change::Added(host, el));
         self.unflatten(host);
         el
     }
@@ -248,8 +357,11 @@ impl Document {
     }
 
     pub fn create(&mut self, data: NodeData) -> NodeId {
-        self.framed |= matches!(&data, NodeData::Element(e) if e.tag == "iframe");
-        self.nodes.push(Node {
+        if let NodeData::Element(e) = &data {
+            self.framed |= e.tag == "iframe";
+            self.filmed |= matches!(e.tag.as_str(), "video" | "audio");
+        }
+        self.nodes.0.push(Node {
             parent: None,
             children: Vec::new(),
             data,
@@ -259,8 +371,9 @@ impl Document {
 
     pub fn append(&mut self, parent: NodeId, child: NodeId) {
         let slots = self.before_slots(parent, child);
-        self.nodes[child.0].parent = Some(parent);
-        self.nodes[parent.0].children.push(child);
+        self.nodes.0[child.0].parent = Some(parent);
+        self.nodes.0[parent.0].children.push(child);
+        self.log.add(Change::Added(parent, child));
         self.unflatten(parent);
         self.after_slots(slots);
     }
@@ -269,9 +382,15 @@ impl Document {
     /// `before` is not a child of `parent`).
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, before: NodeId) {
         let slots = self.before_slots(parent, child);
-        self.nodes[child.0].parent = Some(parent);
-        let kids = &mut self.nodes[parent.0].children;
-        match kids.iter().position(|&k| k == before) {
+        self.log.add(Change::Added(parent, child));
+        self.nodes.0[child.0].parent = Some(parent);
+        let kids = &mut self.nodes.0[parent.0].children;
+        // Nearly always it is the first one or one of the last.
+        let place = match kids.first() == Some(&before) {
+            true => Some(0),
+            false => kids.iter().rposition(|&k| k == before),
+        };
+        match place {
             Some(i) => kids.insert(i, child),
             None => kids.push(child),
         }
@@ -279,53 +398,34 @@ impl Document {
         self.after_slots(slots);
     }
 
-    /// Whether the document renders in quirks mode: no doctype, or one of
-    /// the legacy doctypes the HTML standard lists (HTML 2/3.2, HTML 4.0
-    /// transitional, HTML 4.01 transitional or frameset without a system
-    /// identifier). Old table-based sites rely on its rules.
+    /// Whether the document renders in quirks mode: no doctype, a broken one
+    /// or one of the old ones the HTML standard lists. Old table-based sites
+    /// rely on its rules.
     pub fn quirks_mode(&self) -> bool {
         if self.xhtml {
             return false;
         }
-        let d = self.nodes.iter().find_map(|n| match &n.data {
-            NodeData::Doctype(d) => Some(d.trim().to_ascii_lowercase()),
+        let mut top = self.nodes[0].children.iter();
+        let doctype = top.find_map(|n| match &self.node(*n).data {
+            NodeData::Doctype(d) => Some((n, d)),
             _ => None,
         });
-        let Some(d) = d else {
-            return true;
-        };
-        let Some(rest) = d.strip_prefix("html") else {
-            return true;
-        };
-        let rest = rest.trim();
-        if rest.is_empty() {
-            return false;
-        }
-        let has_system =
-            rest.contains("http://") || rest.contains("https://") || rest.matches('"').count() >= 4;
-        if rest.contains("-//w3c//dtd html 4.01 transitional//")
-            || rest.contains("-//w3c//dtd html 4.01 frameset//")
-        {
-            return !has_system;
-        }
-        [
-            "-//w3c//dtd html 3",
-            "-//w3c//dtd html 2",
-            "-//ietf//dtd html",
-            "-//w3c//dtd html 4.0 transitional//",
-            "-//w3c//dtd html 4.0 frameset//",
-            "-//w3o//dtd w3 html strict 3.0//",
-            "-//netscape comm. corp.//dtd html//",
-        ]
-        .iter()
-        .any(|p| rest.contains(p))
+        doctype
+            .is_none_or(|(n, d)| self.odd_doctypes.contains(n) || quirks::quirky(&quirks::parts(d)))
     }
 
     /// Set (or add) an attribute on an element. Used for live form
     /// state: a typed value, a ticked box, a chosen option.
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         let slots = self.before_naming(id, name);
-        if let Some(el) = self.element_mut(id) {
+        if let NodeData::Element(el) = &mut self.nodes.0[id.0].data {
+            let old = el.attr(name).map(str::to_string);
+            let (node, name_) = (id, name.to_string());
+            self.log.add(Change::Attr {
+                node,
+                name: name_,
+                old,
+            });
             match el.attrs.iter_mut().find(|(n, _)| n == name) {
                 Some((_, v)) => *v = value.to_string(),
                 None => el.attrs.push((name.to_string(), value.to_string())),
@@ -335,9 +435,51 @@ impl Document {
         self.after_slots(slots);
     }
 
+    /// `designMode`: all of the page can be edited, or no longer.
+    pub fn set_design(&mut self, on: bool) {
+        if self.state.design != on {
+            self.state.design = on;
+            self.log.add(Change::All);
+        }
+    }
+
+    /// Whether a box is ticked or a choice is made; `name` is the attribute
+    /// that says how it begins (`checked` or `selected`).
+    pub fn is_on(&self, id: NodeId, name: &str) -> bool {
+        let begins = || self.element(id).is_some_and(|e| e.attr(name).is_some());
+        (self.switched.get(&id).copied()).unwrap_or_else(begins)
+    }
+
+    /// Tick a box, make a choice, or take that back.
+    pub fn switch(&mut self, id: NodeId, name: &str, on: bool) {
+        let was = self.is_on(id, name);
+        self.switched.insert(id, on);
+        if was != on {
+            self.log.add(Change::Attr {
+                node: id,
+                name: name.to_string(),
+                old: was.then(String::new),
+            });
+        }
+    }
+
+    /// As it begins.
+    pub fn unswitch(&mut self, id: NodeId, name: &str) {
+        let begins = self.element(id).is_some_and(|e| e.attr(name).is_some());
+        self.switch(id, name, begins);
+        self.switched.remove(&id);
+    }
+
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let slots = self.before_naming(id, name);
-        if let Some(el) = self.element_mut(id) {
+        if let NodeData::Element(el) = &mut self.nodes.0[id.0].data {
+            let old = el.attr(name).map(str::to_string);
+            let (node, name_) = (id, name.to_string());
+            self.log.add(Change::Attr {
+                node,
+                name: name_,
+                old,
+            });
             el.attrs.retain(|(n, _)| n != name);
             self.renamed(id, name);
         }
@@ -355,12 +497,62 @@ impl Document {
         }
     }
 
+    /// Change what a text node or a comment says.
+    pub fn set_text(&mut self, id: NodeId, text: &str) {
+        if let NodeData::Text(t) | NodeData::Comment(t) = &mut self.nodes.0[id.0].data {
+            text.clone_into(t);
+            self.log.add(Change::Text(id));
+        }
+    }
+
+    /// Say that an element is one of SVG, for instance.
+    pub fn set_ns(&mut self, id: NodeId, ns: Ns) {
+        if let NodeData::Element(el) = &mut self.nodes.0[id.0].data {
+            el.ns = ns;
+            self.log.add(Change::Other(id));
+        }
+    }
+
+    /// More text at the end of a text node; false if it isn't one.
+    pub(crate) fn add_text(&mut self, id: NodeId, text: &str) -> bool {
+        let NodeData::Text(t) = &mut self.nodes.0[id.0].data else {
+            return false;
+        };
+        t.push_str(text);
+        self.log.add(Change::Text(id));
+        true
+    }
+
+    /// Take over all nodes of `other`, after those there are; returns how
+    /// much their numbers went up by.
+    pub fn absorb(&mut self, other: Document) -> usize {
+        let first = self.nodes.len();
+        let up = |n: NodeId| NodeId(n.0 + first);
+        self.framed |= other.framed;
+        for mut n in other.nodes {
+            n.parent = n.parent.map(up);
+            n.children.iter_mut().for_each(|c| *c = up(*c));
+            self.nodes.0.push(n);
+        }
+        let contents = other.contents.iter().map(|(t, f)| (up(*t), up(*f)));
+        self.contents.extend(contents);
+        self.odd_doctypes
+            .extend(other.odd_doctypes.into_iter().map(up));
+        first
+    }
+
+    /// Something about the node has changed that isn't in the tree.
+    pub fn note(&mut self, id: NodeId) {
+        self.log.add(Change::Other(id));
+    }
+
     /// Replace an element's children with one text node (a `<textarea>`'s
     /// value). The old children stay in the arena, detached.
     pub fn set_text_children(&mut self, id: NodeId, text: &str) {
-        let old = std::mem::take(&mut self.nodes[id.0].children);
+        let old = std::mem::take(&mut self.nodes.0[id.0].children);
         for c in old {
-            self.nodes[c.0].parent = None;
+            self.nodes.0[c.0].parent = None;
+            self.log.add(Change::Removed(id, c));
         }
         if !text.is_empty() {
             let t = self.create(NodeData::Text(text.to_string()));
@@ -370,13 +562,6 @@ impl Document {
 
     pub fn element(&self, id: NodeId) -> Option<&ElementData> {
         match &self.nodes.get(id.0)?.data {
-            NodeData::Element(e) => Some(e),
-            _ => None,
-        }
-    }
-
-    pub fn element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
-        match &mut self.nodes.get_mut(id.0)?.data {
             NodeData::Element(e) => Some(e),
             _ => None,
         }
@@ -429,12 +614,20 @@ impl Document {
     /// page scripts, so styling and layout (which recurse) stay bounded.
     /// Returns whether anything was dropped.
     pub fn limit_depth(&mut self, max: usize) -> bool {
+        if self
+            .shallow
+            .is_some_and(|(at, m)| m == max && !self.reshaped(at))
+        {
+            self.shallow = Some((self.log.mark(), max));
+            return false;
+        }
         let mut cut = false;
         let mut stack = vec![(self.root(), 0usize)];
         while let Some((n, depth)) = stack.pop() {
             if depth >= max {
-                for c in std::mem::take(&mut self.nodes[n.0].children) {
-                    self.nodes[c.0].parent = None;
+                for c in std::mem::take(&mut self.nodes.0[n.0].children) {
+                    self.nodes.0[c.0].parent = None;
+                    self.log.add(Change::Removed(n, c));
                     cut = true;
                 }
                 continue;
@@ -443,6 +636,7 @@ impl Document {
                 stack.push((c, depth + 1));
             }
         }
+        self.shallow = Some((self.log.mark(), max));
         cut
     }
 
@@ -476,19 +670,6 @@ impl Document {
         out
     }
 
-    pub fn find_first(&self, tag: &str) -> Option<NodeId> {
-        self.descendants(self.root())
-            .into_iter()
-            .find(|&n| self.tag(n) == Some(tag))
-    }
-
-    pub fn find_all(&self, tag: &str) -> Vec<NodeId> {
-        self.descendants(self.root())
-            .into_iter()
-            .filter(|&n| self.tag(n) == Some(tag))
-            .collect()
-    }
-
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
         self.descendants(self.root())
             .into_iter()
@@ -500,14 +681,6 @@ impl Document {
         self.descendants(self.tree_root(near))
             .into_iter()
             .find(|&n| self.element(n).and_then(|e| e.id()) == Some(id))
-    }
-
-    /// Every element of this name that is in the page or in a shadow tree of
-    /// it.
-    pub fn find_shown(&self, tag: &str) -> Vec<NodeId> {
-        let mut all = self.live_nodes();
-        all.retain(|n| self.tag(*n) == Some(tag));
-        all
     }
 
     /// Where links and forms open that don't say it themselves
@@ -526,13 +699,14 @@ impl Document {
             .find(|&c| self.tag(c) == Some("html"))
     }
 
+    /// The `<body>`, or the `<frameset>` in its place.
     pub fn body(&self) -> Option<NodeId> {
         let html = self.document_element()?;
         self.nodes[html.0]
             .children
             .iter()
             .copied()
-            .find(|&c| self.tag(c) == Some("body"))
+            .find(|&c| matches!(self.tag(c), Some("body" | "frameset")))
     }
 
     pub fn text_content(&self, id: NodeId) -> String {
@@ -609,8 +783,9 @@ impl Document {
     pub fn detach(&mut self, id: NodeId) {
         if let Some(p) = self.nodes[id.0].parent {
             let slots = self.before_slots(p, id);
-            self.nodes[id.0].parent = None;
-            self.nodes[p.0].children.retain(|&c| c != id);
+            self.nodes.0[id.0].parent = None;
+            self.nodes.0[p.0].children.retain(|&c| c != id);
+            self.log.add(Change::Removed(p, id));
             self.unflatten(p);
             self.after_slots(slots);
             // What isn't on the page any more isn't open over it.
@@ -624,6 +799,25 @@ impl Document {
                 }
             }
         }
+    }
+
+    /// Move all that is in `from` to the end of `to`. One by one it would
+    /// take very long where there is much.
+    pub(crate) fn move_children(&mut self, from: NodeId, to: NodeId) {
+        if self.has_shadows() || !self.top.is_empty() {
+            for c in self.node(from).children.clone() {
+                self.detach(c);
+                self.append(to, c);
+            }
+            return;
+        }
+        let all = std::mem::take(&mut self.nodes.0[from.0].children);
+        for &c in &all {
+            self.log.add(Change::Removed(from, c));
+            self.nodes.0[c.0].parent = Some(to);
+            self.log.add(Change::Added(to, c));
+        }
+        self.nodes.0[to.0].children.extend(all);
     }
 
     /// Whether `a` is `b` or one of its ancestors.
@@ -647,6 +841,7 @@ impl Document {
         let f = self.create(NodeData::Element(ElementData {
             tag: FRAGMENT_TAG.into(),
             attrs: Vec::new(),
+            ns: Ns::Html,
         }));
         self.contents.insert(template, f);
         self.stocks.insert(f);
@@ -657,13 +852,10 @@ impl Document {
     pub fn stock_templates(&mut self) {
         for t in 0..self.nodes.len() {
             let t = NodeId(t);
-            if self.tag(t) == Some("template") && !self.node(t).children.is_empty() {
-                let inside = self.node(t).children.clone();
+            let is = |e: &ElementData| e.tag == "template" && e.ns == Ns::Html;
+            if self.element(t).is_some_and(is) && !self.node(t).children.is_empty() {
                 let f = self.content_of(t);
-                for c in inside {
-                    self.detach(c);
-                    self.append(f, c);
-                }
+                self.move_children(t, f);
             }
         }
     }
@@ -672,6 +864,11 @@ impl Document {
         let copy = |doc: &mut Document, id: NodeId| {
             let data = doc.node(id).data.clone();
             let new = doc.create(data);
+            // A copy of a box that is ticked is ticked.
+            let on = doc.switched.get(&id).copied();
+            if let Some(on) = on.filter(|_| doc.tag(id) == Some("input")) {
+                doc.switched.insert(new, on);
+            }
             if doc.scripts_run.contains(&id) {
                 doc.scripts_run.insert(new);
             }
@@ -761,9 +958,15 @@ impl Document {
                 let _ = write!(out, "<!--{c}-->");
             }
             NodeData::Text(t) => {
-                let raw = self.parent(id).and_then(|p| self.tag(p)).is_some_and(|t| {
-                    matches!(t, "script" | "style") || (t == "noscript" && self.scripting)
-                });
+                let raw = self
+                    .parent(id)
+                    .and_then(|p| self.element(p))
+                    .is_some_and(|e| {
+                        let t = e.tag.as_str();
+                        let raw =
+                            matches!(t, "script" | "style") || (t == "noscript" && self.scripting);
+                        raw && e.ns == Ns::Html
+                    });
                 if raw {
                     out.push_str(t);
                 } else {
@@ -776,9 +979,11 @@ impl Document {
                 }
             }
             NodeData::Element(e) => {
+                let tag = foreign::element_name(e.ns, &e.tag);
                 out.push('<');
-                out.push_str(&e.tag);
+                out.push_str(tag);
                 for (n, v) in &e.attrs {
+                    let n = foreign::attribute_name(e.ns, n);
                     let _ = write!(
                         out,
                         " {n}=\"{}\"",
@@ -786,14 +991,14 @@ impl Document {
                     );
                 }
                 out.push('>');
-                if crate::html::is_void(&e.tag) {
+                if e.ns == Ns::Html && is_void(tag) {
                     return;
                 }
                 let from = self.contents.get(&id).unwrap_or(&id);
                 for &c in &self.nodes[from.0].children {
                     self.serialize_into(c, out, depth + 1);
                 }
-                let _ = write!(out, "</{}>", e.tag);
+                let _ = write!(out, "</{tag}>");
             }
         }
     }

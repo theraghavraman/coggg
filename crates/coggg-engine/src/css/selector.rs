@@ -26,6 +26,7 @@ pub enum Live {
     Modal,
     PopoverOpen,
     Open,
+    Fullscreen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -625,9 +626,9 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId, scope: Option<N
                 matches!(
                     el.attr("type").map(|t| t.to_ascii_lowercase()).as_deref(),
                     Some("checkbox" | "radio")
-                ) && el.attr("checked").is_some()
+                ) && doc.is_on(node, "checked")
             }
-            "option" => el.attr("selected").is_some(),
+            "option" => doc.is_on(node, "selected"),
             _ => false,
         },
         PseudoClass::Disabled => disabled(doc, node),
@@ -653,9 +654,7 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId, scope: Option<N
             let editable = (matches!(tag, "input" | "textarea")
                 && el.attr("readonly").is_none()
                 && !disabled(doc, node))
-                || el
-                    .attr("contenteditable")
-                    .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"));
+                || !matches!(tag, "input" | "textarea") && doc.is_editable(node);
             (*p == PseudoClass::ReadWrite) == editable
         }
         PseudoClass::Hover => is_self_or_ancestor(doc, node, doc.state.hover),
@@ -755,6 +754,7 @@ fn live(doc: &Document, node: NodeId, state: Live) -> bool {
         Live::Modal => doc.is_modal(node),
         Live::PopoverOpen => doc.is_popover_open(node),
         Live::Open => matches!(tag, "details" | "dialog") && el.attr("open").is_some(),
+        Live::Fullscreen => doc.full == Some(node),
     }
 }
 
@@ -1093,6 +1093,7 @@ impl Parser<'_> {
             "modal" => PseudoClass::Live(Live::Modal),
             "popover-open" => PseudoClass::Live(Live::PopoverOpen),
             "open" => PseudoClass::Live(Live::Open),
+            "fullscreen" => PseudoClass::Live(Live::Fullscreen),
             "host" => PseudoClass::Host(None),
             // What CoGgg has none of: films playing and so on.
             "visited"
@@ -1103,7 +1104,6 @@ impl Parser<'_> {
             | "-webkit-autofill"
             | "playing"
             | "paused"
-            | "fullscreen"
             | "local-link"
             | "past"
             | "current"

@@ -9,6 +9,7 @@
 //! storage or files, whatever it says.
 
 use crate::cookies::site_of;
+use crate::early::{Arrivals, Listener};
 use crate::framed::{FrameRules, Framed};
 use crate::net::{FetchOptions, Fetcher, NavError, PostData, Step};
 use crate::place::Place;
@@ -117,7 +118,10 @@ pub enum Ask {
     ClipboardText {},
     SetClipboardText {
         text: String,
+        html: Option<String>,
     },
+    /// The same as HTML, if it is there in that form.
+    ClipboardHtml {},
     /// A file of what a site keeps (see [`crate::sitefiles`]): `op` is
     /// one of [`file_op`].
     Files {
@@ -133,6 +137,13 @@ pub enum Ask {
     ExtensionFile {
         id: String,
         path: String,
+    },
+    /// Bytes of a file the user chose to upload in a page of the room's
+    /// site (3.8).
+    Pick {
+        token: u64,
+        start: u64,
+        len: u64,
     },
 }
 
@@ -157,9 +168,11 @@ wire_enum!(Ask {
     FontList {},
     FontFile { path },
     ClipboardText {},
-    SetClipboardText { text },
+    SetClipboardText { text, html },
+    ClipboardHtml {},
     Files { store, key, op, name, at, bytes },
     ExtensionFile { id, path },
+    Pick { token, start, len },
 });
 
 /// An answer from the window.
@@ -207,6 +220,12 @@ pub enum Answer {
     },
     Listing {
         files: Vec<(String, u64)>,
+    },
+    /// A page began to arrive; [`Answer::Body`]s follow, and then the whole
+    /// of it.
+    Begins {
+        content_type: String,
+        frame_rules: WireRules,
     },
     /// Parts of a reply to a script.
     Head {
@@ -261,7 +280,42 @@ wire_enum!(Answer {
     End {},
     Ok {},
     Refused { why },
+    Begins { content_type, frame_rules },
 });
+
+/// Ask for a page and tell `to` of it as it arrives.
+pub(crate) fn hop_by_parts(link: &dyn Broker, ask: Ask, url: &Url, to: &dyn Arrivals) -> Answer {
+    let mut last = refused("the window didn't answer");
+    link.stream(ask, &mut |a| {
+        match a {
+            Answer::Begins {
+                content_type,
+                frame_rules,
+            } => to.begins(url, &content_type, &frame_rules.into()),
+            Answer::Body { bytes } => to.more(&bytes.0),
+            a => last = a,
+        }
+        true
+    });
+    last
+}
+
+/// Tells a room of a page's bytes.
+struct Parts(std::sync::mpsc::Sender<Answer>);
+
+impl Arrivals for Parts {
+    fn begins(&self, _: &Url, content_type: &str, rules: &FrameRules) {
+        let _ = self.0.send(Answer::Begins {
+            content_type: content_type.to_string(),
+            frame_rules: rules.into(),
+        });
+    }
+    fn more(&self, bytes: &[u8]) {
+        let _ = self.0.send(Answer::Body {
+            bytes: Bytes(bytes.to_vec()),
+        });
+    }
+}
 
 fn refused(why: impl Into<String>) -> Answer {
     Answer::Refused { why: why.into() }
@@ -307,11 +361,13 @@ pub struct WireRules {
     pub options: Vec<String>,
     pub ancestors: Vec<String>,
     pub policy: Option<Policy>,
+    pub csp: Vec<String>,
 }
 wire_struct!(WireRules {
     options,
     ancestors,
-    policy
+    policy,
+    csp
 });
 
 impl From<&FrameRules> for WireRules {
@@ -320,6 +376,7 @@ impl From<&FrameRules> for WireRules {
             options: r.options.clone(),
             ancestors: r.ancestors.clone(),
             policy: r.policy,
+            csp: r.csp.clone(),
         }
     }
 }
@@ -330,6 +387,7 @@ impl From<WireRules> for FrameRules {
             options: r.options,
             ancestors: r.ancestors,
             policy: r.policy,
+            csp: r.csp,
         }
     }
 }
@@ -341,9 +399,11 @@ pub struct Opts {
     pub initiator: Option<Asker>,
     pub referer: Option<String>,
     pub reload: bool,
-    pub post: Option<(String, Bytes)>,
+    pub post: Option<crate::net::WirePost>,
     pub framed: Option<WireFramed>,
     pub destination: String,
+    /// Tell of the page's bytes as they come ([`Answer::Begins`]).
+    pub parts: bool,
 }
 wire_struct!(Opts {
     first_party,
@@ -352,7 +412,8 @@ wire_struct!(Opts {
     reload,
     post,
     framed,
-    destination
+    destination,
+    parts
 });
 
 /// The names `destination` may have; anything else is "".
@@ -394,12 +455,10 @@ impl Opts {
             initiator: o.initiator.clone(),
             referer: o.referer.clone(),
             reload: o.reload,
-            post: o
-                .post
-                .as_ref()
-                .map(|p| (p.content_type.clone(), Bytes(p.body.clone()))),
+            post: o.post.clone().map(PostData::wire),
             framed: o.framed.as_deref().map(WireFramed::from),
             destination: o.destination.to_string(),
+            parts: o.arrivals.is_some(),
         }
     }
 
@@ -409,10 +468,7 @@ impl Opts {
             initiator: self.initiator.clone(),
             referer: self.referer.clone(),
             reload: self.reload,
-            post: self.post.as_ref().map(|(t, b)| PostData {
-                content_type: t.clone(),
-                body: b.0.clone(),
-            }),
+            post: self.post.clone().map(PostData::unwire),
             framed: self.framed.clone().map(|f| Arc::new(f.into())),
             destination: destination(&self.destination),
             ..Default::default()
@@ -595,6 +651,49 @@ impl From<WireResponse> for ScriptResponse {
             redirected: r.redirected,
             body: Vec::new(),
         }
+    }
+}
+
+/// [`SocketPart`] as it comes from the network's process.
+impl Wire for SocketPart {
+    fn put(&self, w: &mut Writer) {
+        match self {
+            SocketPart::Open { protocol } => {
+                w.put(&0u8).put(protocol);
+            }
+            SocketPart::Text(t) => {
+                w.put(&1u8).put(t);
+            }
+            SocketPart::Binary(b) => {
+                w.put(&2u8).put(&(b.len() as u32)).raw(b);
+            }
+            SocketPart::Sent(n) => {
+                w.put(&3u8).put(n);
+            }
+            SocketPart::Closed {
+                code,
+                reason,
+                clean,
+                why,
+            } => {
+                w.put(&4u8).put(code).put(reason).put(clean).put(why);
+            }
+        }
+    }
+    fn get(r: &mut Reader) -> WireResult<Self> {
+        Ok(match r.get::<u8>()? {
+            0 => SocketPart::Open { protocol: r.get()? },
+            1 => SocketPart::Text(r.get()?),
+            2 => SocketPart::Binary(r.get::<Bytes>()?.0),
+            3 => SocketPart::Sent(r.get()?),
+            4 => SocketPart::Closed {
+                code: r.get()?,
+                reason: r.get()?,
+                clean: r.get()?,
+                why: r.get()?,
+            },
+            _ => return Err(WireError("socket part".into())),
+        })
     }
 }
 
@@ -827,7 +926,28 @@ impl Desk<'_> {
                 hops,
                 from,
             } => {
-                out(self.hop(url, limit, &accept, opts, &origin, hops, from));
+                if !opts.parts {
+                    let desk = Hops(self.fetcher, self.site);
+                    out(desk.hop(url, limit, &accept, opts, &origin, hops, from, None));
+                    return;
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                let desk = Hops(self.fetcher, self.site);
+                let whole = std::thread::scope(|s| {
+                    let hop = s.spawn(|| {
+                        let parts = Listener(Arc::new(Parts(tx)));
+                        desk.hop(url, limit, &accept, opts, &origin, hops, from, Some(parts))
+                    });
+                    // Until the last of `tx` is gone. When the room wants no
+                    // more, the page still goes into the cache.
+                    let mut wanted = true;
+                    for part in rx {
+                        wanted = wanted && out(part);
+                    }
+                    let failed = |_| refused("the page could not be read");
+                    hop.join().unwrap_or_else(failed)
+                });
+                out(whole);
             }
             Ask::Cookies { url, framed } => {
                 if !acts_for(self.site, &url, framed.as_ref()) {
@@ -844,6 +964,19 @@ impl Desk<'_> {
                 }
                 self.framed_fetcher(framed).set_script_cookie(&url, &value);
                 out(Answer::Ok {});
+            }
+            Ask::Pick { token, start, len } => {
+                let picks = self.fetcher.picks();
+                if !picks.belongs(token, self.site) {
+                    out(refused("a file that wasn't chosen in this site"));
+                    return;
+                }
+                match picks.read(token, start, len) {
+                    Some(bytes) => out(Answer::File {
+                        bytes: Bytes(bytes),
+                    }),
+                    None => out(refused("the file can't be read")),
+                };
             }
             Ask::Storage { key, tab } => {
                 if !key_belongs(self.site, &key) {
@@ -931,6 +1064,9 @@ impl Desk<'_> {
                     None => out(refused("no such file")),
                 };
             }
+            Ask::ClipboardHtml {} => {
+                out(refused("not here"));
+            }
             Ask::ClipboardText {} => {
                 if !self.may_paste {
                     out(refused("the user didn't paste"));
@@ -939,7 +1075,7 @@ impl Desk<'_> {
                 let text = (self.clipboard)(None).unwrap_or_default();
                 out(Answer::Text { text });
             }
-            Ask::SetClipboardText { text } => {
+            Ask::SetClipboardText { text, .. } => {
                 (self.clipboard)(Some(text));
                 out(Answer::Ok {});
             }
@@ -1021,7 +1157,12 @@ impl Desk<'_> {
             out(Answer::of_part(p))
         });
     }
+}
 
+/// The part of a [`Desk`] that a hop needs.
+struct Hops<'a>(&'a Fetcher, &'a str);
+
+impl Hops<'_> {
     #[allow(clippy::too_many_arguments)]
     fn hop(
         &self,
@@ -1032,8 +1173,15 @@ impl Desk<'_> {
         origin: &str,
         hops: u32,
         from: Option<Url>,
+        arrivals: Option<Listener>,
     ) -> Answer {
-        let opts = opts.options();
+        let Hops(fetcher, site) = *self;
+        let mut opts = opts.options();
+        opts.arrivals = arrivals;
+        // Only files chosen in a page of the room's site go with it.
+        if let Some(p) = opts.post.as_mut() {
+            fetcher.keep_own_uploads(p, site);
+        }
         // Whose request is it? A page's own load, of a tab or a frame, or
         // something a page of the room loads (`first_party`). A link to
         // another site moves the tab or the frame to another room first.
@@ -1041,24 +1189,23 @@ impl Desk<'_> {
         let page = opts.first_party.as_ref().filter(|_| !itself);
         let page = page.unwrap_or(&url);
         let framed = opts.framed.as_deref().map(WireFramed::from);
-        let ok = acts_for(self.site, page, framed.as_ref());
+        let ok = acts_for(site, page, framed.as_ref());
         // Only a room of files reads files; nobody reads CoGgg's pages.
         let scheme_ok = match url.scheme() {
-            "file" => self.site == "file:",
+            "file" => site == "file:",
             "http" | "https" | crate::extensions::SCHEME => true,
             _ => false,
         };
         if !ok || !scheme_ok {
             return refused(format!(
                 "A page of {} asked for {}",
-                self.site,
+                site,
                 crate::redact(&url)
             ));
         }
         // No room speaks for another site's page.
-        let mut opts = opts;
         opts.referer = opts.referer.filter(|r| {
-            let own = |u: &Url| site_owns(self.site, u) || Some(u) == opts.first_party.as_ref();
+            let own = |u: &Url| site_owns(site, u) || Some(u) == opts.first_party.as_ref();
             Url::parse(r).is_ok_and(|u| {
                 own(&u)
                     || opts
@@ -1067,7 +1214,7 @@ impl Desk<'_> {
                         .is_some_and(|f| f.around.iter().any(|a| a.site() == u.site()))
             })
         });
-        let f = self.fetcher.framed(opts.framed.clone());
+        let f = fetcher.framed(opts.framed.clone());
         let hop = f.one_hop(
             &url,
             limit,
@@ -1194,7 +1341,7 @@ mod tests {
             accept: "*/*".into(),
             opts: Opts {
                 first_party: Some(u("https://a.example/")),
-                post: Some(("text/plain".into(), Bytes(b"hi".to_vec()))),
+                post: Some(("text/plain".into(), Bytes(b"hi".to_vec()), Vec::new())),
                 destination: "image".into(),
                 ..Default::default()
             },
@@ -1213,6 +1360,15 @@ mod tests {
         let e = NavError::Http(404);
         let w: WireNavError = (&e).into();
         assert_eq!(NavError::from(w), e);
+        let a = Answer::Begins {
+            content_type: "text/html".into(),
+            frame_rules: WireRules {
+                csp: vec!["img-src 'none'".into()],
+                ..Default::default()
+            },
+        };
+        let back: Answer = crate::wire::from_bytes(&crate::wire::to_bytes(&a)).unwrap();
+        assert_eq!(back, a);
     }
 
     /// What a room may ask for, whatever it claims: a room for one site

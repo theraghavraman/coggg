@@ -147,7 +147,7 @@ fn one_elements_style_as_the_page_is_now() {
     doc.set_attr(d, "class", "b");
     let new = doc.duplicate(p, true);
     doc.append(d, new);
-    let mut probe = Probe::new(&s);
+    let mut probe = Probe::new(&std::sync::Arc::new(s.clone()));
     for n in [p, new] {
         let style = probe.node(&doc, n, 1).unwrap().computed.clone();
         let of = |name: &str| computed_by_name(name, &style).unwrap();

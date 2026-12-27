@@ -1,6 +1,6 @@
 # Checking CoGgg on real sites
 
-`docs/sites.txt` lists 22 sites that between them use the layouts the web
+`docs/sites.txt` lists 21 sites that between them use the layouts the web
 is built from: plain documents, old table and float layouts, modern CSS
 with variables, flexbox and grid, forms, and image-heavy news pages.
 `scripts/site-check.sh` loads each one in CoGgg, takes a screenshot and
@@ -29,17 +29,88 @@ For each screenshot, compare with the same page in your usual browser:
 
 ## What is expected not to work yet
 
-- **Web apps**: JavaScript and its modules run, but without `<canvas>`,
-  workers, WebSockets, IndexedDB, shadow trees or `<iframe>`; pages built
-  entirely by a very large script may be stopped after ten seconds. A page that is empty
-  because its script failed says so in the status bar.
-- Container queries, `subgrid`, transitions, animations, and transforms other than
-  `translate()`.
-- Video and audio.
+- Video calls, and some films (see the README).
+- Pages built entirely by a very large script may be stopped after ten
+  seconds. A page that is empty because its script failed says so in the
+  status bar.
 
 When a page looks wrong, `coggg --explain ELEMENT_ID ADDRESS` (or Inspect
 in the window) shows which rule won each property and how the box was
 sized, which is usually enough to see which missing feature is to blame.
+
+## Checked for 4.3
+
+On a machine that can't reach these sites, Chrome or a graphics card. 3D scenes, some 35
+fixed ones and 900 made at random, were drawn by CoGgg and by Mesa's driver that
+draws with the processor; 99% of the random ones are the same, and the others have
+lines in them. Numbers and dates in many languages were compared with Node 22:
+96% or more of most kinds are the same.
+The demo pages look the same as with 4.2, pixel for pixel, the four editors work, and
+54 of the 55 pages that try to hang or crash a browser came back; `css-animations` was
+left out, as before.
+
+**Still to do:** this list of sites, a real graphics card on each system, and the
+official tests for `Intl` and `Temporal` (`cargo run --release --bin test262` in
+CoGgg JS runs them now).
+
+## Checked for 4.2
+
+On a machine that can't reach these sites, or Chrome. 12,000 random layouts were
+compared with Taffy, a layout library that is tested against Chrome. Of the simple
+ones, blocks match in 99.6%, flexible boxes in 89%, grids in 90%, and all of them in
+each other in 94%; with every property at once 74%, 62%, 63% and 68%. Most of
+what is left was looked at, and is where Taffy strays from the standard. 2,800 random
+pages with random changes came out the same as when all is done again. The demo pages
+look the same as with 4.1, pixel for pixel. The four editors work, and 54 of the 55
+pages that try to hang or crash a browser came back; `css-animations` was left out,
+as before. **Still to do:** this list of sites, and the public web tests for sizes,
+flexible boxes, grids, text and CSSOM View; the plan asks for 70% of the files in each.
+
+## Checked for 4.1
+
+On a machine that can't reach these sites. ProseMirror 1.45, Quill 2.0.3,
+Lexical 0.54 and Trix 2.1 were used from the first letter to the last undo:
+typing, marking, bold, lists, Enter, Backspace, Hindi by an input method,
+copy, paste and undo (`crates/coggg-shell/tests/editors.rs`;
+`scripts/get-editors.sh` fetches them). CoGgg's own editing went through 1,600
+rounds of random edits, each undone and redone to the letter. All tests pass
+in both modes, and the parser gives the right tree for 1,677 of the 1,700
+public tests that apply. **Still to do:** this list of sites, and on those with an
+editor (mail, documents, forums) writing something in it.
+
+The demo pages look the same as with 4.0, pixel for pixel, but for
+`malformed.html`, which is now repaired the way the standard says. Small
+changes, scrolling and whole pages take as long as with 4.0. Of the 55 pages
+that try to hang or crash a browser 54 came back; `css-animations` was left out,
+as it has run on since 3.8.
+
+## Checked for 4.0
+
+On a machine that can't reach these sites. All tests, and thousands of random
+pages with random changes, in the mode that compares each quick result with one
+from the start; pages from a server that sends them bit by bit, in one
+process and in a room. **Still to do:** this list of sites, best with
+`COGGG_CHECK_QUICK=1` once and without it once.
+
+The demo pages look the same as with 3.9.0 but for some letters that sit one pixel
+further on (positions that end in a half are rounded the same way everywhere
+now). Of the 55 pages that try to hang or crash a browser 54 came back in
+the same time as with 3.9.0; `css-animations` still runs on.
+
+## Checked for 3.9
+
+On a machine that can't reach these sites. Wide tables and code boxes, copy
+buttons, paste, `srcset`, `<picture>`, AVIF, policies, `integrity` and
+`Strict-Transport-Security` were gone through with pages made for it, in one
+process and in rooms. They are tests now
+(`crates/coggg-shell/tests/ordinary_pages.rs`, `rooms.rs`,
+`crates/coggg-browser/tests/https_only.rs`). **Still to do:** this list of
+sites, and in each one its copy buttons and what is wider than the window.
+
+The demo pages look the same as with 3.8.0, pixel for pixel, and a page of
+4,000 rows lays out no slower. Of the 55 pages that try to hang or crash a
+browser 54 came back; `css-animations`, 20,000 animations at once, runs on past
+its minute, as it did with 3.8.0.
 
 ## Checked for 3.1
 

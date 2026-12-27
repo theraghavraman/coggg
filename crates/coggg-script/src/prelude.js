@@ -10,9 +10,9 @@
   for (const k of ["nodeType", "tag", "parent", "children", "text", "doctype", "setText", "getAttr",
     "setAttr", "removeAttr", "attrNames", "create", "createText", "insert", "detach", "clone", "content",
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect", "rects",
-    "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "style", "supports", "store", "scrollMax", "near", "runNext",
+    "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "style", "supports", "store", "scrollRange", "holder", "hits", "scrolledIn", "scrollLeft", "setScrollLeft", "scrollAcross", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx", "worlds", "anim", "shadow", "rootIn", "hostOf", "slotOf", "top", "attached", "components"]) {
+    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "switched", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx", "film", "worlds", "anim", "shadow", "rootIn", "hostOf", "slotOf", "top", "attached", "components", "full", "files", "pick", "allowed", "space", "editing", "caretBox", "textBoxes", "caretAt", "caretStep", "wordAt"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -20,8 +20,8 @@
   const { then } = Promise.prototype, { apply } = Reflect;
   const settled = Object.defineProperty(Promise.resolve(), "constructor", { value: undefined });
   const microtask = (f) => { apply(then, settled, [() => { try { f(); } catch (e) { reportError(e); } }]); };
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_standards: makeStandards, __c_motion: makeMotion, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL, __c_extension: makeExtension, __c_shadowed: makeShadow } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "standards", "motion", "canvas", "workers", "idb", "windows", "service", "webgl", "extension", "shadowed"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_standards: makeStandards, __c_motion: makeMotion, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL, __c_extension: makeExtension, __c_shadowed: makeShadow, __c_films: makeMedia, __c_captions: makeCaptions, __c_pieces: makePieces, __c_edit: makeEdit, __c_measure: makeMeasure, __c_credentials: makeCredentials, __c_webaudio: makeWebAudio, __c_webrtc: makeCalls } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "standards", "motion", "canvas", "workers", "idb", "windows", "service", "webgl", "extension", "shadowed", "films", "captions", "pieces", "edit", "measure", "credentials", "webaudio", "webrtc"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null, stirring = false;
   // Ranges stay where they are while the tree changes around them: whoever
@@ -77,7 +77,7 @@
     let id;
     if (d.type === 1 || d.type === 11) {
       id = nat.create(d.type === 11 ? "coggg-fragment" : d.tag);
-      if (d.space && d.space !== HTML_NS) namespaces.set(id, d.space);
+      if (d.space && d.space !== HTML_NS) { namespaces.set(id, d.space); nat.space(id, spaceNumber(d.space)); }
       for (const [k, v] of d.attributes) nat.setAttr(id, k, v);
       for (const c of d.children) nat.insert(id, bring(c, stay), -1);
     } else id = nat.createText(d.text, d.type === 8);
@@ -191,13 +191,13 @@
   // elements that were read from XML.
   let others = 0;
   const xmlNames = new Map();
-  // Elements in the SVG and MathML namespaces: those made with one, and the
-  // ones the parser puts there.
+  // Elements in the SVG and MathML namespaces: those made with one are here,
+  // and the tree knows the ones the parser puts there.
   const SVG_NS = "http://www.w3.org/2000/svg", MATH_NS = "http://www.w3.org/1998/Math/MathML", HTML_NS = "http://www.w3.org/1999/xhtml";
   const namespaces = new Map();
   // The parser writes all names small; SVG has some with capitals.
-  const SVG_NAMES = new Map("linearGradient radialGradient textPath clipPath foreignObject animateTransform animateMotion feGaussianBlur feOffset feBlend feColorMatrix feComposite feFlood feMerge feMergeNode".split(" ").map((n) => [n.toLowerCase(), n]));
-  const SVG_TAGS = new Set("svg path g circle rect line polyline polygon ellipse tspan textpath defs use symbol lineargradient radialgradient stop clippath mask pattern filter foreignobject marker desc animate animatetransform animatemotion fegaussianblur feoffset feblend fecolormatrix fecomposite feflood femerge femergenode image text".split(" "));
+  const SVG_NAMES = new Map("altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence foreignObject glyphRef linearGradient radialGradient textPath".split(" ").map((n) => [n.toLowerCase(), n]));
+  const spaceNumber = (ns) => (ns === SVG_NS ? 1 : ns === MATH_NS ? 2 : 0);
   // The namespace an element read from XML says it is in.
   const spaceOf = (el) => {
     const key = el.prefix ? "xmlns:" + el.prefix : "xmlns";
@@ -206,7 +206,7 @@
   };
   const isSvg = (id, tag) => {
     if (namespaces.has(id)) return namespaces.get(id) === SVG_NS;
-    return tag !== null && SVG_TAGS.has(tag);
+    return tag !== null && nat.space(id) === 1;
   };
 
   // ---------------------------------------------------------------- events
@@ -266,7 +266,7 @@
     constructor(t, i) {
       super(t, i); i = i || {};
       this.clientX = i.clientX || 0; this.clientY = i.clientY || 0;
-      this.pageX = this.clientX; this.pageY = this.clientY + (nat.env("scrollY") || 0);
+      this.pageX = this.clientX + (nat.env("scrollX") || 0); this.pageY = this.clientY + (nat.env("scrollY") || 0);
       this.button = i.button || 0; this.buttons = i.buttons || 0;
       this.shiftKey = !!i.shiftKey; this.ctrlKey = !!i.ctrlKey; this.altKey = !!i.altKey; this.metaKey = !!i.metaKey;
       this.relatedTarget = i.relatedTarget || null;
@@ -304,7 +304,15 @@
   class PopStateEvent extends Event { constructor(t, i) { super(t, i); this.state = (i && i.state) || null; } }
   class MessageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.data = i.data; this.origin = i.origin || ""; this.source = i.source || null; this.ports = i.ports || []; } }
   class StorageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.key = i.key ?? null; this.newValue = i.newValue ?? null; this.oldValue = i.oldValue ?? null; this.url = i.url || ""; this.storageArea = i.storageArea || null; } }
-  class InputEvent extends UIEvent { constructor(t, i) { super(t, i); this.data = (i && i.data) || null; this.inputType = (i && i.inputType) || "insertText"; } }
+  class InputEvent extends UIEvent {
+    #i;
+    constructor(t, i) { super(t, i); i = i || {}; this.#i = { data: i.data === undefined || i.data === null ? null : String(i.data), inputType: i.inputType || (t === "input" || t === "beforeinput" ? "insertText" : ""), isComposing: !!i.isComposing, dataTransfer: i.dataTransfer || null, ranges: [...(i.targetRanges || [])] }; }
+    get data() { return this.#i.data; }
+    get inputType() { return this.#i.inputType; }
+    get isComposing() { return this.#i.isComposing; }
+    get dataTransfer() { return this.#i.dataTransfer; }
+    getTargetRanges() { return [...this.#i.ranges]; }
+  }
   class FocusEvent extends UIEvent { constructor(t, i) { super(t, i); this.relatedTarget = (i && i.relatedTarget) || null; } }
   class SubmitEvent extends Event { constructor(t, i) { super(t, i); this.submitter = (i && i.submitter) || null; } }
 
@@ -312,7 +320,21 @@
   class CloseEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.code = i.code || 0; this.reason = i.reason || ""; this.wasClean = !!i.wasClean; } }
   class PromiseRejectionEvent extends Event { constructor(t, i) { super(t, i); this.promise = i.promise; this.reason = i.reason; } }
 
+  // A page whose policy says so makes no scripts out of texts (3.9).
+  function forbidEval() {
+    const no = () => { throw new EvalError("The site's security policy (CSP) doesn't allow scripts to be made of text"); };
+    for (const f of [function () {}, async function () {}, function* () {}, async function* () {}]) {
+      const kind = Object.getPrototypeOf(f), was = kind.constructor;
+      const made = { [was.name]: function () { no(); } }[was.name];
+      Object.defineProperty(made, "prototype", { value: kind, writable: false });
+      Object.defineProperty(kind, "constructor", { value: made, writable: false, configurable: true });
+      if (G[was.name] === was) Object.defineProperty(G, was.name, { value: made, writable: true, configurable: true });
+    }
+    Object.defineProperty(G, "eval", { value: { eval(text) { return typeof text === "string" ? no() : text; } }.eval, writable: true, configurable: true });
+  }
+
   const inlineHandlers = new Map(); // "id:code" -> function
+  const FunctionOf = Function;
   function inlineHandler(node, type) {
     if (apart || !(node instanceof Element)) return null;
     const code = nat.getAttr(node[ID], "on" + type);
@@ -320,7 +342,10 @@
     const k = node[ID] + ":" + code;
     let f = inlineHandlers.get(k);
     if (!f) {
-      try { f = new Function("event", code); } catch (e) { reportError(e); f = () => {}; }
+      // Where scripts are off only the browser's own run, for films.
+      if (nat.env("mute")) return null;
+      if (!nat.allowed(code)) f = () => {};
+      else try { f = new FunctionOf("event", code); } catch (e) { reportError(e); f = () => {}; }
       inlineHandlers.set(k, f);
     }
     return f;
@@ -404,7 +429,7 @@
     version++;
     const target = at < 0 ? G : wrap(at);
     if (!target) return 0;
-    if (bits & 8) { if (type === "focus") focused = target; else if (type === "blur" && focused === target) focused = null; }
+    if (bits & 8) { if (type === "focus") { focused = target; if (key !== "mouse") editor.enter(target); } else if (type === "blur" && focused === target) focused = null; }
     if (!own.has(type)) return 0;
     const init = { bubbles: !!(bits & 1), cancelable: !!(bits & 2), composed: !!(bits & 4) };
     for (let i = 0; i + 1 < rest.length; i += 2) {
@@ -758,12 +783,6 @@
     return { x, y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h, toJSON() { return this; } };
   }
 
-  // Where it was laid out on the page, whatever `transform` makes of it.
-  const laidOf = (el) => { const r = nat.rect(el[ID]); return r ? { left: r[5], top: r[4], width: r[6], height: r[7] } : { left: 0, top: 0, width: 0, height: 0 }; };
-  const px = (el, p) => Math.round(parseFloat(nat.computed(el[ID], p)) || 0);
-  const isRoot = (el) => el.localName === "html";
-  const isInline = (el) => nat.computed(el[ID], "display") === "inline" && !/^(img|input|button|select|textarea|svg|canvas|video|iframe)$/.test(el.localName);
-
   const reflect = (cls, props) => {
     for (const p of props) {
       const [name, attr, kind] = Array.isArray(p) ? p : [p, p.toLowerCase(), "s"];
@@ -805,8 +824,8 @@
   ]);
 
   class Element extends Node {
-    get tagName() { if (xmlNames.has(this[ID])) return xmlNames.get(this[ID]); const t = nat.tag(this[ID]) || ""; return namespaces.has(this[ID]) || SVG_TAGS.has(t) && isSvg(this[ID], t) ? SVG_NAMES.get(t) || t : t.toUpperCase(); }
-    get namespaceURI() { const id = this[ID]; if (namespaces.has(id)) return namespaces.get(id); if (xmlNames.has(id)) return spaceOf(this); return isSvg(id, nat.tag(id)) ? SVG_NS : nat.tag(id) === "math" ? MATH_NS : HTML_NS; }
+    get tagName() { if (xmlNames.has(this[ID])) return xmlNames.get(this[ID]); const t = nat.tag(this[ID]) || ""; return namespaces.has(this[ID]) || isSvg(this[ID], t) ? SVG_NAMES.get(t) || t : t.toUpperCase(); }
+    get namespaceURI() { const id = this[ID]; if (namespaces.has(id)) return namespaces.get(id); if (xmlNames.has(id)) return spaceOf(this); return isSvg(id, nat.tag(id)) ? SVG_NS : nat.space(id) === 2 ? MATH_NS : HTML_NS; }
     get prefix() { const n = xmlNames.get(this[ID]); return n && n.includes(":") ? n.replace(/:.*$/, "") : null; }
     get localName() { const n = xmlNames.get(this[ID]); return n ? n.replace(/^.*:/, "") : nat.tag(this[ID]); }
     get id() { return nat.getAttr(this[ID], "id") || ""; }
@@ -862,11 +881,8 @@
     }
     get outerHTML() { return nat.innerHTML(this[ID], true); }
     set outerHTML(v) {
-      const p = this.parentNode;
-      if (!p) return;
-      const tmp = document.createElement("div");
-      tmp.innerHTML = String(v);
-      for (const c of [...tmp.childNodes]) basic.insertBefore.call(p, c, this);
+      if (!this.parentNode) return;
+      nat.insertHTML(this[ID], 0, v === null ? "" : String(v));
       basic.remove.call(this);
     }
     get innerText() { return nat.innerText(this[ID]); }
@@ -901,56 +917,6 @@
     get style() { return styleProxy(this); }
     set style(v) { styleProxy(this).cssText = v; }
     get dataset() { return datasetProxy(this); }
-    getBoundingClientRect() { return more.rect(this); }
-    getClientRects() {
-      if (!nat.rect(this[ID])) return [];
-      const parts = nat.rects(this[ID]), all = [];
-      for (let i = 0; i < parts.length; i += 4) all.push(new more.api.DOMRect(parts[i], parts[i + 1], parts[i + 2], parts[i + 3]));
-      return all.length ? all : [more.rect(this)];
-    }
-    get offsetWidth() { return Math.round(laidOf(this).width); }
-    get offsetHeight() { return Math.round(laidOf(this).height); }
-    // Counted from the inner edge of the nearest box others are placed in.
-    get offsetLeft() { const p = this.offsetParent; return Math.round(laidOf(this).left - (p && p !== document.body ? laidOf(p).left + p.clientLeft : 0)); }
-    get offsetTop() {
-      const r = nat.rect(this[ID]), p = this.offsetParent, q = p && p !== document.body ? nat.rect(p[ID]) : null;
-      return r ? Math.round(r[4] - (q ? q[4] + p.clientTop : 0)) : 0;
-    }
-    get offsetParent() {
-      if (this === document.body || !nat.rect(this[ID]) || nat.computed(this[ID], "position") === "fixed") return null;
-      let p = this.parentElement;
-      while (p && p !== document.body && nat.computed(p[ID], "position") === "static" && !/^(td|th|table)$/.test(p.localName)) p = p.parentElement;
-      return p;
-    }
-    get clientTop() { return px(this, "border-top-width"); }
-    get clientLeft() { return px(this, "border-left-width"); }
-    get clientWidth() { return isRoot(this) ? nat.env("width") : isInline(this) ? 0 : Math.max(0, this.offsetWidth - px(this, "border-left-width") - px(this, "border-right-width")); }
-    get clientHeight() { return isRoot(this) ? nat.env("height") : isInline(this) ? 0 : Math.max(0, this.offsetHeight - px(this, "border-top-width") - px(this, "border-bottom-width")); }
-    get scrollWidth() { return this.clientWidth; }
-    get scrollHeight() { return isRoot(this) ? Math.max(nat.env("pageHeight"), nat.env("height")) : this.clientHeight + Math.round(nat.scrollMax(this[ID])); }
-    get scrollTop() { return isRoot(this) ? nat.env("scrollY") : nat.scrollTop(this[ID]); }
-    set scrollTop(v) { if (isRoot(this)) out("scroll", Number(v) || 0); else nat.setScrollTop(this[ID], Number(v) || 0); }
-    get scrollLeft() { return 0; }
-    set scrollLeft(v) {}
-    scrollIntoView(o) {
-      if (nat.rect(this[ID]) === null) return;
-      const how = o === false ? "end" : (o && typeof o === "object" && o.block) || "start";
-      const by = (top, bottom, from, to) => how === "start" ? top - from : how === "end" ? bottom - to : how === "center" ? (top + bottom - from - to) / 2 : top < from ? top - from : bottom > to ? Math.min(bottom - to, top - from) : 0;
-      // First within the boxes around it that scroll, then on the page.
-      for (let e = this; e && !isRoot(e); e = e.parentElement) {
-        if (e !== this && e.localName !== "body" && /^(auto|scroll|hidden)$/.test(nat.computed(e[ID], "overflow-y")) && nat.scrollMax(e[ID]) > 0) {
-          const r = rectOf(this), from = rectOf(e).top + e.clientTop;
-          e.scrollTop += by(r.top, r.bottom, from, from + e.clientHeight);
-        }
-        // What stays in its place in the window isn't reached by scrolling.
-        if (nat.computed(e[ID], "position") === "fixed") return;
-      }
-      const r = rectOf(this), d = by(r.top, r.bottom, 0, nat.env("height"));
-      if (d) out("scroll", nat.env("scrollY") + d);
-    }
-    scrollTo(x, y) { this.scrollTop = typeof x === "object" ? (x.top || 0) : Number(y) || 0; }
-    scroll(x, y) { this.scrollTo(x, y); }
-    scrollBy(x, y) { this.scrollTop += typeof x === "object" ? (x.top || 0) : Number(y) || 0; }
     focus() {
       const within = shadow.focusIn(this);
       if (within !== this) { if (within && !shadow.hostOf(this.getRootNode())?.contains(focusedNow())) within.focus(); return; }
@@ -967,8 +933,6 @@
     setPointerCapture(id) { if (id !== 1) throw new DOMException("There is no such pointer", "NotFoundError"); if (held !== this) { release(); held = this; dispatchEvent(this, new PointerEvent("gotpointercapture", { bubbles: true, ...MOUSE })); } }
     releasePointerCapture() { if (held === this) release(); }
     hasPointerCapture() { return held === this; }
-    checkVisibility() { return nat.rect(this[ID]) !== null; }
-    requestFullscreen() { return Promise.reject(new Error("not supported")); }
   }
   // The `value` attribute of fields whose value a script has set: the
   // browser keeps the value itself where the attribute was.
@@ -979,11 +943,11 @@
     carets.set(el, [v.length, v.length]);
     if (nat.env("focus") === el[ID]) out("caret", el[ID] + " " + v.length + " " + v.length);
   };
-  let focused = null;
+  let focused = null, editor = null;
   const FOCUSES = /^(input|select|textarea|button|iframe|object|embed|summary)$/;
   const canFocus = (el) => {
     if (!el.isConnected || el.disabled === true || (el.localName === "input" && el.type === "hidden")) return false;
-    const able = FOCUSES.test(el.localName) || (/^(a|area)$/.test(el.localName) && el.hasAttribute("href")) || /^\s*-?\d+/.test(el.getAttribute("tabindex") ?? "") || (el.hasAttribute("contenteditable") && el.getAttribute("contenteditable") !== "false") || (/^(audio|video)$/.test(el.localName) && el.hasAttribute("controls")) || el === document.body;
+    const able = FOCUSES.test(el.localName) || (/^(a|area)$/.test(el.localName) && el.hasAttribute("href")) || /^\s*-?\d+/.test(el.getAttribute("tabindex") ?? "") || (editor && editor.hostOf(el) === el) || (/^(audio|video)$/.test(el.localName) && el.hasAttribute("controls")) || el === document.body;
     return able && (nat.rect(el[ID]) !== null || el.localName === "area" || !nat.env("laidOut")) && nat.computed(el[ID], "visibility") !== "hidden";
   };
   // The focus goes from one element to another, at once, and both are told.
@@ -991,6 +955,7 @@
     const about = (el, type, other) => { const ev = new FocusEvent(type, { bubbles: /in|out/.test(type), relatedTarget: other }); ev.isTrusted = true; dispatchEvent(el, ev); };
     focused = now;
     out("focus", now ? now[ID] : -1);
+    if (now) editor.enter(now);
     if (was) { about(was, "blur", now); about(was, "focusout", now); }
     if (now && focused === now) { about(now, "focus", was); if (focused === now) about(now, "focusin", was); }
   };
@@ -1011,10 +976,6 @@
     ["inert", "inert", "b"], ["draggable", "draggable", "b"], ["spellcheck", "spellcheck", "b"], ["noValidate", "novalidate", "b"], ["defaultChecked", "checked", "b"], ["defaultSelected", "selected", "b"],
     "min", "max", "step", "pattern", "autocomplete", "label", "size", "rows", "cols", "wrap", "accept", "content", "cite", "nonce", "enctype", "sizes", "srcset", "scope", "summary", ["accessKey", "accesskey"], ["httpEquiv", "http-equiv"], ["maxLength", "maxlength", "n"], ["dateTime", "datetime"], ["allowFullscreen", "allowfullscreen", "b"],
     ["width", "width", "n"], ["height", "height", "n"], ["colSpan", "colspan", "n"], ["rowSpan", "rowspan", "n"]]);
-  Object.defineProperty(HTMLElement.prototype, "contentEditable", {
-    get() { return nat.getAttr(this[ID], "contenteditable") || "inherit"; }, set(v) { nat.setAttr(this[ID], "contenteditable", String(v)); }, configurable: true,
-  });
-  Object.defineProperty(HTMLElement.prototype, "isContentEditable", { get() { return false; }, configurable: true });
   Object.defineProperty(HTMLElement.prototype, "htmlFor", {
     get() { return nat.getAttr(this[ID], "for") || ""; }, set(v) { nat.setAttr(this[ID], "for", String(v)); },
   });
@@ -1022,7 +983,7 @@
     get() {
       const t = nat.tag(this[ID]);
       if (t === "textarea") return nat.text(this[ID]);
-      if (t === "select") { const o = this.querySelector("option[selected]") || this.querySelector("option"); return o ? o.value : ""; }
+      if (t === "select") { const l = [...this.querySelectorAll("option")], i = this.selectedIndex; return i >= 0 && l[i] ? l[i].value : ""; }
       if (t === "option") { const v = nat.getAttr(this[ID], "value"); return v === null ? this.textContent.trim() : v; }
       const v = nat.getAttr(this[ID], "value");
       return v === null ? (t === "input" && /^(checkbox|radio)$/i.test(this.type) ? "on" : "") : v;
@@ -1039,17 +1000,17 @@
   });
   for (const [prop, attr] of [["checked", "checked"], ["selected", "selected"]]) {
     Object.defineProperty(HTMLElement.prototype, prop, {
-      get() { return nat.getAttr(this[ID], attr) !== null; },
+      get() { return nat.switched(this[ID], attr); },
       set(v) {
         if (v) {
           // One checked radio per group, one selected option per single select.
           if (prop === "checked" && /^radio$/i.test(this.type) && this.name) {
             const f = this.closest("form") || document;
-            for (const r of f.querySelectorAll('input[type="radio"]')) if (r.name === this.name && r !== this) nat.removeAttr(r[ID], "checked");
+            for (const r of f.querySelectorAll('input[type="radio"]')) if (r.name === this.name && r !== this) nat.switched(r[ID], "checked", false);
           }
-          if (prop === "selected") { const s = this.closest("select"); if (s && !s.multiple) for (const o of s.querySelectorAll("option")) if (o !== this) nat.removeAttr(o[ID], "selected"); }
-          nat.setAttr(this[ID], attr, "");
-        } else nat.removeAttr(this[ID], attr);
+          if (prop === "selected") { const s = this.closest("select"); if (s && !s.multiple) for (const o of s.querySelectorAll("option")) if (o !== this) nat.switched(o[ID], "selected", false); }
+        }
+        nat.switched(this[ID], attr, !!v);
       },
       configurable: true,
     });
@@ -1142,15 +1103,7 @@
   class HTMLLabelElement extends HTMLElement {
     get control() { return this.htmlFor ? document.getElementById(this.htmlFor) : this.querySelector("input, select, textarea, button"); }
   }
-  class HTMLMediaElement extends HTMLElement {
-    play() { return Promise.reject(new DOMException("CoGgg doesn't play media yet", "NotSupportedError")); }
-    pause() {} load() {} canPlayType() { return ""; } addTextTrack() { return { addCue() {} }; }
-    get paused() { return true; }
-    get duration() { return NaN; }
-    get currentTime() { return 0; }
-    set currentTime(v) {}
-    get readyState() { return 0; }
-  }
+  class HTMLMediaElement extends HTMLElement {}
   class HTMLCanvasElement extends HTMLElement {}
   class HTMLAnchorElement extends HTMLElement {
     _u() { try { return new URL(this.getAttribute("href") || "", baseURL()); } catch (e) { return null; } }
@@ -1179,6 +1132,7 @@
     get complete() { return art.state(this)[0] !== 1; }
     get naturalWidth() { return art.state(this)[1]; }
     get naturalHeight() { return art.state(this)[2]; }
+    get currentSrc() { return art.address(this) || this.src; }
     decode() {
       return new Promise((ok, no) => {
         const look = () => {
@@ -1472,7 +1426,7 @@
     createElement(t) { return wrap(nat.create(String(t))); }
     createElementNS(ns, t) {
       const id = nat.create(String(t).replace(/^.*:/, ""));
-      if (ns && ns !== HTML_NS) namespaces.set(id, String(ns));
+      if (ns && ns !== HTML_NS) { namespaces.set(id, String(ns)); nat.space(id, spaceNumber(String(ns))); }
       return wrap(id);
     }
     createAttribute(n) { return new Attr(String(n).toLowerCase(), null); }
@@ -1502,8 +1456,6 @@
     get charset() { return "UTF-8"; }
     get inputEncoding() { return "UTF-8"; }
     get dir() { return this.documentElement ? this.documentElement.dir : ""; }
-    get designMode() { return "off"; }
-    get fullscreenElement() { return null; }
     get pointerLockElement() { return null; }
     get childElementCount() { return this.children.length; }
     get lastElementChild() { return this.documentElement; }
@@ -1530,7 +1482,6 @@
     get images() { return elements(nat.qsa(this[ID], "img")); }
     get links() { return elements(nat.qsa(this[ID], "a[href]")); }
     get scripts() { return elements(nat.qsa(this[ID], "script")); }
-    get scrollingElement() { return this.documentElement; }
     write(...s) {
       // While the page loads, what a script writes goes right after it. All
       // it has written so far is read again, as tags may come in pieces.
@@ -1594,7 +1545,7 @@
         nat.ask("window-written", 0);
       }, 0, [], false);
     }
-    execCommand() { return false; }
+    execCommand(what, ui, value) { what = String(what).toLowerCase(); return /^(copy|cut)$/.test(what) ? clip.command(what) : this === document && editor.command(what, value); }
     getSelection() { return G.getSelection(); }
   }
   // What the script now running has written into the page.
@@ -1742,15 +1693,16 @@
     nat.insert = (p, c, r) => {
       if (!seen()) return raw.insert(p, c, r);
       const was = raw.parent(c);
-      if (was >= 0) tell(was, { type: "childList", removed: [c] });
+      if (was >= 0) tell(was, { type: "childList", removed: [c], before: raw.near(c, 3), after: raw.near(c, 2) });
       raw.insert(p, c, r);
       const kids = raw.children(p), i = kids.indexOf(c);
       tell(p, { type: "childList", added: [c], before: kids[i - 1], after: kids[i + 1] });
     };
     nat.detach = (c) => {
       const was = seen() ? raw.parent(c) : -1;
+      const before = was >= 0 ? raw.near(c, 3) : -1, after = was >= 0 ? raw.near(c, 2) : -1;
       raw.detach(c);
-      if (was >= 0) tell(was, { type: "childList", removed: [c] });
+      if (was >= 0) tell(was, { type: "childList", removed: [c], before, after });
     };
     for (const k of ["setInnerHTML", "setText"]) nat[k] = (id, v, w) => {
       if (!seen()) return raw[k](id, v, w);
@@ -1764,7 +1716,7 @@
       const p = w === 0 || w === 3 ? raw.parent(id) : id;
       const old = seen() && p >= 0 ? raw.children(p) : null;
       raw.insertHTML(id, w, h);
-      if (old) tell(p, { type: "childList", added: raw.children(p).filter((c) => !old.includes(c)) });
+      if (old) { const now = raw.children(p), added = now.filter((c) => !old.includes(c)), i = now.indexOf(added[0]); if (added.length) tell(p, { type: "childList", added, before: now[i - 1], after: now[i + added.length] }); }
     };
   };
   let watching = false;
@@ -1942,7 +1894,7 @@
   };
   const plan = (t) => { byNumber.set(t.id, t); timers.splice(timerPlace(t), 0, t); };
   const addTimer = (fn, ms, args, repeat) => {
-    if (typeof fn !== "function") { const code = String(fn); fn = () => (0, eval)(code); }
+    if (typeof fn !== "function") { const code = String(fn); fn = nat.allowed() ? () => (0, eval)(code) : () => {}; }
     const delay = Math.max(0, Number(ms) || 0);
     const id = timerSeq++;
     plan({ id, due: nat.env("now") + delay, fn, args, repeat: repeat ? Math.max(4, delay) : 0 });
@@ -2008,6 +1960,74 @@
   console.assert = (c, ...a) => { if (!c) out("log", "assertion failed: " + fmt(a)); };
   console.groupEnd = () => {};
 
+  // The clipboard (3.9). A page may put text there just after a click or a
+  // key, never by itself, and it reads only what somebody pastes into it.
+  const clip = (() => {
+    const no = (why) => new DOMException(why, "NotAllowedError");
+    const MOST = 8e6;
+    const put = (text, html = "") => {
+      if (!nat.env("byHand")) throw no("Nobody clicked or pressed a key just before");
+      if (text.length > MOST || html.length > MOST) throw no("The text is too long for the clipboard");
+      out("copy", text);
+      if (html) out("copyHtml", html);
+    };
+    class Clipboard extends EventTarget {
+      constructor(k) { if (k !== ID) throw new TypeError("Illegal constructor"); super(); }
+      async writeText(text) { if (!arguments.length) throw new TypeError("A text is needed"); put(String(text)); }
+      // The text of the first item that has some.
+      async write(items) {
+        const read = async (i, t) => (i.types.includes(t) ? (await i.getType(t)).text() : "");
+        for (const i of items) if (i instanceof ClipboardItem) { const text = await read(i, "text/plain"), html = await read(i, "text/html"); if (text || html) return put(text || editor.plain(html), html); }
+        throw no("CoGgg puts only text on the clipboard");
+      }
+      async readText() { throw no("A page reads only what is pasted into it"); }
+      async read() { throw no("A page reads only what is pasted into it"); }
+      get [Symbol.toStringTag]() { return "Clipboard"; }
+    }
+    class ClipboardItem {
+      #d;
+      constructor(d) { this.#d = new Map(Object.entries(Object(d)).map(([t, v]) => [t.toLowerCase(), v])); if (!this.#d.size) throw new TypeError("The item is empty"); this.presentationStyle = "unspecified"; }
+      static supports(t) { return String(t).toLowerCase() === "text/plain" || String(t).toLowerCase() === "text/html"; }
+      get types() { return Object.freeze([...this.#d.keys()]); }
+      async getType(t) {
+        t = String(t).toLowerCase();
+        if (!this.#d.has(t)) throw new DOMException("The item has no " + t, "NotFoundError");
+        const v = await this.#d.get(t);
+        return v instanceof G.Blob ? v : new G.Blob([String(v)], { type: t });
+      }
+    }
+    // What is marked in the field that has the keyboard (never a password),
+    // or by a script in the page.
+    const field = () => { const e = document.activeElement; return e && (e.localName === "textarea" || (e.localName === "input" && !/^(checkbox|radio|submit|button|reset|hidden|file|image|range|color)$/.test(e.type))) ? e : null; };
+    const marked = (f) => (f ? (f.type === "password" ? "" : f.value.slice(f.selectionStart, f.selectionEnd)) : editor.text());
+    const event = (type, text, html) => {
+      const data = new G.DataTransfer();
+      if (text) data.setData("text/plain", text);
+      if (html) data.setData("text/html", html);
+      const e = new G.ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true, clipboardData: data });
+      e.isTrusted = true;
+      return e;
+    };
+    const command = (what) => {
+      if (!/^(copy|cut)$/.test(what) || !nat.env("byHand")) return false;
+      const f = field(), e = event(what);
+      dispatchEvent(f || document.activeElement || document.body || document, e);
+      const own = e.defaultPrevented, text = own ? e.clipboardData.getData("text/plain") : marked(f), html = own ? e.clipboardData.getData("text/html") : f ? "" : editor.copied();
+      if (!text && !html) return false;
+      try { put(text, html); } catch (e) { return false; }
+      if (what === "cut" && !own && !f) editor.cut();
+      if (what === "cut" && !e.defaultPrevented && f && !f.readOnly) {
+        const a = f.selectionStart;
+        f.setRangeText("", a, f.selectionEnd);
+        f.setSelectionRange(a, a);
+        const i = new InputEvent("input", { bubbles: true, inputType: "deleteByCut" });
+        i.isTrusted = true;
+        dispatchEvent(f, i);
+      }
+      return true;
+    };
+    return { board: new Clipboard(ID), command, event, put, api: { Clipboard, ClipboardItem } };
+  })();
   const notSupported = (what) => () => Promise.reject(new TypeError("CoGgg doesn't run " + what + " from page scripts yet"));
 
   // ------------------------------------------------------------- network
@@ -2052,52 +2072,9 @@
   class Observer { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
   Observer.supportedEntryTypes = [];
 
-  URL.createObjectURL = (b) => { if (!(b instanceof Blob)) throw new TypeError("The parameter is not a Blob"); return net.dataURL(b); };
-  URL.revokeObjectURL = () => {};
+  URL.createObjectURL = (b) => { if (media.pieces.isSource(b)) return media.pieces.addressOf(b); if (!(b instanceof Blob)) throw new TypeError("The parameter is not a Blob"); return net.dataURL(b); };
+  URL.revokeObjectURL = (u) => { media.objects.delete(String(u)); };
 
-  // Dates and numbers the way American English writes them: the engine knows
-  // no other language.
-  const group = (n, o) => {
-    o = o || {};
-    const percent = o.style === "percent";
-    if (percent) n *= 100;
-    const max = o.maximumFractionDigits ?? (o.style === "currency" ? 2 : percent ? 0 : Math.max(3, o.minimumFractionDigits || 0));
-    const min = o.minimumFractionDigits ?? (o.style === "currency" ? Math.min(2, max) : 0);
-    if (!isFinite(n)) return isNaN(n) ? "NaN" : n < 0 ? "-∞" : "∞";
-    let [a, b] = Math.abs(n).toFixed(max).split(".");
-    b = (b || "").replace(/0+$/, "").padEnd(min, "0");
-    if (o.useGrouping !== false) a = a.replace(/\B(?=(\d{3})+$)/g, ",");
-    a = a.padStart(o.minimumIntegerDigits || 1, "0");
-    const sign = { USD: "$", EUR: "€", GBP: "£", INR: "₹", JPY: "¥" }[o.currency] || (o.currency ? o.currency + " " : "");
-    return (n < 0 && +(a.replace(/,/g, "") + "." + b) !== 0 ? "-" : "") + (o.style === "currency" ? sign : "") + a + (b ? "." + b : "") + (percent ? "%" : "");
-  };
-  const MONTHS = "January February March April May June July August September October November December".split(" ");
-  const DAYS = "Sunday Monday Tuesday Wednesday Thursday Friday Saturday".split(" ");
-  const writeDate = (d, o, date, time) => {
-    d = new Date(d === undefined ? Date.now() : d);
-    if (isNaN(d)) return "Invalid Date";
-    o = { ...o };
-    if (o.dateStyle) { date = true; Object.assign(o, { full: { weekday: "long", month: "long", day: "numeric", year: "numeric" }, long: { month: "long", day: "numeric", year: "numeric" }, medium: { month: "short", day: "numeric", year: "numeric" }, short: { month: "numeric", day: "numeric", year: "2-digit" } }[o.dateStyle]); }
-    if (o.timeStyle) Object.assign(o, { hour: "numeric", minute: "2-digit" }, o.timeStyle === "short" ? {} : { second: "2-digit" });
-    const some = ["weekday", "year", "month", "day", "hour", "minute", "second"].some((k) => o[k]);
-    if (!some && date) Object.assign(o, { year: "numeric", month: "numeric", day: "numeric" });
-    if (!some && time) Object.assign(o, { hour: "numeric", minute: "2-digit", second: "2-digit" });
-    const utc = o.timeZone === "UTC";
-    const g = (k) => (utc ? d["getUTC" + k]() : d["get" + k]());
-    const two = (n, how) => (how === "2-digit" ? String(n).padStart(2, "0").slice(-2) : String(n));
-    const words = o.month === "long" || o.month === "short" || o.month === "narrow";
-    const month = o.month && (words ? (o.month === "long" ? MONTHS[g("Month")] : MONTHS[g("Month")].slice(0, 3)) : two(g("Month") + 1, o.month));
-    const day = o.day && two(g("Date"), o.day), year = o.year && two(g("FullYear"), o.year);
-    const week = o.weekday && (o.weekday === "long" ? DAYS[g("Day")] : DAYS[g("Day")].slice(0, 3));
-    let out = words ? [[month, day].filter(Boolean).join(" "), year].filter(Boolean).join(day ? ", " : " ") : [month, day, year].filter(Boolean).join("/");
-    out = [week, out].filter(Boolean).join(", ");
-    if (o.hour || o.minute || o.second) {
-      const h24 = o.hour12 === false || o.hourCycle === "h23", h = g("Hours");
-      const t = [o.hour && two(h24 ? h : h % 12 || 12, o.hour), o.minute && String(g("Minutes")).padStart(2, "0"), o.second && String(g("Seconds")).padStart(2, "0")].filter(Boolean).join(":");
-      out = [out, t + (o.hour && !h24 ? (h < 12 ? " AM" : " PM") : "")].filter(Boolean).join(", ");
-    }
-    return out;
-  };
   // Things that go on in the background, by number, and who hears of them.
   const background = new Map();
   let lastAsk = 0;
@@ -2124,56 +2101,6 @@
   if (interest.has("storage")) hearStorage();
   const stored = (area, key, old, now) => { if (area === "local" && old !== now) nat.ask("channel-post", hears, STORED, JSON.stringify([key, old, now, nat.env("url")])); };
 
-  const formatter = (format, name) => class {
-    constructor(l, o) { this._o = o || {}; this.format = (v) => format(v, this._o); }
-    formatToParts(v) { return [{ type: "literal", value: this.format(v) }]; }
-    resolvedOptions() { return { locale: "en-US", timeZone: "UTC", numberingSystem: "latn", calendar: "gregory", ...this._o }; }
-    static supportedLocalesOf(l) { return [].concat(l || []); }
-  };
-  // Alphabetical order: signs, digits, letters; accents and then capitals
-  // only count between words that are otherwise the same.
-  const compareText = (a, b, o) => {
-    a = String(a); b = String(b);
-    if (a === b) return 0;
-    const sign = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
-    const parts = (s) => (/^[\x20-\x7e]*$/.test(s) ? s : s.normalize("NFD"));
-    const bare = (s) => s.replace(/[\u0300-\u036f]/g, "").toLowerCase();
-    const p = parts(a), q = parts(b), x = bare(p), y = bare(q);
-    const kind = (c) => (c >= "0" && c <= "9" ? 1 : c.toLowerCase() !== c.toUpperCase() || c > "\u024f" ? 2 : 0);
-    for (let i = 0, j = 0; i < x.length || j < y.length; i++, j++) {
-      if (i >= x.length) return -1;
-      if (j >= y.length) return 1;
-      const c = x[i], d = y[j], k = kind(c), l = kind(d);
-      if (k !== l) return sign(k, l);
-      if (k === 1 && o && o.numeric) {
-        const m = /^\d+/.exec(x.slice(i))[0], n = /^\d+/.exec(y.slice(j))[0];
-        if (+m !== +n) return sign(+m, +n);
-        i += m.length - 1; j += n.length - 1;
-      } else if (c !== d) return sign(c, d);
-    }
-    const how = (o && o.sensitivity) || "variant";
-    if (how === "base") return 0;
-    const r = sign(p.toLowerCase(), q.toLowerCase());
-    return r || how === "accent" ? r : sign(q, p);
-  };
-  Object.defineProperty(String.prototype, "localeCompare", { value: { localeCompare(that, l, o) { return compareText(this, that, o); } }.localeCompare, writable: true, configurable: true });
-  if (G.Intl === undefined) {
-    const Collator = class { constructor(l, o) { this._o = o || {}; this.compare = (a, b) => compareText(a, b, this._o); } resolvedOptions() { return { locale: "en-US" }; } };
-    const UNITS = [["year", 31536e6], ["month", 2592e6], ["day", 864e5], ["hour", 36e5], ["minute", 6e4], ["second", 1e3]];
-    Object.defineProperty(G, "Intl", { configurable: true, writable: true, value: {
-      NumberFormat: formatter((v, o) => group(Number(v), o)), DateTimeFormat: formatter((v, o) => writeDate(v, o, true, false)), Collator,
-      PluralRules: class { constructor(l, o) { this._o = o || {}; } select(n) { if (this._o.type !== "ordinal") return n === 1 ? "one" : "other"; const a = n % 10, b = n % 100; return a === 1 && b !== 11 ? "one" : a === 2 && b !== 12 ? "two" : a === 3 && b !== 13 ? "few" : "other"; } resolvedOptions() { return { locale: "en-US" }; } },
-      RelativeTimeFormat: class { format(n, u) { u = String(u).replace(/s$/, ""); const a = Math.abs(n), t = group(a) + " " + u + (a === 1 ? "" : "s"); return n < 0 || Object.is(n, -0) ? t + " ago" : "in " + t; } },
-      ListFormat: class { constructor(l, o) { this._o = o || {}; } format(l) { l = [...l]; const w = this._o.type === "disjunction" ? "or" : "and"; return l.length < 3 ? l.join(" " + w + " ") : l.slice(0, -1).join(", ") + ", " + w + " " + l[l.length - 1]; } },
-      getCanonicalLocales: (l) => [].concat(l || []),
-    } });
-    const set = (C, k, f) => Object.defineProperty(C.prototype, k, { value: f, writable: true, configurable: true });
-    set(Number, "toLocaleString", function (l, o) { return group(Number(this), o); });
-    set(Date, "toLocaleString", function (l, o) { return writeDate(this, o, true, true); });
-    set(Date, "toLocaleDateString", function (l, o) { return writeDate(this, o, true, false); });
-    set(Date, "toLocaleTimeString", function (l, o) { return writeDate(this, o, false, true); });
-  }
-
   function btoa(s) {
     const b = nat.fromLatin(String(s));
     if (b === null) throw new DOMException("The text has characters outside of Latin 1", "InvalidCharacterError");
@@ -2189,11 +2116,12 @@
   const more = makeMore(nat, { ID, Element, Document, Event, UIEvent, MouseEvent, EventTarget, DOMException, AbortSignal, dispatchEvent, addTimer, clearTimer, reportError, rectOf, handlersOf: net.handlersOf,
     setStyle: (el, k, v) => { if (k.startsWith("--")) el.style.setProperty(k, v); else el.style[k] = v; }, watched: (f) => { onChange = f; } });
   const { matchMedia } = more;
-  const dom = makeDom(nat, { components: () => shadow, ID, document, wrap, list, elements, live, Node, Element, HTMLElement, Document, Event, EventTarget, MouseEvent, UIEvent, KeyboardEvent, PointerEvent, SubmitEvent, DOMException, DOMTokenList, NodeList, HTMLCollection, FormData: net.api.FormData, URL,
-    dispatchEvent, addTimer, reflect, more, out, scrollX: () => 0, track: (t) => { track = t; }, Attr,
+  const dom = makeDom(nat, { picked: net.picked, components: () => shadow, ID, document, wrap, list, elements, live, Node, Element, HTMLElement, Document, Event, EventTarget, MouseEvent, UIEvent, KeyboardEvent, PointerEvent, SubmitEvent, DOMException, DOMTokenList, NodeList, HTMLCollection, FormData: net.api.FormData, URL,
+    dispatchEvent, addTimer, reflect, more, out, modify: (...a) => editor.modify(...a), marked: () => editor.marked(), scope: (n) => { const h = editor.hostOf(n); return h ? h[ID] : -1; }, scrollX: () => nat.env("scrollX"), track: (t) => { track = t; }, Attr,
     classes: { ...plainClasses, HTMLInputElement, HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLAnchorElement, HTMLImageElement, HTMLScriptElement } });
+  editor = makeEdit(nat, { ID, document, wrap, Node, Element, HTMLElement, Document, Range: dom.api.Range, StaticRange: dom.api.StaticRange, selection: dom.selection, setMarks: dom.marks.set, isUp: dom.marks.up, InputEvent, CompositionEvent: more.api.CompositionEvent, DataTransfer: more.api.DataTransfer, dispatchEvent, DOMException, out, focusedNow, addTimer });
   shadow = makeShadow(nat, { ID, G, wrap, wrappers, document, Node, Element, HTMLElement, HTMLUnknownElement, HTMLSlotElement: plainClasses.HTMLSlotElement, Document, DocumentFragment, Text, Event, CSSStyleSheet, DOMException, DOMTokenList, dispatchEvent, reportError, list, plainNames: byTag, cssIdent, readDocument, sheetsIn, out,
-    making: () => wrapping, focused: focusedNow, others: () => others > 0, stir: () => { stirring = true; stir(); } });
+    making: () => wrapping, focused: focusedNow, full: () => dom.full(), others: () => others > 0, stir: () => { stirring = true; stir(); } });
   const { ShadowRoot } = shadow;
   wrapping = true;
   const customElements = new shadow.CustomElementRegistry();
@@ -2206,8 +2134,21 @@
   const adoptedBy = shadow.finish(standards);
   for (const k of ["insertBefore", "removeChild", "remove", "cloneNode", "contains"]) basic[k] = Node.prototype[k];
   const motion = makeMotion(nat, { ID, G, wrap, Element, Event, EventTarget, DOMException, Document, document, dispatchEvent, handlersOf: net.handlersOf, reportError, microtask, events: more.api });
+  const measure = makeMeasure(nat, { ID, G, wrap, document, Element, HTMLElement, Document, ShadowRoot, Event, DOMRect: more.api.DOMRect, dispatchEvent, addTimer, clearTimer, out, shadow, requestAnimationFrame: motion.requestAnimationFrame });
   const art = makeCanvas(nat, { ID, HTMLCanvasElement, HTMLImageElement, DOMException, DOMMatrix: dom.api.DOMMatrix, ImageData: more.api.ImageData, Blob, bytesOf: net.bytesOf, EventTarget, addTimer,
-    rightToLeft: (el) => nat.computed(el[ID], "direction") === "rtl", moreContexts: (...a) => webgl.context(...a) });
+    filmOf: (o) => media.pictureOf(o), rightToLeft: (el) => nat.computed(el[ID], "direction") === "rtl", moreContexts: (...a) => webgl.context(...a) });
+  const media = makeMedia(nat, { calls: () => calls, ID, wrap, document, Event, EventTarget, DOMException, dispatchEvent, addTimer, microtask, background, URL, baseURL, classes: plainClasses, handlersOf: net.handlersOf, matchMedia, reportError, Blob, pieces: (o) => makePieces(nat, { ID, Event, EventTarget, DOMException, dispatchEvent, addTimer, handlersOf: net.handlersOf, unique: () => crypto.randomUUID(), origin: () => nat.env("origin") || "null", ...o }), captions: (o) => makeCaptions(nat, { ID, wrap, document, Event, EventTarget, DOMException, dispatchEvent, addTimer, clearTimer, microtask, URL, baseURL, classes: plainClasses, handlersOf: net.handlersOf, fetch: net.api.fetch, ...o }), get performance() { return performance; } });
+  // Films hear of their addresses and of where they are.
+  {
+    const { attr, came, left } = media.hooks, { setAttr, removeAttr, insert, detach, setInnerHTML, insertHTML } = nat;
+    const filmed = () => nat.env("filmed");
+    nat.setAttr = (a, b, c) => { const r = setAttr(a, b, c); if (b === "src" || b === "autoplay" || b === "preload" || b === "muted") attr(a, b); return r; };
+    nat.removeAttr = (a, b) => { const r = removeAttr(a, b); if (b === "muted") attr(a, b); return r; };
+    nat.insert = (p, c, r) => { const v = insert(p, c, r); if (filmed()) came(c); return v; };
+    nat.detach = (a) => { const v = detach(a); if (filmed()) left(a); return v; };
+    nat.setInnerHTML = (a, b, c) => { const had = filmed() ? nat.qsa(a, "video, audio, track") : []; const v = setInnerHTML(a, b, c); had.forEach(left); if (filmed()) came(a); return v; };
+    nat.insertHTML = (a, b, c) => { const v = insertHTML(a, b, c); if (filmed()) came(nat.parent(a) >= 0 ? nat.parent(a) : a); return v; };
+  }
   const webgl = makeWebGL(nat, { ID, Event, DOMException, dispatchEvent, later: (f) => addTimer(f, 0, [], false),
     // Something with pixels for a texture.
     isPicture(o) {
@@ -2218,6 +2159,11 @@
     } });
   const idb = makeIdb(nat, { EventTarget, Event, DOMException, dispatchEvent, handlersOf: net.handlersOf, background, begin, pack: crew.pack, unpack: crew.unpack, addTimer, reportError, Blob, soon, after,
     settle: () => nat.drain(), watchErrors: (f, run) => { const outer = eavesdrop; eavesdrop = f; try { run(); } finally { eavesdrop = outer; } }, dispatchAlong: (path, ev) => { const outer = direct; ev.isTrusted = true; direct = true; try { send(path[0], ev, path); } finally { direct = outer; } } });
+
+  const { addEventListener: addTo } = EventTarget.prototype;
+  const calls = makeCalls(nat, { EventTarget, Event, DOMException, Blob, dispatchEvent, handlersOf: net.handlersOf, background, microtask, addTimer, reportError, uuid: () => crypto.randomUUID(), secure: () => secure(), MessageEvent, TextEncoder: streams.api.TextEncoder, now: () => performance.now(), origin: () => performance.timeOrigin });
+  const tunes = makeWebAudio(nat, { calls, EventTarget, Event, DOMException, dispatchEvent, handlersOf: net.handlersOf, background, microtask, listen: (k, f) => apply(addTo, G, [k, f, true]), now: () => performance.now() });
+  const passkeys = makeCredentials(nat, { DOMException, background, secure: () => secure() });
 
   // What `structuredClone` and messages make of a value.
   function copyOf(v, o) {
@@ -2424,14 +2370,16 @@
   const api = {
     window: G, self: G, globalThis: G,
     document, location, history, navigator: {
-      userAgent: "Mozilla/5.0 (compatible; CoGgg/2.0)", appName: "Netscape", appVersion: "5.0", vendor: "",
-      platform: "", language: "en", languages: ["en"], onLine: true, cookieEnabled: true, hardwareConcurrency: 4,
+      get userAgent() { return nat.env("agent"); }, appName: "Netscape", get appVersion() { return nat.env("agent").replace(/^Mozilla\//, ""); }, vendor: "",
+      get platform() { return nat.env("platform"); }, language: "en", languages: ["en"], onLine: true, cookieEnabled: true, hardwareConcurrency: 4,
       appCodeName: "Mozilla", product: "Gecko", productSub: "20030107", vendorSub: "", plugins: noPlugins, mimeTypes: noPlugins, pdfViewerEnabled: false,
-      permissions: { query: async (o) => Object.assign(new EventTarget(), { name: String(o && o.name), state: "denied", onchange: null }) },
+      permissions: { query: async (o) => calls.permission(o) },
+      get mediaDevices() { return secure() ? calls.devices : undefined; },
       storage: { estimate: async () => ({ usage: 0, quota: 5242880 }), persisted: async () => false, persist: async () => false }, getGamepads: () => [],
       maxTouchPoints: 0, doNotTrack: "1", webdriver: false, javaEnabled: () => false, sendBeacon: () => false,
-      clipboard: { writeText: notSupported("clipboard access"), readText: notSupported("clipboard access") },
-      locks: more.lockManager, get serviceWorker() { return service.container(); },
+      get credentials() { return passkeys.container; },
+      get clipboard() { return secure() ? clip.board : undefined; },
+      locks: more.lockManager, mediaCapabilities: media.capabilities, get serviceWorker() { return service.container(); },
     },
     screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 },
     visualViewport: Object.assign(new EventTarget(), { offsetLeft: 0, offsetTop: 0, pageLeft: 0, scale: 1 }),
@@ -2441,8 +2389,8 @@
     HTMLFormElement, HTMLTemplateElement, HTMLScriptElement, HTMLTableElement, HTMLTableRowElement, HTMLLabelElement, HTMLCanvasElement, ...plainClasses,
     SVGElement, ...svgClasses, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentType, DocumentFragment, ShadowRoot, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, HashChangeEvent, PopStateEvent, MessageEvent, StorageEvent,
-    ErrorEvent, CloseEvent, PromiseRejectionEvent, ...more.api,
-    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...motion.api, ...art.api, ...idb.api, ...service.api, caches: service.caches, TreeWalker, NodeFilter, ...standards.api,
+    ErrorEvent, CloseEvent, PromiseRejectionEvent, ...more.api, ...clip.api,
+    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...motion.api, ...art.api, ...idb.api, ...passkeys.api, ...tunes.api, ...calls.api, ...service.api, ...media.api, caches: service.caches, TreeWalker, NodeFilter, ...standards.api,
     CSS: { escape: cssIdent, supports: (p, v) => v === undefined ? nat.supports("", String(p)) || nat.supports("", "(" + p + ")") : nat.supports(String(p), String(v)) },
     DOMTokenList, Storage, URL, URLSearchParams, AbortController, AbortSignal, ...streams.api, ...net.api, ...xpath, WebSocket,
     MutationObserver, WebKitMutationObserver: MutationObserver, PerformanceObserver: Observer,
@@ -2457,30 +2405,32 @@
     status: "", crossOriginIsolated: false, originAgentCluster: false, external: { AddSearchProvider() {}, IsSearchProviderInstalled() {} },
     ...Object.fromEntries(["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"].map((k) => [k, { visible: true }])),
     moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {}, find: () => false, captureEvents() {}, releaseEvents() {},
-    print() {}, stop() {},
+    // Printing is the window's, and only when somebody asked for it.
+    print() { if (nat.env("byHand")) out("print", ""); else out("log", "warning: window.print() was not done: nobody clicked"); }, stop() {},
     ...windows.api,
     ...crew.api, CryptoKey, PerformanceEntry,
     getComputedStyle,
     matchMedia, getSelection: () => dom.selection,
-    scrollTo: (x, y) => out("scroll", typeof x === "object" ? (x.top || 0) : Number(y) || 0),
-    scroll: (x, y) => out("scroll", typeof x === "object" ? (x.top || 0) : Number(y) || 0),
-    scrollBy: (x, y) => out("scroll", nat.env("scrollY") + (typeof x === "object" ? (x.top || 0) : Number(y) || 0)),
+    scrollTo: (...a) => measure.scrollWindow(a, "scrollTo"),
+    scroll: (...a) => measure.scrollWindow(a, "scroll"),
+    scrollBy: (...a) => measure.scrollWindow(a, "scrollBy", true),
+    DOMRectList: measure.DOMRectList,
     performance,
     btoa, atob, Option: function (text, value, d, sel) { const o = document.createElement("option"); if (text !== undefined) o.textContent = text; if (value !== undefined) o.value = value; if (d) o.setAttribute("selected", ""); if (sel) o.selected = true; return o; },
-    Audio: function (src) { const a = document.createElement("audio"); if (src !== undefined) a.src = src; return a; },
+    Audio: function (src) { const a = document.createElement("audio"); a.setAttribute("preload", "auto"); if (src !== undefined) a.src = src; return a; },
     Image: function (w, h) { const i = document.createElement("img"); if (w) i.width = w; if (h) i.height = h; return i; },
     customElements,
     crypto,
     structuredClone: (...a) => { if (!a.length) throw new TypeError("structuredClone needs a value"); return copyOf(...a); },
     reportError,
   };
-  for (const [k, of] of Object.entries({ width: "width", height: "height", pageTop: "scrollY" })) Object.defineProperty(G.visualViewport ?? api.visualViewport, k, { get: () => nat.env(of), configurable: true });
+  for (const [k, of] of Object.entries({ width: "width", height: "height", pageTop: "scrollY", pageLeft: "scrollX" })) Object.defineProperty(G.visualViewport ?? api.visualViewport, k, { get: () => nat.env(of), configurable: true });
   Object.defineProperty(G, "innerWidth", { get: () => nat.env("width"), configurable: true });
   Object.defineProperty(G, "innerHeight", { get: () => nat.env("height"), configurable: true });
   Object.defineProperty(G, "outerWidth", { get: () => nat.env("width"), configurable: true });
   Object.defineProperty(G, "outerHeight", { get: () => nat.env("height"), configurable: true });
   for (const k of ["scrollY", "pageYOffset"]) Object.defineProperty(G, k, { get: () => nat.env("scrollY"), configurable: true });
-  for (const k of ["scrollX", "pageXOffset"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
+  for (const k of ["scrollX", "pageXOffset"]) Object.defineProperty(G, k, { get: () => nat.env("scrollX"), configurable: true });
   Object.defineProperty(G, "devicePixelRatio", { get: () => nat.env("ratio"), configurable: true });
   // Nobody on the way to the server can change what it says.
   const secure = () => /^(https|coggg|file):|^http:\/\/(localhost|[^/:]+\.localhost|127(\.\d+){3}|\[::1\])(:\d+)?\//i.test(nat.env("url"));
@@ -2583,13 +2533,14 @@
     dispatchEvent(document, new Event("readystatechange"));
     dispatchEvent(document, new Event("DOMContentLoaded", { bubbles: true }));
   });
-  telling("__coggg_loaded", () => {
+  // The first pictures of films belong to the page like others do.
+  telling("__coggg_loaded", () => media.once(() => {
     document.readyState = "complete";
     if (crossing) nat.worlds("state", "complete");
     dispatchEvent(document, new Event("readystatechange"));
     dispatchEvent(G, new Event("load"));
     dispatchEvent(G, new Event("pageshow"));
-  });
+  }));
   telling("__coggg_dispatch", (id, type, key, x, y, mods, button, buttons, dx, dy, code, repeat, detail) => {
     version++;
     let target = wrap(id);
@@ -2614,6 +2565,22 @@
     else if (type === "wheel") ev = new more.api.WheelEvent(type, { ...init, deltaX: dx, deltaY: dy });
     else if (/^key/.test(type)) ev = new KeyboardEvent(type, { ...init, detail: 0, code: code || usualPlace(key), repeat });
     else if (type === "input" || type === "beforeinput") ev = new InputEvent(type, init);
+    // `key` is the text that is pasted. What the page puts in a copy of its
+    // own goes to the clipboard in place of what is marked.
+    else if (/^(copy|cut|paste)$/.test(type)) {
+      ev = clip.event(type, type === "paste" ? key : "", type === "paste" ? code : "");
+      const own = tell(ev), { clipboardData: d } = ev, put = (...a) => { try { clip.put(...a); } catch (e) {} };
+      if (own) { if (type !== "paste") { const text = d.getData("text/plain"), html = d.getData("text/html"); if (text || html) put(text, html); } return true; }
+      // In what is edited, the page's own editing does it.
+      if (!editor.active() || editor.hostOf(target) === null) {
+        // Text of the page is copied with its looks.
+        if (type === "copy" && !dom.selection.isCollapsed && !/^(input|textarea)$/.test(target.localName)) { out("copyText", editor.text()); out("copyHtml", editor.copied()); }
+        return false;
+      }
+      if (type === "paste") return editor.paste(key, code);
+      if (!dom.selection.isCollapsed) { put(editor.text(), editor.copied()); if (type === "cut") editor.cut(); }
+      return true;
+    }
     else if (/^(focus|blur|focusin|focusout)$/.test(type)) ev = new FocusEvent(type, init);
     else if (type === "submit") ev = new SubmitEvent(type, { ...init, submitter: key === "" ? null : wrap(Number(key)) });
     else ev = new Event(type, init);
@@ -2650,6 +2617,17 @@
     if (unread && !apart) { unread = false; for (const n of nat.handlers()) { interest.add(n.slice(2)); own.add(n.slice(2)); } }
     return types.split(" ").some((t) => interest.has(t));
   });
+  // What a person marks, and what they do to what is edited.
+  telling("__coggg_marks", (a, i, aUp, b, j, bUp) => {
+    version++;
+    editor.moved();
+    const at = (n, i) => { n = wrap(n); return n && n.isConnected ? [n, Math.min(i, n.nodeType === 3 ? n.data.length : n.childNodes.length)] : null; };
+    const from = a === undefined ? null : at(a, i), to = from && at(b, j);
+    if (to) dom.marks.set(...from, ...to, bUp); else dom.selection.removeAllRanges();
+    dom.marks.news();
+  });
+  telling("__coggg_edit", (what, a, b) => { version++; return editor.edit(what, a, b); });
+  hidden("__coggg_marked", dom.marks.news);
   telling("__coggg_opened", (l) => { version++; dom.tell(l); });
   hidden("__coggg_runTimers", (now) => {
     endTurn();
@@ -2681,7 +2659,7 @@
   });
   // `onclick` and the like: there on every element, so that pages can ask
   // whether an event exists.
-  const HANDLERS = "abort animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay change click close contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress reset resize scroll scrollend seeked select selectionchange submit toggle transitioncancel transitionend transitionstart volumechange waiting wheel".split(" ");
+  const HANDLERS = "abort animationcancel animationend animationiteration animationstart auxclick beforeinput blur cancel canplay canplaythrough change click close contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend seeked seeking select selectionchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionstart volumechange waiting wheel".split(" ");
   const handlers = new WeakMap();
   const OF_WINDOW = /^(load|error|resize|scroll|blur|focus|hashchange|popstate|message|beforeunload|unload|pagehide|pageshow|online|offline|storage)$/;
   const handler = (type) => ({
@@ -2703,12 +2681,32 @@
   for (const type of ["readystatechange", "visibilitychange"]) Object.defineProperty(Document.prototype, "on" + type, handler(type));
   for (const type of ["hashchange", "popstate", "message", "messageerror", "beforeunload", "unload", "pagehide", "pageshow", "online", "offline", "storage", "beforeprint", "afterprint", "rejectionhandled", "unhandledrejection", "languagechange"]) Object.defineProperty(G, "on" + type, handler(type));
   Object.defineProperty(G, Symbol.toStringTag, { value: "Window", configurable: true });
+  // Files dropped on an element (3.8): the window calls this. A page that
+  // takes them says so in `dragover`; then it hears `drop`.
+  Object.defineProperty(G, "__coggg_drop", {
+    value(id, x, y, files) {
+      const el = wrap(id);
+      if (!el) return false;
+      const dt = new G.DataTransfer();
+      dt.files = new G.FileList(ID, files.map((f) => net.picked(f)));
+      dt.dropEffect = "copy";
+      const fire = (type) => {
+        const e = new G.DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt });
+        el.dispatchEvent(e);
+        return e.defaultPrevented;
+      };
+      fire("dragenter");
+      if (!fire("dragover")) return false;
+      fire("drop");
+      return true;
+    },
+  });
   // `scroll` and `resize` on the window (`scroll` comes up from the document).
   const windowTargets = (type) => type === "scroll" ? [document, G] : [G];
-  hidden("__coggg_windowListens", (type) => foreign.has(type) || more.listens(type) || windowTargets(type).some((t) => {
-    const entry = listeners.get(keyOf(t));
-    return !!(entry && entry[type] && entry[type].length) || typeof t["on" + type] === "function";
-  }));
+  const isHeard = (t, type) => { const entry = listeners.get(keyOf(t)); return !!(entry && entry[type] && entry[type].length) || typeof t["on" + type] === "function"; };
+  hidden("__coggg_windowListens", (type) => foreign.has(type) || more.listens(type) || windowTargets(type).some((t) => isHeard(t, type) || (type === "scroll" && isHeard(t, "scrollend"))));
+  // Boxes in the page were scrolled.
+  telling("__coggg_scrolled", (ids) => { more.moved("scroll"); measure.scrolled(ids); });
   // The address changed without a new page: a link to `#…`, Back, Forward.
   telling("__coggg_moved", (oldURL) => {
     state = undefined;
@@ -2718,6 +2716,7 @@
   telling("__coggg_windowEvent", (type) => {
     more.moved(type);
     dispatchEvent(windowTargets(type)[0], new Event(type, { bubbles: type === "scroll" }));
+    if (type === "scroll") measure.scrolled([-1]);
   });
   hidden("__coggg_listens", (id, type) => {
     if (foreign.has(type) || nat.getAttr(id, "on" + type) !== null) return true;
@@ -2729,12 +2728,17 @@
   hidden("__coggg_uncaught", (e) => tellError(e, false));
   hidden("__coggg_unhandled", (promise, reason) => !dispatchEvent(G, new PromiseRejectionEvent("unhandledrejection", { cancelable: true, promise, reason })));
   // Only pages that can be trusted, and that have a site, have these.
-  hidden("__coggg_here", () => {
+  hidden("__coggg_here", (evals) => {
+    if (!evals) forbidEval();
     if (secure() && /^http/.test(nat.env("origin"))) return;
     delete G.navigator.serviceWorker;
-    if (!secure()) delete G.caches;
+    if (!secure()) { delete G.caches; for (const k of [...Object.keys(passkeys.api), "MediaDevices", "MediaDeviceInfo", "InputDeviceInfo"]) delete G[k]; }
     for (const k of Object.keys(service.api)) if (/^Service/.test(k)) delete G[k];
   });
   hidden("__coggg_worker", (kind, name) => { crew.become(kind, name); });
+  // The page is here: its films begin to load.
+  hidden("__coggg_films", () => media.hooks.came(0));
+  telling("__coggg_film", media.control);
+  telling("__coggg_unfull", dom.unfull);
   telling("__coggg_news", (id, kind, ...values) => { const f = background.get(id); if (f) f(kind, ...values); });
 })();

@@ -9,6 +9,9 @@ attaches the three builds to it.
 1. Put the new version in `Cargo.toml` and `demo/index.html` (a test checks
    they match) and in `packaging/linux/…metainfo.xml`, and write
    `CHANGELOG.md`. After changing dependencies, run `scripts/licenses.py`.
+   If the JavaScript engine has a new version too, publish that first: push it to its
+   repository with the tag that `Cargo.toml` names (4.3.0 needs `v0.5.0`), then run
+   `cargo update --workspace` here, so that `Cargo.lock` says where it is.
 2. Push to `main` and wait for the Build workflow to pass.
 3. On GitHub: Releases > Draft a new release. Create the tag `v` + the
    version (for example `v2.0.0`), write what changed (CHANGELOG.md has it),
@@ -67,7 +70,32 @@ The workflow signs `coggg.exe` and the installer with SHA-256 and a timestamp. C
 can't be exported as a `.pfx`; those need that provider's own signing step
 in place of this one.
 
-## 4. Before you announce it
+## 4. Automatic updates (optional)
+
+A CoGgg built with your update key looks for a new release once a day, gets it,
+and uses it at the next start (people can turn that off in the settings). It
+takes only what your key has signed, so nobody else can send it a program, not
+even with your GitHub account. This key is your own: it costs nothing, and it
+is not the certificate of section 3.
+
+1. Make the key once: `coggg --update-key update-key.txt`. It prints the public
+   half and writes the private half to that file.
+2. Keep the file somewhere safe, with a copy. Whoever has it can send a program
+   to everyone who uses CoGgg; if you lose it, no CoGgg out there can take
+   another update, and people have to install the next one by hand.
+3. Under Settings > Secrets and variables > Actions, add the variable
+   `COGGG_UPDATE_KEY` with the public half, and the secret
+   `COGGG_UPDATE_SIGNING_KEY` with what is in the file.
+
+From then on the workflow attaches `coggg-update.txt` to each release: the list
+of its files, signed. The first release with the key has to be installed by
+hand; those after it come by themselves. A CoGgg installed from the `.deb`
+isn't replaced: it says that a new version is there.
+
+Sign the macOS app (section 3) before you turn this on: an update of an
+unsigned app may have to be allowed again by hand.
+
+## 5. Before you announce it
 
 - Download each installer from the release and use it once on that system:
   install, open, search for something, open the menu, uninstall.
