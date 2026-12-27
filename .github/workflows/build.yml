@@ -184,6 +184,12 @@ jobs:
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      - name: Codecs for films and sounds (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $(sed 's/#.*//' tests/web/codecs.txt)
+
       - name: Clippy (platform code)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
