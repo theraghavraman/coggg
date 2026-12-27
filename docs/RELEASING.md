@@ -10,8 +10,11 @@ attaches the three builds to it.
    they match) and in `packaging/linux/…metainfo.xml`, and write
    `CHANGELOG.md`. After changing dependencies, run `scripts/licenses.py`.
    If the JavaScript engine has a new version too, publish that first: push it to its
-   repository with the tag that `Cargo.toml` names (4.3.0 needs `v0.5.0`), then run
-   `cargo update --workspace` here, so that `Cargo.lock` says where it is.
+   repository with the tag that `Cargo.toml` names (5.1.0 needs `v0.5.0`), wait until its
+   Test workflow has passed on Linux, macOS and Windows, then run
+   `cargo update --workspace` here, so that `Cargo.lock` says where it is, and
+   `scripts/check-engine.sh`. The Build workflow makes no release with an engine whose
+   commit hasn't passed on every system.
 2. Push to `main` and wait for the Build workflow to pass.
 3. On GitHub: Releases > Draft a new release. Create the tag `v` + the
    version (for example `v2.0.0`), write what changed (CHANGELOG.md has it),

@@ -10,6 +10,10 @@ target/web-platform-tests. The run fails if something that passed when
 tests/web/expected.json was written no longer does. The score is the share of
 all single checks that pass; a file that crashes or doesn't answer counts all
 of the checks it is known to have as failed.
+
+expected.json also says where it was recorded: GitHub's runner image and the
+packages of tests/web/codecs.txt. The report compares each area with that, and
+says so when it ran somewhere else.
 """
 
 import argparse
@@ -17,6 +21,7 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import platform
 import queue
 import shutil
 import subprocess
@@ -48,6 +53,37 @@ def read_areas():
         else:
             areas.append((line[0], int(line[1]) if len(line) > 1 else None))
     return areas, out
+
+
+def surroundings():
+    """What results depend on besides the browser: the system and the codecs."""
+    if os.environ.get("ImageOS"):  # set on GitHub's runners
+        image = f"{os.environ['ImageOS']} {os.environ.get('ImageVersion', '')}".strip()
+    else:
+        image = f"{platform.system()} {platform.release()}, not a GitHub runner"
+    codecs = {}
+    if shutil.which("dpkg-query"):
+        for line in (HERE / "codecs.txt").read_text().splitlines():
+            for name in line.split("#")[0].split():
+                found = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", name], text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                codecs[name] = found.stdout or None
+    return {"image": image, "codecs": codecs}
+
+
+def differences(here, recorded):
+    """Why a comparison with what was recorded may be about the computer."""
+    if not recorded:
+        return ["`expected.json` doesn't say where it was recorded."]
+    found = []
+    if here["image"] != recorded["image"]:
+        found.append(f"This run is on `{here['image']}`, the expected results are from "
+                     f"`{recorded['image']}`.")
+    for name, version in recorded["codecs"].items():
+        now = here["codecs"].get(name)
+        if now != version:
+            found.append(f"`{name}` is {now or 'missing'}, it was {version or 'missing'}.")
+    return found
 
 
 def git(folder, *args):
@@ -325,7 +361,12 @@ def main():
     if not tests:
         raise SystemExit("no such tests")
     expected_file = HERE / "expected.json"
-    known = json.loads(expected_file.read_text())["files"] if expected_file.exists() else {}
+    expected = json.loads(expected_file.read_text()) if expected_file.exists() else {}
+    known, recorded = expected.get("files", {}), expected.get("recorded")
+    here = surroundings()
+    missing = [name for name, version in here["codecs"].items() if not version]
+    if missing:
+        print(f"not installed: {' '.join(missing)}; films will fail (see tests/web/codecs.txt)")
 
     print(f"{len(tests)} test files, {args.workers} at a time")
     begun = time.time()
@@ -361,9 +402,21 @@ def main():
              f"({time.time() - begun:.0f} seconds)."]
     if before:
         lines.append(f"Expected: {percent(was, was_of)}, {was:,} of {was_of:,}.")
-    lines += ["", "| Area | Checks | Score | Files that pass whole |", "|---|--:|--:|--:|"]
+    if recorded:
+        lines.append(f"Recorded on: `{recorded['image']}`.")
+    other = differences(here, recorded)
+    lines += [""] + [f"- {o}" for o in other] if other else []
+    # Each area next to the same files as they were recorded.
+    was_area = {}
+    for u, k in before.items():
+        a = was_area.setdefault(area_of(u), [0, 0])
+        a[0] += k["passed"]
+        a[1] += k["checks"]
+    lines += ["", "| Area | Checks | Score | Expected | Files that pass whole |",
+              "|---|--:|--:|--:|--:|"]
     for name, (ok, of, whole, n) in sorted(by_area.items()):
-        lines.append(f"| {name} | {ok:,} of {of:,} | {percent(ok, of)} | {whole} of {n} |")
+        lines.append(f"| {name} | {ok:,} of {of:,} | {percent(ok, of)} | "
+                     f"{percent(*was_area.get(name, (0, 0)))} | {whole} of {n} |")
     if worse:
         lines += ["", f"### Got worse: {len(worse)} files", ""]
         lines += [f"- `{u}`: {b} checks passed, now {n}" for u, b, n in sorted(worse)[:200]]
@@ -387,14 +440,17 @@ def main():
                     print(f"  {t['status']} {t['name']}: {t.get('message') or ''}")
     if args.out:
         pathlib.Path(args.out).write_text(json.dumps(
-            {"passed": passed, "checks": total, "areas": by_area, "results": results}))
+            {"passed": passed, "checks": total, "areas": by_area, "recorded": here,
+             "results": results}))
     if args.update or args.expect:
         merged = {**known, **{u: {"passed": f[0], "checks": f[1]} for u, f in files.items()}}
         if not args.areas:
             merged = {u: merged[u] for u in files}
         body = ",\n".join(f"{json.dumps(u)}: {json.dumps(merged[u])}" for u in sorted(merged))
         to = pathlib.Path(args.expect) if args.expect else expected_file
-        to.write_text('{"files": {\n' + body + "\n}}\n")
+        # Part of a run doesn't change where the rest is from.
+        where = recorded if args.areas and recorded else here
+        to.write_text(f'{{"recorded": {json.dumps(where)},\n"files": {{\n{body}\n}}}}\n')
         print(f"\nwrote {to}")
         if args.update:
             return
