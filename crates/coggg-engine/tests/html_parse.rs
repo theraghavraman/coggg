@@ -291,9 +291,19 @@ fn broken_document_types_mean_the_old_rules() {
 
 #[test]
 fn bundled_malformed_demo_parses() {
-    let html = include_str!("../../../demo/malformed.html");
-    let styled = coggg_engine::StyledDocument::from_html(html);
-    let r = styled.render(800.0, &coggg_engine::FixedMeasurer);
-    assert!(r.layout.height > 0.0);
-    assert!(!r.display.items.is_empty());
+    let work = || {
+        let html = include_str!("../../../demo/malformed.html");
+        let styled = coggg_engine::StyledDocument::from_html(html);
+        let r = styled.render(800.0, &coggg_engine::FixedMeasurer);
+        assert!(r.layout.height > 0.0);
+        assert!(!r.display.items.is_empty());
+    };
+    // As much stack as a page gets in the browser: a test has only 2 MB,
+    // too little for deep nesting before the compiler makes functions better.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(work)
+        .unwrap()
+        .join()
+        .unwrap();
 }
