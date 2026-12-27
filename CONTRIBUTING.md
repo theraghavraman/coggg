@@ -32,7 +32,9 @@ If your copy has another version number than the one in `Cargo.lock`, run
 on using the old one.
 
 When it has a new version, change the tag in `Cargo.toml` and run
-`cargo update -p coggg-js`.
+`cargo update -p coggg-js`, then `scripts/check-engine.sh`: it fetches the engine
+into an empty Cargo folder, with `--locked`, and tries scripts, changes to the
+document, `Intl` and `Temporal` in a page. Every push does the same.
 
 ## The public web tests
 
@@ -48,12 +50,36 @@ scripts/web-tests.py --show /css/css-grid/    # one folder, with what fails
 scripts/web-tests.py --update                 # expect these results from now on
 ```
 
+Films and sounds need codecs. On Debian and Ubuntu they are in these packages,
+which `tests/web/codecs.txt` lists for the workflow too:
+
+| Package | What the tests need it for |
+| --- | --- |
+| `gstreamer1.0-plugins-base` | Opus; turning sound and pictures into other formats |
+| `gstreamer1.0-plugins-good` | VP8, VP9, FLAC, MP3 |
+| `gstreamer1.0-libav` | H.264, H.265, AAC |
+| `gstreamer1.0-plugins-bad` | AV1 |
+
+```sh
+sudo apt install $(sed 's/#.*//' tests/web/codecs.txt)
+```
+
+Without them some 60 files in `media-source` and `html` fail, and the score of
+these areas says nothing about CoGgg.
+
 It needs Python 3 and git, fetches the tests once (at the version in
 `tests/web/version.txt`) and uses the ports 8000, 8443 and a few more on your
 computer. When a change makes tests pass, write the new results down with
-`--update` in the same commit. Results can differ a little between computers
-(fonts, speed); each run on GitHub keeps an `expected.json` of its own among
-its files, which you can take over.
+`--update` in the same commit.
+
+Results can differ a little between computers (fonts, codecs, speed), so
+`expected.json` belongs to one: its first line names the image of GitHub's runner
+it was recorded on (such as `ubuntu24 20261129.29.1`) and the versions of the codec
+packages. The table on the run's page has each area beside what was expected
+there, and says above it when the image or a package is another one now. For the
+whole set, take over the `expected.json` that each run on GitHub keeps among its
+files rather than one from your own computer; when GitHub's image has changed, do it
+in a commit of its own, so that a change of CoGgg isn't mixed up with one of the image.
 
 ## Before you open a pull request
 
@@ -63,6 +89,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 COGGG_CHECK_QUICK=1 cargo test --workspace
 scripts/licenses.py        # after changing dependencies
 ```
+
+The oldest Rust that has to do is 1.91 (`rust-version` in `Cargo.toml`); a job of
+its own builds with it.
 
 `COGGG_CHECK_QUICK=1` compares every quick result (only what changed is done
 again) with one from the start and stops at the first difference. It works for

@@ -254,7 +254,9 @@ fn nesting_doesnt_multiply_the_work() {
         "position:absolute;inset:0",
         "display:grid;grid-template-columns:auto 1fr;min-height:50%",
     ];
-    // As much stack as a page gets in the browser.
+    // As much stack as a page gets in the browser. Unless the compiler makes
+    // them better, functions need several times as much.
+    let stack = if cfg!(debug_assertions) { 64 } else { 8 };
     let work = move || {
         let mixed: String = (0..230)
             .map(|i| format!("<div style='{}'><i>a</i>", styles[i % styles.len()]))
@@ -273,7 +275,7 @@ fn nesting_doesnt_multiply_the_work() {
         }
     };
     std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(stack * 1024 * 1024)
         .spawn(work)
         .unwrap()
         .join()

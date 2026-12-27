@@ -476,10 +476,13 @@ mod tests {
         let mut s = m.speaker(24_000, 1);
         s.put(&vec![0.1; 24_000]);
         assert_eq!(s.heard(), 0.0);
+        let begun = Instant::now();
         s.pause(false);
         std::thread::sleep(Duration::from_millis(300));
         let a = s.heard();
-        assert!((5_000.0..9_500.0).contains(&a), "{a}");
+        // A busy computer sleeps longer than it was told to.
+        let gone = begun.elapsed().as_secs_f64() * 24_000.0;
+        assert!((gone - 2_200.0..gone + 2_300.0).contains(&a), "{a} {gone}");
         s.speed(2.0, false);
         std::thread::sleep(Duration::from_millis(300));
         let b = s.heard();

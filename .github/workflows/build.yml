@@ -44,6 +44,65 @@ jobs:
           cargo install cargo-audit --locked --quiet
           cargo audit
 
+  # The JavaScript engine has a repository of its own. Here it is fetched as by
+  # somebody who builds CoGgg for the first time, with nothing in Cargo's
+  # caches, and tried in a page.
+  engine:
+    name: engine from its repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - run: scripts/check-engine.sh
+
+  # A release needs an engine that has passed on every system: a job there
+  # that was cancelled, as the one for macOS can be, is no result.
+  engine-release:
+    name: engine is released
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        if: env.TAG != ''
+        with:
+          ref: ${{ env.TAG }}
+      - name: The engine's tests have passed on every system
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(sed -n 's/^source = "git+.*\/coggg-js?tag=.*#\(.*\)"/\1/p' Cargo.lock)
+          gh api "repos/theraghavraman/coggg-js/commits/$commit/check-runs?per_page=100" \
+            --jq '.check_runs[] | "\(.name) \(.conclusion)"' | tee checks.txt
+          for system in linux-x86_64 linux-arm64 macos-arm64 windows-x64; do
+            grep -qx "$system success" checks.txt ||
+              { echo "engine $commit hasn't passed on $system" >&2; exit 1; }
+          done
+
+  # The oldest Rust that Cargo.toml says is enough.
+  oldest-rust:
+    name: oldest Rust
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG || github.sha }}
+      - name: Which one
+        id: oldest
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.oldest.outputs.version }}
+      - run: rustc --version
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo test --locked -p coggg-shell --test engine --test shortcuts --test app
+
   # The public web tests (web-platform-tests): a score for every push, shown on
   # the run's page. It fails when something that passed no longer does; see
   # CONTRIBUTING.md.
@@ -58,6 +117,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.97.0"
+      - name: Codecs for films and sounds
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $(sed 's/#.*//' tests/web/codecs.txt)
       - run: cargo build --release --locked -p coggg-shell
       - name: The tests, at the version in tests/web/version.txt
         uses: actions/cache@v4
@@ -78,6 +141,7 @@ jobs:
 
   build:
     name: ${{ matrix.name }}
+    needs: engine-release
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -120,6 +184,12 @@ jobs:
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      - name: Codecs for films and sounds (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $(sed 's/#.*//' tests/web/codecs.txt)
+
       - name: Clippy (platform code)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -161,6 +231,13 @@ jobs:
           if grep -Eq "screen reader label|never shown" select.txt; then echo "hidden text was copied" >&2; exit 1; fi
           "$bin" --find lantern --find-next --screenshot find.png coggg://demo/find.html | tee find.txt
           grep -q 'find: "lantern" 2 of 8' find.txt
+          # The same with keys: Ctrl, Command and Option.
+          for held in Ctrl Command; do
+            "$bin" --key "$held+F" --type lantern --key "$held+G" --screenshot keys.png coggg://demo/find.html > keys.txt
+            grep -q 'find: "lantern" 2 of 8' keys.txt
+          done
+          "$bin" --address coggg://demo/select.html --key Option+Left --eval location.href --screenshot keys.png coggg://demo/find.html > keys.txt
+          grep -q 'eval: coggg://demo/find.html' keys.txt
 
       - name: Window opens (Linux, virtual display)
         if: runner.os == 'Linux'

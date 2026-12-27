@@ -31,6 +31,12 @@ out=$("$BIN" --screenshot "$WORK/drag.png" --size 1280x900 --drag 20,140,700,140
 if echo "$out" | grep -q "^selection ([1-9]"; then pass "drag selects page text"; else bad "drag selection"; fi
 out=$("$BIN" --find lantern --find-next --screenshot "$WORK/find.png" coggg://demo/find.html)
 if echo "$out" | grep -q 'find: "lantern" 2 of 8'; then pass "find in page"; else bad "find"; fi
+for held in Ctrl Command; do
+  out=$("$BIN" --key "$held+F" --type lantern --key "$held+G" --screenshot "$WORK/keys.png" coggg://demo/find.html)
+  if echo "$out" | grep -q 'find: "lantern" 2 of 8'; then pass "$held+F and $held+G find in page"; else bad "$held shortcuts"; fi
+done
+out=$("$BIN" --address coggg://demo/select.html --key Option+Left --eval location.href --screenshot "$WORK/keys.png" coggg://demo/find.html)
+if echo "$out" | grep -q '^eval: coggg://demo/find.html$'; then pass "Option+Left goes back"; else bad "Option+Left"; fi
 
 # 3. JavaScript: a click handler changes the page; with --no-js nothing runs.
 out=$("$BIN" --screenshot "$WORK/js.png" --eval 'document.getElementById("plus").click(); document.getElementById("plus").click(); document.getElementById("count").textContent' coggg://demo/script.html)
