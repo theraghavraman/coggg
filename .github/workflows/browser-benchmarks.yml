@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [quick]
+        set: [speed]
     steps:
       - uses: actions/checkout@v5
       - name: The browsers
@@ -69,7 +69,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SET: ${{ matrix.set }}
-          EVERY: ${{ matrix.set == 'speed' && 120 || 12 }}
+          EVERY: ${{ matrix.set == 'speed' && 36 || 12 }}
         run: |
           sudo mdutil -a -i off > /dev/null 2>&1 || true
           # What has been measured so far can be read in the draft release.

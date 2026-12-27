@@ -142,6 +142,9 @@ def run(name, bench, query="", keep=None):
     with cv: cur.update(run=run_id, bench=bench, news=[])
     q = "&".join(x for x in (QUERY.get(bench, ""), query) if x)
     url = BASE + PAGES[bench] + ("?" + q if q else "")
+    for _ in range(24):  # until the computer is quiet, two minutes at most
+        if os.getloadavg()[0] < 3: break
+        time.sleep(5)
     load = os.getloadavg()[0]
     began = time.time(); total, quiet = LIMIT[bench]
     res = {"browser": name, "bench": bench, "query": query, "at": time.strftime("%F %T"), "load_before": round(load, 1), "logs": []}
@@ -220,6 +223,10 @@ def main():
     s = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H); s.daemon_threads = True
     threading.Thread(target=s.serve_forever, daemon=True).start()
     if MAC: subprocess.Popen(["caffeinate", "-dimsu", "-w", str(os.getpid())])
+    for _ in range(60):
+        if os.getloadavg()[0] < 2.5: break
+        time.sleep(5)
+    log("load", os.getloadavg())
     for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
         p = line.split("#")[0].split()
         if not p: continue

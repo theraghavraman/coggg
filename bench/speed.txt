@@ -2,6 +2,10 @@ chrome probe
 firefox probe
 ladybird probe
 coggg probe
+chrome sunspider
+firefox sunspider
+ladybird sunspider
+coggg sunspider
 chrome octane
 firefox octane
 ladybird octane
