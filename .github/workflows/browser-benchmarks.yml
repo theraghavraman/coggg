@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [quick, speed]
+        set: [quick]
     steps:
       - uses: actions/checkout@v5
       - name: The browsers
@@ -66,8 +66,26 @@ jobs:
           for n in Speedometer JetStream mm octane kraken wpt css3test html5test; do echo "$n $(git -C ../../src/$n log -1 --format='%h %cs')"; done
           ls Speedometer/index.html JetStream/index.html MotionMark/index.html octane/index.html kraken/kraken-1.1/driver.html acid3/test.html html5test/index.html css3test/specs.js
       - name: Run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SET: ${{ matrix.set }}
+          EVERY: ${{ matrix.set == 'speed' && 120 || 12 }}
         run: |
-          screencapture -x "$RUNNER_TEMP/s.png" || true
-          sudo mdutil -a -i off || true
-          sleep 60
-          python3 -u bench/bench.py "bench/${{ matrix.set }}.txt"
+          sudo mdutil -a -i off > /dev/null 2>&1 || true
+          # What has been measured so far can be read in the draft release.
+          keep() {
+            cp bench.log "live-$SET.log"
+            perl -e 'alarm 20; exec @ARGV' screencapture -x "live-$SET.png" || true
+            for f in "live-$SET.log" "live-$SET.png"; do
+              [ -f "$f" ] && perl -e 'alarm 60; exec @ARGV' gh release upload mac-build-2 "$f" -R "$GITHUB_REPOSITORY" --clobber || true
+            done
+          }
+          python3 -u bench/bench.py "bench/$SET.txt" > bench.log 2>&1 &
+          pid=$!
+          n=0
+          while kill -0 $pid 2>/dev/null; do
+            sleep 5; n=$((n + 1))
+            if [ $((n % EVERY)) -eq 0 ]; then keep > /dev/null 2>&1; fi
+          done
+          keep > /dev/null 2>&1
+          cat bench.log

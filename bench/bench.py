@@ -92,13 +92,17 @@ def start(name, prof, url):
     args = {"chrome": [f"--user-data-dir={prof}", "--no-first-run", "--no-default-browser-check", "--window-position=0,30", "--window-size=1440,900", url],
             "firefox": ["-no-remote", "-profile", prof, "-width", "1440", "-height", "900", url],
             "ladybird": ["--profile-path", prof, url], "coggg": ["--profile", prof, url]}[name]
-    if MAC: subprocess.run(["open", "-na", APPS[name], "--args", *args], check=True)
+    if MAC:
+        exe = {"chrome": "Google Chrome", "firefox": "firefox", "ladybird": "Ladybird", "coggg": "coggg"}[name]
+        subprocess.Popen([f"{APPS[name]}/Contents/MacOS/{exe}", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     else: subprocess.Popen({"chrome": ["google-chrome", "--no-sandbox"]}[name] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 def tree(prof):
     """Ours only: whatever has our own profile folder in its command, and its children."""
     rows = []
-    for line in subprocess.run(["ps", "-Awwo", "pid=,ppid=,rss=,pcpu=,time=,args="], capture_output=True, text=True, errors="replace").stdout.splitlines():
+    try: out = subprocess.run(["ps", "-Awwo", "pid=,ppid=,rss=,pcpu=,time=,args="], capture_output=True, text=True, errors="replace", timeout=15).stdout
+    except subprocess.TimeoutExpired: log("ps doesn't answer"); return []
+    for line in out.splitlines():
         p = line.split(None, 5)
         if len(p) == 6: rows.append((int(p[0]), int(p[1]), int(p[2]), p[4], p[5]))
     ours = {r[0] for r in rows if str(prof) in r[4] and r[0] != os.getpid()}
@@ -117,7 +121,7 @@ def footprint(prof):
     foot = None
     if MAC and rows:
         try:
-            o = subprocess.run(["footprint", *[x for r in rows for x in ("-p", str(r[0]))]], capture_output=True, text=True, timeout=60).stdout
+            o = subprocess.run(["footprint", *[x for r in rows for x in ("-p", str(r[0]))]], capture_output=True, text=True, timeout=30).stdout
             m = re.findall(r"^\S.*?\[\d+\].*?Footprint:\s*([\d.]+)\s*(KB|MB|GB)", o, re.M)
             if m: foot = sum(float(a) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[u] for a, u in m)
         except Exception as e: log("footprint", e)
@@ -212,6 +216,7 @@ def speedometer(name):
     for n in names: run(name, "speedometer", "suites=" + n); time.sleep(3)
 
 def main():
+    import faulthandler; faulthandler.dump_traceback_later(600, repeat=True)
     s = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H); s.daemon_threads = True
     threading.Thread(target=s.serve_forever, daemon=True).start()
     if MAC: subprocess.Popen(["caffeinate", "-dimsu", "-w", str(os.getpid())])
