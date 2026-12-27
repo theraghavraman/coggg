@@ -55,7 +55,7 @@ USAGE:
          [--resize WxH] [--find TEXT] [--find-next] [--find-prev]
          [--drag X1,Y1,X2,Y2] [--select-all] [--new-tab ADDRESS] [--bookmark]
          [--zoom PERCENT] [--menu] [--right-click X,Y] [--type-address TEXT]
-         [--type TEXT] [--key Enter|Tab|Shift+Tab|Space|Up|Down|...]
+         [--type TEXT] [--key [Ctrl+][Option+][Command+][Shift+]KEY]
          [--eval JS] [--wait MS] [--no-js] [--timing]
          [--extension FOLDER] [--extension-button NUMBER]
          [--profile DIR] [--download-dir DIR] [ADDRESS]
@@ -84,6 +84,11 @@ Page JavaScript runs in CoGgg's script engine against CoGgg's own document
 tree; --no-js (or COGGG_NO_JS=1) turns it off, and --no-jit only its machine
 code. Headless: --eval JS prints the value of JS on the page, --wait MS moves
 the page's timers forward.
+
+--key presses a key: a letter, digit or sign, or Enter, Tab, Space, Escape,
+Backspace, Delete, Up, Down, Left, Right, Home, End, PageUp, PageDown, F5, F6,
+F11 or F12, with any of Ctrl, Option (or Alt), Command (or Cmd, Meta) and Shift
+before it: --key Ctrl+F, --key Option+Left, --key Command+Shift+T.
 
 --extension adds an extension made for Chrome from its folder or its .zip or
 .crx file; coggg://extensions lists what was added. COGGG_EXTENSION_LOG=1

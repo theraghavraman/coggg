@@ -235,31 +235,75 @@ pub mod headless {
         settle(app, fetcher);
     }
 
-    /// Press a named key: Enter, Tab, Shift+Tab, Space, Escape, Up, Down,
-    /// Left, Right, Backspace.
-    pub fn press_key(app: &mut BrowserApp, fetcher: &Fetcher, name: &str) -> Result<(), String> {
+    /// A key with what is held down beside it, as `--key` names it: `Enter`,
+    /// `Shift+Tab`, `Ctrl+F`, `Option+Left`, `Command+Shift+T`, `Ctrl++`.
+    /// Also where the key is on a keyboard, as pages are told (`KeyF`).
+    pub fn parse_key(name: &str) -> Result<(Key, Mods, String), String> {
+        let unknown = || format!("unknown key {name}");
         let mut mods = Mods::default();
         let mut k = name;
-        if let Some(rest) = name.strip_prefix("Shift+") {
-            mods.shift = true;
-            k = rest;
+        // A `+` at the very start of what is left is the key itself.
+        while let Some(at) = k.find('+').filter(|at| *at > 0) {
+            let held = match k[..at].to_ascii_lowercase().as_str() {
+                "shift" => &mut mods.shift,
+                "ctrl" | "control" => &mut mods.ctrl,
+                "option" | "alt" => &mut mods.alt,
+                "command" | "cmd" | "meta" => &mut mods.meta,
+                _ => return Err(unknown()),
+            };
+            *held = true;
+            k = &k[at + 1..];
         }
-        let key = match k.to_ascii_lowercase().as_str() {
-            "enter" => Key::Enter,
-            "tab" => Key::Tab,
-            "space" => Key::Space,
-            "escape" | "esc" => Key::Escape,
-            "up" => Key::Up,
-            "down" => Key::Down,
-            "left" => Key::Left,
-            "right" => Key::Right,
-            "backspace" => Key::Backspace,
-            "delete" => Key::Delete,
-            "home" => Key::Home,
-            "end" => Key::End,
-            _ => return Err(format!("unknown key {name}")),
+        let (key, place) = match k.to_ascii_lowercase().as_str() {
+            "enter" => (Key::Enter, "Enter"),
+            "tab" => (Key::Tab, "Tab"),
+            "space" => (Key::Space, "Space"),
+            "escape" | "esc" => (Key::Escape, "Escape"),
+            "up" => (Key::Up, "ArrowUp"),
+            "down" => (Key::Down, "ArrowDown"),
+            "left" => (Key::Left, "ArrowLeft"),
+            "right" => (Key::Right, "ArrowRight"),
+            "backspace" => (Key::Backspace, "Backspace"),
+            "delete" => (Key::Delete, "Delete"),
+            "home" => (Key::Home, "Home"),
+            "end" => (Key::End, "End"),
+            "pageup" => (Key::PageUp, "PageUp"),
+            "pagedown" => (Key::PageDown, "PageDown"),
+            "f5" => (Key::F5, "F5"),
+            "f6" => (Key::F6, "F6"),
+            "f11" => (Key::F11, "F11"),
+            "f12" => (Key::F12, "F12"),
+            one => {
+                let mut all = one.chars();
+                let (Some(c), None) = (all.next(), all.next()) else {
+                    return Err(unknown());
+                };
+                if c.is_whitespace() || c.is_control() {
+                    return Err(unknown());
+                }
+                let place = match c {
+                    'a'..='z' => format!("Key{}", c.to_ascii_uppercase()),
+                    '0'..='9' => format!("Digit{c}"),
+                    _ => String::new(),
+                };
+                // `Ctrl+F` is the key with an F on it, which gives an `f`
+                // and only with Shift an `F`, as from a keyboard.
+                let text = match mods.shift {
+                    true => one.to_uppercase(),
+                    false => one.to_string(),
+                };
+                return Ok((Key::Char(text), mods, place));
+            }
         };
+        Ok((key, mods, place.to_string()))
+    }
+
+    /// Press a key and let it go; [`parse_key`] says how it is named.
+    pub fn press_key(app: &mut BrowserApp, fetcher: &Fetcher, name: &str) -> Result<(), String> {
+        let (key, mods, place) = parse_key(name)?;
+        let before = std::mem::replace(&mut app.key_place, (place, false));
         app.key(key, mods);
+        app.key_place = before;
         settle(app, fetcher);
         Ok(())
     }
