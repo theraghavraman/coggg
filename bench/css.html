@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><title>CSS features</title><script src="/_b/hook.js"></script><p id="p">…</p>
+<script type="module">
+import * as all from "/css3test/specs.js";
+const kinds = {}, spec = {};
+const note = (kind, id, ok, what) => { const k = kinds[kind] ??= [0, 0]; k[1]++; const s = spec[id] ??= [0, 0]; s[1]++; if (ok) { k[0]++; s[0]++; } };
+const list = (x) => x === undefined ? [] : Array.isArray(x) ? x : [x];
+const sup = (p, v) => { try { return CSS.supports(p, v); } catch { return false; } };
+for (const m of Object.values(all)) {
+  if (m.status !== "stable") continue;
+  for (const [p, d] of Object.entries(m.properties ?? {}))
+    for (const t of list(d.tests)) if (typeof t === "string") note("Property values", m.id, sup(p, t));
+  for (const [, d] of Object.entries(m.values ?? {})) if (d && d.tests)
+    for (const p of list(d.properties ?? m.values.properties)) for (const t of list(d.tests)) if (typeof t === "string") note("Property values", m.id, sup(p, t));
+  for (const [s, d] of Object.entries(m.selectors ?? {}))
+    for (const t of list(d.tests ?? s)) if (typeof t === "string") { let ok = false; try { document.querySelector(t); ok = true; } catch { try { ok = CSS.supports(`selector(${t})`); } catch {} } note("Selectors", m.id, ok); }
+  for (const [g, d] of Object.entries(m.globals ?? {})) {
+    const o = globalThis[g]; note("Script interfaces", m.id, !!o);
+    for (const x of list(d.members)) if (typeof x === "string") note("Script interfaces", m.id, !!(o && ((o.prototype && x in o.prototype) || x in o)));
+  }
+}
+let a = 0, b = 0; for (const k of Object.values(kinds)) { a += k[0]; b += k[1]; }
+document.getElementById("p").textContent = a + " of " + b;
+__post("done", { score: a, of: b, kinds, spec });
+</script>

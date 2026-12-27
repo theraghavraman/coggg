@@ -1,0 +1,73 @@
+name: Browser benchmarks
+
+# CoGgg beside Chrome, Firefox and Ladybird, on one Mac, from local copies.
+on:
+  push:
+    branches: [browser-benchmarks]
+
+permissions:
+  contents: write # only to read the draft release with the Mac build
+
+jobs:
+  bench:
+    name: ${{ matrix.set }}
+    runs-on: macos-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [quick, speed]
+    steps:
+      - uses: actions/checkout@v5
+      - name: The browsers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dmg" && cd "$RUNNER_TEMP/dmg"
+          gh release download mac-build-2 -R "$GITHUB_REPOSITORY" -p '*.dmg' -O coggg.dmg
+          echo "502d942e43b639f106ea05b0479b8284518eda13bbd9eb8efcb240cc080357aa  coggg.dmg" | shasum -a 256 -c -
+          curl -fsSL -o ladybird.dmg https://download.ladybird.org/macos/2026.52.0/ladybird-2026.52.0-macOS-arm64.dmg
+          echo "7e20ada469e84aa1a3bc729f174030b9f7e64556cc5f8c784dd761d61cb770ff  ladybird.dmg" | shasum -a 256 -c -
+          base=https://ftp.mozilla.org/pub/firefox/releases/162.0.2
+          curl -fsSL -o firefox.dmg "$base/mac/en-US/Firefox%20162.0.2.dmg"
+          want=$(curl -fsSL "$base/SHA256SUMS" | grep 'mac/en-US/Firefox 162.0.2.dmg' | cut -d' ' -f1)
+          echo "$want  firefox.dmg" | shasum -a 256 -c -
+          for n in coggg ladybird firefox; do
+            hdiutil attach $n.dmg -mountpoint "$PWD/$n" -nobrowse -readonly -quiet
+            app=$(ls -d $n/*.app); rm -rf "/Applications/$(basename "$app")"
+            ditto "$app" "/Applications/$(basename "$app")"
+            hdiutil detach "$PWD/$n" -quiet
+          done
+          brew upgrade --cask google-chrome || brew install --cask google-chrome || true
+          for a in "Google Chrome" Firefox Ladybird CoGgg; do
+            echo "R {\"version\": \"$(defaults read "/Applications/$a.app/Contents/Info" CFBundleShortVersionString)\", \"app\": \"$a\"}"
+          done
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; sw_vers
+          system_profiler SPDisplaysDataType
+      - name: The benchmarks
+        run: |
+          get() { git init -q "$1" && git -C "$1" fetch -q --depth 1 "https://github.com/$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
+          mkdir -p bench/www src && cd src
+          get Speedometer WebKit/Speedometer release/3.1
+          get JetStream WebKit/JetStream JetStream3.0
+          get mm WebKit/MotionMark motionmark-release-1.3.3
+          get octane chromium/octane master
+          get kraken mozilla/krakenbenchmark.mozilla.org HEAD
+          get css3test LeaVerou/css3test HEAD
+          get html5test niutech/html5test HEAD
+          git init -q wpt && cd wpt && git remote add origin https://github.com/web-platform-tests/wpt
+          git config remote.origin.promisor true; git config remote.origin.partialclonefilter blob:none
+          git sparse-checkout set --no-cone /acid/ /fonts/Ahem.ttf
+          git fetch -q --depth 1 --filter=blob:none origin master; git checkout -q FETCH_HEAD; cd ..
+          sed -i '' 's/@DATASCRIPT@//' kraken/sunspider-0.9.1/test-contents.js
+          cd ../bench/www
+          for n in Speedometer JetStream octane kraken css3test html5test; do ln -s ../../src/$n $n; done
+          ln -s ../../src/mm/MotionMark MotionMark; ln -s ../../src/wpt/acid/acid3 acid3; ln -s ../../src/wpt/fonts fonts
+          for n in Speedometer JetStream mm octane kraken wpt css3test html5test; do echo "$n $(git -C ../../src/$n log -1 --format='%h %cs')"; done
+          ls Speedometer/index.html JetStream/index.html MotionMark/index.html octane/index.html kraken/kraken-1.1/driver.html acid3/test.html html5test/index.html css3test/specs.js
+      - name: Run
+        run: |
+          screencapture -x "$RUNNER_TEMP/s.png" || true
+          sudo mdutil -a -i off || true
+          sleep 60
+          python3 -u bench/bench.py "bench/${{ matrix.set }}.txt"

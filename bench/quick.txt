@@ -1,0 +1,60 @@
+chrome probe
+firefox probe
+ladybird probe
+coggg probe
+chrome acid3
+firefox acid3
+ladybird acid3
+coggg acid3
+chrome html5
+firefox html5
+ladybird html5
+coggg html5
+chrome css
+firefox css
+ladybird css
+coggg css
+chrome sunspider
+firefox sunspider
+ladybird sunspider
+coggg sunspider
+chrome hello
+firefox hello
+ladybird hello
+coggg hello
+chrome hello
+firefox hello
+ladybird hello
+coggg hello
+chrome hello
+firefox hello
+ladybird hello
+coggg hello
+chrome hello
+firefox hello
+ladybird hello
+coggg hello
+chrome hello
+firefox hello
+ladybird hello
+coggg hello
+chrome hello
+firefox hello
+ladybird hello
+coggg hello
+chrome memory http://localhost:8377/hello.html
+firefox memory http://localhost:8377/hello.html
+ladybird memory http://localhost:8377/hello.html
+coggg memory http://localhost:8377/hello.html
+chrome memory http://localhost:8377/hello.html
+firefox memory http://localhost:8377/hello.html
+ladybird memory http://localhost:8377/hello.html
+coggg memory http://localhost:8377/hello.html
+chrome memory https://en.wikipedia.org/wiki/Web_browser
+firefox memory https://en.wikipedia.org/wiki/Web_browser
+ladybird memory https://en.wikipedia.org/wiki/Web_browser
+coggg memory https://en.wikipedia.org/wiki/Web_browser
+chrome memory https://en.wikipedia.org/wiki/Web_browser
+firefox memory https://en.wikipedia.org/wiki/Web_browser
+ladybird memory https://en.wikipedia.org/wiki/Web_browser
+coggg memory https://en.wikipedia.org/wiki/Web_browser
