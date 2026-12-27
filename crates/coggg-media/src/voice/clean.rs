@@ -75,11 +75,11 @@ impl Clean {
             power[i] = (re[i] * re[i] + im[i] * im[i]) * 32768.0 * 32768.0;
         }
         self.find_noise(&power);
-        for i in 0..BINS {
+        for (i, rest) in rest.iter().enumerate() {
             // The canceller works on lifted sound: put its size right.
             let turn = std::f32::consts::PI * i as f32 / BLOCK as f32;
             let lift = 1.0 + 0.81 - 1.8 * turn.cos();
-            self.echo[i] = (0.6 * self.echo[i]).max(rest[i] / lift.max(0.02));
+            self.echo[i] = (0.6 * self.echo[i]).max(rest / lift.max(0.02));
         }
         let mut gain = [0.0f32; BINS];
         for i in 0..BINS {
