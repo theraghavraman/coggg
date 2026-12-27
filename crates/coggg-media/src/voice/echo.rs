@@ -267,17 +267,17 @@ impl Echo {
             for (p, share) in share.iter_mut().enumerate() {
                 *share /= all;
                 let x = &self.far[(self.at + p) % PARTS];
-                for i in 0..BINS {
-                    loud[i] += *share * (x.re[i] * x.re[i] + x.im[i] * x.im[i]);
+                for (i, loud) in loud.iter_mut().enumerate() {
+                    *loud += *share * (x.re[i] * x.re[i] + x.im[i] * x.im[i]);
                 }
             }
             for (p, share) in share.iter().enumerate() {
                 let x = &self.far[(self.at + p) % PARTS];
                 let w = &mut self.learns[p];
                 let step: [f32; BINS] = std::array::from_fn(|i| step[i] * share / loud[i]);
-                for i in 0..BINS {
-                    w.re[i] += step[i] * (x.re[i] * es.re[i] + x.im[i] * es.im[i]);
-                    w.im[i] += step[i] * (x.re[i] * es.im[i] - x.im[i] * es.re[i]);
+                for (i, step) in step.iter().enumerate() {
+                    w.re[i] += step * (x.re[i] * es.re[i] + x.im[i] * es.im[i]);
+                    w.im[i] += step * (x.re[i] * es.im[i] - x.im[i] * es.re[i]);
                 }
             }
             // A filter is only as long as a block: what goes beyond is an
@@ -292,9 +292,9 @@ impl Echo {
 
         // For the cleaning: with the used filter's echo.
         let share = (2.0 * self.leak).min(1.0);
-        for i in 0..BINS {
+        for (i, yf) in yf.iter().enumerate() {
             self.rest[i] = if self.learned || self.heard > 0.0 {
-                share * yf[i]
+                share * yf
             } else {
                 0.0
             };
