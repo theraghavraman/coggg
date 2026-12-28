@@ -1,0 +1,64 @@
+name: Mac build
+
+# A build of this branch for the Mac, to try: the app with the engine that
+# Cargo.lock names built in. It is kept with the run, not released.
+on:
+  push:
+    branches: ["mac-build-*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mac:
+    name: macos app
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build
+        env:
+          COGGG_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/release
+          lipo -create -output target/release/coggg \
+            target/aarch64-apple-darwin/release/coggg target/x86_64-apple-darwin/release/coggg
+      - name: Package
+        run: |
+          COGGG_REQUIRE_UNIVERSAL=1 scripts/package-macos.sh
+          scripts/package-dmg.sh
+      - name: Try the app out of the disk image
+        run: |
+          at="$RUNNER_TEMP/image"
+          hdiutil attach dist/*.dmg -mountpoint "$at" -nobrowse -quiet
+          ditto "$at/CoGgg.app" "$RUNNER_TEMP/CoGgg.app"
+          hdiutil detach "$at" -quiet
+          codesign --verify --deep --strict "$RUNNER_TEMP/CoGgg.app"
+          bin="$RUNNER_TEMP/CoGgg.app/Contents/MacOS/coggg"
+          lipo "$bin" -verify_arch arm64 x86_64
+          scripts/smoke-test.sh "$bin" 5.2.0
+          "$bin" --screenshot engine.png --eval 'new Intl.NumberFormat("en-IN").format(1234567) + " " + Temporal.PlainDate.from("2028-01-31").add({ months: 1 }).toString()' coggg://demo/index.html | tee engine.txt
+          grep -q 'eval: 12,34,567 2028-02-29' engine.txt
+          "$bin" coggg://demo/select.html &
+          pid=$!
+          sleep 8
+          kill -0 "$pid"
+          kill "$pid"
+          (cd dist && shasum -a 256 *.dmg | tee SHA256.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CoGgg-5.2.0-macos
+          path: |
+            dist/*.dmg
+            dist/SHA256.txt
+          if-no-files-found: error
+          retention-days: 90
