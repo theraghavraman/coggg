@@ -1,0 +1,27 @@
+name: Mac and Windows tests that failed
+on:
+  push:
+    branches: [windows-all]
+permissions:
+  contents: read
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      COGGG_CHECK_QUICK: 1
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - run: |
+          for i in 1 2 3; do cargo test --locked -p coggg-shell --no-fail-fast --test editing --test media --test webaudio --test calls --test network || bad=1; done
+          test -z "$bad"

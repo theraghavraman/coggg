@@ -193,6 +193,8 @@ fn it_plays(rooms: bool) {
          o.connect(s); s.connect(a); a.connect(c.destination); o.start();
          const later = c.resume(); document.title = 'ready';
          await later; check(c.state === 'running', 'running');
+         // Some loudspeakers stand still for a moment after they began.
+         await new Promise((f) => setTimeout(f, 500));
          const begun = performance.now(), from = c.currentTime;
          await new Promise((f) => setTimeout(f, 600));
          const l = new Uint8Array(a.fftSize); a.getByteTimeDomainData(l);

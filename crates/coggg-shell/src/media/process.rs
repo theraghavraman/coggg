@@ -14,8 +14,16 @@ use std::time::{Duration, Instant};
 struct Live {
     speaker: Box<dyn system::Speaker>,
     begun: bool,
+    /// Moments that came, and how many of them the page knows were heard.
+    given: f64,
     told: f64,
+    /// When it last told the page of more.
+    moved: Instant,
 }
+
+/// How long to look for news of sound that is on its way out already. A
+/// loudspeaker may stand still for a while.
+const LAST_SOUND: Duration = Duration::from_secs(5);
 
 /// What must be there before it begins, in moments.
 const LIVE_FIRST: usize = 1024;
@@ -44,17 +52,19 @@ impl Others {
         for (id, l) in &mut self.live {
             let moments = l.speaker.heard();
             if moments != l.told {
-                l.told = moments;
+                (l.told, l.moved) = (moments, Instant::now());
                 news.push(News::Heard {
                     player: *id,
                     moments,
                 });
             }
         }
-        let sounds = self
-            .live
-            .values()
-            .any(|l| l.begun && l.speaker.waiting() > 0);
+        // The page gives more once it knows what was heard: also of what no
+        // longer waits here, but is with the system and wasn't heard yet.
+        let sounds = self.live.values().any(|l| {
+            let left = l.told + 1.0 < l.given && l.moved.elapsed() < LAST_SOUND;
+            l.begun && (l.speaker.waiting() > 0 || left)
+        });
         Duration::from_millis(if sounds { 5 } else { 60_000 })
     }
 
@@ -232,7 +242,9 @@ fn obey(
             let live = Live {
                 speaker: speaker(rate, 2, quiet),
                 begun: false,
+                given: 0.0,
                 told: -1.0,
+                moved: Instant::now(),
             };
             others.live.insert(player, live);
         }
@@ -241,6 +253,7 @@ fn obey(
                 let one = |c: &[u8; 4]| f32::from_ne_bytes(*c);
                 let values: Vec<f32> = sound.0.as_chunks().0.iter().map(one).collect();
                 l.speaker.put(&values);
+                l.given += (values.len() / 2) as f64;
                 if !l.begun && l.speaker.waiting() >= LIVE_FIRST {
                     l.begun = true;
                     l.speaker.volume(1.0);
