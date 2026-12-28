@@ -1,0 +1,16 @@
+name: Windows video
+on:
+  push:
+    branches: [windows-video]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - run: cargo test --locked -p coggg-media --test diag -- --nocapture
