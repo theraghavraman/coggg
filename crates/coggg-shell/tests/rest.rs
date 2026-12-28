@@ -2,6 +2,9 @@
 //! something is due, only what changed is drawn, and a page in a tab behind
 //! another one isn't drawn at all.
 
+// What counts how often a process wakes is for Linux, and so is its help.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use coggg_browser::Fetcher;
 use coggg_shell::app::BrowserApp;
 use coggg_shell::canvas::Canvas;
