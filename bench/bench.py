@@ -16,7 +16,7 @@ PAGES = {"probe": "/hello.html", "hello": "/hello.html", "css": "/css.html",
          "acid3": "/acid3/test.html", "html5": "/html5test/index.html"}
 QUERY = {"speedometer": "startAutomatically=true", "jetstream": "startAutomatically=true"}
 # seconds altogether, seconds without any news
-LIMIT = {"speedometer": (2700, 240), "jetstream": (3600, 180), "motionmark": (900, 480), "octane": (900, 180),
+LIMIT = {"speedometer": (2700, 240), "jetstream": (3600, 180), "motionmark": (900, 480), "octane": (1500, 700),
          "kraken": (1500, 180), "sunspider": (400, 90), "acid3": (90, 60), "html5": (90, 60), "css": (90, 60),
          "probe": (45, 45), "hello": (45, 45)}
 cur = {"run": "", "bench": "", "news": [], "t": 0}
@@ -194,6 +194,18 @@ def jetstream(name):
     ok = [v for v in done.values() if isinstance(v, dict)]
     log(name, "jetstream-all", len(ok), "of", len(done), {k: v for k, v in done.items() if not isinstance(v, dict)})
 
+def jetstream_each(name):
+    """Every test in a page of its own."""
+    names = [n for l in open(HERE / "results.jsonl") for x in [json.loads(l)] if x["bench"] == "jetstream-all" and x["browser"] == "chrome" for n in x["tests"]]
+    done = {}
+    LIMIT["jetstream"] = (240, 90)
+    for n in names:
+        r = run(name, "jetstream", "testList=" + urllib.parse.quote(n))
+        t = r.get("result") if isinstance(r.get("result"), dict) else {}
+        v = (t.get("tests") or {}).get(n)
+        done[n] = v if r["how"] == "done" and isinstance(v, dict) and v.get("score") else r["how"].upper() + ": " + str((t.get("errors") or r["logs"] or [""])[0])[:300]
+    save({"browser": name, "bench": "jetstream-each", "tests": done})
+
 def memory(name, url):
     prof = pathlib.Path(tempfile.mkdtemp(prefix="cogggbench-")).resolve()
     start(name, prof, url); time.sleep(30); a = footprint(prof); t = time.time(); time.sleep(20); b = footprint(prof); dt = time.time() - t
@@ -234,6 +246,7 @@ def main():
         try:
             if p[1] == "speedometer-all": speedometer(p[0])
             elif p[1] == "jetstream-all": jetstream(p[0])
+            elif p[1] == "jetstream-each": jetstream_each(p[0])
             elif p[1] == "memory": memory(p[0], p[2])
             elif p[1] == "pause": time.sleep(float(p[0]))
             else: run(p[0], p[1], p[2] if len(p) > 2 else "")

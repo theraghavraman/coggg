@@ -74,9 +74,9 @@ jobs:
           sudo mdutil -a -i off > /dev/null 2>&1 || true
           # What has been measured so far can be read in the draft release.
           keep() {
-            cp bench.log "live-$SET.log"
-            perl -e 'alarm 20; exec @ARGV' screencapture -x "live-$SET.png" || true
-            for f in "live-$SET.log" "live-$SET.png"; do
+            cp bench.log "live-$SET-b.log"
+            perl -e 'alarm 20; exec @ARGV' screencapture -x "live-$SET-b.png" || true
+            for f in "live-$SET-b.log" "live-$SET-b.png"; do
               [ -f "$f" ] && perl -e 'alarm 60; exec @ARGV' gh release upload mac-build-2 "$f" -R "$GITHUB_REPOSITORY" --clobber || true
             done
           }

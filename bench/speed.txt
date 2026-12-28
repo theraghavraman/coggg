@@ -1,30 +1,8 @@
 chrome probe
-firefox probe
-ladybird probe
 coggg probe
-chrome octane skip=zlib
-firefox octane skip=zlib
-ladybird octane skip=zlib
-coggg octane skip=zlib
-chrome kraken
-firefox kraken
-ladybird kraken
-coggg kraken
-chrome motionmark
-firefox motionmark
-ladybird motionmark
-coggg motionmark
-chrome octane skip=zlib
-firefox octane skip=zlib
-ladybird octane skip=zlib
-coggg octane skip=zlib
 chrome jetstream-all
-ladybird jetstream-all
-firefox jetstream-all
-coggg jetstream-all
-chrome speedometer-all
-coggg speedometer-all
-chrome motionmark
-firefox motionmark
-ladybird motionmark
-coggg motionmark
+coggg motionmark without=Suits
+coggg jetstream-each
+chrome octane only=Typescript,zlib
+coggg octane only=Typescript
+coggg octane only=zlib

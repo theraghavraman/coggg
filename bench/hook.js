@@ -18,6 +18,11 @@
   window.addEventListener("unhandledrejection", function (e) {
     if (errors++ < 20) post("log", { rejection: String(e.reason && (e.reason.stack || e.reason)).slice(0, 400) });
   });
+  var said = 0, was = console.error;
+  console.error = function (e) {
+    if (said++ < 8) post("log", { console: [].map.call(arguments, function (a) { return String(a && (a.stack || a)); }).join(" ").slice(0, 500) });
+    return was.apply(console, arguments);
+  };
   function text(q) { var e = document.querySelector(q); return e ? e.textContent.trim() : ""; }
   function env() {
     return { ua: navigator.userAgent, w: innerWidth, h: innerHeight, dpr: devicePixelRatio, visible: document.visibilityState, focus: document.hasFocus && document.hasFocus() };
@@ -82,7 +87,11 @@
       every(1000, function () {
         var b = document.querySelector("#start-button");
         if (!started) {
-          if (b && !b.disabled && window.benchmarkController) { started = true; post("progress", { fps: text("#frame-rate-label"), cls: document.body.className }); setTimeout(function () { window.benchmarkController.startBenchmark(); }, 1500); }
+          if (b && !b.disabled && window.benchmarkController) { started = true; post("progress", { fps: text("#frame-rate-label"), cls: document.body.className }); setTimeout(function () {
+            var no = /without=([^&]+)/.exec(location.search);
+            if (no) Suites[0].tests = Suites[0].tests.filter(function (t) { return decodeURIComponent(no[1]).split(",").indexOf(t.name) < 0; });
+            window.benchmarkController.startBenchmark();
+          }, 1500); }
           return false;
         }
         var res = document.querySelector("#results"), score = text("#results .score");
