@@ -34,11 +34,11 @@ less memory, and a page at rest uses no processor.
   when modules arrive after the pictures; workers that close themselves make room for others.
 - Fixed: a frame with `scrolling=no` had a scroll bar beside it; backgrounds for wide windows were
   looked for as in a narrow one; a damaged font could fill the memory.
+- Fixed: on Windows, films in H.264 (most MP4 files) never showed a picture.
 - Built with CoGgg JS 0.6.0, which mends a crash that a page could cause in 5.1.0. Do update.
 - Two of the public web tests for drawings (`svg-matrix-060` and `-065`) differ from their pictures
   by a line of pixels since drawings are made in their own size.
-- **Not checked for this release:** macOS and Windows; the figures above are from Linux, and so are
-  all tests. The page measured was a stand-in for a Wikipedia article.
+- The figures above were measured on Linux only, with a stand-in for a Wikipedia article.
 - **Not yet:** a page made from a `blob:` address in a frame doesn't follow the security
   policy (CSP) of the page that made it, and pages without an origin of their own could use each
   other's `blob:` addresses if they knew them.

@@ -151,6 +151,20 @@ fn sample(bytes: &[u8], pts: Option<i64>) -> windows::core::Result<IMFSample> {
     }
 }
 
+/// An empty sample with room for `size` bytes, for a transform to fill. Its
+/// length has to be 0: the decoder of H.264 writes nothing to a buffer that
+/// says it is full.
+fn room(size: u32, alignment: u32) -> windows::core::Result<IMFSample> {
+    // SAFETY: plain calls on a sample and a buffer of our own. Media
+    // Foundation wants the alignment less one.
+    unsafe {
+        let s = MFCreateSample()?;
+        let b = MFCreateAlignedMemoryBuffer(size.max(1), alignment.max(16) - 1)?;
+        s.AddBuffer(&b)?;
+        Ok(s)
+    }
+}
+
 /// What a transform gave: a sample, or nothing more for now.
 enum Out {
     Sample(IMFSample),
@@ -166,7 +180,7 @@ fn take_out(mft: &IMFTransform) -> Result<Out, String> {
         let own = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
         let given = match own {
             true => None,
-            false => Some(sample(&vec![0; info.cbSize.max(1) as usize], None).map_err(why)?),
+            false => Some(room(info.cbSize, info.cbAlignment).map_err(why)?),
         };
         let mut b = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
