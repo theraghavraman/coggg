@@ -58,6 +58,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.97.0"
+      - name: Codecs for films and sounds
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $(sed 's/#.*//' tests/web/codecs.txt)
       - run: cargo build --release --locked -p coggg-shell
       - name: The tests, at the version in tests/web/version.txt
         uses: actions/cache@v4
@@ -119,6 +123,12 @@ jobs:
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Codecs for films and sounds (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q $(sed 's/#.*//' tests/web/codecs.txt)
 
       - name: Clippy (platform code)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

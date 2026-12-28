@@ -1,0 +1,8 @@
+# What Linux needs to play the films and sounds of the public web tests: the
+# packages of Debian and Ubuntu that .github/workflows/build.yml installs
+# before scripts/web-tests.py and before the tests of films, one a line. Without them some 60 files in
+# media-source/ and html/semantics/embedded-content/media-elements/ fail.
+gstreamer1.0-plugins-base   # Opus, and what turns sound and pictures into others
+gstreamer1.0-plugins-good   # VP8, VP9, FLAC, MP3
+gstreamer1.0-libav          # H.264, H.265, AAC
+gstreamer1.0-plugins-bad    # AV1
