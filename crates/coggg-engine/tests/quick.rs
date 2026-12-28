@@ -56,6 +56,11 @@ const RULES: &[&str] = &[
     "input, textarea, img { height: 60% } .row { display: flex; height: 70px } .grid { display: grid; height: 90px } .b { contain: layout } .c { align-content: center; height: 80px }",
     ".a { width: min-content } .b { width: max-content; max-width: 100% } .c { min-height: 50%; aspect-ratio: 2 } .d { overflow-wrap: anywhere; text-indent: 9px hanging } .fl { float: right; shape-margin: 0 }",
     ".d { display: table } .a.b { display: contents } .c .d { transform: translate(3px, 4px) }",
+    ".b { animation: go 4s infinite } .d { transition: background 2s } .d:hover { background: red } @keyframes go { to { background: blue; opacity: .2 } } .a, p { background-color: inherit; opacity: inherit }",
+    ".a { --k: 3px; --m: var(--k) } .b { --k: initial } .c { padding: var(--m, 1px); color: var(--n, currentColor); outline: 1px solid } .d { --n: blue } .x { --m: 5em; margin: var(--m) }",
+    ".row, .d { container-type: inline-size } @container (min-width: 200px) { .a { color: purple; width: 20cqw } p { --k: 2cqi } } p { margin-left: var(--k, 0) }",
+    ".d { animation: turn 2s infinite } @keyframes turn { to { --k: 20px } } .a { height: var(--k, 4px) } .c { --m: var(--k); width: calc(var(--m, 1px) * 2) }",
+    ":nth-child(3n+1) { --q: 4px; text-indent: var(--q) } :nth-last-of-type(2) { color: olive } :first-child > * { font-size: 1.1em } .b { border-top: 2px solid }",
 ];
 
 const TAGS: &[&str] = &[

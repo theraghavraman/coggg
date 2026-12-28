@@ -24,7 +24,7 @@ pub enum What {
     /// For [`coggg_script::PageScript::news`].
     News(&'static str, Vec<Datum>),
     /// Of an answer to a worker's request.
-    Fetch(ScriptPart),
+    Fetch(Waiting),
     /// Something was drawn on a canvas that the page lent out.
     Painted,
     /// For the window: an extension wants something.
@@ -38,6 +38,45 @@ impl Letter {
             id,
             what: What::News(kind, values),
         }
+    }
+}
+
+/// Most bytes of answers that may wait for the scripts of a process. Packed
+/// small, a server can send more than scripts that are busy take.
+const MOST_WAITING: usize = 2 * coggg_browser::scriptnet::MAX_SCRIPT_RESPONSE_BYTES as usize;
+
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Of an answer to a script's request, until the script takes it.
+#[derive(Debug)]
+pub struct Waiting {
+    part: ScriptPart,
+    size: usize,
+}
+
+impl Waiting {
+    /// `false` if this is the last: the request fails when too much waits.
+    pub fn new(part: ScriptPart) -> (Waiting, bool) {
+        let size = match &part {
+            ScriptPart::Body(b) => b.len(),
+            _ => 0,
+        };
+        let fits = size + WAITING.fetch_add(size, Ordering::Relaxed) <= MOST_WAITING;
+        let mut w = Waiting { part, size };
+        if size > 0 && !fits {
+            w.part = ScriptPart::Failed("too much arrived at once".into());
+        }
+        (w, size == 0 || fits)
+    }
+
+    pub fn take(mut self) -> ScriptPart {
+        std::mem::replace(&mut self.part, ScriptPart::End)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
@@ -673,6 +712,23 @@ impl Drop for Seat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_so_much_waits_for_busy_scripts() {
+        let part = || ScriptPart::Body(vec![0; MOST_WAITING / 5]);
+        let mut all: Vec<Waiting> = Vec::new();
+        for _ in 0..4 {
+            let (w, more) = Waiting::new(part());
+            assert!(more);
+            all.push(w);
+        }
+        let (w, more) = Waiting::new(ScriptPart::Body(vec![0; MOST_WAITING / 4]));
+        assert!(!more && matches!(w.take(), ScriptPart::Failed(_)));
+        // What takes no room may always come, and what is taken makes some.
+        assert!(Waiting::new(ScriptPart::End).1);
+        assert!(matches!(all.remove(0).take(), ScriptPart::Body(_)));
+        assert!(Waiting::new(part()).1);
+    }
 
     #[test]
     fn ports_are_found_in_messages() {

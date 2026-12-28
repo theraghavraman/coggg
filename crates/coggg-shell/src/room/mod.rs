@@ -16,6 +16,7 @@ pub mod child;
 pub mod host;
 pub mod sandbox;
 pub mod shared;
+pub mod watch;
 
 use crate::app::{Key, Mods};
 use coggg_browser::broker::{Answer, Ask};
@@ -148,6 +149,18 @@ pub enum ToRoom {
     },
     /// Draw everything again (after the window lost its copy).
     Redraw {},
+    /// Whether the room still answers: it says [`FromRoom::Here`] with the
+    /// same number when it comes to it.
+    Knock {
+        turn: u64,
+    },
+    /// The room's pages that the user sees now: tabs and frames of other
+    /// rooms' pages.
+    Front {
+        tabs: Vec<u64>,
+    },
+    /// The user stops the scripts that keep the room busy.
+    Halt {},
     Bye {},
     /// The window's tab `tab` shows the room's tab `room_tab` (one a page
     /// of the room opened).
@@ -248,6 +261,11 @@ pub enum ToRoom {
         args: String,
         granted: bool,
     },
+    /// Tab `tab` isn't shown any more, and none of the room is until the
+    /// next `Show`.
+    Hide {
+        tab: u64,
+    },
 }
 
 wire_enum!(ToRoom {
@@ -271,6 +289,9 @@ wire_enum!(ToRoom {
     Focus { on },
     Answer { id, answer },
     Redraw {},
+    Knock { turn },
+    Front { tabs },
+    Halt {},
     Bye {},
     Adopt { tab, room_tab },
     Word { tab, window, from, origin, meant, values },
@@ -284,6 +305,7 @@ wire_enum!(ToRoom {
     PortWord { port, values },
     Go { window, url, replace, post, initiator },
     Wish { id, tab, ext, what, args, granted },
+    Hide { tab },
 });
 
 /// The place of a frame in the picture of the page around it, which it has a
@@ -298,6 +320,8 @@ pub struct Spot {
     pub scale: f32,
     /// What of the frame can be seen, from its own corner.
     pub seen: (f32, f32, f32, f32),
+    /// The page around isn't shown: its tab is behind another one.
+    pub away: bool,
 }
 wire_struct!(Spot {
     x,
@@ -306,7 +330,8 @@ wire_struct!(Spot {
     height,
     zoom,
     scale,
-    seen
+    seen,
+    away
 });
 
 impl Spot {
@@ -452,6 +477,10 @@ pub enum FromRoom {
     Ready {
         pid: u32,
         sandbox: String,
+    },
+    /// The answer to [`ToRoom::Knock`].
+    Here {
+        turn: u64,
     },
     /// For `coggg --media`, which the window starts for the room: a
     /// [`crate::media::Order`], or nothing when it isn't needed any more.
@@ -641,6 +670,7 @@ pub enum FromRoom {
 
 wire_enum!(FromRoom {
     Ready { pid, sandbox },
+    Here { turn },
     Film { order },
     Pictures { order },
     Call { call, order },

@@ -538,6 +538,7 @@ globalThis.__c_motion = function (nat, page) {
       this.#update(false, false);
       if (was !== this.#hold && !sheet) this._push(true);
     }
+    _waits() { return this.#pending !== null || !this.#here; }
     _relevant() {
       this._pull();
       const e = this.#effect;
@@ -626,11 +627,15 @@ globalThis.__c_motion = function (nat, page) {
     const own = news; news = [];
     own.sort((a, b) => (a[3] ?? -1) - (b[3] ?? -1));
     for (const [a, kind, at, line] of own) { guarded(() => dispatchEvent(a, new AnimationPlaybackEvent(kind, { currentTime: at, timelineTime: line }))); nat.drain(); }
+    // A page that isn't shown isn't drawn.
+    if (nat.env("away")) return;
     running = calls; calls = [];
     for (const c of running) { if (c[1]) guarded(() => c[1](now)); nat.drain(); }
     running = null;
   }
-  const wants = () => calls.length > 0 || news.length > 0 || live.size > 0;
+  // What the next frame is wanted for: 1 for `requestAnimationFrame`, 2 for
+  // word about animations, 4 for those that only go on, as the engine knows.
+  const wants = () => (calls.length > 0 ? 1 : 0) | (news.length > 0 || [...live].some((a) => a._waits()) ? 2 : 0) | (live.size > 0 ? 4 : 0);
 
   return { frame, wants, api: { Animation, CSSAnimation, CSSTransition, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent }, requestAnimationFrame, cancelAnimationFrame };
 };

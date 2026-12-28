@@ -31,6 +31,7 @@ pub mod images;
 pub mod import;
 mod inline_svg;
 pub mod net;
+pub mod packed;
 pub mod passkeys;
 pub mod profile;
 pub mod referrer;
@@ -558,11 +559,12 @@ impl Page {
     pub fn fits(&mut self, r: &coggg_engine::Rendering) -> bool {
         let styled = &self.styled;
         let (doc, styles) = (&styled.doc, &styled.styles);
-        if !inline_svg::fit_inline_svgs(doc, styles, r, &mut self.images) {
+        let ratio = self.view.ratio;
+        if !inline_svg::fit_inline_svgs(doc, styles, ratio, r, &mut self.images) {
             return true;
         }
         let mut set = self.images.clone();
-        inline_svg::add_inline_svgs(doc, styles, &self.images, &mut set);
+        inline_svg::add_inline_svgs(doc, styles, ratio, &self.images, &mut set);
         self.images = set;
         false
     }
@@ -589,7 +591,12 @@ impl Page {
     ) -> coggg_engine::style::Moved {
         let moved = self.styled.animate(r, measurer, &self.images);
         if moved != coggg_engine::style::Moved::Nothing
-            && inline_svg::move_inline_svgs(&self.styled.doc, &r.styles, &mut self.images)
+            && inline_svg::move_inline_svgs(
+                &self.styled.doc,
+                &r.styles,
+                self.view.ratio,
+                &mut self.images,
+            )
         {
             self.styled.show_images(r, &self.images);
         }

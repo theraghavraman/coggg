@@ -17,7 +17,83 @@ use std::sync::Arc;
 
 /// Custom properties in effect on an element (inherited from its parent,
 /// then its own declarations), values already substituted.
-pub type CustomProps = Arc<HashMap<String, String>>;
+pub type CustomProps = Arc<Custom>;
+
+/// Those of an element: its own, and on top of whose they are. Style sheets
+/// of today set hundreds on the page and a few on each element, so a list of
+/// all for each element would take most of the memory a page needs.
+#[derive(Debug, Default)]
+pub struct Custom {
+    up: Option<CustomProps>,
+    /// Without a value it isn't set, whatever is above.
+    own: HashMap<String, Option<String>>,
+    /// How many are above this one.
+    depth: u8,
+}
+
+/// So many lists are looked through at most: then there is one with all.
+const MOST_LISTS: u8 = 16;
+
+impl Custom {
+    fn on(up: &CustomProps) -> Custom {
+        let empty = up.up.is_none() && up.own.is_empty();
+        Custom {
+            up: (!empty).then(|| up.clone()),
+            own: HashMap::new(),
+            depth: if empty { 0 } else { up.depth + 1 },
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&String> {
+        let mut at = self;
+        loop {
+            match (at.own.get(name), &at.up) {
+                (Some(v), _) => return v.as_ref(),
+                (None, Some(up)) => at = up,
+                (None, None) => return None,
+            }
+        }
+    }
+
+    /// These with some more.
+    pub fn with(self: &Arc<Self>, more: impl Iterator<Item = (String, String)>) -> CustomProps {
+        let mut all = Custom::on(self);
+        all.own.extend(more.map(|(k, v)| (k, Some(v))));
+        all.done()
+    }
+
+    fn done(mut self) -> CustomProps {
+        if self.depth >= MOST_LISTS {
+            let all = self.all().into_iter();
+            self.own = all
+                .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+                .collect();
+            (self.up, self.depth) = (None, 0);
+        }
+        Arc::new(self)
+    }
+
+    fn all(&self) -> HashMap<&str, &str> {
+        let mut all = self.up.as_ref().map_or_else(HashMap::new, |u| u.all());
+        for (k, v) in &self.own {
+            match v {
+                Some(v) => all.insert(k, v),
+                None => all.remove(k.as_str()),
+            };
+        }
+        all
+    }
+}
+
+impl PartialEq for Custom {
+    fn eq(&self, o: &Custom) -> bool {
+        let same_up = match (&self.up, &o.up) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        (same_up && self.own == o.own) || self.all() == o.all()
+    }
+}
 
 /// Units that `parse_length` leaves to us.
 fn other_units(value: &str) -> bool {
@@ -38,6 +114,11 @@ pub fn uses_containers(value: &str) -> bool {
     b.windows(3).any(|w| {
         w[..2].eq_ignore_ascii_case(b"cq") && matches!(w[2] | 32, b'w' | b'i' | b'h' | b'b' | b'm')
     })
+}
+
+/// Whether there is a `var()` in a value.
+pub fn has_var(value: &str) -> bool {
+    value.as_bytes().windows(4).any(|w| w == b"var(")
 }
 
 /// Whether a value depends on the size of the window.
@@ -97,7 +178,7 @@ fn split_args(s: &str) -> Vec<&str> {
 /// Replace every `var(--name[, fallback])` in `value`. `None` when a
 /// variable is missing and has no fallback (the declaration is then
 /// "invalid at computed-value time").
-pub fn substitute(value: &str, vars: &HashMap<String, String>) -> Option<String> {
+pub fn substitute(value: &str, vars: &Custom) -> Option<String> {
     substitute_depth(value, vars, 0)
 }
 
@@ -105,7 +186,7 @@ pub fn substitute(value: &str, vars: &HashMap<String, String>) -> Option<String>
 /// at each step.
 const MAX_VALUE: usize = 200_000;
 
-fn substitute_depth(value: &str, vars: &HashMap<String, String>, depth: usize) -> Option<String> {
+fn substitute_depth(value: &str, vars: &Custom, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
     }
@@ -152,7 +233,7 @@ fn mentions(value: &str) -> Vec<&str> {
 /// ones, the one that wins last. They may use each other in any order;
 /// those that go round in circles are not set.
 pub fn resolve_custom(parent: &CustomProps, declared: &[(&str, &str)]) -> CustomProps {
-    let mut map = (**parent).clone();
+    let mut map = Custom::on(parent);
     let mut waiting: HashMap<&str, &str> = HashMap::new();
     for (name, value) in declared {
         waiting.insert(name, value.trim());
@@ -162,7 +243,7 @@ pub fn resolve_custom(parent: &CustomProps, declared: &[(&str, &str)]) -> Custom
         if word("inherit") || word("unset") {
             return false;
         }
-        map.remove(*name);
+        map.own.insert(name.to_string(), None);
         !word("initial")
     });
     // Chains are short; each round settles at least one link of each.
@@ -178,11 +259,11 @@ pub fn resolve_custom(parent: &CustomProps, declared: &[(&str, &str)]) -> Custom
         for name in ready {
             let value = waiting.remove(name).unwrap_or_default();
             if let Some(v) = substitute(value, &map) {
-                map.insert(name.to_string(), v);
+                map.own.insert(name.to_string(), Some(v));
             }
         }
     }
-    std::sync::Arc::new(map)
+    map.done()
 }
 
 /// Lengths for the unit conversions: the font size `em` refers to, the
@@ -785,10 +866,38 @@ pub fn absolute(value: &str) -> Option<String> {
     v.later.is_none().then(|| render(v))
 }
 
+/// Whether there is nothing to work out in a value: only the commonest units
+/// and no function that calculates.
+fn is_plain(value: &str) -> bool {
+    const USUAL: [&str; 6] = ["px", "em", "rem", "deg", "s", "ms"];
+    let b = value.as_bytes();
+    let one_of =
+        |list: &[&str], w: &[u8]| list.iter().any(|x| w.eq_ignore_ascii_case(x.as_bytes()));
+    (0..b.len()).all(|i| {
+        if b[i] == b'(' {
+            let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'-';
+            let from = b[..i].iter().rposition(|c| !word(c)).map_or(0, |p| p + 1);
+            return !one_of(MATH, &b[from..i]) && !one_of(&["light-dark"], &b[from..i]);
+        }
+        let unit =
+            b[i].is_ascii_alphabetic() && i > 0 && (b[i - 1].is_ascii_digit() || b[i - 1] == b'.');
+        let end = |i: usize| {
+            b[i..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .count()
+        };
+        !unit || one_of(&USUAL, &b[i..i + end(i)])
+    })
+}
+
 /// Replace math functions and viewport units in `value` with plain
 /// lengths. Leaves the value alone when there's nothing to do (the common
 /// case), and leaves a function it can't evaluate as written.
 pub fn resolve_units(value: &str, u: &UnitCtx) -> String {
+    if is_plain(value) {
+        return value.to_string();
+    }
     let light = light_of(value);
     let value = light.as_deref().unwrap_or(value);
     let lower = value.to_ascii_lowercase();
@@ -875,9 +984,9 @@ mod tests {
 
     #[test]
     fn vars() {
-        let mut m = HashMap::new();
-        m.insert("--a".to_string(), "4px".to_string());
-        m.insert("--b".to_string(), "var(--a) 8px".to_string());
+        let set = [("--a", "4px"), ("--b", "var(--a) 8px")];
+        let set = set.map(|(k, v)| (k.to_string(), v.to_string()));
+        let m = CustomProps::default().with(set.into_iter());
         assert_eq!(substitute("var(--b)", &m).unwrap(), "4px 8px");
         assert_eq!(
             substitute("1px solid var(--c, red)", &m).unwrap(),
@@ -885,6 +994,46 @@ mod tests {
         );
         assert_eq!(substitute("var(--c, var(--a))", &m).unwrap(), "4px");
         assert!(substitute("var(--missing)", &m).is_none());
+    }
+
+    #[test]
+    fn many_lists() {
+        // Each element sets one of its own, changes one and takes one away.
+        let mut at = CustomProps::default();
+        let mut want: HashMap<String, String> = HashMap::new();
+        for i in 0..60 {
+            let (name, gone) = (format!("--p{i}"), format!("--p{}", i / 2));
+            let value = format!("{i}px var(--turn)");
+            let list = [
+                ("--turn", "7"),
+                (name.as_str(), value.as_str()),
+                (gone.as_str(), "initial"),
+                ("--turn", value.split(' ').next().unwrap()),
+                ("--none", "inherit"),
+            ];
+            let list = &list[..if i % 2 == 0 { 2 } else { 5 }];
+            let next = resolve_custom(&at, list);
+            let turn = if i % 2 == 0 {
+                "7".into()
+            } else {
+                format!("{i}px")
+            };
+            want.insert(name, format!("{i}px {turn}"));
+            want.insert("--turn".into(), turn);
+            if i % 2 == 1 {
+                want.remove(&gone);
+            }
+            assert!(next.depth < MOST_LISTS);
+            let all = next.all().into_iter();
+            let all: HashMap<_, _> = all.map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            assert_eq!(all, want, "{i}");
+            for (k, v) in &want {
+                assert_eq!(next.get(k), Some(v));
+            }
+            assert_ne!(at, next);
+            assert_eq!(next, next.with(std::iter::empty()));
+            at = next;
+        }
     }
 
     #[test]

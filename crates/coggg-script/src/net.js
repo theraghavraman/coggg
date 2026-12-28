@@ -384,6 +384,8 @@ globalThis.__c_net = function (nat, streams, page) {
         method, url, headers: new Headers(init.headers !== undefined ? init.headers : from ? from.headers : undefined),
         signal: signal || new AbortController().signal, credentials: pick("credentials", "same-origin"), mode, destination: from ? from.destination : "", cache: pick("cache", "default"),
         redirect: pick("redirect", "follow"), referrer, referrerPolicy, integrity: pick("integrity", ""), keepalive: !!init.keepalive,
+        // What a page made itself counts from now on, also once its address is taken back.
+        there: from ? shown(from).there : !/^blob:/i.test(url) || nat.isObject(url),
       };
       if (made.type && !this.#s.headers.has("content-type")) this.#s.headers.set("content-type", made.type);
     }
@@ -429,7 +431,7 @@ globalThis.__c_net = function (nat, streams, page) {
     const body = holder.get(req);
     if (body) bytes = body.bytes || (await req.bytes());
     if (signal.aborted) throw signal.reason;
-    if (/^blob:/i.test(req.url)) throw new TypeError("Failed to fetch");
+    if (shown(req).there === false) throw new TypeError("Failed to fetch");
     const net = arriving(), asked = req.url;
     const how = [req.mode, req.redirect, req.credentials, req.cache, req.referrer || "no-referrer", req.referrerPolicy];
     return new Promise((ok, no) => {

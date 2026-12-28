@@ -23,6 +23,14 @@ use url::Url;
 /// clipboard.
 const PASTE_WINDOW: Duration = Duration::from_secs(2);
 
+/// How long a room may keep the user waiting before the window asks them
+/// what to do.
+const PATIENCE: Duration = Duration::from_secs(8);
+/// And once they said that they'll wait.
+const MORE_PATIENCE: Duration = Duration::from_secs(30);
+/// How long it has to come back to its senses when the user stops it.
+const TO_STOP: Duration = Duration::from_secs(5);
+
 /// What the window hears from its rooms, in the order it came.
 #[derive(Debug)]
 pub enum News {
@@ -47,6 +55,8 @@ pub struct Room {
     pasted: Arc<Mutex<Option<Instant>>>,
     /// The tabs it has, by the window's number for them.
     pub tabs: Vec<u64>,
+    /// Those that the user sees, as the room was last told.
+    front: Vec<u64>,
     /// The process that plays its films, if there is one now.
     pub films: crate::media::line::Watch,
     /// And the one that opens the microphone for it (5.1).
@@ -59,6 +69,12 @@ pub struct Room {
     pub memory: Option<Arc<Shared>>,
     /// Pending clipboard questions (answered on the window's thread).
     pub when_started: Instant,
+    /// How often the user did something there.
+    knocks: u64,
+    /// The room hasn't come to all of it: when to ask them about that.
+    ask_at: Option<Instant>,
+    /// The user stopped its scripts: when to end it, if that doesn't help.
+    end_at: Option<Instant>,
 }
 
 impl Room {
@@ -94,6 +110,8 @@ pub struct Rooms {
     /// Ports whose ends are in two rooms: for each end the room, and the
     /// number it has there.
     lines: RefCell<Vec<[(u64, u64); 2]>>,
+    /// The rooms that draw a tab, and which.
+    shown: RefCell<HashMap<u64, u64>>,
     /// The extensions as the rooms were last told of them.
     extensions: RefCell<Option<ToRoom>>,
     /// For each room, where extensions' word for its pages goes: on to the
@@ -179,6 +197,7 @@ impl Rooms {
             javascript: std::cell::Cell::new(true),
             far: RefCell::new(Vec::new()),
             lines: RefCell::new(Vec::new()),
+            shown: RefCell::default(),
             extensions: RefCell::new(None),
             relays: RefCell::new(HashMap::new()),
         }
@@ -266,7 +285,11 @@ impl Rooms {
             sandbox: String::new(),
             pasted: pasted.clone(),
             tabs: Vec::new(),
+            front: Vec::new(),
             when_started: Instant::now(),
+            knocks: 0,
+            ask_at: None,
+            end_at: None,
             films: Default::default(),
             microphone: None,
             may_hear: Default::default(),
@@ -355,9 +378,98 @@ impl Rooms {
         i.rooms.get(&room).is_some_and(|r| r.send(m))
     }
 
+    /// Have a room draw this tab from now on.
+    pub fn show(&self, room: u64, tab: u64) {
+        self.shown.borrow_mut().insert(room, tab);
+        self.send(room, &ToRoom::Show { tab });
+    }
+
+    /// Only this room's tab is in front (or none): the others needn't draw.
+    pub fn show_only(&self, room: Option<u64>) {
+        self.shown.borrow_mut().retain(|r, tab| {
+            let stays = Some(*r) == room;
+            if !stays {
+                self.send(*r, &ToRoom::Hide { tab: *tab });
+            }
+            stays
+        });
+    }
+
     pub fn with_room<R>(&self, room: u64, f: impl FnOnce(&mut Room) -> R) -> Option<R> {
         let mut i = self.inner.borrow_mut();
         i.rooms.get_mut(&room).map(f)
+    }
+
+    /// The user wants something of `room`: does it still answer?
+    pub fn knock(&self, room: u64) {
+        self.with_room(room, |r| {
+            r.knocks += 1;
+            r.send(&ToRoom::Knock { turn: r.knocks });
+            r.ask_at.get_or_insert_with(|| Instant::now() + PATIENCE);
+        });
+    }
+
+    /// It does: it has come to the knock number `turn`.
+    pub fn answered(&self, room: u64, turn: u64) {
+        self.with_room(room, |r| {
+            let waits = turn != r.knocks;
+            r.ask_at = waits.then(|| Instant::now() + PATIENCE);
+            r.end_at = None;
+        });
+    }
+
+    /// When to ask the user about `room`, if it doesn't answer before. Not
+    /// again once they have stopped it.
+    pub fn ask_at(&self, room: u64) -> Option<Instant> {
+        let i = self.inner.borrow();
+        let r = i.rooms.get(&room).filter(|r| r.end_at.is_none())?;
+        r.ask_at
+    }
+
+    /// The user will wait for it.
+    pub fn wait_more(&self, room: u64) {
+        self.with_room(room, |r| {
+            if let Some(t) = &mut r.ask_at {
+                *t = Instant::now() + MORE_PATIENCE;
+            }
+        });
+    }
+
+    /// The user stops what `room` is doing.
+    pub fn halt(&self, room: u64) {
+        self.with_room(room, |r| {
+            r.send(&ToRoom::Halt {});
+            r.end_at = Some(Instant::now() + TO_STOP);
+        });
+    }
+
+    /// End the rooms that went on all the same.
+    pub fn end_deaf(&self) {
+        for r in self.inner.borrow_mut().rooms.values_mut() {
+            if r.end_at.is_some_and(|t| t <= Instant::now()) {
+                r.end_at = None;
+                // Its reader notices, and tells the window.
+                let _ = r.child.kill();
+            }
+        }
+    }
+
+    /// When to do that.
+    pub fn next_end(&self) -> Option<Instant> {
+        let i = self.inner.borrow();
+        i.rooms.values().filter_map(|r| r.end_at).min()
+    }
+
+    /// Tell each room which of its pages the user sees.
+    pub fn tell_front(&self, seen: &[(u64, u64)]) {
+        for r in self.inner.borrow_mut().rooms.values_mut() {
+            let own = seen.iter().filter(|s| s.0 == r.id).map(|s| s.1);
+            let tabs: Vec<u64> = own.collect();
+            if tabs != r.front {
+                r.send(&ToRoom::Front { tabs: tabs.clone() });
+                r.front = tabs;
+            }
+        }
     }
 
     /// The user is pasting into a page of `room`: it may read the clipboard
@@ -393,6 +505,7 @@ impl Rooms {
     /// End a room's process.
     pub fn end(&self, room: u64) {
         self.forget_far(room);
+        self.shown.borrow_mut().remove(&room);
         let r = self.inner.borrow_mut().rooms.remove(&room);
         if let Some(mut r) = r {
             r.send(&ToRoom::Bye {});

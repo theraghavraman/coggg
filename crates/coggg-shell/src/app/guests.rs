@@ -278,6 +278,7 @@ impl BrowserApp {
                 true => (seen.x - place.x, seen.y - place.y, seen.width, seen.height),
                 false => Default::default(),
             },
+            away: self.away,
         }
     }
 
@@ -668,6 +669,8 @@ impl BrowserApp {
             w.place = place;
             w.seen = s.seen().intersection(&place).unwrap_or_default();
         }
+        self.changed();
+        self.set_away(s.away);
     }
 
     /// Draw the part of the frame that begins `top` below its upper edge.
@@ -961,6 +964,7 @@ impl BrowserApp {
                     let (to, tab) = (h.room, h.id);
                     rooms.send(to, &ToRoom::GuestInput { tab, what });
                     if by_hand {
+                        rooms.knock(to);
                         if let Some(i) = known {
                             self.hosted[i].touched = Some(Instant::now());
                         }

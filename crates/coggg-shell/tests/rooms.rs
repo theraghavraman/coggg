@@ -687,6 +687,93 @@ fn hostile_pages_leave_the_window_free() {
     );
 }
 
+// --------------------------------------------- scripts that take long (5.2)
+
+fn wait_long(app: &mut BrowserApp, f: &Fetcher, done: impl Fn(&BrowserApp) -> bool) -> bool {
+    wait(app, f, &done) || wait(app, f, &done) || wait(app, f, &done)
+}
+
+/// A page with a button all over it that keeps the page busy for so many
+/// seconds.
+fn busy(seconds: &str) -> (String, String) {
+    html(&format!(
+        "<title>Ready</title><body style='margin:0'><button style='width:600px;height:400px' \
+         onclick='const t = Date.now(); while (Date.now() - t < {seconds} * 1000) {{}} \
+         document.title = \"Done\"'>work</button>"
+    ))
+}
+
+#[test]
+fn a_long_script_in_the_page_shown_is_not_stopped() {
+    let (port, _) = serve(|_| busy("6"));
+    let (mut app, f) = window();
+    app.navigate_to(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap());
+    assert!(wait(&mut app, &f, title_is("Ready")));
+    click(&mut app, 50.0, 50.0);
+    assert!(wait_long(&mut app, &f, title_is("Done")));
+    assert!(app.asking_parts().is_none(), "nobody was asked about it");
+}
+
+#[test]
+fn the_user_is_asked_about_a_page_that_never_ends_and_stops_it() {
+    let (port, _) = serve(|p| match p {
+        "/" => busy("Infinity"),
+        _ => html("<title>Fine</title>fine"),
+    });
+    let at = |path: &str| Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap();
+    let (mut app, f) = window();
+    app.navigate_to(at("/"));
+    assert!(wait(&mut app, &f, title_is("Ready")));
+    let room = app.remote_room();
+    click(&mut app, 50.0, 50.0);
+    assert!(wait(&mut app, &f, |a| a.asking_parts().is_some()));
+    // They wait; it is asked again only after a while.
+    app.answer_asking(false);
+    app.room_news();
+    assert!(app.asking_parts().is_none());
+    // Another page of the site is in the same process. It is asked about
+    // there, too, and stopped from there.
+    app.open_tab(at("/fine"));
+    assert_eq!(app.remote_room(), room);
+    app.rooms.as_ref().unwrap().halt(room.unwrap());
+    assert!(wait(&mut app, &f, title_is("Fine")));
+    assert_eq!(app.remote_room(), room, "the process goes on");
+    // Nothing of the page that was stopped runs again.
+    app.select_tab(0);
+    click(&mut app, 50.0, 50.0);
+    assert!(wait(&mut app, &f, |a| a
+        .rooms
+        .as_ref()
+        .unwrap()
+        .ask_at(room.unwrap())
+        .is_none()));
+    assert!(title_is("Ready")(&app), "{:?}", app.remote_page());
+}
+
+#[test]
+fn a_page_that_never_ends_holds_up_no_other_when_it_is_closed_or_left() {
+    let (port, _) = serve(|p| match p {
+        "/" => busy("Infinity"),
+        _ => html("<title>Fine</title>fine"),
+    });
+    let at = |path: &str| Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap();
+    let (mut app, f) = window();
+    app.navigate_to(at("/"));
+    assert!(wait(&mut app, &f, title_is("Ready")));
+    click(&mut app, 50.0, 50.0);
+    // Another address in the same tab: past its usual time it has to end.
+    app.navigate_to(at("/fine"));
+    assert!(wait(&mut app, &f, title_is("Fine")));
+    // The same with a tab that is closed.
+    app.navigate_to(at("/"));
+    assert!(wait(&mut app, &f, title_is("Ready")));
+    click(&mut app, 50.0, 50.0);
+    app.open_tab(at("/fine"));
+    app.close_tab(0);
+    assert!(wait(&mut app, &f, title_is("Fine")));
+    assert_eq!(app.rooms.as_ref().unwrap().list().len(), 1);
+}
+
 // ------------------------------------------- frames of other sites (3.8)
 
 /// Which processes there are: the site and how many pages each has.

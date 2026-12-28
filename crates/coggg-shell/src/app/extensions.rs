@@ -6,6 +6,7 @@ use super::frames::POPUP;
 use super::*;
 use crate::extensions::{map, Kind, Manager, Side, Tab, Wish};
 use coggg_browser::extensions::{Content, Extension, Json, When, SCHEME};
+use coggg_browser::Place;
 use coggg_engine::css::{parse_stylesheet, Origin};
 use coggg_engine::dom::Document;
 use coggg_script::{Lent, Outcome, PageScript, ScriptSource};
@@ -495,6 +496,12 @@ impl BrowserApp {
             base.join(t)
                 .map_err(|_| format!("\"{t}\" is not an address"))
         })?;
+        if u.scheme() == "blob" {
+            let site = Url::parse(&e.base()).map(|b| b.site_text());
+            let data = coggg_engine::objects::as_data(u.as_str(), &site.unwrap_or_default());
+            let data = data.and_then(|d| Url::parse(&d).ok());
+            return data.ok_or_else(|| format!("there is nothing at \"{t}\""));
+        }
         if matches!(
             u.scheme(),
             "http" | "https" | "file" | "about" | SCHEME | "data"

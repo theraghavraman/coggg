@@ -105,6 +105,18 @@ pub(crate) fn wait<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
+/// What became of a picture for the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    Yes,
+    /// It has to be drawn once more, now.
+    Again,
+    /// The card isn't ready: once more, but not at once.
+    Later,
+    /// Nobody can see the window (macOS): once more when it can be seen.
+    Covered,
+}
+
 impl Gpu {
     /// The card for `window`, or why there is none to use.
     pub fn new(event_loop: &ActiveEventLoop, window: &Window) -> Result<Gpu, String> {
@@ -503,27 +515,28 @@ impl Gpu {
 
     /// Show the window: `window` is its whole picture (with the page's part
     /// left clear when `page` is given), `page` the picture of a page in a
-    /// room. False if nothing could be shown.
-    pub fn show(&mut self, window: (u32, u32, &[u8]), page: Option<Layer>) -> bool {
+    /// room.
+    pub fn show(&mut self, window: (u32, u32, &[u8]), page: Option<Layer>) -> Shown {
         let start = Instant::now();
         if !self.send_all(window, page.as_ref()) {
-            return false;
+            return Shown::Later;
         }
         let Some(surface) = &self.surface else {
-            return false;
+            return Shown::Later;
         };
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated => {
                 surface.configure(&self.device, &self.config);
-                return false;
+                return Shown::Again;
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 self.broken.store(true, Ordering::Relaxed);
-                return false;
+                return Shown::Again;
             }
-            _ => return false,
+            wgpu::CurrentSurfaceTexture::Occluded => return Shown::Covered,
+            _ => return Shown::Later,
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.view_format),
@@ -535,7 +548,10 @@ impl Gpu {
         if self.times.len() > 600 {
             self.times.drain(..300);
         }
-        !self.broken()
+        match self.broken() {
+            true => Shown::Again,
+            false => Shown::Yes,
+        }
     }
 
     /// Put the pictures together as `show` does and read the result back

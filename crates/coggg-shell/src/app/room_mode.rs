@@ -357,6 +357,8 @@ impl BrowserApp {
             return self.tab_id;
         }
         self.remember_scroll();
+        // The window says later which of them is shown.
+        let away = self.away;
         let current = self.stash();
         self.tabs[self.active] = Some(current);
         let at = self.tabs.len();
@@ -367,6 +369,7 @@ impl BrowserApp {
             self.default_zoom(),
             Seat::new(None, 0, None),
         ));
+        self.away = away;
         self.relayout_panel();
         self.tab_id
     }

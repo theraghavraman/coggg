@@ -109,9 +109,14 @@ pub enum Ask {
         protocols: Vec<String>,
         framed: Option<WireFramed>,
     },
-    /// The computer's font files, and one of them.
+    /// The computer's font files, one font of one, and which characters
+    /// each of one's fonts has.
     FontList {},
     FontFile {
+        path: String,
+        index: u32,
+    },
+    FontCoverage {
         path: String,
     },
     /// The text on the clipboard (only right after the user pastes).
@@ -166,7 +171,8 @@ wire_enum!(Ask {
     ScriptFetch { page, request, framed },
     Socket { page, url, protocols, framed },
     FontList {},
-    FontFile { path },
+    FontFile { path, index },
+    FontCoverage { path },
     ClipboardText {},
     SetClipboardText { text, html },
     ClipboardHtml {},
@@ -217,6 +223,10 @@ pub enum Answer {
     },
     File {
         bytes: Bytes,
+    },
+    /// See [`coggg_engine::fontfile::coverage`].
+    Coverage {
+        fonts: Vec<(u32, coggg_engine::fontfile::Ranges)>,
     },
     Listing {
         files: Vec<(String, u64)>,
@@ -270,6 +280,7 @@ wire_enum!(Answer {
     Texts { texts },
     Pairs { local, session },
     File { bytes },
+    Coverage { fonts },
     Listing { files },
     Head { response },
     Body { bytes },
@@ -1046,16 +1057,24 @@ impl Desk<'_> {
                     texts: (self.fonts)(),
                 });
             }
-            Ask::FontFile { path } => {
+            Ask::FontFile { path, index } => {
                 // Only the files the window itself would read.
                 if !(self.fonts)().contains(&path) {
                     out(refused("not a font file"));
                     return;
                 }
-                match std::fs::read(&path) {
-                    Ok(b) => out(Answer::File { bytes: Bytes(b) }),
-                    Err(e) => out(refused(e.to_string())),
+                match coggg_engine::fontfile::font(path.as_ref(), index) {
+                    Some(b) => out(Answer::File { bytes: Bytes(b) }),
+                    None => out(refused("not a font")),
                 };
+            }
+            Ask::FontCoverage { path } => {
+                if !(self.fonts)().contains(&path) {
+                    out(refused("not a font file"));
+                    return;
+                }
+                let all = coggg_engine::fontfile::coverage(path.as_ref());
+                out(Answer::Coverage { fonts: all });
             }
             Ask::ExtensionFile { id, path } => {
                 let e = self.fetcher.extensions().get(&id);
@@ -1476,6 +1495,10 @@ mod tests {
             );
         }
         assert!(no(&ask(Ask::FontFile {
+            path: "/etc/passwd".into(),
+            index: 0
+        })));
+        assert!(no(&ask(Ask::FontCoverage {
             path: "/etc/passwd".into()
         })));
         assert!(no(&ask(Ask::ClipboardText {})));

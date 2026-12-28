@@ -4,6 +4,7 @@
 //! everything outside the process.
 
 use super::shared::Lane;
+use super::watch::{self, End};
 use super::{command, load, mouse, FrameNews, FromRoom, Spot, ToRoom};
 use crate::app::guests::GuestWish;
 use crate::app::room_mode::{RoomOut, TabSummary};
@@ -12,9 +13,9 @@ use crate::app::{
 };
 use crate::canvas::Canvas;
 use crate::clipboard::{Clipboard, SharedClipboard};
+use crate::mail::Waiting;
 use coggg_browser::broker::{Answer, Ask, Broker};
 use coggg_browser::referrer::Asker;
-use coggg_browser::scriptnet::ScriptPart;
 use coggg_browser::socket::SocketOrder;
 use coggg_browser::wire::{from_bytes, read_frame, to_bytes, write_frame, Bytes};
 use coggg_browser::{load_page_for, Fetcher, ImageLimits, ImageLoader, NavRequest, Page, PostData};
@@ -49,6 +50,24 @@ const PAGE_STACK: usize = 64 << 20;
 /// Longest a question to the window may take before the page sees an error.
 const PATIENCE: Duration = Duration::from_secs(150);
 
+/// How long the room may take to end by itself once the window is gone.
+const LAST_ORDERS: Duration = Duration::from_secs(5);
+
+/// Whose scripts can't go on for long now that the window says `m`.
+fn whose_end(m: &ToRoom) -> Option<End> {
+    match m {
+        ToRoom::Halt {} | ToRoom::Bye {} => Some(End::All),
+        ToRoom::Load { tab, .. } | ToRoom::Close { tab } | ToRoom::Guest { tab, .. } => {
+            Some(End::Of(*tab))
+        }
+        ToRoom::Command {
+            what: command::BACK | command::FORWARD | command::RELOAD | command::STOP,
+            ..
+        } => Some(End::Shown),
+        _ => None,
+    }
+}
+
 /// What the room's loop hears.
 #[allow(clippy::large_enum_variant)]
 enum Event {
@@ -57,7 +76,7 @@ enum Event {
     /// What there is so far of a page that is still arriving.
     Early(u64, Box<Page>),
     Script(Box<ScriptJob>, ScriptFile),
-    ScriptFetch(Arc<ScriptFetchJob>, Arc<Mutex<Vec<ScriptPart>>>),
+    ScriptFetch(Arc<ScriptFetchJob>, Arc<Mutex<Vec<Waiting>>>),
     Image(u64, Url, ImageStatus),
     Mail,
     /// Something was said to a page in another room.
@@ -226,12 +245,21 @@ impl coggg_engine::text::FontSource for Fonts {
         }
         known.clone().unwrap_or_default()
     }
-    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+    fn read(&self, path: &Path, index: u32) -> Option<Vec<u8>> {
         match self.0.ask(Ask::FontFile {
             path: path.to_string_lossy().into_owned(),
+            index,
         }) {
             Answer::File { bytes } => Some(bytes.0),
             _ => None,
+        }
+    }
+    fn coverage(&self, path: &Path) -> Vec<(u32, coggg_engine::fontfile::Ranges)> {
+        match self.0.ask(Ask::FontCoverage {
+            path: path.to_string_lossy().into_owned(),
+        }) {
+            Answer::Coverage { fonts } => fonts,
+            _ => Vec::new(),
         }
     }
 }
@@ -345,6 +373,13 @@ pub fn run() -> i32 {
                             crate::calls::line::microphone_heard(&news.0)
                         }
                         Ok(m) => {
+                            // These can't wait until scripts are done.
+                            if let ToRoom::Front { tabs } = &m {
+                                watch::in_front(tabs.clone());
+                            }
+                            if let Some(e) = whose_end(&m) {
+                                watch::wants(e);
+                            }
                             if tx.send(Event::Msg(m)).is_err() {
                                 break;
                             }
@@ -356,7 +391,11 @@ pub fn run() -> i32 {
                     }
                 }
                 link.hang_up();
+                watch::wants(End::All);
                 let _ = tx.send(Event::Gone);
+                // A page that is still at work doesn't outlive the window.
+                std::thread::sleep(LAST_ORDERS);
+                std::process::exit(0);
             })
             .expect("thread");
     }
@@ -420,6 +459,9 @@ pub fn run() -> i32 {
             out.send(&m);
         }));
     }
+    // The user can stop the scripts of the pages here: they may go on.
+    coggg_script::set_more(watch::more);
+    coggg_script::set_memory(watch::memory());
     let mut room = Room::new(
         fetcher,
         &site,
@@ -446,13 +488,17 @@ struct Guest {
     canvas: Canvas,
     /// How far below the frame's upper edge the picture begins, in pixels.
     top: u32,
-    last: Vec<u8>,
+    /// Marks of the rows last sent.
+    last: Vec<u64>,
     sent: Option<FrameNews>,
     dirty: bool,
 }
 
 /// Not more often than the screen can show.
 const PICTURE_EVERY: Duration = Duration::from_millis(8);
+
+/// What is due in so short a time is due now.
+const SOON: Duration = Duration::from_micros(500);
 
 /// When the page has something to do by itself.
 fn due_in(app: &mut BrowserApp) -> Option<Duration> {
@@ -504,36 +550,45 @@ fn cut(now: &[u8], strips: Vec<(u32, u32)>, row: usize) -> Vec<(u32, u32, Bytes)
     strips.into_iter().map(part).collect()
 }
 
-/// The rows of `now` that are not as in `last`, which it becomes.
-fn changed_rows(now: &[u8], last: &mut Vec<u8>, row: usize) -> Vec<(u32, u32)> {
-    let same_size = last.len() == now.len();
-    let h = now.len() / row;
-    let changed = |y: usize| {
-        let r = y * row..(y + 1) * row;
-        !same_size || now[r.clone()] != last[r]
+/// A number for a row of pixels. Rows that differ have different ones: by
+/// chance they'd be the same once in many years of looking.
+fn mark(row: &[u8]) -> u64 {
+    const BY: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mix = |h: u64, v: u64| {
+        let h = (h ^ v).wrapping_mul(BY);
+        h ^ h >> 32
     };
-    let mut strips = Vec::new();
-    let mut y = 0;
-    while y < h {
-        if !changed(y) {
-            y += 1;
-            continue;
+    // Four at a time, side by side: the processor does them at once.
+    let mut h = [row.len() as u64, 1, 2, 3];
+    let (parts, rest) = row.as_chunks::<32>();
+    for p in parts {
+        for (h, v) in h.iter_mut().zip(p.as_chunks::<8>().0) {
+            *h = mix(*h, u64::from_le_bytes(*v));
         }
-        let start = y;
-        while y < h && changed(y) {
-            y += 1;
-        }
-        strips.push((start as u32, (y - start) as u32));
     }
-    if same_size {
-        for (y, n) in &strips {
-            let at = *y as usize * row;
-            let r = at..at + *n as usize * row;
-            last[r.clone()].copy_from_slice(&now[r]);
-        }
-    } else {
+    let one = rest.iter().fold(0, |h, b| mix(h, u64::from(*b)));
+    h.into_iter().fold(one, mix)
+}
+
+/// The rows of `now` that are not as they were when `last` was noted, which
+/// is brought up to date.
+fn changed_rows(now: &[u8], last: &mut Vec<u64>, row: usize) -> Vec<(u32, u32)> {
+    let h = now.len() / row;
+    if last.len() != h {
         last.clear();
-        last.extend_from_slice(now);
+    }
+    let mut strips: Vec<(u32, u32)> = Vec::new();
+    for (y, r) in now.chunks_exact(row).enumerate() {
+        let new = mark(r);
+        match last.get_mut(y) {
+            Some(old) if *old == new => continue,
+            Some(old) => *old = new,
+            None => last.push(new),
+        }
+        match strips.last_mut() {
+            Some(s) if s.0 + s.1 == y as u32 => s.1 += 1,
+            _ => strips.push((y as u32, 1)),
+        }
     }
     strips
 }
@@ -550,15 +605,21 @@ struct Room {
     /// The window's numbers of the tabs, by the app's.
     windows: HashMap<u64, u64>,
     shown: Option<u64>,
+    /// Another tab of the window is in front of that one.
+    hidden: bool,
     /// The tab whose parts were last sent for screen readers.
     access_tab: Option<u64>,
-    last: Vec<u8>,
+    /// Marks of the rows last sent.
+    last: Vec<u64>,
     /// Memory that the window sees too, for pictures.
     lane: Option<Arc<Lane>>,
     sent: HashMap<u64, FromRoom>,
     live: Arc<Mutex<Vec<u64>>>,
     dirty: bool,
     drawn_at: Instant,
+    /// A picture was just made. That puts frames in their places, and they
+    /// may want their pages then: look for work once more before sleeping.
+    again: bool,
     link: Arc<Link>,
 }
 
@@ -612,6 +673,7 @@ impl Room {
             size,
             windows: HashMap::new(),
             shown: None,
+            hidden: false,
             access_tab: None,
             last: Vec::new(),
             lane: None,
@@ -619,6 +681,7 @@ impl Room {
             live: Default::default(),
             dirty: true,
             drawn_at: Instant::now(),
+            again: false,
             link,
         }
     }
@@ -626,7 +689,12 @@ impl Room {
     fn run(&mut self, rx: Receiver<Event>) {
         loop {
             let wait = self.next_wake();
-            let first = match rx.recv_timeout(wait) {
+            // With nothing to do at a time, only an event wakes it.
+            let first = match wait {
+                Some(d) => rx.recv_timeout(d),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let first = match first {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -636,13 +704,6 @@ impl Room {
                 match rx.try_recv() {
                     Ok(e) => events.push(e),
                     Err(_) => break,
-                }
-            }
-            if events.is_empty() {
-                // A timer or the next picture of an animation.
-                self.dirty = true;
-                for g in &mut self.guests {
-                    g.dirty |= due_in(&mut g.app) == Some(Duration::ZERO);
                 }
             }
             for e in events {
@@ -657,13 +718,21 @@ impl Room {
                     }
                 }
             }
-            // Timers, and what the pages hear of scrolling and the like.
-            if self.dirty {
+            // Timers, and what the pages hear of scrolling and the like. What
+            // changes nothing that shows needs no new picture.
+            let due = |app: &mut BrowserApp| due_in(app).is_some_and(|d| d < SOON);
+            if self.dirty || due(&mut self.app) {
+                self.dirty |= self.app.next_frame_in() == Some(Duration::ZERO);
                 self.guarded("running the page's timers", |r| r.app.run_page_scripts());
+                self.dirty |= self.app.take_news();
             }
             for i in 0..self.guests.len() {
-                if self.guests[i].dirty {
+                let g = &mut self.guests[i];
+                if g.dirty || due(&mut g.app) {
+                    let dirty = g.dirty || g.app.next_frame_in() == Some(Duration::ZERO);
                     self.for_guest(i, |app| app.run_page_scripts());
+                    let g = &mut self.guests[i];
+                    g.dirty = g.app.take_news() || dirty;
                 }
             }
             self.guarded("finishing up", |r| r.after());
@@ -715,17 +784,22 @@ impl Room {
         }
     }
 
-    fn next_wake(&mut self) -> Duration {
+    /// How long to wait for an event, if not for as long as it takes.
+    fn next_wake(&mut self) -> Option<Duration> {
+        if std::mem::take(&mut self.again) {
+            return Some(Duration::ZERO);
+        }
         let mut d = due_in(&mut self.app);
         for g in &mut self.guests {
             d = [d, due_in(&mut g.app)].into_iter().flatten().min();
         }
         if self.dirty || self.guests.iter().any(|g| g.dirty) {
-            // Once the screen can show it.
-            return PICTURE_EVERY.saturating_sub(self.drawn_at.elapsed());
+            // Once the screen can show it, if no timer is due before.
+            let d = d.map(|d| d.max(Duration::from_millis(1)));
+            let picture = PICTURE_EVERY.saturating_sub(self.drawn_at.elapsed());
+            return Some(d.map_or(picture, |d| d.min(picture)));
         }
-        let d = d.unwrap_or(Duration::from_secs(1));
-        d.max(Duration::from_millis(1))
+        d.map(|d| d.max(Duration::from_millis(1)))
     }
 
     fn index_of(&self, window_tab: u64) -> Option<usize> {
@@ -754,6 +828,7 @@ impl Room {
         match e {
             Event::Msg(m) => return self.message(m),
             Event::Loaded(n, page) => {
+                crate::tidy::soon();
                 self.deliver(|a| a.knows(n), |a| a.finish_load(n, *page));
             }
             Event::Early(n, page) => {
@@ -767,6 +842,7 @@ impl Room {
                 }
             }
             Event::Image(n, url, status) => {
+                crate::tidy::soon();
                 self.deliver(|a| a.knows(n), |a| a.finish_image(n, &url, status));
             }
             Event::Font(job, font) => {
@@ -774,11 +850,13 @@ impl Room {
                 self.deliver(|a| a.knows(n), |a| a.finish_font(&job, font));
             }
             Event::Script(job, text) => {
+                crate::tidy::soon();
                 let n = job.generation;
                 self.deliver(|a| a.knows(n), |a| a.finish_script(&job, text));
             }
             Event::ScriptFetch(job, parts) => {
                 let parts = std::mem::take(&mut *parts.lock().unwrap_or_else(|e| e.into_inner()));
+                let parts = parts.into_iter().map(|p| p.take()).collect();
                 let n = job.generation;
                 self.deliver(|a| a.knows(n), |a| a.script_fetch_parts(&job, parts));
             }
@@ -834,6 +912,9 @@ impl Room {
     }
 
     fn message(&mut self, m: ToRoom) -> bool {
+        if let Some(e) = whose_end(&m) {
+            watch::has_turn(&e);
+        }
         // What is only for a page in a frame leaves the tab as it is.
         self.dirty |= !matches!(
             m,
@@ -848,6 +929,8 @@ impl Room {
                 | ToRoom::PortWord { .. }
                 | ToRoom::Extensions { .. }
                 | ToRoom::Answer { .. }
+                | ToRoom::Knock { .. }
+                | ToRoom::Front { .. }
         );
         match m {
             ToRoom::Guest {
@@ -906,6 +989,11 @@ impl Room {
                 );
             }
             ToRoom::Hello { .. } | ToRoom::Answer { .. } => {}
+            ToRoom::Knock { turn } => {
+                self.out.send(&FromRoom::Here { turn });
+            }
+            // Heard on another thread: this one may have been busy.
+            ToRoom::Front { .. } | ToRoom::Halt {} => {}
             ToRoom::Bye {} => return true,
             ToRoom::Load {
                 tab,
@@ -1070,6 +1158,14 @@ impl Room {
                     self.last.clear();
                 }
                 self.show_again();
+                self.hidden = false;
+                self.app.come_to_front(false);
+            }
+            ToRoom::Hide { tab } => {
+                if self.shown == Some(tab) {
+                    self.hidden = true;
+                    self.app.set_away(true);
+                }
             }
             ToRoom::Close { tab } => {
                 if let Some(i) = self.guest(tab) {
@@ -1287,12 +1383,17 @@ impl Room {
     /// The pages' state and pictures.
     fn show_pages(&mut self) {
         self.report();
+        self.dirty |= self.app.take_news();
+        for g in &mut self.guests {
+            g.dirty |= g.app.take_news();
+        }
         if (self.dirty || self.guests.iter().any(|g| g.dirty))
             && self.drawn_at.elapsed() >= PICTURE_EVERY
         {
             self.drawn_at = Instant::now();
             self.draw();
             self.draw_guests();
+            self.again = true;
         }
     }
 
@@ -1455,7 +1556,7 @@ impl Room {
 
     /// Draw the shown tab and send the rows that changed.
     fn draw(&mut self) {
-        let Some(tab) = self.shown.filter(|_| self.dirty) else {
+        let Some(tab) = self.shown.filter(|_| self.dirty && !self.hidden) else {
             self.dirty = false;
             return;
         };
@@ -1563,6 +1664,7 @@ impl Room {
                 let job = Arc::new(job);
                 let parts: Arc<Mutex<Vec<_>>> = Arc::default();
                 fetcher.script_stream(&job.page_url, &job.request, &mut |part| {
+                    let (part, more) = Waiting::new(part);
                     let first = {
                         let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
                         parts.push(part);
@@ -1576,6 +1678,7 @@ impl Room {
                             || tx
                                 .send(Event::ScriptFetch(job.clone(), parts.clone()))
                                 .is_ok())
+                        && more
                 });
             });
         }
@@ -1607,5 +1710,34 @@ impl Room {
                 });
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_that_changed_are_found() {
+        let row = 4 * 11;
+        let mut now = vec![7u8; row * 6];
+        let mut last = Vec::new();
+        assert_eq!(changed_rows(&now, &mut last, row), [(0, 6)]);
+        assert_eq!(changed_rows(&now, &mut last, row), []);
+        now[row + 3] += 1;
+        now[2 * row + 43] += 1;
+        now[5 * row] = 0;
+        assert_eq!(changed_rows(&now, &mut last, row), [(1, 2), (5, 1)]);
+        assert_eq!(changed_rows(&now, &mut last, row), []);
+        // What changes places is something else.
+        now.swap(0, 8);
+        now[0] = 1;
+        assert_eq!(changed_rows(&now, &mut last, row), [(0, 1)]);
+        now.swap(0, 8);
+        assert_eq!(changed_rows(&now, &mut last, row), [(0, 1)]);
+        // Another size is another picture.
+        now.truncate(row * 4);
+        assert_eq!(changed_rows(&now, &mut last, row), [(0, 4)]);
+        assert_eq!(changed_rows(&now, &mut last, row * 2), [(0, 2)]);
     }
 }

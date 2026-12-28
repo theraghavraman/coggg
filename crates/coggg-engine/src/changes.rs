@@ -118,6 +118,10 @@ impl Log {
         if mark.id == self.id && mark.at > self.first {
             let n = (mark.at - self.first) as usize;
             self.list.drain(..n.min(self.list.len()));
+            // A page that was just read has noted every element.
+            if self.list.capacity() > 1000 + 4 * self.list.len() {
+                self.list.shrink_to(1000);
+            }
             self.first = mark.at;
         }
     }

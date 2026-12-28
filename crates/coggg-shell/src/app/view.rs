@@ -85,7 +85,9 @@ impl BrowserApp {
     pub fn scroll_bar(&mut self) -> Option<(Rect, Rect)> {
         let content = self.content_height() * self.zoom;
         let pr = self.page_rect();
-        if content <= pr.height + 0.5 {
+        // `<iframe scrolling=no>` has none, and one too narrow for it.
+        let barred = self.within.as_ref().is_none_or(|w| w.bar);
+        if content <= pr.height + 0.5 || !barred {
             return None;
         }
         let track = Rect::new(pr.right(), pr.y, SCROLLBAR_W, pr.height);
@@ -132,7 +134,8 @@ impl BrowserApp {
     pub fn scroll_bar_across(&mut self) -> Option<(Rect, Rect)> {
         let most = self.max_scroll_x() * self.zoom;
         let pr = self.page_rect();
-        if most <= 0.5 || pr.height < 2.0 * SCROLLBAR_W || self.page_full {
+        let barred = self.within.as_ref().is_none_or(|w| w.bars);
+        if most <= 0.5 || pr.height < 2.0 * SCROLLBAR_W || self.page_full || !barred {
             return None;
         }
         let track = Rect::new(pr.x, pr.bottom() - SCROLLBAR_W, pr.width, SCROLLBAR_W);

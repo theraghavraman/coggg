@@ -217,6 +217,26 @@ fn it_scrolls_by_itself() {
     assert_eq!(p.eval("scrollY"), "60", "now the page around goes on");
 }
 
+#[test]
+fn a_frame_without_scroll_bars_shows_none() {
+    let mut p = open(&[
+        (
+            "/",
+            &format!("{PLACE}<iframe src=/in scrolling=no width=200 height=100></iframe>"),
+        ),
+        (
+            "/in",
+            "<body style='margin:0;background:#f00'><div style='height:300px;width:400px'></div>",
+        ),
+    ]);
+    // Neither in it nor beside it.
+    for (x, y) in [(195, 50), (195, 95), (50, 95)] {
+        assert_eq!(p.pixel(x, y), 0xff0000, "{x} {y}");
+    }
+    assert_eq!(p.pixel(206, 50), 0xffffff);
+    assert_eq!(p.in_frame(0, "innerWidth"), "200");
+}
+
 const TALKS: &str = "<body><script>
   addEventListener('message', (e) => { e.source.postMessage({ got: e.data, from: e.origin, top: e.source === top, ports: e.ports.length }, e.origin); e.ports[0] && e.ports[0].postMessage('by port'); });
 </script>";
@@ -612,6 +632,41 @@ fn pages_of_one_site_use_each_other() {
     );
 }
 
+/// Events made in one page are told in another of the same site, and each
+/// page keeps the listeners of what is its own.
+#[test]
+fn events_go_from_one_page_to_another() {
+    let mut p = open(&[
+        ("/", &format!("{PLACE}<iframe id=f src=/in></iframe><iframe id=x src=http://localhost:PORT/in></iframe><button id=b>b</button><script>var w = f.contentWindow, d, got = [];</script>")),
+        ("/in", "<body><button id=t>t</button><input type=checkbox id=c><script>
+            var log = [];
+            for (const k of ['ping', 'click', 'keydown', 'wheel', 'submit']) addEventListener(k, (e) => log.push(k + ' ' + e.target.id + ' ' + (event === e) + ' ' + e.eventPhase + ' ' + e.composedPath().length + ' ' + (e.view ?? e.key ?? e.deltaY ?? e.detail)));
+            t.addEventListener('keydown', (e) => e.preventDefault());
+            </script></body>"),
+    ]);
+    p.eval("d = f.contentDocument; 1");
+    for (code, want) in [
+        ("d.getElementById('t').dispatchEvent(new CustomEvent('ping', { bubbles: true, detail: 7 })) + ' ' + w.log.pop()", "true ping t true 3 5 7"),
+        ("d.getElementById('t').dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' })) + ' ' + w.log.pop()", "false keydown t true 3 5 Enter"),
+        ("d.getElementById('t').dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 4 })); w.log.pop().startsWith('wheel t')", "true"),
+        ("var old = document.createEvent('Event'); old.initEvent('submit', true, true); d.getElementById('t').dispatchEvent(old); w.log.pop().startsWith('submit t')", "true"),
+        // A click by a script does what clicks do.
+        ("var c = d.getElementById('c'); c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); c.checked + ' ' + w.log.pop().slice(0, 7)", "true click c"),
+        // The window itself, and the methods of this page used on that one.
+        ("w.addEventListener('zip', (e) => got.push(e.type + (e.target === d.defaultView))); w.dispatchEvent(new Event('zip')); w.eval('dispatchEvent(new Event(\"zip\"))'); got.splice(0).join()", "ziptrue,ziptrue"),
+        ("const hear = () => got.push('one'); addEventListener.call(d.body, 'one', hear); d.body.dispatchEvent(new Event('one')); removeEventListener.call(d.body, 'one', hear); dispatchEvent.call(d.body, new Event('one')); got.splice(0).join()", "one"),
+        ("addEventListener.call(w, 'two', () => got.push('two')); dispatchEvent(new Event('two')); w.dispatchEvent(new Event('two')); got.splice(0).join()", "two"),
+        ("(new Event('a') instanceof w.Event) + ' ' + ['', null, {}, { type: 'ping' }].map((v) => { try { d.body.dispatchEvent(v); } catch (e) { return e.name; } })", "false TypeError,TypeError,TypeError,TypeError"),
+        ("try { structuredClone(new w.Event('a')) } catch (e) { e.name }", "DataCloneError"),
+        // A page of another site hears nothing and says nothing.
+        ("[() => x.contentWindow.dispatchEvent(new Event('ping')), () => addEventListener.call(x.contentWindow, 'ping', () => 1), () => dispatchEvent.call(x.contentWindow, new Event('ping')), () => x.contentWindow[Symbol.for('coggg.hearing')]].map((f) => { try { f(); return 'done'; } catch (e) { return e.name; } }).join()", "SecurityError,SecurityError,SecurityError,SecurityError"),
+    ] {
+        assert_eq!(p.eval(code), want, "{code}");
+    }
+    let code = "parent.b.addEventListener('click', (e) => parent.got.push(e.type + (e instanceof MouseEvent))); parent.b.dispatchEvent(new MouseEvent('click')); parent.got.join()";
+    assert_eq!(p.in_frame(0, code), "clicktrue");
+}
+
 #[test]
 fn scripts_write_the_page_of_a_frame() {
     let mut p = open(&[
@@ -677,6 +732,83 @@ fn what_the_head_writes_goes_into_the_body() {
         ("/", "<head><script>document.write('<meta name=a><p id=x>text</p>', '<b>more</b>')</script><title>t</title></head><p id=y>own</p>"),
     ]);
     assert_eq!(p.eval("[x.parentNode, y.parentNode, document.querySelector('meta').parentNode].map((e) => e.localName) + document.body.textContent"), "body,body,headtextmoreown");
+}
+
+/// A script from a file keeps those written after it waiting, in a frame that
+/// a page writes and in the page itself.
+#[test]
+fn written_scripts_run_in_their_order() {
+    let mut p = open(&[
+        ("/", "<iframe id=f></iframe><script>var said = []; const at = (t) => URL.createObjectURL(new Blob([t]));</script>"),
+        ("/one.js", "class Machine { run() { return part; } } const part = 'one'; parent.said.push('one');"),
+        ("/late.js", "said.push('late');"),
+        ("/more.js", "said.push('more'); document.write('<script>said.push(\"written\")</script>', '<script src=late.js></script>'); said.push('end');"),
+    ]);
+    p.eval(
+        "const d = f.contentDocument, s = '</' + 'script>';
+         d.open();
+         d.write('<!DOCTYPE html><title>made</title><body><script>let first = 1;' + s + '<script src=/one.js>' + s + '<script src=/gone.js onerror=\"parent.said.push(event.type)\">' + s);
+         d.write('<script src=\"' + at('let two = part + first; parent.said.push(two)') + '\">' + s + '<script>parent.said.push(new Machine().run() + two + document.readyState)' + s + '<p>end');
+         d.addEventListener('DOMContentLoaded', () => said.push('loaded'));
+         d.close()",
+    );
+    // What isn't found doesn't keep the others for ever.
+    p.until("said.join()", "one,error,one1,oneone1loading,loaded");
+    p.eval("said = []; document.write('<script src=/more.js></' + 'script>', '<script>said.push(\"last\")</' + 'script>')");
+    p.until("said.join()", "more,written,end,late,last");
+}
+
+/// The page's own scripts that follow wait for a script that one of them
+/// writes, as they are read after it.
+#[test]
+fn a_page_uses_a_script_that_it_wrote() {
+    let mut p = open(&[
+        ("/", "<script>var said = []; addEventListener('DOMContentLoaded', () => said.push('ready')); addEventListener('load', () => said.push('load'));
+            document.write('<script src=/lib.js><\\/script><script>said.push(typeof lib)<\\/script>'); import('/mod.js')</script>
+            <script>said.push('own ' + typeof lib); document.write('<script src=/gone.js><\\/script>')</script><script src=/own.js></script>
+            <script type=module>said.push('module')</script>"),
+        ("/lib.js", "var lib = () => {}; said.push('lib');"),
+        ("/own.js", "said.push('file ' + typeof lib);"),
+        ("/mod.js", "export default 1;"),
+    ]);
+    p.until(
+        "said.join()",
+        "lib,function,own function,file function,module,ready,load",
+    );
+}
+
+/// What is written while the page loads waits as well.
+#[test]
+fn a_page_writes_a_script_and_what_needs_it() {
+    let mut p = open(&[
+        ("/", "<script>var said = []; document.write('<script src=/lib.js><\\/script><scr'); document.write('ipt>said.push(typeof lib)<\\/script><p>x')</script>"),
+        ("/lib.js", "var lib = () => {}; said.push('lib');"),
+    ]);
+    p.until(
+        "said.join() + document.querySelectorAll('p').length",
+        "lib,function1",
+    );
+}
+
+/// Addresses of what a page made are for its own site alone.
+#[test]
+fn what_a_page_made_is_for_its_site() {
+    const GET: &str = "<script>onmessage = async (e) => parent.postMessage(await fetch(e.data).then((r) => r.text(), (e) => e.name), '*')</script>";
+    let mut p = open(&[
+        ("/", "<script>var said = {}, u = URL.createObjectURL(new Blob(['secret'])); onmessage = (e) => { said[[...document.querySelectorAll('iframe')].findIndex((f) => f.contentWindow === e.source)] = e.data; }</script>\
+            <iframe src=/in></iframe><iframe src=http://localhost:PORT/in></iframe><iframe sandbox=allow-scripts src=/in></iframe>"),
+        ("/in", GET),
+    ]);
+    p.eval(
+        "document.querySelectorAll('iframe').forEach((f) => f.contentWindow.postMessage(u, '*'))",
+    );
+    p.until(
+        "JSON.stringify(said)",
+        r#"{"0":"secret","1":"TypeError","2":"TypeError"}"#,
+    );
+    // A page of its own is one that is all in its address.
+    p.eval("said = {}; const f = document.createElement('iframe'); f.src = URL.createObjectURL(new Blob(['<script>parent.postMessage(origin, \"*\")</' + 'script>'], { type: 'text/html' })); document.body.append(f)");
+    p.until("JSON.stringify(said)", r#"{"3":"null"}"#);
 }
 
 #[test]

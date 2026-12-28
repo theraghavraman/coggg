@@ -3,12 +3,13 @@
 //! and so has each worker.
 
 use crate::extensions::Side;
-use crate::mail::{office, Address, Letter, Mailbox, What};
+use crate::mail::{office, Address, Letter, Mailbox, Waiting, What};
 use crate::media::reel::{self, Level, Piece, Reel, Wish};
 use crate::service::{Services, Version, IDLE};
 use coggg_browser::caches::{headers_from, Entry, Loosely, SiteCaches};
 use coggg_browser::clients::new_id;
 use coggg_browser::databases::{Site, Tell, Word};
+use coggg_browser::packed::Packed;
 use coggg_browser::scriptnet::{How, ScriptPart, ScriptRequest};
 use coggg_browser::socket::{SocketCall, SocketOrder, SocketPart};
 use coggg_browser::Fetcher;
@@ -72,6 +73,11 @@ impl Drop for WorkerHold {
     }
 }
 
+/// So many `CompressionStream`s and the like that aren't at their end may one
+/// page have: each takes a quarter of a megabyte that its scripts aren't
+/// charged for.
+const MOST_PACKED: usize = 1000;
+
 /// All that runs beside some scripts. Dropping it ends it.
 pub struct Crew {
     pub home: Address,
@@ -91,6 +97,8 @@ pub struct Crew {
     calls: crate::calls::tracks::Calls,
     /// Sound its scripts make (5.0).
     tunes: crate::media::sound::Tunes,
+    /// What its scripts pack and unpack.
+    packed: HashMap<u64, Packed>,
     /// The service workers there are, and what the site keeps with `caches`.
     services: Option<Arc<Services>>,
     caches: Option<Arc<SiteCaches>>,
@@ -221,6 +229,7 @@ impl Crew {
             databases: None,
             calls: Default::default(),
             tunes: Default::default(),
+            packed: Default::default(),
         }
     }
 
@@ -247,6 +256,40 @@ impl Crew {
         self.beside.remove(&id);
     }
 
+    /// `CompressionStream` and `DecompressionStream`.
+    fn about_packed(&mut self, what: &str, values: &[Datum]) -> Answer {
+        let id = || values.first().map_or(0, |v| v.number() as u64);
+        let r = match (what, values) {
+            ("new", [format, unpack]) => {
+                let unpack = *unpack == Datum::Flag(true);
+                if self.packed.len() >= MOST_PACKED {
+                    let why = "too many streams are open that pack or unpack";
+                    return Err(("QuotaExceededError".into(), why.into()));
+                }
+                let Some(p) = Packed::new(format.text(), unpack) else {
+                    return Ok(Vec::new());
+                };
+                let id = coggg_script::unique();
+                self.packed.insert(id, p);
+                return Ok(vec![Datum::Number(id as f64)]);
+            }
+            ("give", [_, Datum::Bytes(b)]) => self.packed.get_mut(&id()).map(|p| p.give(b)),
+            ("end", _) => self.packed.remove(&id()).map(|mut p| p.end()),
+            _ => {
+                self.packed.remove(&id());
+                None
+            }
+        };
+        match r {
+            Some(Ok(b)) => Ok(vec![Datum::Bytes(b)]),
+            Some(Err(why)) => {
+                self.packed.remove(&id());
+                Err(("TypeError".into(), why.into()))
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Something of the site's databases.
     pub fn database(&mut self, kind: &str, values: Vec<Datum>) -> Answer {
         if let Some(what) = kind.strip_prefix("window-") {
@@ -263,6 +306,9 @@ impl Crew {
             let n = |i: usize| values.get(i).map_or(0.0, Datum::number).max(0.0) as u64;
             let bytes = self.fetcher.read_pick(n(0), n(1), n(2)).unwrap_or_default();
             return Ok(vec![Datum::Bytes(bytes)]);
+        }
+        if let Some(what) = kind.strip_prefix("pack-") {
+            return self.about_packed(what, &values);
         }
         if let Some(what) = kind.strip_prefix("sound-") {
             let r = self.tunes.ask(what, &values, &self.home);
@@ -884,6 +930,8 @@ impl Plan {
         let spawned = thread.spawn(move || {
             let page = plan.page.clone();
             let to = maker.clone();
+            // Its maker hears when it ends by itself.
+            let own_end = maker.clone().filter(|_| matches!(plan.role, Role::Own));
             let version = plan.role.service().cloned();
             let side = plan.role.side().cloned();
             let own = mail.clone();
@@ -901,6 +949,9 @@ impl Plan {
                 v.ended(&own);
             }
             WORKERS.fetch_sub(1, Ordering::Relaxed);
+            if let Some(to) = own_end {
+                to.tell(id, "closed", Vec::new());
+            }
         });
         if spawned.is_err() {
             WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -984,7 +1035,7 @@ impl Worker {
         };
         // A script made by the page itself counts as the page's; its address
         // stays out of sight, as it is all of its text.
-        let own = url.starts_with("data:");
+        let own = url.starts_with("data:") || url.starts_with("blob:");
         let known = service.as_ref().and_then(|v| v.file(&url));
         let found = match (known, Url::parse(&url)) {
             (Some(text), Ok(u)) => Ok((u, text)),
@@ -994,7 +1045,7 @@ impl Worker {
             Ok(v) => v,
             Err(e) => return fail(e),
         };
-        let here = if own {
+        let here = if at.scheme() == "data" {
             format!("blob:{}/{:012x}", page.site_text(), coggg_script::unique())
         } else {
             at.to_string()
@@ -1175,6 +1226,7 @@ impl Worker {
                 self.script.news(&mut self.doc, env, l.id, kind, &values)
             }
             What::Fetch(part) => {
+                let part = part.take();
                 if !self.fetches.contains_key(&l.id) {
                     return;
                 }
@@ -1229,13 +1281,14 @@ impl Worker {
                     if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
                         return false;
                     }
+                    let (part, more) = Waiting::new(part);
                     home.send(id, What::Fetch(part));
-                    true
+                    more
                 });
             };
             if std::thread::Builder::new().spawn(run).is_err() {
                 let failed = ScriptPart::Failed("no thread for the request".into());
-                self.home.send(id, What::Fetch(failed));
+                self.home.send(id, What::Fetch(Waiting::new(failed).0));
             }
         }
         self.closing |= out.asks.iter().any(|a| a.kind == "close");
@@ -1304,7 +1357,8 @@ fn short(url: &str) -> String {
 /// A worker's own script: from the page's site, or made by the page.
 fn read(fetcher: &Fetcher, page: &Url, url: &str) -> Result<(Url, String), String> {
     let (at, text) = read_any(fetcher, page, url, "worker")?;
-    if at.scheme() != "data" && at.site() != page.site() && at.scheme() != "file" {
+    // What is at a `blob:` address was found for the page's own site.
+    if !matches!(at.scheme(), "data" | "blob" | "file") && at.site() != page.site() {
         return Err("it belongs to another site".into());
     }
     Ok((at, text))
@@ -1350,7 +1404,7 @@ fn read_any(
     let u = Url::parse(url).map_err(|e| e.to_string())?;
     if !matches!(
         u.scheme(),
-        "http" | "https" | "data" | "file" | "coggg" | coggg_browser::extensions::SCHEME
+        "http" | "https" | "data" | "blob" | "file" | "coggg" | coggg_browser::extensions::SCHEME
     ) {
         return Err(format!("\"{}:\" addresses have no scripts", u.scheme()));
     }

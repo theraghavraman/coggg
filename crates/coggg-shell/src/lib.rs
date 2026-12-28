@@ -20,6 +20,7 @@ pub mod print;
 pub mod room;
 pub mod service;
 pub mod textfield;
+pub mod tidy;
 pub mod update;
 pub mod webtests;
 

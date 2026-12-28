@@ -353,6 +353,10 @@ fn source_fits(source: &str, url: &Url, own: &Url, led: bool) -> bool {
         return web || url.scheme() == own.scheme();
     }
     if lower == "'self'" {
+        // What a page made itself has to be named, `blob:`.
+        if url.scheme() == "blob" {
+            return false;
+        }
         if url.site() == own.site() {
             return true;
         }

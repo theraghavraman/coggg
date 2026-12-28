@@ -1,6 +1,7 @@
 //! What the window asks the user on behalf of a site (5.0): a sheet under the
 //! toolbar, drawn by the window and not by the page. It is for passkeys (see
-//! [`coggg_browser::passkeys`]) and the microphone (5.1).
+//! [`coggg_browser::passkeys`]) and the microphone (5.1), and about pages that
+//! don't answer (5.2).
 //!
 //! It begins on the toolbar, where no page can draw. Presses and keys in its
 //! first moments don't count: a page can't make somebody who is clicking or
@@ -41,6 +42,8 @@ enum What {
         id: u64,
         origin: String,
     },
+    /// The room does nothing of what the user wants.
+    Busy(u64),
 }
 
 /// Who may hear the microphone (5.1). It is forgotten when CoGgg is closed.
@@ -67,6 +70,7 @@ pub struct Asking {
     /// A secret to type.
     pub pin: Option<TextField>,
     pub yes: &'static str,
+    pub no: &'static str,
     /// Which button has the keyboard: 0 yes, 1 no.
     pub button: Option<usize>,
     since: Instant,
@@ -234,6 +238,7 @@ impl BrowserApp {
                 ..Default::default()
             }),
             yes,
+            no: "Cancel",
             button: None,
             since: Instant::now(),
             what: What::Passkey(PasskeyAsk {
@@ -260,6 +265,15 @@ impl BrowserApp {
             What::Microphone { room, id, origin } => {
                 let (room, id, origin) = (*room, *id, std::mem::take(origin));
                 return self.microphone_answered(room, id, origin, yes);
+            }
+            What::Busy(room) => {
+                if let Some(rooms) = &self.rooms {
+                    match yes {
+                        true => rooms.halt(*room),
+                        false => rooms.wait_more(*room),
+                    }
+                }
+                return;
             }
             What::Passkey(p) => p,
         };
@@ -369,6 +383,73 @@ impl BrowserApp {
         self.page_news(id, "passkey", &values);
     }
 
+    // ------------------------------------------- a page that doesn't answer
+
+    /// In the window: the rooms whose pages the user sees, and these pages.
+    fn rooms_seen(&self) -> Vec<(u64, u64)> {
+        let own = self.remote.as_ref().map(|r| (r.room, self.tab_id));
+        let hosted = self.hosted.iter().map(|h| (h.room, h.id));
+        let hosted = hosted.filter(|h| self.tab_around(h.1) == self.tab_id);
+        own.into_iter().chain(hosted).collect()
+    }
+
+    /// Tell the rooms what the user sees of them, and ask the user about one
+    /// that has kept them waiting.
+    pub(crate) fn mind_rooms(&mut self) {
+        let Some(rooms) = self.rooms.clone() else {
+            return;
+        };
+        let seen = self.rooms_seen();
+        rooms.tell_front(&seen);
+        rooms.end_deaf();
+        let now = Instant::now();
+        let late = |r: u64| rooms.ask_at(r).is_some_and(|t| t <= now);
+        match self.sheet.as_deref().map(|a| &a.what) {
+            // It has come back.
+            Some(What::Busy(r)) if !late(*r) => self.sheet = None,
+            Some(_) => {}
+            None => {
+                if let Some((room, _)) = seen.into_iter().find(|s| late(s.0)) {
+                    self.ask_about_busy(&rooms, room);
+                }
+            }
+        }
+    }
+
+    /// When [`BrowserApp::mind_rooms`] has something to do.
+    pub(crate) fn mind_rooms_in(&self) -> Option<Duration> {
+        let rooms = self.rooms.as_ref()?;
+        let ask = self.sheet.is_none().then(|| self.rooms_seen());
+        let ask = ask.into_iter().flatten();
+        let ask = ask.filter_map(|s| rooms.ask_at(s.0));
+        let next = ask.chain(rooms.next_end()).min()?;
+        Some(next.saturating_duration_since(Instant::now()))
+    }
+
+    fn ask_about_busy(&mut self, rooms: &crate::room::host::Rooms, room: u64) {
+        let site = rooms.with_room(room, |r| r.site.clone());
+        let host = site.and_then(|s| Url::parse(&s).ok()?.host_str().map(str::to_string));
+        let whose = match host {
+            Some(h) => format!("Scripts of {h} have"),
+            None => "Its scripts have".into(),
+        };
+        self.menu = None;
+        self.suggestions = None;
+        self.sheet = Some(Box::new(Asking {
+            title: "This page isn't responding".into(),
+            text: format!("{whose} been busy for a while. You can wait, or stop them."),
+            bad: None,
+            choices: Vec::new(),
+            chosen: 0,
+            pin: None,
+            yes: "Stop",
+            no: "Wait",
+            button: None,
+            since: Instant::now(),
+            what: What::Busy(room),
+        }));
+    }
+
     // ------------------------------------------------------ the microphone
 
     /// A page's script wants to hear the microphone. In a room the question
@@ -447,6 +528,7 @@ impl BrowserApp {
             chosen: 0,
             pin: None,
             yes: "Allow",
+            no: "Cancel",
             button: None,
             since: Instant::now(),
             what: What::Microphone { room, id, origin },
@@ -701,7 +783,7 @@ impl BrowserApp {
                 rgb(0xb91c1c),
             );
         }
-        for (i, (b, t)) in [(p.yes, a.yes), (p.no, "Cancel")].into_iter().enumerate() {
+        for (i, (b, t)) in [(p.yes, a.yes), (p.no, a.no)].into_iter().enumerate() {
             let over = b.contains(self.mouse.0, self.mouse.1);
             let (fill, ink) = match (i, over) {
                 (0, false) => (rgb(0x2563eb), rgb(0xffffff)),

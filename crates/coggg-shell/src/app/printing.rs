@@ -20,12 +20,16 @@ impl BrowserApp {
         let sheet = paper.sheet_height();
         let was = page.styled.viewport_height;
         page.styled.viewport_height = sheet;
+        // Paper shows more than a window does.
+        let ratio = page.view.ratio;
+        page.view.ratio = ratio.max(coggg_browser::images::SVG_DENSITY as f32);
         let url = page.url.clone();
         let built =
             coggg_browser::crash::guard("laying the page out for paper", Some(&url), || {
                 coggg_engine::css::print_while(backgrounds, || page.render_to_show(width, &*fonts))
             });
         page.styled.viewport_height = was;
+        page.view.ratio = ratio;
         let r = built.ok()?;
         let doc = &page.styled.doc;
         let sheets = coggg_engine::paper::sheets(Some(doc), &r.layout, &r.styles, sheet);

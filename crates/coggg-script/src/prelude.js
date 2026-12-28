@@ -12,7 +12,7 @@
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect", "rects",
     "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "style", "supports", "store", "scrollRange", "holder", "hits", "scrolledIn", "scrollLeft", "setScrollLeft", "scrollAcross", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
-    "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "switched", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx", "film", "worlds", "anim", "shadow", "rootIn", "hostOf", "slotOf", "top", "attached", "components", "full", "files", "pick", "allowed", "space", "editing", "caretBox", "textBoxes", "caretAt", "caretStep", "wordAt"]) {
+    "object", "isObject", "dropObject", "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "switched", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx", "film", "worlds", "anim", "shadow", "rootIn", "hostOf", "slotOf", "top", "attached", "components", "full", "files", "pick", "allowed", "space", "editing", "caretBox", "textBoxes", "caretAt", "caretStep", "wordAt"]) {
     nat[k] = G["__c_" + k];
     delete G["__c_" + k];
   }
@@ -20,8 +20,8 @@
   const { then } = Promise.prototype, { apply } = Reflect;
   const settled = Object.defineProperty(Promise.resolve(), "constructor", { value: undefined });
   const microtask = (f) => { apply(then, settled, [() => { try { f(); } catch (e) { reportError(e); } }]); };
-  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_standards: makeStandards, __c_motion: makeMotion, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL, __c_extension: makeExtension, __c_shadowed: makeShadow, __c_films: makeMedia, __c_captions: makeCaptions, __c_pieces: makePieces, __c_edit: makeEdit, __c_measure: makeMeasure, __c_credentials: makeCredentials, __c_webaudio: makeWebAudio, __c_webrtc: makeCalls } = G;
-  for (const k of ["streams", "net", "xpath", "more", "dom", "standards", "motion", "canvas", "workers", "idb", "windows", "service", "webgl", "extension", "shadowed", "films", "captions", "pieces", "edit", "measure", "credentials", "webaudio", "webrtc"]) delete G["__c_" + k];
+  const { __c_streams: makeStreams, __c_net: makeNet, __c_xpath: makeXPath, __c_more: makeMore, __c_dom: makeDom, __c_standards: makeStandards, __c_motion: makeMotion, __c_canvas: makeCanvas, __c_workers: makeWorkers, __c_idb: makeIdb, __c_windows: makeWindows, __c_service: makeService, __c_webgl: makeWebGL, __c_extension: makeExtension, __c_shadowed: makeShadow, __c_films: makeMedia, __c_captions: makeCaptions, __c_pieces: makePieces, __c_edit: makeEdit, __c_measure: makeMeasure, __c_credentials: makeCredentials, __c_webaudio: makeWebAudio, __c_webrtc: makeCalls, __c_svg: makeSvg } = G;
+  for (const k of ["streams", "net", "xpath", "more", "dom", "standards", "motion", "canvas", "workers", "idb", "windows", "service", "webgl", "extension", "shadowed", "films", "captions", "pieces", "edit", "measure", "credentials", "webaudio", "webrtc", "svg"]) delete G["__c_" + k];
   // Counts changes to the tree, for lists that follow it.
   let version = 0, onChange = null, stirring = false;
   // Ranges stay where they are while the tree changes around them: whoever
@@ -226,8 +226,19 @@
   const keyOf = (t) => {
     if (t === G || t === undefined || t === null) return "w";
     const id = t[ID];
-    return id === undefined ? t : id;
+    return id !== undefined ? id : t[HEARING] === hearing ? "w" : t;
   };
+  // Pages of one site can use each other. A node or window says here which
+  // page keeps its listeners, and events are known by the name of their kind,
+  // since each page has classes of its own.
+  const HEARING = Symbol.for("coggg.hearing"), KIND = Symbol.for("coggg.event");
+  const hearing = { add: null, remove: null, tell: null };
+  const elsewhere = (t) => {
+    if (t === G || t === undefined || t === null || t[ID] !== undefined) return null;
+    const h = t[HEARING];
+    return h === undefined || h === hearing ? null : h;
+  };
+  const isEvent = (e) => e instanceof Event || (e !== null && typeof e === "object" && typeof e[KIND] === "string");
 
   class Event {
     constructor(type, init) {
@@ -406,7 +417,7 @@
   }
   // ----------------------------------------------------------------- worlds
   const CLASSES = { Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, MessageEvent, SubmitEvent, HashChangeEvent, PopStateEvent };
-  const kindOf = new Map(Object.entries(CLASSES).map(([k, C]) => [C.prototype, k]));
+  for (const [k, C] of Object.entries(CLASSES)) Object.defineProperty(C.prototype, KIND, { value: k });
   const PLAIN = ["detail", "clientX", "clientY", "button", "buttons", "shiftKey", "ctrlKey", "altKey", "metaKey", "movementX", "movementY", "key", "code", "repeat", "keyCode", "charCode", "which", "location", "isComposing", "inputType", "pointerId", "pointerType", "isPrimary", "pressure", "deltaX", "deltaY", "deltaMode", "origin", "oldURL", "newURL"];
   // Tell the other worlds of an event: 1 if one of them prevented what
   // follows from it, 2 if nobody else is to hear of it.
@@ -414,8 +425,7 @@
     if (!foreign.has(ev.type)) return 0;
     const at = target === G ? -1 : target instanceof Node ? target[ID] : undefined;
     if (at === undefined) return 0;
-    let kind = "Event";
-    for (let p = Object.getPrototypeOf(ev); p; p = Object.getPrototypeOf(p)) { const k = kindOf.get(p); if (k) { kind = k; break; } }
+    const kind = ev[KIND];
     const l = [at, kind, ev.type, (ev.bubbles ? 1 : 0) | (ev.cancelable ? 2 : 0) | (ev.composed ? 4 : 0) | (ev.isTrusted ? 8 : 0) | (ev.defaultPrevented ? 16 : 0) | (ev.source === G ? 32 : 0)];
     for (const k of PLAIN) { const v = ev[k]; if (v !== undefined && v !== null && typeof v !== "object" && typeof v !== "function") l.push(k, v); }
     if (ev.relatedTarget instanceof Node) l.push("relatedTarget", ev.relatedTarget[ID]);
@@ -470,6 +480,8 @@
   class EventTarget {
     addEventListener(type, fn, opts) {
       if (!fn) return;
+      const there = elsewhere(this);
+      if (there) return apply(there.add, this, [type, fn, opts]);
       const capture = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
       const once = !!(opts && typeof opts === "object" && opts.once);
       const signal = opts && typeof opts === "object" ? opts.signal : null;
@@ -484,20 +496,29 @@
       wait(type);
     }
     removeEventListener(type, fn, opts) {
+      const there = elsewhere(this);
+      if (there) return apply(there.remove, this, [type, fn, opts]);
       const capture = typeof opts === "boolean" ? opts : !!(opts && opts.capture);
       const entry = listeners.get(keyOf(this));
       if (!entry || !entry[type]) return;
       entry[type] = entry[type].filter((l) => !(l.fn === fn && l.capture === capture && (l.gone = true)));
     }
     dispatchEvent(ev) {
-      if (!(ev instanceof Event)) throw new TypeError("dispatchEvent: an event is needed");
+      if (!isEvent(ev)) throw new TypeError("dispatchEvent: an event is needed");
+      const there = elsewhere(this);
+      if (there) return apply(there.tell, this, [ev]);
       if (ev.eventPhase !== 0 || ev._begun === false) throw new DOMException("The event is being told already, or was never begun", "InvalidStateError");
       ev.isTrusted = false;
-      // Often called without `window.`.
-      const me = this ?? G;
-      if (ev.type === "click" && me instanceof Element && ev instanceof MouseEvent) return clickOn(me, ev);
+      // Often called without `window.`, or by way of a frame.
+      const me = keyOf(this) === "w" ? G : this;
+      if (ev.type === "click" && me instanceof Element && /^(Mouse|Pointer)Event$/.test(ev[KIND])) return clickOn(me, ev);
       return dispatchEvent(me, ev);
     }
+  }
+  {
+    const { addEventListener: add, removeEventListener: remove, dispatchEvent: tell } = EventTarget.prototype;
+    Object.freeze(Object.assign(hearing, { add, remove, tell }));
+    Object.defineProperty(G, HEARING, { value: hearing });
   }
 
   class Window extends EventTarget {
@@ -636,6 +657,7 @@
     replaceWith(...a) { const p = wrap(nat.parent(this[ID])); if (!p) return; const l = this._nodes(a); let next = wrap(nat.near(this[ID], 2)); while (next && l.includes(next)) next = wrap(nat.near(next[ID], 2)); if (!l.includes(this)) basic.remove.call(this); putIn(p, l, next); }
     replaceChildren(...a) { for (const c of nat.children(this[ID])) basic.remove.call(wrap(c)); putIn(this, this._nodes(a), null); }
   }
+  Object.defineProperty(Node.prototype, HEARING, { value: hearing });
   for (const [k, v] of Object.entries({ ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, CDATA_SECTION_NODE: 4, PROCESSING_INSTRUCTION_NODE: 7, ATTRIBUTE_NODE: 2, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11,
     DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16 })) {
     Node[k] = v; Node.prototype[k] = v;
@@ -1194,11 +1216,8 @@
   }
   class HTMLUnknownElement extends HTMLElement {}
   class SVGElement extends Element {
-    get className() { const el = this; return { get baseVal() { return el.getAttribute("class") || ""; }, set baseVal(v) { el.setAttribute("class", v); }, get animVal() { return this.baseVal; }, toString() { return this.baseVal; } }; }
-    get ownerSVGElement() { return this.closest("svg"); }
     getBBox() { const r = rectOf(this); return { x: 0, y: 0, width: r.width, height: r.height }; }
     getTotalLength() { return 0; }
-    createSVGRect() { return { x: 0, y: 0, width: 0, height: 0 }; }
   }
   // A class for each kind of SVG element, as pages look for some by name.
   const svgClasses = {}, svgByTag = new Map();
@@ -1474,8 +1493,8 @@
     get referrer() { return this[ID] === 0 ? nat.env("referrer") || "" : ""; }
     get domain() { return location.hostname; }
     get defaultView() { return this[ID] === 0 ? G : null; }
-    get visibilityState() { return this[ID] === 0 ? "visible" : "hidden"; }
-    get hidden() { return this[ID] !== 0; }
+    get visibilityState() { return this.hidden ? "hidden" : "visible"; }
+    get hidden() { return this[ID] !== 0 || nat.env("away"); }
     get compatMode() { return "CSS1Compat"; }
     get characterSet() { return "UTF-8"; }
     get forms() { return keep(3, this, () => liveElements(() => nat.qsa(this[ID], "form"))); }
@@ -1521,7 +1540,12 @@
         if (i >= 0) b.prepend(...written.nodes.slice(i));
       }
       const whole = (written.text.match(/<\/script\s*>/gi) || []).length;
-      if (whole > written.ran) { const from = written.ran; written.ran = whole; startScripts(written.nodes, from, whole); }
+      if (whole > written.ran) {
+        const w = written;
+        w.whole = whole;
+        // Its nodes are other ones after each piece.
+        if (!turns.includes(w.turn)) startTurn((w.turn = { shift: () => (w.ran < w.whole ? scriptsIn(w.nodes)[w.ran++] : null) }));
+      }
     }
     writeln(...s) { this.write(...s, "\n"); }
     // A page that is there already gets to be another one. Mostly done to the
@@ -1537,6 +1561,8 @@
     close() {
       if (this[ID] !== 0 || !opened) return;
       if (!opened.text) this.write("");
+      // Its scripts come first.
+      if (keeper !== null || turns.length) { opened.closing = true; return; }
       opened = null;
       this.readyState = "complete";
       addTimer(() => {
@@ -1552,14 +1578,40 @@
   let written = null, opened = null;
   const following = (n) => { const l = []; while ((n = n.nextSibling)) l.push(n); return l; };
   // Markup's own scripts don't run; new copies of them do.
-  function startScripts(nodes, from, to) {
-    const found = nodes.flatMap((n) => (n.nodeType !== 1 ? [] : n.localName === "script" ? [n] : [...n.querySelectorAll("script")]));
-    for (const old of found.slice(from || 0, to)) {
-      const s = document.createElement("script");
+  const scriptsIn = (nodes) => nodes.flatMap((n) => (n.nodeType !== 1 ? [] : n.localName === "script" ? [n] : [...n.querySelectorAll("script")]));
+  // They run one after the other: a script that comes from a file keeps those
+  // written after it waiting. `turns` gives what is left, `awaited` are the
+  // elements whose files are on their way, `keeper` is the one that keeps
+  // the others.
+  const turns = [], awaited = new Set();
+  let keeper = null;
+  function startScripts(nodes, from) { startTurn(scriptsIn(nodes).slice(from || 0)); }
+  function startTurn(list) {
+    // What a script writes comes before what follows the script.
+    if (keeper !== null && document.currentScript === wrap(keeper)) keeper = null;
+    if (keeper !== null) { turns.push(list); return; }
+    turns.unshift(list);
+    runTurns(turns.length - 1);
+  }
+  function runTurns(until) {
+    while (keeper === null && turns.length > until) {
+      const old = turns[0].shift();
+      if (!old) { turns.shift(); continue; }
+      if (!old.parentNode) continue;
+      const s = document.createElement("script"), attr = (k) => nat.getAttr(s[ID], k);
       for (const a of nat.attrNames(old[ID])) nat.setAttr(s[ID], a, nat.getAttr(old[ID], a));
       s.textContent = old.textContent;
-      if (old.parentNode) old.parentNode.replaceChild(s, old);
+      const waits = attr("src") !== null && attr("async") === null && attr("defer") === null && attr("nomodule") === null && /^\s*((text|application)\/(x-)?(java|ecma)script|text\/jscript|)\s*$/i.test(attr("type") || "");
+      if (waits && old.isConnected) { keeper = s[ID]; awaited.add(keeper); }
+      old.parentNode.replaceChild(s, old);
     }
+    if (keeper === null && !turns.length && opened && opened.closing) document.close();
+  }
+  // The file of a written script is here and has run, or won't come.
+  function fileCame(id) {
+    if (!awaited.delete(id)) return;
+    if (keeper === id) keeper = null;
+    runTurns(0);
   }
   // Walking the tree.
   const NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_FRAGMENT: 1024 };
@@ -2072,8 +2124,8 @@
   class Observer { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
   Observer.supportedEntryTypes = [];
 
-  URL.createObjectURL = (b) => { if (media.pieces.isSource(b)) return media.pieces.addressOf(b); if (!(b instanceof Blob)) throw new TypeError("The parameter is not a Blob"); return net.dataURL(b); };
-  URL.revokeObjectURL = (u) => { media.objects.delete(String(u)); };
+  URL.createObjectURL = (b) => { if (media.pieces.isSource(b)) return media.pieces.addressOf(b); if (!(b instanceof Blob)) throw new TypeError("The parameter is not a Blob"); return nat.object(b.type, net.bytesOf(b)); };
+  URL.revokeObjectURL = (u) => { u = String(u); if (!media.objects.delete(u)) nat.dropObject(u); };
 
   // Things that go on in the background, by number, and who hears of them.
   const background = new Map();
@@ -2081,7 +2133,7 @@
   const begin = (kind, hear, ...values) => { const id = ++lastAsk; background.set(id, hear); nat.ask(kind, id, ...values); return id; };
   let uncaught = null;
   const crew = makeWorkers(nat, { ID, EventTarget, Event, MessageEvent, ErrorEvent, DOMException, Blob, File, bytesOf: net.bytesOf, handlersOf: net.handlersOf, dispatchEvent, addTimer, background, begin, resolve, out, reportError, copyOf: (v, o) => copyOf(v, o),
-    art: () => art, isOfPage: (v) => v instanceof Node || v instanceof EventTarget || v instanceof Event, usual,
+    art: () => art, isOfPage: (v) => v instanceof Node || v instanceof EventTarget || isEvent(v) || isAbroad(v), usual,
     handler: (types) => { for (const type of types) Object.defineProperty(G, "on" + type, handler(type)); }, onError: (f) => { uncaught = f; }, service: () => service, webgl: () => webgl,
     listens: (type) => { const entry = listeners.get(keyOf(G)); return !!(entry && entry[type] && entry[type].length) || typeof G["on" + type] === "function"; } });
   const { MessagePort } = crew;
@@ -2135,6 +2187,7 @@
   for (const k of ["insertBefore", "removeChild", "remove", "cloneNode", "contains"]) basic[k] = Node.prototype[k];
   const motion = makeMotion(nat, { ID, G, wrap, Element, Event, EventTarget, DOMException, Document, document, dispatchEvent, handlersOf: net.handlersOf, reportError, microtask, events: more.api });
   const measure = makeMeasure(nat, { ID, G, wrap, document, Element, HTMLElement, Document, ShadowRoot, Event, DOMRect: more.api.DOMRect, dispatchEvent, addTimer, clearTimer, out, shadow, requestAnimationFrame: motion.requestAnimationFrame });
+  const drawn = makeSvg(nat, { SVGElement, classes: svgClasses, SVGUnitTypes: class SVGUnitTypes { constructor() { throw new TypeError("Illegal constructor"); } }, Element, DOMException, DOMMatrix: dom.api.DOMMatrix, DOMMatrixReadOnly: dom.api.DOMMatrixReadOnly, DOMPoint: more.api.DOMPoint, DOMPointReadOnly: more.api.DOMPointReadOnly, DOMRect: more.api.DOMRect, rectOf, cssIdent, css: (el, p) => nat.computed(el[ID], p) || "", selection: () => dom.selection });
   const art = makeCanvas(nat, { ID, HTMLCanvasElement, HTMLImageElement, DOMException, DOMMatrix: dom.api.DOMMatrix, ImageData: more.api.ImageData, Blob, bytesOf: net.bytesOf, EventTarget, addTimer,
     filmOf: (o) => media.pictureOf(o), rightToLeft: (el) => nat.computed(el[ID], "direction") === "rtl", moreContexts: (...a) => webgl.context(...a) });
   const media = makeMedia(nat, { calls: () => calls, ID, wrap, document, Event, EventTarget, DOMException, dispatchEvent, addTimer, microtask, background, URL, baseURL, classes: plainClasses, handlersOf: net.handlersOf, matchMedia, reportError, Blob, pieces: (o) => makePieces(nat, { ID, Event, EventTarget, DOMException, dispatchEvent, addTimer, handlersOf: net.handlersOf, unique: () => crypto.randomUUID(), origin: () => nat.env("origin") || "null", ...o }), captions: (o) => makeCaptions(nat, { ID, wrap, document, Event, EventTarget, DOMException, dispatchEvent, addTimer, clearTimer, microtask, URL, baseURL, classes: plainClasses, handlersOf: net.handlersOf, fetch: net.api.fetch, ...o }), get performance() { return performance; } });
@@ -2204,7 +2257,7 @@
       }
       if (v instanceof Map) { const o = keep(new Map()); for (const [k, x] of [...v]) o.set(copy(k), copy(x)); return o; }
       if (v instanceof Set) { const o = keep(new Set()); for (const x of [...v]) o.add(copy(x)); return o; }
-      if (v instanceof Node || v instanceof EventTarget || v instanceof Event || v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof WeakRef || v === G || /^(Generator|AsyncGenerator|Response|Request|Headers|ReadableStream)$/.test(tag)) throw no("A " + tag);
+      if (v instanceof Node || v instanceof EventTarget || isEvent(v) || isAbroad(v) || v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof WeakRef || v === G || /^(Generator|AsyncGenerator|Response|Request|Headers|ReadableStream)$/.test(tag)) throw no("A " + tag);
       const o = keep(Array.isArray(v) ? new Array(v.length) : {});
       for (const k of Object.keys(v)) o[k] = copy(v[k]);
       return o;
@@ -2270,10 +2323,18 @@
   let notes = [];
   class PerformanceEntry { constructor(entryType, name, startTime, duration, detail) { Object.assign(this, { name, entryType, startTime, duration, detail }); } toJSON() { return { ...this }; } }
   const noted = (e) => { notes.push(e); if (notes.length > 10000) notes = notes.slice(-5000); return e; };
-  const at = (v, usual) => { if (v === undefined) return usual; if (typeof v === "number") return v; const m = notes.findLast((e) => e.entryType === "mark" && e.name === String(v)); if (!m) throw new DOMException("There is no mark called " + v, "SyntaxError"); return m.startTime; };
+  // When the page came to be, step by step. What isn't known apart was at the
+  // beginning; 0 is what hasn't happened.
+  const times = { navigationStart: Date.now() };
+  for (const k of ["fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "requestStart", "responseStart", "responseEnd", "domLoading"]) times[k] = times.navigationStart;
+  for (const k of ["unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd", "secureConnectionStart", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"]) times[k] = 0;
+  const step = (k) => { times[k] = Math.round(times.navigationStart + nat.env("now")); };
+  // Marks go by their names, and so do those steps.
+  const stepAt = (k) => { if (k === "navigationStart") return 0; if (!times[k]) throw new DOMException(k + " has not happened", "InvalidAccessError"); return times[k] - times.navigationStart; };
+  const at = (v, usual) => { if (v === undefined) return usual; if (typeof v === "number") return v; if (Object.hasOwn(times, v)) return stepAt(v); const m = notes.findLast((e) => e.entryType === "mark" && e.name === String(v)); if (!m) throw new DOMException("There is no mark called " + v, "SyntaxError"); return m.startTime; };
   let began;
   const performance = Object.assign(new EventTarget(), {
-    now: () => nat.env("now"), timing: { navigationStart: Date.now() }, navigation: { type: 0 },
+    now: () => nat.env("now"), timing: times, navigation: { type: 0 },
     mark: (n, o) => noted(new PerformanceEntry("mark", String(n), o && o.startTime !== undefined ? o.startTime : nat.env("now"), 0, (o && o.detail) ?? null)),
     measure(n, a, b) {
       const o = a && typeof a === "object" ? a : { start: a, end: b }, now = nat.env("now");
@@ -2390,7 +2451,7 @@
     SVGElement, ...svgClasses, Attr, Text, Comment, CharacterData, Document, HTMLDocument: Document, XMLDocument: Document, DocumentType, DocumentFragment, ShadowRoot, EventTarget, NodeList, HTMLCollection, NamedNodeMap,
     Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, SubmitEvent, HashChangeEvent, PopStateEvent, MessageEvent, StorageEvent,
     ErrorEvent, CloseEvent, PromiseRejectionEvent, ...more.api, ...clip.api,
-    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...motion.api, ...art.api, ...idb.api, ...passkeys.api, ...tunes.api, ...calls.api, ...service.api, ...media.api, caches: service.caches, TreeWalker, NodeFilter, ...standards.api,
+    ...ruleClasses, CSSStyleDeclaration, DOMException, DOMParser, XMLSerializer, ...dom.api, ...motion.api, ...art.api, ...idb.api, ...passkeys.api, ...tunes.api, ...calls.api, ...service.api, ...media.api, ...drawn.api, caches: service.caches, TreeWalker, NodeFilter, ...standards.api,
     CSS: { escape: cssIdent, supports: (p, v) => v === undefined ? nat.supports("", String(p)) || nat.supports("", "(" + p + ")") : nat.supports(String(p), String(v)) },
     DOMTokenList, Storage, URL, URLSearchParams, AbortController, AbortSignal, ...streams.api, ...net.api, ...xpath, WebSocket,
     MutationObserver, WebKitMutationObserver: MutationObserver, PerformanceObserver: Observer,
@@ -2489,8 +2550,9 @@
     if (!written) return;
     const w = written;
     written = null;
-    startScripts(w.nodes, w.ran);
+    if (turns.includes(w.turn)) w.whole = Infinity; else startScripts(w.nodes, w.ran);
   });
+  hidden("__coggg_keeps", () => keeper !== null);
   hidden("__coggg_wrap", wrap);
   // Scripts of an extension came to the page: `now` is what they are here,
   // `kinds` what others wait for.
@@ -2529,19 +2591,30 @@
   hidden("__coggg_already", () => { document.readyState = "complete"; });
   telling("__coggg_ready", () => {
     document.readyState = "interactive";
+    step("domInteractive");
     if (crossing) nat.worlds("state", "interactive");
     dispatchEvent(document, new Event("readystatechange"));
+    step("domContentLoadedEventStart");
     dispatchEvent(document, new Event("DOMContentLoaded", { bubbles: true }));
+    step("domContentLoadedEventEnd");
   });
   // The first pictures of films belong to the page like others do.
   telling("__coggg_loaded", () => media.once(() => {
     document.readyState = "complete";
+    step("domComplete");
     if (crossing) nat.worlds("state", "complete");
     dispatchEvent(document, new Event("readystatechange"));
+    step("loadEventStart");
     dispatchEvent(G, new Event("load"));
+    step("loadEventEnd");
     dispatchEvent(G, new Event("pageshow"));
   }));
-  telling("__coggg_dispatch", (id, type, key, x, y, mods, button, buttons, dx, dy, code, repeat, detail) => {
+  telling("__coggg_dispatch", (id, type, ...a) => {
+    const r = happens(id, type, ...a);
+    if (awaited.size && /^(load|error)$/.test(type)) fileCame(id);
+    return r;
+  });
+  const happens = (id, type, key, x, y, mods, button, buttons, dx, dy, code, repeat, detail) => {
     version++;
     let target = wrap(id);
     if (!target) return false;
@@ -2585,7 +2658,7 @@
     else if (type === "submit") ev = new SubmitEvent(type, { ...init, submitter: key === "" ? null : wrap(Number(key)) });
     else ev = new Event(type, init);
     return tell(ev);
-  });
+  };
   // The mouse is over an element now (or over none): what it left and came
   // to are told first.
   telling("__coggg_pointer", (id, x, y, mods, buttons, dx, dy) => {
@@ -2652,7 +2725,7 @@
     }
   });
   hidden("__coggg_frame", (now, notes) => { endTurn(); motion.frame(now, notes); nat.drain(); endTurn(); });
-  hidden("__coggg_wantsFrame", () => motion.wants());
+  hidden("__coggg_wantsFrame", () => motion.wants() | (interest.has("animationiteration") ? 8 : 0));
   hidden("__coggg_busy", () => ready.length > 0 || later.length > 0);
   hidden("__coggg_nextTimer", () => {
     return ready.length || later.length ? 0 : timers.length ? timers[0].due : -1;
@@ -2713,13 +2786,15 @@
     current();
     movedWithin(oldURL, nat.env("url"));
   });
+  // Its tab is shown now, or another one is.
+  telling("__coggg_away", () => { dispatchEvent(document, new Event("visibilitychange", { bubbles: true })); });
   telling("__coggg_windowEvent", (type) => {
     more.moved(type);
     dispatchEvent(windowTargets(type)[0], new Event(type, { bubbles: type === "scroll" }));
     if (type === "scroll") measure.scrolled([-1]);
   });
   hidden("__coggg_listens", (id, type) => {
-    if (foreign.has(type) || nat.getAttr(id, "on" + type) !== null) return true;
+    if (foreign.has(type) || awaited.has(id) || nat.getAttr(id, "on" + type) !== null) return true;
     const el = wrap(id), entry = listeners.get(keyOf(el));
     return !!(entry && entry[type] && entry[type].length) || typeof el["on" + type] === "function";
   });

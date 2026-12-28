@@ -167,6 +167,35 @@ fn odd_drawings_are_harmless() {
 }
 
 #[test]
+fn a_large_drawing_has_the_pixels_that_the_window_shows() {
+    let mut p = page(&format!(
+        "<svg id=small viewBox='0 0 10 10' width=20 height=20>{SQUARE}</svg>
+         <svg id=large viewBox='0 0 10 10' width=400 height=300>{SQUARE}</svg>
+         <div style='transform: scale(2)'><svg id=grown viewBox='0 0 10 10' width=400 height=300>{SQUARE}</svg></div>"
+    ));
+    let wide = |p: &Page| ["small", "large", "grown"].map(|i| drawing(p, i).width);
+    p.render_to_show(1000.0, &FixedMeasurer);
+    assert_eq!(wide(&p), [40, 400, 800]);
+    // On a screen with two pixels for each it is drawn again, once.
+    p.view.ratio = 2.0;
+    let r = p.render(1000.0, &FixedMeasurer);
+    assert!(!p.fits(&r));
+    assert!(p.fits(&r));
+    assert_eq!(wide(&p), [40, 800, 800]);
+}
+
+#[test]
+fn backgrounds_are_those_for_the_width_of_the_window() {
+    let p = page(
+        "<style>#a { background: url(small.png) } @media (min-width: 1300px) { #a { background: url(large.png) } }</style><div id=a>x</div>",
+    );
+    let planned = |p: &Page| plan_images(p).0.backgrounds[&node(p, "a")].src.clone();
+    assert_eq!(planned(&p), "small.png");
+    p.render(1400.0, &FixedMeasurer);
+    assert_eq!(planned(&p), "large.png");
+}
+
+#[test]
 fn data_backgrounds_load() {
     let mut p = page(
         "<style>#a { width: 10px; height: 10px; background-color: red;

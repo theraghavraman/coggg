@@ -323,18 +323,21 @@ impl Due<'_> {
     }
 }
 
+/// Where what it hands down is from. Which declaration doesn't matter, only
+/// that it is one of the element's own.
+fn inherited_from(s: &NodeStyle) -> impl Iterator<Item = (Property, Option<Source>)> + '_ {
+    let handed = s.sources.iter().filter(|(p, _)| p.inherited());
+    handed.map(|(p, s)| match s {
+        Source::Declared(_) => (p, None),
+        s => (p, Some(s)),
+    })
+}
+
 /// Whether what an element hands down is the same.
 fn same_for_children(a: &NodeStyle, b: &NodeStyle) -> bool {
     a.computed == b.computed
         && (Arc::ptr_eq(&a.custom, &b.custom) || a.custom == b.custom)
-        && a.sources.iter().zip(&b.sources).all(|((p, x), (_, y))| {
-            // Which declaration it is doesn't matter, but where it is.
-            let at = |s: &Source| match s {
-                Source::Declared(_) => None,
-                s => Some(*s),
-            };
-            !p.inherited() || at(x) == at(y)
-        })
+        && inherited_from(a).eq(inherited_from(b))
 }
 
 fn same_sheets(a: &OwnSheets, b: &OwnSheets) -> bool {
@@ -354,7 +357,7 @@ pub(crate) fn again(
     boxes: Boxes,
     changes: Vec<Change>,
     (was, is): (&Around, &Around),
-    font: &dyn Fn(&mut ComputedStyle),
+    font: &dyn Fn(&mut Arc<ComputedStyle>),
 ) -> Option<(Styles, Vec<NodeId>)> {
     if !before.ready.as_ref().is_some_and(|r| Arc::ptr_eq(r, ready)) {
         return None;
@@ -494,6 +497,8 @@ pub(crate) fn again(
     let mut moving = before.moving.clone();
     let mut fresh: HashSet<NodeId> = HashSet::new();
     let mut other_rem = false;
+    // Animations in what is shown again begin anew.
+    let mut woken: HashSet<NodeId> = HashSet::new();
     let reslotted = !hosts.is_empty();
     while let Some((d, list)) = queue.pop_first() {
         let mut next: Vec<(NodeId, bool)> = Vec::new();
@@ -515,9 +520,10 @@ pub(crate) fn again(
                         && !came.contains(&id)
                         && !cascade.asks_boxes
                         && !moved.contains(&id)
+                        && !woken.contains(&id)
                         && around.is_none_or(|p| !fresh.contains(&p))
-                        && o.matched == found.0
-                        && o.inactive == found.1
+                        && *o.matched == *found.0
+                        && *o.inactive == *found.1
                         && same_sheets(&o.own, &found.2)
                         && !moving.contains(&id)
                         && !looked.contains_key(&id)
@@ -529,7 +535,7 @@ pub(crate) fn again(
                     let from = looked.get(&id).map(|l| &*l.1).or(old.as_deref());
                     let mut new = cascade.work_out(doc, id, found, &up, from);
                     font(&mut new.computed);
-                    if let Some(b) = new.base.as_deref_mut() {
+                    if let Some(b) = &mut new.base {
                         font(b);
                     }
                     match new.base.is_some() {
@@ -543,6 +549,16 @@ pub(crate) fn again(
                             .as_ref()
                             .is_some_and(|v| v.container.is_some())
                     };
+                    let nothing = |s: &NodeStyle| s.computed.display == Display::None;
+                    if before.live && old.as_deref().is_some_and(nothing) && !nothing(&new) {
+                        for n in doc.flat_descendants(id) {
+                            let s = nodes[n.0].as_deref();
+                            if n != id && s.is_some_and(|s| motion::asks(&s.computed)) {
+                                woken.insert(n);
+                                put(&mut queue, n, false);
+                            }
+                        }
+                    }
                     if !kept {
                         follow |= holds(&new) || old.as_ref().is_some_and(|o| holds(o));
                         // A container rule can ask for any custom property.

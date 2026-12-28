@@ -1,6 +1,6 @@
 //! Text measurement. Layout only needs advance widths and vertical metrics,
 //! so it talks to fonts through [`TextMeasurer`]. [`FontSet`] measures with
-//! the bundled Liberation faces via `fontdue` (the same faces the shell
+//! the bundled Liberation faces (the same faces the shell
 //! rasterizes); [`FixedMeasurer`] is a deterministic stand-in for tests.
 
 use std::cell::{OnceCell, RefCell};
@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::face::Letters;
+use crate::fontfile::{self, Ranges};
 use crate::shape::{self, Shaper, Word};
 use crate::webfont::{self, Cut, Glyph, Seg, WebFont, WEB_FACES};
 
@@ -172,7 +174,7 @@ pub const SYMBOL_FACE: usize = BUNDLED_FACES - 1;
 /// at most once. Set `COGGG_FONT_DIRS` to a list of folders to search
 /// instead, or `COGGG_NO_SYSTEM_FONTS=1` to use only the bundled faces.
 pub struct FontSet {
-    faces: [OnceCell<fontdue::Font>; BUNDLED_FACES],
+    faces: [OnceCell<Letters>; BUNDLED_FACES],
     advances: RefCell<HashMap<(usize, char), f32>>,
     fallback: RefCell<Fallback>,
     web: RefCell<WebCache>,
@@ -204,7 +206,7 @@ struct WebCache {
 #[derive(Default)]
 struct Fallback {
     /// Loaded fallback faces; face id = BUNDLED_FACES + index.
-    fonts: Vec<Rc<fontdue::Font>>,
+    fonts: Vec<Rc<Letters>>,
     /// Display names of the loaded faces, for the inspector.
     names: Vec<String>,
     /// Font files to consider, best first (listed on first use).
@@ -214,8 +216,6 @@ struct Fallback {
     /// Coverage of every face read so far: (file, index in collection,
     /// sorted codepoint ranges, loaded face id if loaded).
     index: Vec<Coverage>,
-    /// Files whose outlines were asked for.
-    files: HashMap<PathBuf, Rc<Vec<u8>>>,
     /// Characters already resolved: face id, or None if no font has it.
     resolved: HashMap<(usize, char), Option<usize>>,
 }
@@ -223,7 +223,7 @@ struct Fallback {
 struct Coverage {
     path: PathBuf,
     collection_index: u32,
-    ranges: Vec<(u32, u32)>,
+    ranges: Ranges,
     loaded: Option<usize>,
 }
 
@@ -237,13 +237,13 @@ impl Coverage {
 
 /// Face of a glyph: a bundled face or a shared fallback face.
 pub enum FaceRef<'a> {
-    Bundled(&'a fontdue::Font),
-    Fallback(Rc<fontdue::Font>),
+    Bundled(&'a Letters),
+    Fallback(Rc<Letters>),
 }
 
 impl std::ops::Deref for FaceRef<'_> {
-    type Target = fontdue::Font;
-    fn deref(&self) -> &fontdue::Font {
+    type Target = Letters;
+    fn deref(&self) -> &Letters {
         match self {
             FaceRef::Bundled(f) => f,
             FaceRef::Fallback(f) => f,
@@ -379,32 +379,14 @@ fn rank(path: &Path) -> (usize, usize, String) {
     (pref, styled, name)
 }
 
-fn coverage_of(face: &ttf_parser::Face) -> Vec<(u32, u32)> {
-    let mut cps: Vec<u32> = Vec::new();
-    if let Some(cmap) = face.tables().cmap {
-        for st in cmap.subtables {
-            if st.is_unicode() {
-                st.codepoints(|cp| cps.push(cp));
-            }
-        }
-    }
-    cps.sort_unstable();
-    cps.dedup();
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for cp in cps {
-        match ranges.last_mut() {
-            Some(r) if r.1 + 1 == cp => r.1 = cp,
-            _ => ranges.push((cp, cp)),
-        }
-    }
-    ranges
-}
-
 /// Where a room's fonts come from (3.4): it may not read the computer's
 /// files itself, so the window lists and reads them.
 pub trait FontSource: Send + Sync {
     fn list(&self) -> Vec<PathBuf>;
-    fn read(&self, path: &Path) -> Option<Vec<u8>>;
+    /// See [`fontfile::font`].
+    fn read(&self, path: &Path, index: u32) -> Option<Vec<u8>>;
+    /// See [`fontfile::coverage`].
+    fn coverage(&self, path: &Path) -> Vec<(u32, Ranges)>;
 }
 
 static FONT_SOURCE: std::sync::OnceLock<Box<dyn FontSource>> = std::sync::OnceLock::new();
@@ -426,13 +408,6 @@ pub fn system_font_files() -> Vec<PathBuf> {
         }
     }
     files
-}
-
-fn read_font_file(path: &Path) -> Option<Vec<u8>> {
-    match FONT_SOURCE.get() {
-        Some(s) => s.read(path),
-        None => std::fs::read(path).ok(),
-    }
 }
 
 impl Fallback {
@@ -457,12 +432,11 @@ impl Fallback {
             return Some(id);
         }
         let entry = &self.index[i];
-        let bytes = read_font_file(&entry.path)?;
-        let settings = fontdue::FontSettings {
-            collection_index: entry.collection_index,
-            ..Default::default()
+        let file = match FONT_SOURCE.get() {
+            Some(s) => s.read(&entry.path, entry.collection_index),
+            None => fontfile::font(&entry.path, entry.collection_index),
         };
-        let font = fontdue::Font::from_bytes(bytes, settings).ok()?;
+        let font = Letters::new(shape::Bytes::File(Rc::new(file?)), 0)?;
         let name = entry
             .path
             .file_stem()
@@ -524,22 +498,22 @@ impl Fallback {
     /// Read what a file has; the entry that has `c`, if one does.
     fn probe(&mut self, i: usize, path: &Path, c: char) -> Option<usize> {
         self.probed[i] = true;
-        let data = read_font_file(path)?;
-        let n = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+        let all = match FONT_SOURCE.get() {
+            Some(s) => s.coverage(path),
+            None => fontfile::coverage(path),
+        };
         let mut hit = None;
-        for idx in 0..n.min(16) {
-            if let Ok(face) = ttf_parser::Face::parse(&data, idx) {
-                let cov = Coverage {
-                    path: path.to_path_buf(),
-                    collection_index: idx,
-                    ranges: coverage_of(&face),
-                    loaded: None,
-                };
-                if hit.is_none() && cov.has(c) {
-                    hit = Some(self.index.len());
-                }
-                self.index.push(cov);
+        for (idx, ranges) in all {
+            let cov = Coverage {
+                path: path.to_path_buf(),
+                collection_index: idx,
+                ranges,
+                loaded: None,
+            };
+            if hit.is_none() && cov.has(c) {
+                hit = Some(self.index.len());
             }
+            self.index.push(cov);
         }
         hit
     }
@@ -618,14 +592,13 @@ impl FontSet {
     }
 
     /// A bundled face, parsed on first use.
-    fn bundled(&self, id: usize) -> &fontdue::Font {
+    fn bundled(&self, id: usize) -> &Letters {
         self.faces[id].get_or_init(|| {
-            fontdue::Font::from_bytes(BUNDLED[id], fontdue::FontSettings::default())
-                .expect("bundled font parses")
+            Letters::new(shape::Bytes::Built(BUNDLED[id]), 0).expect("bundled font parses")
         })
     }
 
-    pub fn face(&self, font: &FontSpec) -> &fontdue::Font {
+    pub fn face(&self, font: &FontSpec) -> &Letters {
         self.bundled(font.face_index())
     }
 
@@ -700,10 +673,7 @@ impl FontSet {
     /// Room between `a` and `b`, both drawn by `face`, in px.
     fn kern(&self, face: usize, a: char, b: char, size: f32) -> f32 {
         if face < BUNDLED_FACES {
-            return self
-                .bundled(face)
-                .horizontal_kern(a, b, size)
-                .unwrap_or(0.0);
+            return self.bundled(face).kern(a, b) * size;
         }
         if face < WEB_FACES {
             return 0.0;
@@ -740,35 +710,7 @@ impl FontSet {
             let cut = self.cut(face);
             return cut.map(|k| k.draw(glyph, px)).unwrap_or_default();
         }
-        let (m, coverage) = self.face_by_id(face).rasterize_indexed(glyph, px);
-        // `fontdue` reads only the letters that stand for a character and
-        // those in `GSUB`. Fonts of macOS have joined ones in `morx`.
-        if coverage.is_empty() && glyph != 0 && face >= BUNDLED_FACES {
-            let drawn = self.file_of(face).and_then(|(file, index)| {
-                let f = ttf_parser::Face::parse(&file, index).ok()?;
-                webfont::draw(&f, glyph, px / f.units_per_em() as f32)
-            });
-            return drawn.unwrap_or_default();
-        }
-        Glyph {
-            x: m.xmin,
-            y: m.ymin,
-            width: m.width,
-            height: m.height,
-            coverage,
-        }
-    }
-
-    /// The file of a system font that is in use, read once more.
-    fn file_of(&self, face: usize) -> Option<(Rc<Vec<u8>>, u32)> {
-        let mut fb = self.fallback.borrow_mut();
-        let k = fb.index.iter().find(|k| k.loaded == Some(face))?;
-        let (path, index) = (k.path.clone(), k.collection_index);
-        let file = fb.files.entry(path.clone()).or_insert_with(|| {
-            let bytes = read_font_file(&path).unwrap_or_default();
-            Rc::new(bytes)
-        });
-        Some((file.clone(), index))
+        self.face_by_id(face).draw(glyph, px)
     }
 
     /// A letter's shape, in parts of the font's size, `y` upwards.
@@ -777,18 +719,7 @@ impl FontSet {
             let cut = self.cut(face);
             return cut.map(|k| k.outline(glyph)).unwrap_or_default();
         }
-        if face < BUNDLED_FACES {
-            let parsed = ttf_parser::Face::parse(BUNDLED[face], 0);
-            return parsed
-                .map(|f| webfont::outline(&f, glyph))
-                .unwrap_or_default();
-        }
-        let Some((file, index)) = self.file_of(face) else {
-            return Vec::new();
-        };
-        ttf_parser::Face::parse(&file, index)
-            .map(|f| webfont::outline(&f, glyph))
-            .unwrap_or_default()
+        self.face_by_id(face).outline(glyph)
     }
 
     /// The rules of a face.
@@ -804,8 +735,8 @@ impl FontSet {
         } else if face < BUNDLED_FACES {
             Shaper::new(shape::Bytes::Built(BUNDLED[face]), 0, None)
         } else {
-            let file = self.file_of(face);
-            file.and_then(|(f, i)| Shaper::new(shape::Bytes::File(f), i, None))
+            let file = self.face_by_id(face).file().cloned();
+            file.and_then(|f| Shaper::new(shape::Bytes::File(f), 0, None))
         };
         let made = made.map(Rc::new);
         self.shapers.borrow_mut().insert(face, made.clone());
@@ -855,7 +786,7 @@ impl FontSet {
         } else if face >= WEB_FACES {
             self.cut(face).map_or(0.5, |k| k.advance(c)) * REF_SIZE
         } else {
-            self.face_by_id(face).metrics(c, REF_SIZE).advance_width
+            self.face_by_id(face).advance(c) * REF_SIZE
         };
         self.advances.borrow_mut().insert((face, c), a);
         a
@@ -1132,15 +1063,10 @@ impl TextMeasurer for FontSet {
                 descent: descent * font.size,
             };
         }
-        match self.face(font).horizontal_line_metrics(font.size) {
-            Some(m) => VMetrics {
-                ascent: m.ascent,
-                descent: -m.descent,
-            },
-            None => VMetrics {
-                ascent: font.size * 0.8,
-                descent: font.size * 0.2,
-            },
+        let (ascent, descent) = self.face(font).heights();
+        VMetrics {
+            ascent: ascent * font.size,
+            descent: descent * font.size,
         }
     }
 }

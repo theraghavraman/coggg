@@ -133,10 +133,9 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
         );
     }
     // Background images and masks: resolved against the style sheet they came from
-    // (or the page), one request per address.
-    let styles = page
-        .styled
-        .styles_at(coggg_engine::style::DEFAULT_VIEWPORT_WIDTH);
+    // (or the page), one request per address. At the page's own width: at any
+    // other, each change by a script would be styled twice, and as a whole.
+    let styles = page.styled.styles_now();
     for &node in &index.live {
         let Some(bg) = styles
             .get(node)
@@ -160,7 +159,9 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
             base.join(bg.url.trim())
                 .map_err(|e| format!("\"{}\" is not a valid URL ({e})", bg.url))
                 .and_then(|u| match u.scheme() {
-                    "http" | "https" | "file" | "coggg" | crate::extensions::SCHEME => Ok(u),
+                    "http" | "https" | "blob" | "file" | "coggg" | crate::extensions::SCHEME => {
+                        Ok(u)
+                    }
                     s => Err(format!("images from \"{s}:\" addresses are not supported")),
                 })
         };
@@ -187,7 +188,7 @@ pub fn plan_images(page: &Page) -> (ImageSet, Vec<ImageRequest>) {
         );
     }
     // Inline <svg> elements are drawn right away: nothing to fetch.
-    crate::inline_svg::add_inline_svgs(doc, &styles, &page.images, &mut set);
+    crate::inline_svg::add_inline_svgs(doc, &styles, page.view.ratio, &page.images, &mut set);
     (set, requests)
 }
 
@@ -204,7 +205,7 @@ pub fn resolve_src(page: &Page, src: &str) -> Result<Url, String> {
         .join(src.trim())
         .map_err(|e| format!("the src \"{src}\" is not a valid URL ({e})"))?;
     match url.scheme() {
-        "http" | "https" | "file" | "coggg" | crate::extensions::SCHEME => Ok(url),
+        "http" | "https" | "blob" | "file" | "coggg" | crate::extensions::SCHEME => Ok(url),
         s => Err(format!("images from \"{s}:\" addresses are not supported")),
     }
 }
@@ -268,7 +269,7 @@ pub fn decode(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
         Some(ImageFormat::Jpeg) => decode_jpeg(bytes, limits),
         Some(ImageFormat::Gif) => decode_gif(bytes, limits),
         Some(ImageFormat::WebP) => decode_webp(bytes, limits),
-        Some(ImageFormat::Svg) => decode_svg(bytes, limits),
+        Some(ImageFormat::Svg) => decode_svg(bytes, limits, SVG_DENSITY),
         Some(ImageFormat::Avif) => {
             let s = crate::avif::decode(bytes, limits, &|w, h| check_dims(w, h, limits))?;
             let frame = AnimFrame {
@@ -793,7 +794,11 @@ pub const SVG_DENSITY: u32 = 2;
 
 /// Rasterize an SVG with `resvg`. Scripts, external files and embedded
 /// raster images are never loaded.
-fn decode_svg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
+pub(crate) fn decode_svg(
+    bytes: &[u8],
+    limits: &ImageLimits,
+    density: u32,
+) -> Result<RgbaImage, String> {
     use resvg::{tiny_skia, usvg};
     let mut opt = usvg::Options::default();
     // By default usvg opens files named by <image href>: never here.
@@ -816,9 +821,9 @@ fn decode_svg(bytes: &[u8], limits: &ImageLimits) -> Result<RgbaImage, String> {
     }
     let (cw, ch) = (cw as u32, ch as u32);
     check_dims(cw, ch, limits)?;
-    // Draw at 2× when that still fits the limits, else at 1×.
-    let density = if check_dims(cw * SVG_DENSITY, ch * SVG_DENSITY, limits).is_ok() {
-        SVG_DENSITY
+    // At 1× when more doesn't fit the limits.
+    let density = if check_dims(cw * density, ch * density, limits).is_ok() {
+        density
     } else {
         1
     };

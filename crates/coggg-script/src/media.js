@@ -197,7 +197,7 @@ globalThis.__c_films = (nat, page) => {
       this.failed = failed;
       if (url !== null && !object) {
         object = objects.get(bare(url)) || this.entry;
-        if (!object && /^blob:/i.test(url)) { failed("there is no such object"); return; }
+        if (!object && /^blob:/i.test(url) && !nat.isObject(url)) { failed("there is no such object"); return; }
       }
       let hash = "";
       try { hash = decodeURIComponent((url || "").split("#")[1] || ""); } catch (e) {}

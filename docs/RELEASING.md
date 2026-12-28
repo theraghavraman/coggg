@@ -10,7 +10,7 @@ attaches the three builds to it.
    they match) and in `packaging/linux/…metainfo.xml`, and write
    `CHANGELOG.md`. After changing dependencies, run `scripts/licenses.py`.
    If the JavaScript engine has a new version too, publish that first: push it to its
-   repository with the tag that `Cargo.toml` names (4.3.0 needs `v0.5.0`), then run
+   repository with the tag that `Cargo.toml` names (5.2.0 needs `v0.6.0`), then run
    `cargo update --workspace` here, so that `Cargo.lock` says where it is.
 2. Push to `main` and wait for the Build workflow to pass.
 3. On GitHub: Releases > Draft a new release. Create the tag `v` + the

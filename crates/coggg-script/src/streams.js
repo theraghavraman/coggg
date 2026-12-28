@@ -514,6 +514,36 @@ globalThis.__c_streams = function (nat, page) {
       return text;
     }
   }
+  // What is packed or unpacked beside the page is dropped with its stream.
+  const flows = new FinalizationRegistry((id) => nat.db("pack-drop", id));
+  const packing = (name, unpack) => class {
+    #t;
+    constructor(format) {
+      if (!arguments.length) throw new TypeError(name + " needs a format");
+      const got = nat.db("pack-new", String(format), unpack);
+      if (typeof got === "string") throw new RangeError(got.slice(got.indexOf("\n") + 1));
+      const flow = { id: got[0] };
+      if (flow.id === undefined) throw new TypeError(name + " doesn't know the format " + format);
+      const out = (c, r) => {
+        if (typeof r === "string") throw new TypeError(r.slice(r.indexOf("\n") + 1));
+        if (r[0] && r[0].length) c.enqueue(r[0]);
+      };
+      this.#t = new TransformStream({
+        transform(b, c) {
+          if (!ArrayBuffer.isView(b) && !(b instanceof ArrayBuffer)) throw new TypeError(name + " takes bytes");
+          b = viewOf(b);
+          for (let i = 0; i < b.length; i += 65536) out(c, nat.db("pack-give", flow.id, b.subarray(i, i + 65536)));
+        },
+        flush(c) { out(c, nat.db("pack-end", flow.id)); },
+      });
+      flows.register(flow, flow.id);
+    }
+    get readable() { return this.#t.readable; }
+    get writable() { return this.#t.writable; }
+    get [Symbol.toStringTag]() { return name; }
+  };
+  const CompressionStream = packing("CompressionStream", false), DecompressionStream = packing("DecompressionStream", true);
+  for (const [k, C] of Object.entries({ CompressionStream, DecompressionStream })) Object.defineProperty(C, "name", { value: k });
   class TextDecoderStream {
     #d; #t;
     constructor(label, o) {
@@ -556,7 +586,7 @@ globalThis.__c_streams = function (nat, page) {
     api: {
       ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, ReadableByteStreamController,
       WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController,
-      TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream,
+      TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream,
       CountQueuingStrategy: strategy("CountQueuingStrategy", (() => 1)), ByteLengthQueuingStrategy: strategy("ByteLengthQueuingStrategy", (c) => c.byteLength),
     },
     viewOf,

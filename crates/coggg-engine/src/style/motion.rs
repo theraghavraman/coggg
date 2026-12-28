@@ -133,6 +133,7 @@ pub(super) fn follow(
     id: NodeId,
     cs: &ComputedStyle,
     old: Option<&NodeStyle>,
+    up: &super::Up,
 ) {
     if cs.display == Display::None {
         return;
@@ -142,6 +143,11 @@ pub(super) fn follow(
         let motion = doc.motion.lock();
         !motion.anims.is_empty() && !motion.of(id).is_empty()
     };
+    if (had || !names.is_empty()) && in_nothing(doc, id, up) {
+        // What isn't shown doesn't move, and stops if it did.
+        doc.motion.lock().leave(id);
+        return;
+    }
     if had || !names.is_empty() {
         let list: Vec<Wanted> = names.iter().map(|w| w.0.clone()).collect();
         let frames = |name: &str| {
@@ -161,10 +167,33 @@ pub(super) fn follow(
         };
         doc.motion.lock().css(id, &list, &frames);
     }
-    transitions(doc, id, cs, old);
+    transitions(doc, id, cs, old, up);
 }
 
-fn transitions(doc: &Document, id: NodeId, cs: &ComputedStyle, old: Option<&NodeStyle>) {
+/// Whether something around the element has `display: none`.
+pub(super) fn in_nothing(doc: &Document, id: NodeId, up: &super::Up) -> bool {
+    let mut at = doc.flat_parent(id);
+    while let Some(n) = at {
+        if up(n).is_some_and(|s| s.computed.display == Display::None) {
+            return true;
+        }
+        at = doc.flat_parent(n);
+    }
+    false
+}
+
+/// Whether its style asks for animations.
+pub(super) fn asks(cs: &ComputedStyle) -> bool {
+    cs.drawn_text(Property::AnimationName).is_some()
+}
+
+fn transitions(
+    doc: &Document,
+    id: NodeId,
+    cs: &ComputedStyle,
+    old: Option<&NodeStyle>,
+    up: &super::Up,
+) {
     use Property as P;
     let long = cs.drawn_text(P::TransitionDuration).is_some()
         || cs.drawn_text(P::TransitionDelay).is_some();
@@ -216,7 +245,7 @@ fn transitions(doc: &Document, id: NodeId, cs: &ComputedStyle, old: Option<&Node
         }
     }
     drop(motion);
-    if !long || before == cs {
+    if !long || before == cs || in_nothing(doc, id, up) {
         return;
     }
     for p in P::ALL {
@@ -282,7 +311,7 @@ impl Compute for Values<'_> {
             return Some(value.trim().to_string());
         }
         let p = Property::from_name(property)?;
-        let mut scratch = cs.clone();
+        let mut scratch = (**cs).clone();
         let ctx = super::Ctx {
             parent: self.parent,
             root_font_size: self.root,

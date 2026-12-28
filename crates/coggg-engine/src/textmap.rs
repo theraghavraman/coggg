@@ -43,14 +43,16 @@ struct Line {
     frags: std::ops::Range<usize>,
 }
 
+const INSERTED: (u32, u32) = (u32::MAX, 0);
+
 /// One block's text.
 #[derive(Clone, Debug)]
 pub struct Run {
     pub key: NodeId,
     pub chars: Vec<char>,
-    /// Per char: (fragment, byte start, byte end); `None` for a character
-    /// inserted where a line wrapped.
-    origin: Vec<Option<(usize, usize, usize)>>,
+    /// Per char: its fragment, and the byte it begins at there; `INSERTED`
+    /// for a character inserted where a line wrapped. A page has many.
+    origin: Vec<(u32, u32)>,
     frags: Vec<Frag>,
     lines: Vec<Line>,
     pub top: f32,
@@ -164,7 +166,7 @@ fn collect(b: &LayoutBox, out: &mut Vec<Run>, w: &mut Walk) {
                 });
                 for (bi, c) in f.text.char_indices() {
                     run.chars.push(c);
-                    run.origin.push(Some((fi, bi, bi + c.len_utf8())));
+                    run.origin.push((fi as u32, bi as u32));
                 }
             }
             let end = run.chars.len();
@@ -180,11 +182,11 @@ fn collect(b: &LayoutBox, out: &mut Vec<Run>, w: &mut Walk) {
                 match line.end {
                     LineEnd::Hard => {
                         run.chars.push('\n');
-                        run.origin.push(None);
+                        run.origin.push(INSERTED);
                     }
                     LineEnd::Wrap | LineEnd::Last if end > start => {
                         run.chars.push(' ');
-                        run.origin.push(None);
+                        run.origin.push(INSERTED);
                     }
                     _ => {}
                 }
@@ -313,15 +315,13 @@ impl TextMap {
     fn offset_of(&self, ri: usize, fi: usize, bi: usize) -> usize {
         let run = &self.runs[ri];
         let mut last_end = None;
-        for (ci, o) in run.origin.iter().enumerate() {
-            if let Some((f, s, e)) = o {
-                if *f == fi {
-                    if *s == bi {
-                        return ci;
-                    }
-                    if *e == bi {
-                        last_end = Some(ci + 1);
-                    }
+        for (ci, ((f, from), c)) in run.origin.iter().zip(&run.chars).enumerate() {
+            if *f as usize == fi {
+                if *from as usize == bi {
+                    return ci;
+                }
+                if *from as usize + c.len_utf8() == bi {
+                    last_end = Some(ci + 1);
                 }
             }
         }
@@ -354,10 +354,15 @@ impl TextMap {
     ) -> Vec<Rect> {
         let run = &self.runs[ri];
         let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
-        for o in run.origin[s..e].iter().flatten() {
+        for ((fi, from), c) in run.origin[s..e].iter().zip(&run.chars[s..e]) {
+            if *fi == INSERTED.0 {
+                continue;
+            }
+            let (fi, from) = (*fi as usize, *from as usize);
+            let to = from + c.len_utf8();
             match pieces.last_mut() {
-                Some(p) if p.0 == o.0 => p.2 = o.2,
-                _ => pieces.push(*o),
+                Some(p) if p.0 == fi => p.2 = to,
+                _ => pieces.push((fi, from, to)),
             }
         }
         pieces
@@ -376,11 +381,9 @@ impl TextMap {
     /// The element holding char `offset` of run `ri` (for find results).
     pub(crate) fn owner_at(&self, ri: usize, offset: usize) -> Option<NodeId> {
         let run = &self.runs[ri];
-        run.origin[offset..]
-            .iter()
-            .flatten()
-            .next()
-            .map(|(fi, ..)| run.frags[*fi].owner)
+        let mut frags = run.origin[offset..].iter().map(|o| o.0);
+        let first = frags.find(|fi| *fi != INSERTED.0)?;
+        Some(run.frags[first as usize].owner)
     }
 
     /// The text between two positions, as it would be copied: runs joined

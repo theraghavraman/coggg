@@ -320,6 +320,23 @@ fn a_worker_works_while_the_page_goes_on() {
     assert!(!p.app.has_beside());
 }
 
+/// A worker that closes itself makes room for others.
+#[test]
+fn workers_come_and_go() {
+    let (mut p, _) = open(&format!("{ASK}<script>
+        const some = (n) => Promise.all(Array.from({{ length: n }}, () => new Promise((ok) => {{ const w = make('postMessage(1); close()'); w.onmessage = ok; w.onerror = () => say('none'); }})));
+        (async () => {{ for (let i = 0; i < 5; i++) await some(20); say('all'); }})();
+        </script>"));
+    p.becomes("l.join()", "all");
+    // The last of them may still be on its way out.
+    let until = Instant::now() + Duration::from_secs(10);
+    while p.app.has_beside() && Instant::now() < until {
+        p.app.mail().wait(Duration::from_millis(50));
+        p.eval("0");
+    }
+    assert!(!p.app.has_beside());
+}
+
 #[test]
 fn values_reach_a_worker_whole() {
     let (mut p, _) = open(&format!("{ASK}<script>

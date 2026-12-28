@@ -45,8 +45,10 @@ pub mod choice;
 pub mod css;
 pub mod display;
 pub mod dom;
+pub mod face;
 pub mod film;
 pub mod find;
+pub mod fontfile;
 pub mod forms;
 pub mod hit;
 pub mod html;
@@ -55,6 +57,7 @@ pub mod image;
 pub mod index;
 pub mod inspect;
 pub mod layout;
+pub mod objects;
 mod paint_control;
 pub mod paper;
 pub mod shadow;
@@ -63,6 +66,7 @@ pub mod style;
 pub mod text;
 pub mod textmap;
 pub mod top;
+pub mod unseen;
 pub mod validity;
 pub mod webfont;
 
@@ -316,13 +320,11 @@ impl StyledDocument {
     /// Give each element the page's font it asks for, as far as loaded.
     fn choose_fonts(&self, styles: &mut Styles) {
         if !self.fonts().is_empty() {
-            for s in styles.all_mut() {
-                self.choose_font(s);
-            }
+            styles.complete(|s| self.choose_font(s));
         }
     }
 
-    fn choose_font(&self, s: &mut style::ComputedStyle) {
+    fn choose_font(&self, s: &mut Arc<style::ComputedStyle>) {
         let mut fonts = self.fonts();
         if fonts.is_empty() {
             return;
@@ -330,6 +332,7 @@ impl StyledDocument {
         let named = s.font_names.iter().find(|n| fonts.has_family(n));
         let found = named.and_then(|n| fonts.font(n, s.font_weight, s.is_italic()));
         if let Some(f) = found {
+            let s = Arc::make_mut(s);
             s.web_font = f.id;
             s.normal_line = f.line();
         }
@@ -716,6 +719,11 @@ impl StyledDocument {
         styles
     }
 
+    /// Stage 2 at the width last rendered.
+    pub fn styles_now(&self) -> Arc<Styles> {
+        self.styles_at(f32::from_bits(self.width.load(Relaxed)))
+    }
+
     /// Forget the cached cascade after the document changed in a way
     /// selectors can see (a ticked box, a chosen option, a field that
     /// became empty). The next rendering runs the cascade again.
@@ -882,6 +890,12 @@ impl StyledDocument {
             layout: Arc::new(layout),
             display,
         }
+    }
+
+    /// Whether nobody can see any of the animations that run, with this part
+    /// of the page in view (see [`unseen`]).
+    pub fn moves_unseen(&self, rendering: &Rendering, view: layout::Rect) -> bool {
+        unseen::all_unseen(&self.doc, &rendering.styles, &rendering.layout, view)
     }
 
     /// Bring what is animated in `rendering` to the time of the page's clock

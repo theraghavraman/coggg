@@ -736,6 +736,7 @@ fn run() -> Result<(), String> {
         title: String::new(),
         live: Arc::new(Mutex::new(Vec::new())),
         access: None,
+        redraw_at: None,
     };
     event_loop
         .run_app(&mut shell)
@@ -815,7 +816,7 @@ enum UserEvent {
     /// Parts of an answer to a page script's request have arrived.
     ScriptFetch(
         Arc<coggg_shell::app::ScriptFetchJob>,
-        Arc<Mutex<Vec<coggg_browser::scriptnet::ScriptPart>>>,
+        Arc<Mutex<Vec<coggg_shell::mail::Waiting>>>,
     ),
     Image(u64, Url, coggg_engine::image::ImageStatus),
     /// Something that runs beside a page has left word for it.
@@ -983,7 +984,12 @@ struct Shell {
     live: Arc<Mutex<Vec<u64>>>,
     /// What tells the system's screen reader what the window shows.
     access: Option<accesskit_winit::Adapter>,
+    /// The last picture couldn't be shown: when to try again.
+    redraw_at: Option<std::time::Instant>,
 }
+
+/// How long the graphics card gets to be ready again.
+const REDRAW_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl Shell {
     /// Tell the screen reader what changed, if it asks.
@@ -1035,6 +1041,7 @@ impl Shell {
                 let job = Arc::new(job);
                 let parts: Arc<Mutex<Vec<_>>> = Arc::default();
                 fetcher.script_stream(&job.page_url, &job.request, &mut |part| {
+                    let (part, more) = coggg_shell::mail::Waiting::new(part);
                     // What the window hasn't taken yet waits together.
                     let first = {
                         let mut parts = parts.lock().unwrap_or_else(|e| e.into_inner());
@@ -1049,6 +1056,7 @@ impl Shell {
                             || proxy
                                 .send_event(UserEvent::ScriptFetch(job.clone(), parts.clone()))
                                 .is_ok())
+                        && more
                 });
             });
         }
@@ -1323,11 +1331,10 @@ impl ApplicationHandler<UserEvent> for Shell {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        match wake {
-            Some(d) => {
-                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                    std::time::Instant::now() + d,
-                ));
+        let wake = wake.map(|d| std::time::Instant::now() + d);
+        match wake.into_iter().chain(self.redraw_at).min() {
+            Some(t) => {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(t));
             }
             None => event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait),
         }
@@ -1455,6 +1462,7 @@ impl Shell {
             }
             UserEvent::ScriptFetch(job, parts) => {
                 let parts = std::mem::take(&mut *parts.lock().unwrap_or_else(|e| e.into_inner()));
+                let parts = parts.into_iter().map(|p| p.take()).collect();
                 self.app.script_fetch_parts(&job, parts);
                 self.after_input();
             }
@@ -1470,7 +1478,9 @@ impl Shell {
                     .set_size(size.width as f32 / scale, size.height as f32 / scale);
                 self.after_input();
             }
-            WindowEvent::ScaleFactorChanged { .. } => self.after_input(),
+            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
+                self.after_input()
+            }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
                 self.mods = Mods {
@@ -1621,9 +1631,17 @@ impl Shell {
                     Show::Gpu(g) => {
                         let page = self.app.page_layer();
                         let data = w.canvas.pixmap.data();
-                        if !g.show((size.width, size.height, data), page) {
-                            lost = g.broken();
-                            w.window.request_redraw();
+                        use coggg_shell::gpu::Shown;
+                        self.redraw_at = None;
+                        match g.show((size.width, size.height, data), page) {
+                            Shown::Yes => {}
+                            Shown::Again => {
+                                lost = g.broken();
+                                w.window.request_redraw();
+                            }
+                            Shown::Later => self.redraw_at = Some(began + REDRAW_AFTER),
+                            // `Occluded` says when it can be seen again.
+                            Shown::Covered => {}
                         }
                     }
                     Show::Cpu { surface, .. } => {

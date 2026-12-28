@@ -287,7 +287,7 @@ impl Memo {
         for (n, a, b) in styles.others(&old) {
             let (x, y) = (a.map(|s| &s.computed), b.map(|s| &s.computed));
             if let (Some(x), Some(y)) = (x, y) {
-                if x == y {
+                if Arc::ptr_eq(x, y) || x == y {
                     continue;
                 }
             }
@@ -296,7 +296,7 @@ impl Memo {
             if lines.is_some() && lines != y.map(|s| s.text_decoration) {
                 below.push(n);
             }
-            let display = |s: Option<&crate::style::ComputedStyle>| s.map(|s| s.display);
+            let display = |s: Option<&Arc<crate::style::ComputedStyle>>| s.map(|s| s.display);
             if display(x) != display(y) || x.is_some_and(|s| s.display == Display::ListItem) {
                 counted.extend(doc.parent(n));
             }

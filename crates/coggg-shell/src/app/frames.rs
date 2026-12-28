@@ -831,6 +831,7 @@ impl BrowserApp {
         let base = page.base_url();
         let encoding = page.encoding;
         let its_policy = page.referrer_policy();
+        let site = self.fetcher.asking(&owner).site_text();
         let f = &mut self.frames[i];
         f.told &= f.asked.is_empty();
         if let Some(text) = &f.asked.text {
@@ -858,7 +859,13 @@ impl BrowserApp {
         });
         let known = matches!(
             url.scheme(),
-            "http" | "https" | "data" | "file" | "coggg" | coggg_browser::extensions::SCHEME
+            "http"
+                | "https"
+                | "data"
+                | "blob"
+                | "file"
+                | "coggg"
+                | coggg_browser::extensions::SCHEME
         );
         let refused = page.csp.as_ref().is_some_and(|c| {
             use coggg_browser::csp::Kind;
@@ -867,6 +874,18 @@ impl BrowserApp {
         if again || !known || refused || check_reach(&owner, &url).is_err() {
             return f.app.show_nothing(owner, base);
         }
+        // A page the page made itself (`URL.createObjectURL`) is in a frame
+        // as one that is all in its address.
+        let url = match url.scheme() {
+            "blob" => {
+                let data = coggg_engine::objects::as_data(url.as_str(), &site);
+                match data.and_then(|d| Url::parse(&d).ok()) {
+                    Some(u) => u,
+                    None => return f.app.show_nothing(owner, base),
+                }
+            }
+            _ => url,
+        };
         // The first page is there instead of nothing; Back doesn't undo it.
         let go = if f.app.nav.history.entries().is_empty() {
             NavRequest::Go(url)

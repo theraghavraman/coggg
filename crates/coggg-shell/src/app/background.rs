@@ -134,7 +134,7 @@ impl BrowserApp {
                 self.with_scripts(|ps, doc, env| ps.news(doc, env, l.id, kind, &values))
             }
             What::Fetch(p) => {
-                let part = [part_of(p)];
+                let part = [part_of(p.take())];
                 self.with_scripts(|ps, doc, env| ps.fetch_parts(doc, env, l.id, &part))
             }
             // The window is drawn again after each letter anyway.

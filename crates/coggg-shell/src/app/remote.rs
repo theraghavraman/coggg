@@ -42,14 +42,11 @@ impl BrowserApp {
         let here = self.nav.history.index().unwrap_or(0);
         match req {
             NavRequest::Reload => {
-                if let Some(r) = &self.remote {
-                    rooms.send(
-                        r.room,
-                        &ToRoom::Command {
-                            what: command::RELOAD,
-                            arg: String::new(),
-                        },
-                    );
+                if self.remote.is_some() {
+                    self.room_send(ToRoom::Command {
+                        what: command::RELOAD,
+                        arg: String::new(),
+                    });
                     return true;
                 }
                 false
@@ -73,13 +70,10 @@ impl BrowserApp {
                         } else {
                             command::FORWARD
                         };
-                        rooms.send(
-                            r.room,
-                            &ToRoom::Command {
-                                what,
-                                arg: String::new(),
-                            },
-                        );
+                        self.room_send(ToRoom::Command {
+                            what,
+                            arg: String::new(),
+                        });
                         return true;
                     }
                 }
@@ -127,6 +121,7 @@ impl BrowserApp {
                             opener: 0,
                         },
                     );
+                    rooms.knock(r);
                     return true;
                 }
                 let at = if replace || self.nav.history.entries().is_empty() {
@@ -217,7 +212,8 @@ impl BrowserApp {
                 },
             },
         );
-        rooms.send(room, &ToRoom::Show { tab });
+        rooms.show(room, tab);
+        rooms.knock(room);
     }
 
     /// The tab's page leaves its room.
@@ -286,6 +282,7 @@ impl BrowserApp {
                             | FromRoom::Word { .. }
                             | FromRoom::PortWord { .. }
                             | FromRoom::Frame { .. }
+                            | FromRoom::Here { .. }
                     );
                     self.room_said(room, *m);
                 }
@@ -298,7 +295,9 @@ impl BrowserApp {
         if seen {
             self.note_processes();
         }
-        seen
+        let asked = self.sheet.is_some();
+        self.mind_rooms();
+        seen || asked != self.sheet.is_some()
     }
 
     /// What `coggg://processes` shows.
@@ -342,6 +341,7 @@ impl BrowserApp {
         }
         let Some(m) = m else { return };
         match m {
+            FromRoom::Here { turn } => rooms.answered(room, turn),
             FromRoom::Ready { pid, sandbox } => {
                 rooms.with_room(room, |r| {
                     r.pid = pid;
@@ -394,6 +394,9 @@ impl BrowserApp {
                     };
                     r.url = url.clone();
                     r.title = title;
+                    if r.loading && !loading {
+                        crate::tidy::soon();
+                    }
                     r.loading = loading;
                     r.cursor = cursor;
                     r.error = error;
@@ -839,10 +842,18 @@ impl BrowserApp {
 
     fn room_send(&self, m: ToRoom) {
         if let (Some(rooms), Some(r)) = (&self.rooms, &self.remote) {
-            if let ToRoom::Key { .. } = m {
-                // A paste by the keyboard lets the room read the clipboard.
-            }
             rooms.send(r.room, &m);
+            // Whatever the user does, but for moving the mouse.
+            let moved = matches!(
+                m,
+                ToRoom::Mouse {
+                    what: mouse::MOVE | mouse::LEAVE,
+                    ..
+                } | ToRoom::Key { up: true, .. }
+            );
+            if !moved {
+                rooms.knock(r.room);
+            }
         }
     }
 
@@ -953,12 +964,16 @@ impl BrowserApp {
 
     /// The room's tab is shown now (another tab was selected).
     pub(crate) fn remote_shown(&mut self) {
-        if let Some(r) = &self.remote {
-            let tab = self.tab_id;
-            let room = r.room;
-            if let Some(rooms) = &self.rooms {
-                rooms.send(room, &ToRoom::Show { tab });
-            }
+        if let (Some(r), Some(rooms)) = (&self.remote, &self.rooms) {
+            rooms.show(r.room, self.tab_id);
+        }
+        self.hide_others();
+    }
+
+    /// Pages in tabs behind this one aren't drawn.
+    pub(crate) fn hide_others(&self) {
+        if let Some(rooms) = &self.rooms {
+            rooms.show_only(self.remote.as_ref().map(|r| r.room));
         }
     }
 

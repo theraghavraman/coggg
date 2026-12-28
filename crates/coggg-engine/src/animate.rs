@@ -676,6 +676,40 @@ impl Inner {
         self.anims.values().any(|a| a.runs(self.now))
     }
 
+    /// When something is to be told, or comes to its end, while the
+    /// animations go on: the page's time, or `INFINITY`. With `rounds`, each
+    /// new round counts. `None` if that is with the next frame.
+    pub fn next_news(&self, rounds: bool) -> Option<f64> {
+        let mut first = f64::INFINITY;
+        if self.has_news() {
+            return None;
+        }
+        for a in self.anims.values().filter(|a| !a.over) {
+            if !a.told || a.pending {
+                return None;
+            }
+            if !a.runs(self.now) {
+                continue;
+            }
+            let start = a.start.filter(|_| a.rate > 0.0)?;
+            let t = &a.timing;
+            let at = (self.now - start) * a.rate;
+            let mut next = |own: f64| {
+                if own > at {
+                    first = first.min(start + own / a.rate);
+                }
+            };
+            next(t.delay);
+            next(t.delay + t.active());
+            next(t.end());
+            if rounds && t.duration > 0.0 {
+                let gone = (at - t.delay) / t.duration + t.iteration_start;
+                next(t.delay + (gone.floor() + 1.0 - t.iteration_start) * t.duration);
+            }
+        }
+        Some(first)
+    }
+
     /// Follow an element's `animation` properties.
     pub fn css(
         &mut self,

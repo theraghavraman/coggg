@@ -197,3 +197,25 @@ fn a_later_float_is_above_an_earlier_absolute_box() {
     let hit = hit_test(&r.layout, 10.0, 8.0).unwrap();
     assert_eq!(page.doc.element(hit).unwrap().id(), Some("u"));
 }
+
+#[test]
+fn elements_that_look_the_same_share_a_style() {
+    use coggg_engine::style::{Property, Source};
+    let page = StyledDocument::from_html(
+        "<style>ul { color: red } .x { color: blue }</style>\
+         <ul id=u><li id=a>1<li id=b>2<li id=c class=x>3</ul>\
+         <ol><li id=d>4</ol>",
+    );
+    let doc = &page.doc;
+    let id = |n: &str| doc.get_element_by_id(n).unwrap();
+    let look = |n: &str| page.styles.get(id(n)).unwrap();
+    assert!(std::ptr::eq(look("a"), look("b")));
+    assert!(!std::ptr::eq(look("a"), look("c")));
+    assert!(look("a") != look("d"));
+    // Where each value is from is still known.
+    let from = |n: &str, p| page.styles.node(id(n)).unwrap().source(p);
+    let of_list = Source::Inherited { from: id("u") };
+    assert_eq!(from("b", Property::Color), of_list);
+    assert!(matches!(from("c", Property::Color), Source::Declared(_)));
+    assert_eq!(from("d", Property::Color), Source::Initial);
+}

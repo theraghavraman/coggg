@@ -1,7 +1,7 @@
 //! Raster target. All drawing (browser controls, page display list,
 //! inspector) goes through [`Canvas`], which works in logical pixels and
 //! applies the window's scale factor. Rectangles and paths are filled by
-//! `tiny-skia`; glyphs are rasterized by `fontdue` and blended here.
+//! `tiny-skia`; letters are filled by the engine and blended here.
 
 use coggg_engine::css::values::Color;
 use coggg_engine::image::{Pixels, RgbaImage};
@@ -19,6 +19,42 @@ pub struct Canvas {
 
 /// The pixels behind the round corners of a box.
 pub struct Corners(Vec<Corner>);
+
+/// The two rows or columns of a picture that a pixel lies between, and how
+/// much of the second is in it, of 256.
+struct Near {
+    low: usize,
+    high: usize,
+    share: u32,
+}
+
+impl Near {
+    /// For each of the pixels `to`, where a picture of `most` rows or columns
+    /// begins at `at` and is `long`; or, in its `own` size, the one that is
+    /// there.
+    fn all(to: std::ops::Range<i32>, at: f32, long: f32, most: usize, own: bool) -> Vec<Near> {
+        let keep = |v: f32| (v.max(0.0) as usize).min(most - 1);
+        let step = most as f32 / long;
+        to.map(|i| {
+            if own {
+                let v = keep(i as f32 - snap(at));
+                return Near {
+                    low: v,
+                    high: v,
+                    share: 0,
+                };
+            }
+            let v = (i as f32 + 0.5 - at) * step - 0.5;
+            let low = v.floor();
+            Near {
+                low: keep(low),
+                high: keep(low + 1.0),
+                share: ((v - low) * 256.0 + 0.5) as u32,
+            }
+        })
+        .collect()
+    }
+}
 
 struct Corner {
     from: (u32, u32),
@@ -470,52 +506,54 @@ impl Canvas {
         let s = self.scale;
         let sigma = blur * s / 2.0;
         let margin = (sigma * 3.0).ceil().max(1.0);
-        // The area to work in, in device pixels.
+        let radius = match sigma > 0.3 {
+            true => ((sigma * 3.0f32.sqrt()) / 1.5).round().max(1.0),
+            false => 0.0,
+        };
+        // The area to work in, in device pixels: no more than what shows, and
+        // as far around that as the blur reaches.
         let area = if inset { cutout } else { r };
-        let x0 = (area.x * s - margin).floor();
-        let y0 = (area.y * s - margin).floor();
-        let w = (area.width * s + 2.0 * margin).ceil() as u32 + 1;
-        let h = (area.height * s + 2.0 * margin).ceil() as u32 + 1;
+        let reach = 3.0 * radius + 1.0;
+        let (pw, ph) = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        let span = |at: f32, long: f32, from: f32, to: f32, all: f32| {
+            let low = (at * s - margin).floor();
+            let high = low + (long * s + 2.0 * margin).ceil() + 1.0;
+            let seen = ((from * s).floor().max(0.0), (to * s).ceil().min(all));
+            let (low, high) = (low.max(seen.0 - reach), high.min(seen.1 + reach));
+            (seen.0 < seen.1 && low < high).then_some((low, (high - low) as u32))
+        };
+        let across = span(area.x, area.width, clip.x, clip.right(), pw);
+        let down = span(area.y, area.height, clip.y, clip.bottom(), ph);
+        let (Some((x0, w)), Some((y0, h))) = (across, down) else {
+            return;
+        };
         if w > 8192 || h > 8192 || w * h > 16_000_000 {
             return;
         }
-        let Some(mut tmp) = Pixmap::new(w.max(1), h.max(1)) else {
+        let (Some(mut cast), Some(mut tmp)) = (tiny_skia::Mask::new(w, h), Pixmap::new(w, h))
+        else {
             return;
         };
-        let solid = Self::paint(Color { a: 255, ..c });
+        if let Some(shape) = Self::rounded_path(r, radii, s, x0, y0) {
+            cast.fill_path(&shape, FillRule::Winding, true, Transform::identity());
+        }
         if inset {
             // Everything around the inner shape casts the shadow.
-            tmp.fill(sk_color(Color { a: 255, ..c }));
-            if let Some(inner) = Self::rounded_path(r, radii, s, x0, y0) {
-                let clear = Paint {
-                    blend_mode: tiny_skia::BlendMode::Clear,
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                tmp.fill_path(
-                    &inner,
-                    &clear,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-            }
-        } else if let Some(shape) = Self::rounded_path(r, radii, s, x0, y0) {
-            let mut p = solid.clone();
-            p.anti_alias = true;
-            tmp.fill_path(&shape, &p, FillRule::Winding, Transform::identity(), None);
+            cast.invert();
         }
-        if sigma > 0.3 {
-            let radius = ((sigma * 3.0f32.sqrt()) / 1.5).round().max(1.0) as usize;
-            let (tw, th) = (tmp.width() as usize, tmp.height() as usize);
-            box_blur(tmp.data_mut(), tw, th, radius);
+        if radius > 0.0 {
+            blur_boxes::<1>(cast.data_mut(), w as usize, h as usize, radius as usize);
         }
-        // The colour's own alpha.
-        if c.a < 255 {
-            let f = c.a as f32 / 255.0;
-            for v in tmp.data_mut().iter_mut() {
-                *v = (*v as f32 * f).round() as u8;
-            }
+        // In the colour, with its own alpha.
+        let shades: Vec<[u8; 4]> = (0..=255u32)
+            .map(|v| {
+                let a = (v * c.a as u32 + 127) / 255;
+                let of = |k: u8| ((k as u32 * a + 127) / 255) as u8;
+                [of(c.r), of(c.g), of(c.b), a as u8]
+            })
+            .collect();
+        for (d, v) in (tmp.data_mut().as_chunks_mut::<4>().0.iter_mut()).zip(cast.data()) {
+            *d = shades[*v as usize];
         }
         let Some(cut) = Self::rounded_path(cutout, cutout_radii, s, x0, y0) else {
             return;
@@ -857,56 +895,51 @@ impl Canvas {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let (dx, dy) = (dst.x * s, dst.y * s);
-        let sx = img.width as f32 / (dst.width * s);
-        let sy = img.height as f32 / (dst.height * s);
-        let (iw, ih) = (img.width as i32, img.height as i32);
-        let src = pixels;
-        let texel = |x: i32, y: i32| -> [f32; 4] {
-            let x = x.clamp(0, iw - 1);
-            let y = y.clamp(0, ih - 1);
-            let i = ((y * iw + x) * 4) as usize;
-            let a = src[i + 3] as f32;
-            // Premultiply so transparent texels don't bleed colour.
-            [
-                src[i] as f32 * a / 255.0,
-                src[i + 1] as f32 * a / 255.0,
-                src[i + 2] as f32 * a / 255.0,
-                a,
-            ]
-        };
+        let (iw, ih) = (img.width as usize, img.height as usize);
+        // A picture in its own size goes onto whole pixels.
+        let own =
+            (dst.width * s - iw as f32).abs() < 0.01 && (dst.height * s - ih as f32).abs() < 0.01;
+        let cols = Near::all(x0..x1, dst.x * s, dst.width * s, iw, own);
+        let rows = Near::all(y0..y1, dst.y * s, dst.height * s, ih, own);
         let data = self.pixmap.data_mut();
-        for py in y0..y1 {
-            let fy = (py as f32 + 0.5 - dy) * sy - 0.5;
-            let ty = fy.floor();
-            let wy = fy - ty;
-            let ty = ty as i32;
-            for px in x0..x1 {
-                let fx = (px as f32 + 0.5 - dx) * sx - 0.5;
-                let tx = fx.floor();
-                let wx = fx - tx;
-                let tx = tx as i32;
-                let (a, b, c, d) = (
-                    texel(tx, ty),
-                    texel(tx + 1, ty),
-                    texel(tx, ty + 1),
-                    texel(tx + 1, ty + 1),
-                );
-                let mut out = [0f32; 4];
-                for k in 0..4 {
-                    let top = a[k] + (b[k] - a[k]) * wx;
-                    let bot = c[k] + (d[k] - c[k]) * wx;
-                    out[k] = top + (bot - top) * wy;
-                }
-                let alpha = out[3] / 255.0;
-                if alpha <= 0.0 {
+        for (py, r) in (y0..y1).zip(&rows) {
+            let to = &mut data[((py * pw + x0) * 4) as usize..][..(x1 - x0) as usize * 4];
+            let line = |y: usize| pixels[y * iw * 4..][..iw * 4].as_chunks::<4>().0;
+            let (above, below) = (line(r.low), line(r.high));
+            for (d, c) in to.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+                let p = [above[c.low], above[c.high], below[c.low], below[c.high]];
+                let alphas = p[0][3] as u32 + p[1][3] as u32 + p[2][3] as u32 + p[3][3] as u32;
+                if alphas == 0 {
                     continue;
                 }
-                let i = ((py * pw + px) * 4) as usize;
-                for k in 0..4 {
-                    let v = out[k] + data[i + k] as f32 * (1.0 - alpha);
-                    data[i + k] = v.round().clamp(0.0, 255.0) as u8;
+                let part = [
+                    (256 - r.share) * (256 - c.share),
+                    (256 - r.share) * c.share,
+                    r.share * (256 - c.share),
+                    r.share * c.share,
+                ];
+                if alphas == 4 * 255 {
+                    if p[0] == p[1] && p[0] == p[2] && p[0] == p[3] {
+                        *d = p[0];
+                        continue;
+                    }
+                    for k in 0..3 {
+                        let v: u32 = (0..4).map(|i| part[i] * p[i][k] as u32).sum();
+                        d[k] = ((v + 0x8000) >> 16) as u8;
+                    }
+                    d[3] = 255;
+                    continue;
                 }
+                // Premultiplied, so that clear pixels don't bleed colour.
+                let part = [0, 1, 2, 3].map(|i| part[i] * p[i][3] as u32);
+                let a = (part.iter().sum::<u32>() + 0x8000) >> 16;
+                let rest = 255 - a;
+                for k in 0..3 {
+                    let v: u32 = (0..4).map(|i| part[i] * p[i][k] as u32).sum();
+                    let v = (v / 255 + 0x8000) >> 16;
+                    d[k] = (v + (d[k] as u32 * rest + 127) / 255).min(255) as u8;
+                }
+                d[3] = (a + (d[3] as u32 * rest + 127) / 255).min(255) as u8;
             }
         }
     }
@@ -990,43 +1023,190 @@ impl Canvas {
 /// Three passes of a box blur over premultiplied RGBA, horizontal then
 /// vertical: a close, fast stand-in for a Gaussian blur.
 pub fn box_blur(data: &mut [u8], w: usize, h: usize, r: usize) {
+    blur_boxes::<4>(data, w, h, r);
+}
+
+/// The same for pixels of `N` bytes.
+fn blur_boxes<const N: usize>(data: &mut [u8], w: usize, h: usize, r: usize) {
     if w == 0 || h == 0 || r == 0 {
         return;
     }
     let mut tmp = vec![0u8; data.len()];
     for _ in 0..3 {
-        blur_pass(data, &mut tmp, w, h, r, true);
-        blur_pass(&tmp.clone(), data, w, h, r, false);
+        for (from, to) in data.chunks_exact(w * N).zip(tmp.chunks_exact_mut(w * N)) {
+            blur_row::<N>(from, to, r);
+        }
+        blur_down(&tmp, data, w * N, r);
     }
 }
 
-fn blur_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (outer, inner) = if horizontal { (h, w) } else { (w, h) };
-    let idx = |o: usize, i: usize| -> usize {
-        if horizontal {
-            (o * w + i) * 4
-        } else {
-            (i * w + o) * 4
+/// Divides sums of `2 * r + 1` bytes. The product is exact for them as long
+/// as there are no more than some thousands.
+fn mean(r: usize) -> impl Fn(u32) -> u8 {
+    let n = (2 * r + 1) as u64;
+    let by = (1u64 << 40).div_ceil(n);
+    move |sum| ((sum as u64 * by) >> 40) as u8
+}
+
+/// One row, each pixel the mean of those up to `r` away. Around it there is
+/// nothing.
+fn blur_row<const N: usize>(from: &[u8], to: &mut [u8], r: usize) {
+    let (from, to) = (from.as_chunks::<N>().0, to.as_chunks_mut::<N>().0);
+    let mean = mean(r);
+    let mut sum = [0u32; N];
+    for p in &from[..r.min(from.len())] {
+        for k in 0..N {
+            sum[k] += p[k] as u32;
         }
-    };
-    let div = (2 * r + 1) as u32;
-    for o in 0..outer {
-        for ch in 0..4 {
-            let mut sum: u32 = 0;
-            // Window centred on i = 0, edges padded with transparency.
-            for k in 0..=r.min(inner - 1) {
-                sum += src[idx(o, k) + ch] as u32;
-            }
-            for i in 0..inner {
-                dst[idx(o, i) + ch] = (sum / div) as u8;
-                let add = i + r + 1;
-                if add < inner {
-                    sum += src[idx(o, add) + ch] as u32;
-                }
-                if i >= r {
-                    sum -= src[idx(o, i - r) + ch] as u32;
-                }
+    }
+    for i in 0..from.len() {
+        if let Some(p) = from.get(i + r) {
+            for k in 0..N {
+                sum[k] += p[k] as u32;
             }
         }
+        for k in 0..N {
+            to[i][k] = mean(sum[k]);
+        }
+        if i >= r {
+            for k in 0..N {
+                sum[k] -= from[i - r][k] as u32;
+            }
+        }
+    }
+}
+
+/// All columns at once, row by row: that is how they lie in memory.
+fn blur_down(from: &[u8], to: &mut [u8], w: usize, r: usize) {
+    let mean = mean(r);
+    let row = |i: usize| from.get(i * w..(i + 1) * w);
+    let mut sums = vec![0u32; w];
+    for p in (0..r).map_while(row) {
+        sums.iter_mut().zip(p).for_each(|(s, v)| *s += *v as u32);
+    }
+    for (i, to) in to.chunks_exact_mut(w).enumerate() {
+        if let Some(p) = row(i + r) {
+            sums.iter_mut().zip(p).for_each(|(s, v)| *s += *v as u32);
+        }
+        to.iter_mut().zip(&sums).for_each(|(d, s)| *d = mean(*s));
+        if let Some(p) = i.checked_sub(r).and_then(row) {
+            sums.iter_mut().zip(p).for_each(|(s, v)| *s -= *v as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coggg_engine::image::ImageFormat;
+
+    /// Bytes that look like chance.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 7u32;
+        let mut next = || {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            if x >> 30 == 0 {
+                255
+            } else {
+                (x >> 16) as u8
+            }
+        };
+        (0..n).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn a_blur_is_the_mean_of_what_is_around() {
+        for (w, h, r) in [(13, 9, 2), (5, 40, 7), (31, 3, 1), (4, 4, 30)] {
+            let mut data = noise(w * h * 4);
+            let mut want = data.clone();
+            for _ in 0..3 {
+                for (dx, dy) in [(1, 0), (0, 1)] {
+                    let from = want.clone();
+                    for (i, want) in want.iter_mut().enumerate() {
+                        let (x, y, k) = (i / 4 % w, i / 4 / w, i % 4);
+                        let r = r as isize;
+                        let around = (-r..=r).filter_map(|o| {
+                            let x = x.checked_add_signed(o * dx).filter(|x| *x < w)?;
+                            let y = y.checked_add_signed(o * dy).filter(|y| *y < h)?;
+                            Some(from[(y * w + x) * 4 + k] as u32)
+                        });
+                        *want = (around.sum::<u32>() / (2 * r as u32 + 1)) as u8;
+                    }
+                }
+            }
+            box_blur(&mut data, w, h, r);
+            assert!(data == want, "{w} {h} {r}");
+        }
+        let all = mean(4000);
+        for i in 0..=255 {
+            let sum = i * 8001;
+            assert_eq!(all(sum), i as u8);
+            assert_eq!(all(sum + 8000), i as u8);
+        }
+    }
+
+    /// What is painted anew of a shadow is as it was painted with the rest.
+    #[test]
+    fn a_part_of_a_shadow_is_like_the_whole() {
+        let at = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let shadow = |c: &mut Canvas, inset: bool, clip: Rect| {
+            let (r, cut) = match inset {
+                true => (at(33.0, 34.0, 88.0, 900.0), at(30.0, 30.0, 94.0, 908.0)),
+                false => (at(30.0, 40.0, 100.0, 900.0), at(30.0, 30.0, 100.0, 900.0)),
+            };
+            let black = Color {
+                a: 120,
+                ..Color::rgb(9, 60, 200)
+            };
+            c.draw_shadow(r, [6.0; 4], 24.0, black, inset, cut, [8.0; 4], clip);
+        };
+        let page = at(0.0, 0.0, 160.0, 200.0);
+        for inset in [false, true] {
+            let mut whole = Canvas::new(160, 200, 1.0);
+            shadow(&mut whole, inset, page);
+            let mut parts = Canvas::new(160, 200, 1.0);
+            for (x, y) in [(0.0, 0.0), (90.0, 0.0), (0.0, 77.0), (90.0, 77.0)] {
+                let (w, h) = (
+                    if x > 0.0 { 70.0 } else { 90.0 },
+                    if y > 0.0 { 123.0 } else { 77.0 },
+                );
+                shadow(&mut parts, inset, at(x, y, w, h));
+            }
+            let sum = |c: &Canvas| c.pixmap.data().iter().map(|v| *v as u64).sum::<u64>();
+            assert!(sum(&whole) > 0);
+            assert!(whole.pixmap.data() == parts.pixmap.data(), "inset {inset}");
+        }
+    }
+
+    fn drawn(img: &RgbaImage, dst: Rect) -> Vec<[u8; 4]> {
+        let mut c = Canvas::new(4, 1, 1.0);
+        c.clear(rgb(0xffffff));
+        c.draw_image_pixels(img, &img.pixels, dst, Rect::new(0.0, 0.0, 4.0, 1.0));
+        c.pixmap.data().as_chunks::<4>().0.to_vec()
+    }
+
+    #[test]
+    fn pictures_in_their_own_size_and_others() {
+        const WHITE: [u8; 4] = [255; 4];
+        let (red, clear) = ([255, 0, 0, 255], [0, 255, 0, 0]);
+        let picture =
+            |p: &[[u8; 4]]| RgbaImage::still(p.len() as u32, 1, p.concat(), ImageFormat::Png);
+        // Between pixels it goes to the nearest, and stays sharp.
+        let own = drawn(
+            &picture(&[red, clear, [0, 0, 255, 128]]),
+            Rect::new(0.8, 0.0, 3.0, 1.0),
+        );
+        assert_eq!(own, [WHITE, red, WHITE, [127, 127, 255, 255]]);
+        // Half as large, each pixel is a mix; clear ones have no colour.
+        let half = drawn(
+            &picture(&[red, red, red, clear]),
+            Rect::new(1.0, 0.0, 2.0, 1.0),
+        );
+        assert_eq!(half, [WHITE, red, [255, 127, 127, 255], WHITE]);
     }
 }

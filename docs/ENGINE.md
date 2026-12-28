@@ -558,12 +558,16 @@ start page as "Images (v0.3)").
 - **TypeScript**: modules whose address ends in `.ts` or `.mts` run as they are.
   Other browsers don't do that.
 - **Limits.** `COGGG_SCRIPT_SECONDS=60` gives scripts another time limit than
-  10 seconds for loading and 4 for an event.
+  10 seconds for loading and 4 for an event. Since 5.2 those are for pages in the
+  window's own process, and in rooms for pages that the user leaves; see
+  `room/watch.rs` for who may go on.
 - **Requests** carry bytes both ways and can be read while they arrive
-  (`response.body`), up to 64 MB. `EventSource`, `Request`, `Blob`, `File`,
+  (`response.body`), up to 256 MB. `EventSource`, `Request`, `Blob`, `File`,
+  `URL.createObjectURL` (`objects.rs`: the bytes stay in the page's process, 512 MB
+  for a page),
   `FileReader`, multipart forms, `AbortSignal.any` and `timeout`.
 - **Streams**: `ReadableStream`, `WritableStream`, `TransformStream` and the
-  text streams. No `CompressionStream`.
+  text streams, `CompressionStream` and `DecompressionStream`.
 - `crypto.getRandomValues` from the system's random numbers, `randomUUID`,
   `subtle.digest` and HMAC; not the rest of `subtle`.
 - **Documents apart from the page** (`DOMParser`, `createHTMLDocument`) are whole
@@ -888,7 +892,7 @@ images.**
 No Chromium, Gecko, WebKit, Electron, WebView or third-party HTML/CSS renderer
 is involved. CoGgg uses established libraries only for the window (`winit`),
 pixel buffer (`softbuffer`), the system clipboard (`arboard`), 2D fills (`tiny-skia`), font metrics and glyph
-rasterization (`fontdue`), URLs (`url`), TLS (`rustls`,
+rasterization (`tiny-skia`, on outlines read by `ttf-parser`), URLs (`url`), TLS (`rustls`,
 certificates verified against the operating system's trust store), and
 decoding PNG (`png`) and JPEG (`jpeg-decoder`) bytes into pixels. Everything
 else about images (fetching, limits, sizing, placement, scaling and blending
@@ -1353,7 +1357,7 @@ skipped with their blocks. Elements with the `hidden` attribute are not
 drawn unless the page gives them a `display` of its own.
 
 **Sources.** The user-agent sheet, `<style>` elements, `<link
-rel="stylesheet">` (fetched, 2 MB limit), and `style` attributes. The
+rel="stylesheet">` (fetched, 8 MB limit), and `style` attributes. The
 inspector names the source and line of every declaration.
 
 **Properties.**

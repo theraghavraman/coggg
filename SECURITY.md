@@ -137,6 +137,11 @@ Only the newest release gets fixes.
   user again.
 - **`integrity`** (since 3.9): a script or style sheet that isn't the one the
   page expects isn't used.
+- **What a page made itself** and gave a `blob:` address (`URL.createObjectURL`) is
+  found only by pages of the same site, in the room it was made in, until the page
+  is gone. The addresses can't be guessed, and a policy has to name `blob:`.
+- **Servers can't send without end**: CoGgg reads at most 32 MB of a page or a script,
+  8 MB of a style sheet and 256 MB of what a script asks for.
 - **The clipboard** (since 3.9): a page may put text on it for five seconds
   after a click or a key, and sees what is on it only when the user pastes.
   The window gives a room the text only right after a paste, and a password
@@ -146,7 +151,18 @@ Only the newest release gets fixes.
   `javascript:` links.
 - **AVIF pictures** (since 3.9) are decoded by `re_rav1d`, a Rust version of
   `dav1d` that has unchecked parts, in the page's room.
-- A page's scripts are stopped when they take too long, use too much memory or
+- **A page that never ends** (since 5.2) can't hold up the window, other sites or
+  the closing of its tab, as it runs in its room. A script in a page that you are
+  looking at may work for as long as it wants. If you do something there and the page doesn't
+  come to it for 8 seconds, the window asks whether you want to wait or stop
+  it, in a question drawn over the toolbar. Stopping ends the page's scripts, and
+  the room's process if that doesn't help within 5 seconds. Without being asked, scripts are stopped
+  4 seconds into an event, or 10 into loading, when their tab is closed or goes
+  elsewhere, and 30 seconds later when nobody sees the page. Pages of one site
+  share a process and so wait for each other. What runs in the window's own process
+  (`--one-process`, the headless tools, pages of extensions and CoGgg's
+  own) is always stopped after 4 and 10 seconds.
+- A page's scripts are stopped when they use too much memory or
   nest too deeply. A crash while drawing a page stops that page only; a crash
   of a room's process stops only the pages of that room.
 - An extension's scripts can use what its manifest says and the user has

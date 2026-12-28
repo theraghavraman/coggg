@@ -7,7 +7,7 @@
 //! page (`<use href="#id">`, `url(#id)`). Scripts, event handlers, links to
 //! other files, embedded pictures and HTML inside the drawing are left out.
 
-use crate::images::{decode, ImageLimits};
+use crate::images::{decode_svg, ImageLimits, SVG_DENSITY};
 use coggg_engine::css::values::Color;
 use coggg_engine::dom::{Document, NodeData, NodeId};
 use coggg_engine::image::{ImageEntry, ImageSet, ImageStatus};
@@ -186,6 +186,32 @@ fn raster_size(
             let k = long.clamp(UNSIZED.0, UNSIZED.1) / long;
             (vw * k, vh * k)
         }
+    }
+}
+
+/// Width times height from which on a drawing is a large one.
+const LARGE: f32 = 256.0 * 256.0;
+
+/// How many pixels to draw for each CSS pixel. A large drawing costs much,
+/// and may change with each frame: it gets as many as the window shows, if
+/// nothing makes it larger. `ratio` is the window's.
+fn density(doc: &Document, styles: &Styles, node: NodeId, size: (f32, f32), ratio: f32) -> u32 {
+    let moves = |n: NodeId| {
+        let v = styles.get(n).and_then(|s| s.visual.as_ref());
+        v.is_some_and(|v| v.moves())
+    };
+    let mut at = Some(node);
+    while let Some(n) = at.filter(|n| !moves(*n)) {
+        at = doc.flat_parent(n);
+    }
+    let small = size.0 * size.1 < LARGE;
+    let most = ImageLimits::default();
+    let (w, h) = (size.0.ceil() * 2.0, size.1.ceil() * 2.0);
+    let fits = w.max(h) <= most.max_dimension as f32 && w * h <= most.max_pixels as f32;
+    if fits && (small || ratio > 1.0 || at.is_some()) {
+        SVG_DENSITY
+    } else {
+        1
     }
 }
 
@@ -482,7 +508,13 @@ pub(crate) fn with_letters(text: &str, size: (f32, f32)) -> Option<String> {
 ///
 /// Sizes that only the layout knows come from the set before, too: see
 /// [`fit_inline_svgs`].
-pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, set: &mut ImageSet) {
+pub(crate) fn add_inline_svgs(
+    doc: &Document,
+    styles: &Styles,
+    ratio: f32,
+    old: &ImageSet,
+    set: &mut ImageSet,
+) {
     let limits = ImageLimits::default();
     let mut pixels = 0u64;
     for node in doc.find_shown("svg") {
@@ -506,8 +538,9 @@ pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, s
         let status = match markup(doc, styles, node, size) {
             None => ImageStatus::Failed("the drawing is too large".into()),
             Some(text) => {
+                let density = density(doc, styles, node, size, ratio);
                 let mut h = DefaultHasher::new();
-                text.hash(&mut h);
+                (&text, density).hash(&mut h);
                 let key = h.finish();
                 let known = set
                     .drawings
@@ -522,7 +555,7 @@ pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, s
                         );
                     }
                     let drawn = crate::crash::guard("drawing an inline SVG", None, || {
-                        decode(text.as_bytes(), &limits)
+                        decode_svg(text.as_bytes(), &limits, density)
                     });
                     match drawn {
                         Ok(Ok(img)) => ImageStatus::Loaded(Arc::new(img)),
@@ -555,7 +588,12 @@ pub(crate) fn add_inline_svgs(doc: &Document, styles: &Styles, old: &ImageSet, s
 
 /// Draw those inline drawings again in which something is animated.
 /// Returns whether there are any.
-pub(crate) fn move_inline_svgs(doc: &Document, styles: &Styles, set: &mut ImageSet) -> bool {
+pub(crate) fn move_inline_svgs(
+    doc: &Document,
+    styles: &Styles,
+    ratio: f32,
+    set: &mut ImageSet,
+) -> bool {
     let mut roots: Vec<NodeId> = Vec::new();
     {
         let motion = doc.motion.lock();
@@ -580,8 +618,9 @@ pub(crate) fn move_inline_svgs(doc: &Document, styles: &Styles, set: &mut ImageS
         let Some(text) = markup(doc, styles, node, size) else {
             continue;
         };
+        let density = density(doc, styles, node, size, ratio);
         let drawn = crate::crash::guard("drawing an inline SVG", None, || {
-            decode(text.as_bytes(), &limits)
+            decode_svg(text.as_bytes(), &limits, density)
         });
         if let Ok(Ok(img)) = drawn {
             let entry = ImageEntry {
@@ -597,10 +636,12 @@ pub(crate) fn move_inline_svgs(doc: &Document, styles: &Styles, set: &mut ImageS
 }
 
 /// After a layout: drawings whose size was only a guess, and a wrong one,
-/// are to be drawn again. Returns whether there are any.
+/// are to be drawn again, and those with too few pixels for the window.
+/// Returns whether there are any.
 pub(crate) fn fit_inline_svgs(
     doc: &Document,
     styles: &Styles,
+    ratio: f32,
     r: &Rendering,
     set: &mut ImageSet,
 ) -> bool {
@@ -625,6 +666,9 @@ pub(crate) fn fit_inline_svgs(
     }
     for (n, (w, h)) in all {
         let was = raster_size(doc, styles, n, set.laid.get(&n));
+        if let Some(ImageStatus::Loaded(img)) = set.get(n).map(|e| &e.status) {
+            again |= img.density < density(doc, styles, n, was, ratio);
+        }
         let off = |a: f32, b: f32| (a - b).abs() > 0.5;
         if w < 1.0 || h < 1.0 || !off(was.0, w) && !off(was.1, h) {
             continue;

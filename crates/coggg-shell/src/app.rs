@@ -398,6 +398,8 @@ struct TabState {
     script_clock_offset: f64,
     /// When the page's animations last went on, on that clock.
     last_frame: f64,
+    /// See [`BrowserApp::away`].
+    away: bool,
     /// Pictures the page's scripts have been told about, by `src`; and
     /// whether there may be more to tell.
     told_images: HashMap<NodeId, String>,
@@ -458,6 +460,7 @@ impl TabState {
             script_clock: Instant::now(),
             script_clock_offset: 0.0,
             last_frame: 0.0,
+            away: false,
             told_images: HashMap::new(),
             images_news: false,
             crew: None,
@@ -656,6 +659,16 @@ pub struct BrowserApp {
     /// Milliseconds until a visible animated image shows its next frame,
     /// as of the last draw.
     next_frame_ms: Option<u64>,
+    /// When the page was drawn, which `next_frame_ms` counts from.
+    drawn_at: Instant,
+    /// Something is to be drawn that wasn't there last time.
+    news: bool,
+    /// The page isn't shown: its tab is behind another one.
+    pub(crate) away: bool,
+    /// Only animations run that nobody can see, so there are no frames until
+    /// this time on the page's clock (and with those who hear of each round,
+    /// until that one).
+    rest: Option<(f64, f64)>,
     /// The form control with keyboard focus.
     control_focus: Option<forms::ControlFocus>,
     /// An element of another kind that has the focus: a link, or what a
@@ -991,6 +1004,10 @@ impl BrowserApp {
             hover_tab: None,
             anim_clock: None,
             next_frame_ms: None,
+            drawn_at: Instant::now(),
+            news: false,
+            away: false,
+            rest: None,
             control_focus: None,
             films: Default::default(),
             script_focus: None,
@@ -1054,15 +1071,39 @@ impl BrowserApp {
     /// How long until the screen should be drawn again for an animation or
     /// a download's progress.
     pub fn next_frame_in(&self) -> Option<Duration> {
-        if self.within.is_some() {
-            return self.next_frame_ms.map(Duration::from_millis);
+        // A page that doesn't answer is seen to, whether the window shows or not.
+        let minded = self.mind_rooms_in();
+        if self.away {
+            return minded;
         }
-        let frame = self.next_frame_ms.map(Duration::from_millis);
+        let since = self.drawn_at.elapsed();
+        let left = |ms| Duration::from_millis(ms).saturating_sub(since);
+        let frame = self.next_frame_ms.map(left);
+        if self.within.is_some() {
+            return frame;
+        }
+        let frame = frame.into_iter().chain(minded).min();
         if self.fetcher.active_downloads().is_empty() {
             return frame;
         }
         let tick = Duration::from_millis(250);
         Some(frame.map_or(tick, |f| f.min(tick)))
+    }
+
+    /// Something in the page is other than it was drawn.
+    pub(crate) fn changed(&mut self) {
+        self.news = true;
+        self.rest = None;
+    }
+
+    /// Whether anything in the page, or the frames in it, has to be drawn
+    /// that wasn't there last time. Asking takes note of it.
+    pub fn take_news(&mut self) -> bool {
+        let mut news = std::mem::take(&mut self.news);
+        for f in &mut self.frames {
+            news |= f.app.take_news();
+        }
+        news
     }
 
     fn default_zoom(&self) -> f32 {
@@ -1261,6 +1302,7 @@ impl BrowserApp {
             self.text_map = Some(map);
             self.rendering = Some((w, r));
             self.layout_serial += 1;
+            self.changed();
             if let Some(sel) = self.selected {
                 self.select(Some(sel));
             }
@@ -1272,6 +1314,7 @@ impl BrowserApp {
             if p.styled.scroll_both(r, (self.scroll_x, self.scroll_y)) {
                 self.text_map = Some(TextOf::new(&r.layout));
                 self.layout_serial += 1;
+                self.changed();
             }
         }
         self.rendering.as_ref().map(|(_, r)| r)
@@ -1955,6 +1998,7 @@ impl BrowserApp {
     /// page is replaced by CoGgg's crash page (same address, so Reload
     /// tries again); other tabs, history and the window are untouched.
     pub fn page_crashed(&mut self, crash: &coggg_browser::crash::Crash) {
+        self.changed();
         let url = self
             .page
             .as_ref()
@@ -2148,6 +2192,7 @@ impl BrowserApp {
         };
         self.scroll_y = g.from + (g.to - g.from) * k;
         self.clamp_scroll();
+        self.changed();
         if t < 1.0 {
             g.last = self.scroll_y;
             self.glide = Some(g);
@@ -2299,6 +2344,7 @@ impl BrowserApp {
             script_clock: self.script_clock,
             script_clock_offset: self.script_clock_offset,
             last_frame: self.last_frame,
+            away: self.away,
             told_images: std::mem::take(&mut self.told_images),
             images_news: self.images_news,
             crew: self.crew.take(),
@@ -2318,6 +2364,7 @@ impl BrowserApp {
 
     /// Make `t` the state shown in the app's fields.
     fn unstash(&mut self, t: TabState) {
+        self.changed();
         self.tab_id = t.tab_id;
         self.remote = t.remote;
         self.window = t.window;
@@ -2363,6 +2410,7 @@ impl BrowserApp {
         self.script_clock = t.script_clock;
         self.script_clock_offset = t.script_clock_offset;
         self.last_frame = t.last_frame;
+        self.away = t.away;
         self.told_images = t.told_images;
         self.images_news = t.images_news;
         self.crew = t.crew;
@@ -2394,7 +2442,9 @@ impl BrowserApp {
         let focused = self.address.focused;
         let typed = self.address.text.clone();
         let current = self.stash();
-        let other = self.tabs[i].take().expect("background tab state");
+        let mut other = self.tabs[i].take().expect("background tab state");
+        // Its first page comes while another tab is in front.
+        other.away |= other.page.is_none();
         self.unstash(other);
         self.address.focused = false;
         let r = f(self);
@@ -2419,12 +2469,14 @@ impl BrowserApp {
         self.suggestions = None;
         self.menu = None;
         self.close_popup();
+        let away = self.away;
         let current = self.stash();
         self.tabs[self.active] = Some(current);
         let next = self.tabs[i].take().expect("tab state");
         self.active = i;
         self.address.blur();
         self.unstash(next);
+        self.come_to_front(away);
         if let Some(p) = &self.page {
             if self.loading.is_none() {
                 let u = p.url.to_string();
@@ -2437,6 +2489,18 @@ impl BrowserApp {
         self.remote_shown();
         self.relayout_panel();
         self.clamp_scroll();
+    }
+
+    /// The active tab's page is the one that is shown, unless all are `away`,
+    /// and those in the other tabs hear that they aren't.
+    pub(crate) fn come_to_front(&mut self, away: bool) {
+        self.set_away(away);
+        for i in 0..self.tabs.len() {
+            let shown = |t: &TabState| !t.away && t.page.is_some();
+            if self.tabs[i].as_ref().is_some_and(shown) {
+                self.with_tab(i, |app| app.set_away(true));
+            }
+        }
     }
 
     /// Select the next (`1`) or previous (`-1`) tab, wrapping around.
@@ -2465,6 +2529,7 @@ impl BrowserApp {
             self.default_zoom(),
             Seat::new(None, 0, None),
         ));
+        self.come_to_front(false);
         self.navigate_to(url);
         self.relayout_panel();
     }
@@ -2560,7 +2625,9 @@ impl BrowserApp {
             let state = self.tabs[next].take().expect("tab state");
             self.active = next;
             self.address.blur();
+            let away = self.away;
             self.unstash(state);
+            self.come_to_front(away);
             if let Some(p) = &self.page {
                 if self.loading.is_none() {
                     let u = p.url.to_string();
@@ -4407,6 +4474,7 @@ impl BrowserApp {
     // ---------------------------------------------------------------- drawing
 
     pub fn draw(&mut self, canvas: &mut Canvas) {
+        self.hide_others();
         self.place_frames();
         self.run_page_scripts();
         self.sync_dynamic_state();
@@ -4464,6 +4532,8 @@ impl BrowserApp {
         self.place_frames();
         let pr = self.view_rect();
         self.rendering();
+        // From here on, what is new is so for the next picture.
+        self.news = false;
         let scroll = self.scroll_y;
         // Of a page in a frame, what can be seen of the frame.
         let seen = self.seen_rect();
@@ -4580,8 +4650,17 @@ impl BrowserApp {
         }
         self.draw_form_overlay(canvas, &r, ox, oy, pr);
         self.rendering = Some((rw, r));
-        let theirs = self.frames.iter().filter_map(|f| f.app.next_frame_ms);
+        let theirs = self.frames.iter().filter_map(|f| {
+            // One that can't be seen wasn't drawn, and needn't be.
+            let seen = f.app.seen_rect();
+            let there = seen.width > 0.0 && seen.height > 0.0;
+            f.app.next_frame_in().filter(|_| there)
+        });
+        let theirs = theirs.map(|d| d.as_millis() as u64);
         self.next_frame_ms = next_frame.into_iter().chain(theirs).min();
+        self.drawn_at = Instant::now();
+        // It may show something else now, or another part of it.
+        self.rest = None;
     }
 
     fn draw_toolbar(&self, canvas: &mut Canvas) {

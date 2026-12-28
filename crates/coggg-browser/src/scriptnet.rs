@@ -14,7 +14,8 @@
 //!   never readable by script.
 //! - **Private network.** A page on the public internet can't reach
 //!   `localhost` or private addresses (routers, printers, local servers).
-//! - Only `http:` and `https:` (and `data:`); at most 64 MB per response.
+//! - Only `http:` and `https:` (and `data:`, and what the page
+//!   made itself, `blob:`); at most 256 MB per response.
 //!   Films and sounds (3.6) may be longer, as they are loaded in parts, and
 //!   a page that is a file may play others.
 //!
@@ -34,7 +35,9 @@ use std::io::Read;
 use std::net::Ipv4Addr;
 use url::Url;
 
-pub const MAX_SCRIPT_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+/// Programs and models that pages load are large; what a page may hold on to
+/// is counted while its scripts run.
+pub const MAX_SCRIPT_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Longest wait for the next bytes of a reply.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -367,6 +370,11 @@ impl Fetcher {
         req: &ScriptRequest,
         on: &mut dyn FnMut(ScriptPart) -> bool,
     ) {
+        if let Ok(url) = page.join(req.url.trim()) {
+            if url.scheme() == "blob" {
+                return self.object_stream(page, req, &url, on);
+            }
+        }
         if self.by_service_worker_stream(page, req, on) {
             return;
         }
@@ -420,6 +428,41 @@ impl Fetcher {
             };
             on(last);
             return;
+        }
+    }
+
+    /// Something the page's own site made (`URL.createObjectURL`).
+    fn object_stream(
+        &self,
+        page: &Url,
+        req: &ScriptRequest,
+        url: &Url,
+        on: &mut dyn FnMut(ScriptPart) -> bool,
+    ) {
+        let site = self.asking(page).site_text();
+        let found = coggg_engine::objects::find(url.as_str(), &site);
+        let Some(o) = found.filter(|_| req.method.trim().eq_ignore_ascii_case("GET")) else {
+            on(ScriptPart::Failed(
+                "there is nothing at this address".into(),
+            ));
+            return;
+        };
+        let length = o.bytes.len().to_string();
+        let head = ScriptResponse {
+            status: 200,
+            status_text: "OK".into(),
+            url: url.to_string(),
+            headers: vec![("content-length".into(), length)],
+            content_type: o.kind,
+            kind: "basic".into(),
+            ..Default::default()
+        };
+        let mut going = on(ScriptPart::Head(head));
+        for piece in o.bytes.chunks(1 << 20) {
+            going = going && on(ScriptPart::Body(piece.to_vec()));
+        }
+        if going {
+            on(ScriptPart::End);
         }
     }
 

@@ -192,6 +192,20 @@ fn src_resolves_against_the_page_and_base_href() {
 }
 
 #[test]
+fn pictures_are_planned_at_the_width_of_the_page() {
+    let u = Url::parse("https://example.test/").unwrap();
+    let html = "<style>#a{background:url(wide.png)}
+        @media (max-width: 900px) { #a{background:url(narrow.png)} }</style><div id=a>x</div>";
+    let p = page_from_html(&u, html, None);
+    let asked = |p: &coggg_browser::Page| plan_images(p).1[0].url.path().to_string();
+    assert_eq!(asked(&p), "/wide.png");
+    let shown = p.styled.render(800.0, &FixedMeasurer);
+    assert_eq!(asked(&p), "/narrow.png");
+    // Nothing has changed, so the styles are still those that are shown.
+    assert!(Arc::ptr_eq(&shown.styles, &p.styled.styles_now()));
+}
+
+#[test]
 fn http_images_load_follow_redirects_and_fail_readably() {
     let base = server();
     let fetcher = Fetcher::new();

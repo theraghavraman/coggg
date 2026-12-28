@@ -364,3 +364,18 @@ fn keys_have_their_numbers() {
         "keydowna65/65/0 keypressa97/97/97 keydownEnter13/13/0",
     );
 }
+
+#[test]
+fn times_go_by_the_steps_of_the_load() {
+    let mut p = Page::new("<p>x</p>");
+    p.is(
+        "performance.mark('ready', { startTime: 30 });
+         var m = performance.measure('all', 'navigationStart', 'ready'), t = performance.timing;
+         [m.startTime, m.duration, t.navigationStart > 1e12, t.responseEnd - t.navigationStart, t.loadEventEnd].join()",
+        "0,30,true,0,0",
+    );
+    p.is(
+        "['loadEventEnd', 'nothing'].map((k) => { try { performance.measure('m', k); } catch (e) { return e.name; } }).join()",
+        "InvalidAccessError,SyntaxError",
+    );
+}

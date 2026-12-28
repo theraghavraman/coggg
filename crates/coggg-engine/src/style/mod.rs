@@ -15,6 +15,8 @@ use crate::css::selector::Specificity;
 use crate::css::values::{is_color, parse_color, parse_length, split_components, Color, Length};
 use crate::css::{parse_declaration_block, parse_stylesheet, Declaration, Origin, Stylesheet};
 use crate::dom::{Document, NodeData, NodeId};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub mod effects;
@@ -1713,9 +1715,53 @@ pub enum Source {
     Initial,
 }
 
+/// The [`Source`] of each property. Nearly all have their initial value, so
+/// only the others are noted, in a few bytes each: there is one of these for
+/// every element of a page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sources(Box<[(Property, u32)]>);
+
+/// Set on the number of an ancestor, not on that of a declaration.
+const FROM_ANCESTOR: u32 = 1 << 31;
+
+impl Sources {
+    fn new(all: &[(Property, Source)]) -> Sources {
+        let short = |(p, s): &(Property, Source)| {
+            let n = match s {
+                Source::Declared(i) => *i as u32,
+                Source::Inherited { from } => from.0 as u32 | FROM_ANCESTOR,
+                Source::Initial => return None,
+            };
+            Some((*p, n))
+        };
+        let mut few: Vec<(Property, u32)> = Vec::with_capacity(all.len());
+        few.extend(all.iter().filter_map(short));
+        few.sort_unstable_by_key(|f| f.0);
+        Sources(few.into())
+    }
+
+    pub fn of(&self, p: Property) -> Source {
+        let found = self.0.iter().find(|f| f.0 == p);
+        found.map_or(Source::Initial, |f| Self::long(f.1))
+    }
+
+    fn long(n: u32) -> Source {
+        let i = (n & !FROM_ANCESTOR) as usize;
+        match n & FROM_ANCESTOR {
+            0 => Source::Declared(i),
+            _ => Source::Inherited { from: NodeId(i) },
+        }
+    }
+
+    /// Those that don't have their initial value, in [`Property::ALL`] order.
+    pub fn iter(&self) -> impl Iterator<Item = (Property, Source)> + '_ {
+        self.0.iter().map(|f| (f.0, Self::long(f.1)))
+    }
+}
+
 /// One matched declaration: which sheet, rule and declaration, with the
 /// specificity of the selector that matched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Matched {
     pub sheet: usize,
     pub rule: usize,
@@ -1729,20 +1775,21 @@ pub struct Matched {
 /// Cascade result for one element.
 #[derive(Clone, Debug)]
 pub struct NodeStyle {
-    pub computed: ComputedStyle,
+    /// Elements that look the same have the very same.
+    pub computed: Arc<ComputedStyle>,
     /// Every declaration that applied to this element, in source order.
-    pub matched: Vec<Matched>,
-    /// One entry per supported property, in [`Property::ALL`] order.
-    pub sources: Vec<(Property, Source)>,
+    /// Elements with the same have the very same list.
+    pub matched: Arc<[Matched]>,
+    pub sources: Sources,
     /// Engine notes about fallbacks (e.g. unsupported `display` values).
     pub notes: Vec<String>,
     /// Declarations whose selector matched but whose `@media` condition
     /// did not match the viewport, so they took no part in the cascade.
-    pub inactive: Vec<Matched>,
+    pub inactive: Arc<[Matched]>,
     /// Custom properties (`--x`) in effect, inherited and declared.
     pub custom: vars::CustomProps,
     /// What the rules alone make of it, while animations change that.
-    pub base: Option<Box<ComputedStyle>>,
+    pub base: Option<Arc<ComputedStyle>>,
     /// Its `style` attribute and the HTML attributes that work like CSS, as
     /// style sheets: `matched` counts them on from those of the page.
     pub own: OwnSheets,
@@ -1752,11 +1799,7 @@ pub type OwnSheets = Arc<Vec<Stylesheet>>;
 
 impl NodeStyle {
     pub fn source(&self, p: Property) -> Source {
-        self.sources
-            .iter()
-            .find(|(q, _)| *q == p)
-            .map(|(_, s)| *s)
-            .unwrap_or(Source::Initial)
+        self.sources.of(p)
     }
 }
 
@@ -1792,12 +1835,21 @@ pub struct Styles {
 pub type Boxes = Arc<std::collections::HashMap<NodeId, (f32, f32)>>;
 
 impl Styles {
-    /// Every element's style, to be completed.
-    pub(crate) fn all_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
-        self.nodes.iter_mut().flatten().flat_map(|n| {
+    /// Complete every element's style. What several share stays shared.
+    pub(crate) fn complete(&mut self, f: impl Fn(&mut Arc<ComputedStyle>)) {
+        let mut done: HashMap<*const ComputedStyle, [Arc<ComputedStyle>; 2]> = HashMap::new();
+        for n in self.nodes.iter_mut().flatten() {
             let n = Arc::make_mut(n);
-            std::iter::once(&mut n.computed).chain(n.base.as_deref_mut())
-        })
+            for s in std::iter::once(&mut n.computed).chain(n.base.as_mut()) {
+                // With the old one, so that its address stays its own.
+                let [_, new] = done.entry(Arc::as_ptr(s)).or_insert_with(|| {
+                    let mut new = s.clone();
+                    f(&mut new);
+                    [s.clone(), new]
+                });
+                *s = new.clone();
+            }
+        }
     }
 
     pub(crate) fn ready(&self) -> Option<&Arc<Ready>> {
@@ -1806,6 +1858,17 @@ impl Styles {
 
     pub(crate) fn viewport(&self) -> (f32, f32) {
         self.viewport
+    }
+
+    /// Whether an element's rules give it what is around it for a property.
+    fn asks_around(&self, id: NodeId, p: Property) -> bool {
+        self.node(id).is_some_and(|s| match s.source(p) {
+            Source::Declared(i) => {
+                let value = &self.declaration(s, &s.matched[i]).value;
+                value.eq_ignore_ascii_case("inherit") || vars::has_var(value)
+            }
+            _ => false,
+        })
     }
 
     /// The elements that something animates.
@@ -1867,7 +1930,7 @@ impl Styles {
                     } else if a.custom != b.custom {
                         "has other custom properties".to_string()
                     } else if a.sources != b.sources {
-                        let mut all = a.sources.iter().zip(&b.sources);
+                        let mut all = a.sources.iter().zip(b.sources.iter());
                         let d = all.find(|(a, b)| a != b);
                         format!("has a value from elsewhere: {d:?}")
                     } else {
@@ -1891,7 +1954,7 @@ impl Styles {
     }
 
     pub fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
-        self.node(id).map(|n| &n.computed)
+        self.node(id).map(|n| &*n.computed)
     }
 
     /// The style sheet of a declaration that matched `node`.
@@ -2508,14 +2571,15 @@ pub(crate) fn cascade(
 
 /// Elements that went away took their animations along.
 fn leave_gone(doc: &Document, nodes: &[Option<Arc<NodeStyle>>]) {
-    let mut motion = doc.motion.lock();
-    let mut gone: Vec<NodeId> = motion.anims.values().filter_map(|a| a.node).collect();
+    let mut moving = doc.motion.lock();
+    let mut gone: Vec<NodeId> = moving.anims.values().filter_map(|a| a.node).collect();
+    let style = |n: NodeId| nodes.get(n.0).and_then(|s| s.as_deref());
     gone.retain(|n| {
-        let shown = nodes.get(n.0).and_then(|s| s.as_deref());
-        shown.is_none_or(|s| s.computed.display == Display::None)
+        style(*n).is_none_or(|s| s.computed.display == Display::None)
+            || motion::in_nothing(doc, *n, &style)
     });
     for n in gone {
-        motion.leave(n);
+        moving.leave(n);
     }
 }
 
@@ -2595,7 +2659,11 @@ impl Styles {
 
     /// Bring what is animated up to the time the page's clock has. Nothing
     /// else has changed, so rules needn't be looked for again.
-    pub(crate) fn animate(&mut self, doc: &Document, font: &dyn Fn(&mut ComputedStyle)) -> Moved {
+    pub(crate) fn animate(
+        &mut self,
+        doc: &Document,
+        font: &dyn Fn(&mut Arc<ComputedStyle>),
+    ) -> Moved {
         let mut nodes: Vec<NodeId> = {
             let motion = doc.motion.lock();
             motion.anims.values().filter_map(|a| a.node).collect()
@@ -2641,7 +2709,7 @@ impl Styles {
             let mut new = cascade.work_out(
                 doc,
                 id,
-                (old.matched.clone(), old.inactive.clone(), old.own.clone()),
+                (old.matched.to_vec(), old.inactive.to_vec(), old.own.clone()),
                 &up,
                 Some(&old),
             );
@@ -2656,6 +2724,7 @@ impl Styles {
                 continue;
             }
             let mut inherited = old.custom != new.custom;
+            let mut asked: Vec<NodeId> = Vec::new();
             for p in Property::ALL {
                 if a == b {
                     break;
@@ -2667,6 +2736,11 @@ impl Styles {
                         Moved::Layout
                     });
                     inherited |= p.inherited();
+                    // What isn't handed down may be asked for: `inherit`.
+                    if !p.inherited() {
+                        let children = doc.flat_children(id);
+                        asked.extend(children.iter().filter(|c| self.asks_around(**c, *p)));
+                    }
                 }
             }
             if a.makes_layer() != b.makes_layer() || a.holds_fixed() != b.holds_fixed() {
@@ -2684,6 +2758,11 @@ impl Styles {
                     done.remove(n);
                 }
                 nodes.splice(at..at, below);
+            } else {
+                for n in &asked {
+                    done.remove(n);
+                }
+                nodes.splice(at..at, asked);
             }
         }
         moved
@@ -2771,7 +2850,64 @@ struct Cascade {
     asks_view: bool,
     /// The page itself is styled, so animations begin and end by it.
     live: bool,
+    /// Custom properties worked out before: by those of the parent, which are
+    /// held here, and the declarations.
+    custom: std::collections::HashMap<Declared, (vars::CustomProps, vars::CustomProps)>,
+    /// By parent, the elements in it that others may be just like.
+    alike: std::collections::HashMap<NodeId, Vec<NodeId>>,
+    shelf: Shelf,
 }
+
+/// The styles made so far, by the rules that made them and what was around:
+/// the cells of a table and the links of a text all look the same.
+#[derive(Default)]
+struct Shelf {
+    styles: HashMap<u64, Vec<Arc<ComputedStyle>>>,
+    lists: std::collections::HashSet<Arc<[Matched]>>,
+}
+
+impl Shelf {
+    /// The declarations that count for an element, held once.
+    fn list(&mut self, all: Vec<Matched>) -> Arc<[Matched]> {
+        if let Some(l) = self.lists.get(&all[..]) {
+            return l.clone();
+        }
+        let l: Arc<[Matched]> = all.into();
+        self.lists.insert(l.clone());
+        l
+    }
+
+    fn share(
+        &mut self,
+        made: ComputedStyle,
+        around: *const ComputedStyle,
+        matched: &[Matched],
+    ) -> Arc<ComputedStyle> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        around.hash(&mut h);
+        for m in matched {
+            (m.sheet, m.rule, m.decl).hash(&mut h);
+        }
+        let like = self.styles.entry(h.finish()).or_default();
+        if let Some(s) = like.iter().find(|s| ***s == made) {
+            return s.clone();
+        }
+        let made = Arc::new(made);
+        // Styles that take the text or the size of each element along are
+        // all different.
+        if like.len() < 8 {
+            like.push(made.clone());
+        }
+        made
+    }
+}
+
+/// So many kinds of elements in one are told apart.
+const MOST_KINDS: usize = 8;
+
+/// Where the parent's custom properties are, and an element's declarations of
+/// some: by style sheet, rule and place.
+type Declared = (usize, Vec<(usize, usize, usize)>);
 
 /// The styles of the elements around the one that is worked out.
 type Up<'a> = dyn Fn(NodeId) -> Option<&'a NodeStyle> + 'a;
@@ -2791,6 +2927,9 @@ impl Cascade {
             asks_boxes: false,
             asks_view: false,
             live: false,
+            custom: Default::default(),
+            alike: Default::default(),
+            shelf: Default::default(),
         }
     }
 
@@ -3045,26 +3184,73 @@ impl Cascade {
         old: Option<&NodeStyle>,
     ) -> NodeStyle {
         let none = Overlay::default();
-        let base = self.compute(doc, id, (&matched, &own), up, &none);
+        let base = match self.like_another(doc, id, (&matched, &own), up) {
+            Some(s) => {
+                if crate::checks_quick() {
+                    let whole = self.compute(doc, id, (&matched, &own), up, &none);
+                    let mut one = (s.computed.clone(), s.sources.clone(), &s.custom);
+                    let like = Arc::make_mut(&mut one.0);
+                    (like.web_font, like.normal_line) =
+                        (whole.computed.web_font, whole.computed.normal_line);
+                    assert_eq!(one, (whole.computed, whole.sources, &whole.custom));
+                }
+                s
+            }
+            None => self.compute(doc, id, (&matched, &own), up, &none),
+        };
         let cs = &base.computed;
         if self.live {
-            motion::follow(self, doc, id, cs, old);
+            motion::follow(self, doc, id, cs, old, up);
         }
         let over = motion::overlay(doc, id, &base, self.root_font_size, up);
-        if over.is_empty() {
-            return NodeStyle {
-                matched,
-                inactive,
-                own,
-                ..base
-            };
+        let mut made = base;
+        if !over.is_empty() {
+            let base = made.computed;
+            made = self.compute(doc, id, (&matched, &own), up, &over);
+            made.base = Some(base);
         }
-        let mut made = self.compute(doc, id, (&matched, &own), up, &over);
-        made.base = Some(Box::new(base.computed));
-        made.matched = matched;
-        made.inactive = inactive;
+        made.matched = self.shelf.list(matched);
+        made.inactive = self.shelf.list(inactive);
         made.own = own;
         made
+    }
+
+    /// Elements beside each other that the same declarations are for have the
+    /// same style, but for what each brings along itself.
+    fn like_another(
+        &mut self,
+        doc: &Document,
+        id: NodeId,
+        (matched, own): (&[Matched], &[Stylesheet]),
+        up: &Up,
+    ) -> Option<NodeStyle> {
+        let parent = doc.flat_parent(id)?;
+        if !own.is_empty()
+            || doc.is_generated(id)
+            || doc.top_place(id).is_some()
+            || matches!(doc.tag(id), Some("html" | "body"))
+            || doc.document_element() == Some(id)
+        {
+            return None;
+        }
+        let others = self.alike.entry(parent).or_default();
+        let same = |s: &&NodeStyle| s.base.is_none() && *s.matched == *matched;
+        let Some(s) = others.iter().filter_map(|n| up(*n)).find(same) else {
+            if others.len() < MOST_KINDS {
+                others.push(id);
+            }
+            return None;
+        };
+        Some(NodeStyle {
+            custom: s.custom.clone(),
+            computed: s.computed.clone(),
+            matched: Arc::default(),
+            sources: s.sources.clone(),
+            notes: s.notes.clone(),
+            inactive: Arc::default(),
+            base: None,
+            own: OwnSheets::default(),
+        })
     }
 
     /// The values that `matched` declarations and `over` make together.
@@ -3079,7 +3265,7 @@ impl Cascade {
     ) -> NodeStyle {
         let parent = doc.flat_parent(id);
         let parent_style = parent.and_then(up);
-        let parent_computed = parent_style.map_or(&self.initial, |p| &p.computed);
+        let parent_computed = parent_style.map_or(&self.initial, |p| &*p.computed);
         let ready = self.ready.clone();
         let styles_view = StylesView {
             page: &ready.sheets,
@@ -3102,18 +3288,30 @@ impl Cascade {
                     .key(&matched[a])
                     .cmp(&styles_view.key(&matched[b]))
             });
-            let declared: Vec<(&str, &str)> = (own.iter())
-                .map(|&i| styles_view.decl(&matched[i]))
-                .map(|d| (d.property.as_str(), d.value.as_str()))
-                .collect();
-            vars::resolve_custom(&parent_custom, &declared)
+            // Elements of one kind beside each other have the same.
+            let page = ready.sheets.len();
+            let kind = own.iter().map(|&i| &matched[i]);
+            let kind: Vec<_> = kind.map(|m| (m.sheet, m.rule, m.decl)).collect();
+            let shared = kind.iter().all(|k| k.0 < page);
+            let kind = (Arc::as_ptr(&parent_custom) as usize, kind);
+            match self.custom.get(&kind) {
+                Some((_, made)) if shared => made.clone(),
+                _ => {
+                    let declared: Vec<(&str, &str)> = (own.iter())
+                        .map(|&i| styles_view.decl(&matched[i]))
+                        .map(|d| (d.property.as_str(), d.value.as_str()))
+                        .collect();
+                    let made = vars::resolve_custom(&parent_custom, &declared);
+                    if shared {
+                        self.custom.insert(kind, (parent_custom, made.clone()));
+                    }
+                    made
+                }
+            }
         };
         let custom = if over.keys().any(|k| k.starts_with("--")) {
-            let mut all = (*custom).clone();
-            for (k, (v, _)) in over.iter().filter(|(k, _)| k.starts_with("--")) {
-                all.insert(k.clone(), v.clone());
-            }
-            Arc::new(all)
+            let moved = over.iter().filter(|(k, _)| k.starts_with("--"));
+            custom.with(moved.map(|(k, (v, _))| (k.clone(), v.clone())))
         } else {
             custom
         };
@@ -3122,9 +3320,9 @@ impl Cascade {
         let mut notes = Vec::new();
 
         // Declarations by the property they set (a shorthand using var()
-        // counts for each of its longhands).
-        let mut by_prop: std::collections::HashMap<&str, Vec<usize>> =
-            std::collections::HashMap::new();
+        // counts for each of its longhands), for each the one first that
+        // wins.
+        let mut by_prop: Vec<(Property, usize)> = Vec::with_capacity(matched.len());
         let rtl = self.is_rtl(matched, &styles_view, &custom, parent_computed);
         for (i, m) in matched.iter().enumerate() {
             let d = styles_view.decl(m);
@@ -3134,37 +3332,40 @@ impl Cascade {
             // `margin-inline-start` was read as the left one.
             if rtl {
                 if let Some(p) = other_side(d) {
-                    by_prop.entry(p.name()).or_default().push(i);
+                    by_prop.push((p, i));
                     continue;
                 }
             }
-            if d.value.contains("var(") {
+            if vars::has_var(&d.value) {
                 if let Some(longs) = shorthand_longhands(&d.property) {
-                    for l in longs {
-                        if let Some(p) = Property::from_name(&l) {
-                            by_prop.entry(p.name()).or_default().push(i);
-                        }
-                    }
+                    let longs = longs.iter().filter_map(|l| Property::from_name(l));
+                    by_prop.extend(longs.map(|p| (p, i)));
                     continue;
                 }
             }
             if let Some(p) = Property::from_name(&d.property) {
-                by_prop.entry(p.name()).or_default().push(i);
+                by_prop.push((p, i));
             }
         }
+        by_prop.sort_by(|(p, a), (q, b)| {
+            let key = |i: usize| styles_view.key(&matched[i]);
+            (*p as usize)
+                .cmp(&(*q as usize))
+                .then_with(|| key(*b).cmp(&key(*a)))
+        });
+        let set = |p: Property| {
+            let from = by_prop.partition_point(|x| (x.0 as usize) < p as usize);
+            let own = by_prop[from..].iter();
+            own.take_while(move |x| x.0 == p).map(|x| x.1)
+        };
         // Those hardly anybody sets only where somebody does.
         let rare = visual::RARE
             .iter()
-            .filter(|p| by_prop.contains_key(p.name()) || over.contains_key(p.name()));
+            .filter(|p| set(**p).next().is_some() || over.contains_key(p.name()));
         let rare: Vec<Property> = rare.copied().collect();
         for prop in COMPUTE_ORDER.iter().copied().chain(rare) {
             let mut source = None;
-            let mut cands: Vec<usize> = by_prop.remove(prop.name()).unwrap_or_default();
-            cands.sort_by(|&a, &b| {
-                styles_view
-                    .key(&matched[b])
-                    .cmp(&styles_view.key(&matched[a]))
-            });
+            let mut cands: Vec<usize> = set(prop).collect();
             let animated = over.get(prop.name()).filter(|(_, first)| {
                 let top = cands.first().map(|c| styles_view.decl(&matched[*c]));
                 *first || !top.is_some_and(|d| d.important)
@@ -3189,7 +3390,7 @@ impl Cascade {
                 // var(): substitute, then take this property's part of a
                 // shorthand. A missing variable makes the declaration
                 // invalid at computed-value time: the property is unset.
-                let value: std::borrow::Cow<str> = if d.value.contains("var(") {
+                let value: std::borrow::Cow<str> = if vars::has_var(&d.value) {
                     let sub = vars::substitute(&d.value, &custom);
                     let part = sub.and_then(|v| {
                         if d.property == prop.name() || (rtl && other_side(d) == Some(prop)) {
@@ -3424,19 +3625,16 @@ impl Cascade {
                 cs.hidden = true;
             }
         }
-        // `sources` in Property::ALL order for stable reporting.
-        sources.sort_unstable_by_key(|(p, _)| *p as usize);
-
         if doc.document_element() == Some(id) {
             self.root_font_size = cs.font_size;
         }
         NodeStyle {
             custom,
-            computed: cs,
-            matched: Vec::new(),
-            sources,
+            computed: self.shelf.share(cs, parent_computed, matched),
+            matched: Arc::default(),
+            sources: Sources::new(&sources),
             notes,
-            inactive: Vec::new(),
+            inactive: Arc::default(),
             base: None,
             own: OwnSheets::default(),
         }
@@ -3481,8 +3679,7 @@ impl Pseudos {
             }
         }
         let mut out = Pseudos::default();
-        let mut known: std::collections::HashMap<*const Vec<crate::css::Rule>, Made> =
-            Default::default();
+        let mut known: HashMap<*const Vec<crate::css::Rule>, Made> = Default::default();
         for (scope, sheet) in all() {
             out.of.push((scope, sheet.rules.clone()));
             // Many copies of a component have the same rules.
@@ -5403,7 +5600,7 @@ pub(crate) fn accepts_plain(name: &str, value: &str) -> bool {
 
 /// Whether `value` is one CoGgg understands for a property it knows.
 pub fn accepts(name: &str, value: &str) -> bool {
-    if value.trim().is_empty() || value.contains("var(") {
+    if value.trim().is_empty() || vars::has_var(value) {
         return knows_property(name);
     }
     let parts = crate::css::expand_shorthand(Declaration {
@@ -5413,9 +5610,10 @@ pub fn accepts(name: &str, value: &str) -> bool {
         line: 0,
         shorthand: None,
     });
-    let initial = ComputedStyle::initial();
+    static INITIAL: std::sync::OnceLock<ComputedStyle> = std::sync::OnceLock::new();
+    let initial = INITIAL.get_or_init(ComputedStyle::initial);
     let ctx = Ctx {
-        parent: &initial,
+        parent: initial,
         root_font_size: 16.0,
     };
     let units = vars::UnitCtx {

@@ -1,7 +1,8 @@
 //! Text to bytes and back, random bytes, digests: what the prelude's
 //! `TextDecoder`, `atob`, `crypto` and the rest ask of the browser.
 
-use crate::{arg_str, s};
+use crate::{arg_str, host, s};
+use coggg_engine::objects;
 use coggg_js::heap::Args;
 use coggg_js::value::Value;
 use coggg_js::vm::{Res, Vm};
@@ -116,6 +117,15 @@ fn parts_of(vm: &mut Vm, u: &Url) -> Value {
     Value::Obj(vm.new_array(parts))
 }
 
+/// The site as `blob:` addresses name it.
+fn site_of(origin: &str) -> &str {
+    if origin.is_empty() {
+        "null"
+    } else {
+        origin
+    }
+}
+
 pub(crate) fn install(vm: &mut Vm) {
     native!(vm, "__c_encode", 1, |vm, a| {
         let t = arg_str(vm, a, 0)?;
@@ -159,6 +169,42 @@ pub(crate) fn install(vm: &mut Vm) {
             return vm.type_error("the system has no random numbers");
         }
         vm.bytes_value(&b)
+    });
+    // `URL.createObjectURL`: object(type, bytes), the address.
+    native!(vm, "__c_object", 2, |vm, a| {
+        let (kind, bytes) = (arg_str(vm, a, 0)?, arg_bytes(vm, a, 1)?);
+        let mut b = [0; 16];
+        if ring::rand::SystemRandom::new().fill(&mut b).is_err() {
+            return vm.type_error("the system has no random numbers");
+        }
+        b[6] = b[6] & 0x0f | 0x40;
+        b[8] = b[8] & 0x3f | 0x80;
+        let mut name = String::new();
+        for (i, b) in b.iter().enumerate() {
+            let dash = if matches!(i, 4 | 6 | 8 | 10) { "-" } else { "" };
+            name += &format!("{dash}{b:02x}");
+        }
+        let bytes = std::sync::Arc::new(bytes);
+        let object = objects::Object { kind, bytes };
+        host(vm, |h| {
+            let origin = site_of(&h.env.origin);
+            Ok(s(&objects::keep(h.objects, origin, &name, object)))
+        })
+    });
+    // Whether something is at an address of the page's own site.
+    native!(vm, "__c_isObject", 1, |vm, a| {
+        let u = arg_str(vm, a, 0)?;
+        host(vm, |h| {
+            let there = objects::is_there(&u, site_of(&h.env.origin));
+            Ok(Value::from(there))
+        })
+    });
+    native!(vm, "__c_dropObject", 1, |vm, a| {
+        let u = arg_str(vm, a, 0)?;
+        host(vm, |h| {
+            objects::take_back(&u, site_of(&h.env.origin));
+            Ok(Value::Undefined)
+        })
     });
     native!(vm, "__c_digest", 2, |vm, a| {
         let name = arg_str(vm, a, 0)?;

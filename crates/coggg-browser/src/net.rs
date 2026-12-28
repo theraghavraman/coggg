@@ -40,12 +40,15 @@ pub const MAX_REDIRECTS: usize = 10;
 const PRIVATE_NOTE: &str = "<section class=\"card\" id=\"private\"><h2>This is a private window</h2><p>History, cookies and everything else about this visit are forgotten when you close it. Files you download stay, and your network and the sites you visit can still see you.</p></section><section class=\"card\" id=\"welcome\">";
 /// File in the profile folder with the tabs that were open.
 pub const SESSION_FILE: &str = "session.txt";
-pub const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
-pub const MAX_SHEET_BYTES: u64 = 2 * 1024 * 1024;
+/// Most of a page, a style sheet or a script that CoGgg reads, however much
+/// a server sends; what scripts ask for themselves has a limit of its own
+/// ([`crate::scriptnet::MAX_SCRIPT_RESPONSE_BYTES`]).
+pub const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_SHEET_BYTES: u64 = 8 * 1024 * 1024;
 /// Largest script CoGgg loads (2.0).
 pub const MAX_SCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 /// Longest `data:` URL accepted (as text).
-pub const MAX_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_DATA_URL_BYTES: usize = 16 * 1024 * 1024;
 /// How long CoGgg waits to open a connection (2.0.1).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a connection may go without sending anything before CoGgg
@@ -132,7 +135,7 @@ impl fmt::Display for NavError {
                 f,
                 "The server sent \"{t}\", which CoGgg doesn't display. In the window, files like this are saved to your Downloads folder."
             ),
-            NavError::TooLarge => write!(f, "CoGgg stops reading pages larger than 8 MB."),
+            NavError::TooLarge => write!(f, "It is larger than CoGgg reads."),
             NavError::Http(c) => write!(f, "HTTP status {c} with an empty response."),
             NavError::EngineCrash(d) => write!(f, "{d}"),
             NavError::Blocked(d) => write!(f, "{d}"),
@@ -1671,6 +1674,9 @@ impl Fetcher {
         from: Option<&Url>,
     ) -> Result<HopResult, NavError> {
         let post = opts.post.as_ref();
+        if current.scheme() == "blob" {
+            return self.own_object(current, limit, opts).map(HopResult::Step);
+        }
         if let Some(link) = self.link() {
             if let Some(s) = self.by_service_worker(current, limit, accept, opts, hops) {
                 return s.map(HopResult::Step);
@@ -1750,6 +1756,22 @@ impl Fetcher {
             },
         }?;
         Ok(HopResult::Step(step))
+    }
+
+    /// What a page of the same site made itself (`URL.createObjectURL`).
+    fn own_object(&self, url: &Url, limit: u64, opts: &FetchOptions) -> Result<Step, NavError> {
+        let page = opts.first_party.as_ref().or(opts.initiator.as_deref());
+        let found = page.and_then(|p| {
+            let site = self.asking(p).site_text();
+            coggg_engine::objects::find(url.as_str(), &site)
+        });
+        let Some(o) = found else {
+            return Err(NavError::Other("there is nothing at this address".into()));
+        };
+        if o.bytes.len() as u64 > limit {
+            return Err(NavError::TooLarge);
+        }
+        Ok(Step::ok(&o.kind, &o.bytes))
     }
 
     /// What extensions think of a request.

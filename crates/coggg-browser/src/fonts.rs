@@ -38,7 +38,13 @@ impl Page {
                 let url = base.and_then(|b| b.join(&w.src).ok()).filter(|u| {
                     matches!(
                         u.scheme(),
-                        "http" | "https" | "file" | "coggg" | "data" | crate::extensions::SCHEME
+                        "http"
+                            | "https"
+                            | "file"
+                            | "coggg"
+                            | "data"
+                            | "blob"
+                            | crate::extensions::SCHEME
                     )
                 });
                 match url {

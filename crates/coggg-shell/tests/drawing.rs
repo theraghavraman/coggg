@@ -261,3 +261,20 @@ fn the_wheel_and_keys_can_be_kept_by_a_script() {
     assert_eq!(p.eval("l.join()"), "menu 2");
     assert!(p.app.menu().is_none(), "the page's own menu instead");
 }
+
+#[test]
+fn what_scripts_do_to_a_drawings_numbers_shows() {
+    let mut p = page(
+        "svg-numbers",
+        "<svg id=s width=300 height=300 style='display:block'><defs>
+           <linearGradient id=g><stop offset=0.5 stop-color='#f00'/><stop offset=0.5 stop-color='#00f'/></linearGradient></defs>
+           <rect id=r width=100 height=100 fill='url(#g)'/></svg>",
+        &[],
+    );
+    const BLUE: [u8; 3] = [0, 0, 255];
+    assert_eq!((p.pixel(10.0, 10.0), p.pixel(90.0, 10.0)), (RED, BLUE));
+    p.eval("t = s.createSVGTransform(); t.setRotate(90, 0.5, 0.5); g.gradientTransform.baseVal.initialize(t); 1");
+    assert_eq!((p.pixel(90.0, 10.0), p.pixel(10.0, 90.0)), (RED, BLUE));
+    p.eval("t = s.createSVGTransform(); t.setTranslate(100, 100); r.transform.baseVal.appendItem(t); r.width.baseVal.value = 200; 1");
+    assert_eq!((p.pixel(90.0, 10.0), p.pixel(290.0, 110.0)), (WHITE, RED));
+}

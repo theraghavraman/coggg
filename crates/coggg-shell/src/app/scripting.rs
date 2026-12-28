@@ -108,7 +108,8 @@ impl coggg_script::Looks for PageLooks {
         let e = bench.0.images.get(node)?;
         // Another site's pictures may be shown, but not read.
         let own = e.url.as_deref().and_then(|u| Url::parse(u).ok());
-        let clean = own.is_some_and(|u| u.scheme() == "data" || u.site() == self.url.site());
+        let clean = own
+            .is_some_and(|u| matches!(u.scheme(), "data" | "blob") || u.site() == self.url.site());
         Some((e.status.clone(), clean))
     }
 
@@ -186,15 +187,31 @@ impl BrowserApp {
         }
     }
 
-    /// Whether the page wants to be drawn again before long: something in
-    /// it moves, or its scripts asked.
-    fn wants_frame(&mut self) -> bool {
-        let Some(p) = &self.page else { return false };
+    /// When the page wants its next frame, on its clock: because something
+    /// in it moves, or its scripts asked.
+    fn frame_due(&mut self, now: f64) -> Option<f64> {
+        let p = self.page.as_ref()?;
         // What isn't laid out yet can't begin to move.
-        (p.styled.moves() && self.rendering.is_none())
-            || self.glide.is_some()
-            || p.styled.doc.motion.lock().waits()
-            || self.script.as_mut().is_some_and(|s| s.wants_frame())
+        let begins = p.styled.moves() && self.rendering.is_none();
+        let (moves, news) = {
+            let m = p.styled.doc.motion.lock();
+            (m.waits(), m.next_news(false).is_none())
+        };
+        let away = self.away;
+        let wish = self.script.as_mut().map(|s| s.frame_wish(away));
+        let wish = wish.unwrap_or_default();
+        let moves = moves || wish.motion;
+        if begins || self.glide.is_some() || wish.next || (moves && (news || self.rest.is_none())) {
+            // The clock begins anew with each page.
+            let begun = now < self.last_frame;
+            return Some(if begun {
+                now
+            } else {
+                self.last_frame + FRAME_MS
+            });
+        }
+        let (end, round) = self.rest.filter(|_| moves)?;
+        Some(if wish.rounds { round } else { end }).filter(|t| t.is_finite())
     }
 
     /// Animations go on, and scripts that wait for the next frame have
@@ -204,48 +221,115 @@ impl BrowserApp {
         if now < self.last_frame + FRAME_MS - 0.5 && now >= self.last_frame {
             return;
         }
-        if !self.wants_frame() {
+        if self.frame_due(now).is_none_or(|t| t > now + 0.5) {
             return;
         }
         self.last_frame = now;
         self.glide_on(now);
         let _ = self.rendering();
+        self.rest = None;
+        let moved = self.tick(now);
+        let news = self.page.as_ref();
+        let news = news.is_some_and(|p| p.styled.doc.motion.lock().has_news());
+        let away = self.away;
+        let wish = self.script.as_mut().map(|s| s.frame_wish(away));
+        match wish {
+            Some(w) if news || w.next || w.motion => {
+                if let Some(out) = self.with_scripts(|ps, doc, env| ps.frame(doc, env)) {
+                    self.apply_script_outcome(out);
+                }
+            }
+            _ => {
+                if let Some(p) = self.page.as_ref().filter(|_| news) {
+                    // Nobody listens.
+                    p.styled.doc.motion.lock().take_notices();
+                }
+            }
+        }
+        self.rest = self.find_rest();
+        if moved && self.rest.is_none() {
+            self.changed();
+        }
+    }
+
+    /// Bring the page to where its animations are at `now`. Whether that
+    /// changed anything.
+    fn tick(&mut self, now: f64) -> bool {
         if let Some(p) = &self.page {
             p.styled.doc.motion.lock().tick(now);
         }
-        self.move_page();
-        let news = self.page.as_ref();
-        let news = news.is_some_and(|p| p.styled.doc.motion.lock().has_news());
-        let asked = self.script.as_mut().is_some_and(|s| s.wants_frame());
-        if self.script.is_none() || !(news || asked) {
-            if let Some(p) = self.page.as_ref().filter(|_| news) {
-                // Nobody listens.
-                p.styled.doc.motion.lock().take_notices();
+        self.move_page()
+    }
+
+    /// Until when no frames are needed, as nobody can see what moves.
+    fn find_rest(&self) -> Option<(f64, f64)> {
+        let p = self.page.as_ref()?;
+        let next = {
+            let m = p.styled.doc.motion.lock();
+            if !m.runs() {
+                return None;
             }
+            (m.next_news(false)?, m.next_news(true)?)
+        };
+        let seen = self.seen_rect();
+        if self.away || seen.width <= 0.0 || seen.height <= 0.0 {
+            return Some(next);
+        }
+        let (_, r) = self
+            .rendering
+            .as_ref()
+            .filter(|_| p.restyle_due.is_none())?;
+        let (z, page) = (self.zoom, self.view_rect());
+        let view = Rect::new(
+            seen.x / z - page.x + self.scroll_x,
+            seen.y / z - page.y + self.scroll_y,
+            seen.width / z,
+            seen.height / z,
+        );
+        p.styled.moves_unseen(r, view).then_some(next)
+    }
+
+    /// The page is shown now, or it isn't any more.
+    pub fn set_away(&mut self, away: bool) {
+        if std::mem::replace(&mut self.away, away) == away {
             return;
         }
-        if let Some(out) = self.with_scripts(|ps, doc, env| ps.frame(doc, env)) {
-            self.apply_script_outcome(out);
+        self.changed();
+        self.guest_placed();
+        for n in self.all_scripts() {
+            self.as_script(n, |app| {
+                if let Some(out) = app.with_scripts(|ps, doc, env| ps.shown(doc, env)) {
+                    app.apply_script_outcome(out);
+                }
+            });
+        }
+        // So do the frames in it: behind another tab they get no turn.
+        let frames: Vec<NodeId> = self.frames.iter().map(|f| f.node).collect();
+        for n in frames {
+            self.with_frame(n, |app| app.set_away(away));
         }
     }
 
     /// Bring what is shown to where animations are now.
-    pub(crate) fn move_page(&mut self) {
+    /// Whether that changed anything.
+    pub(crate) fn move_page(&mut self) -> bool {
         let (Some((_, r)), Some(p)) = (&mut self.rendering, &mut self.page) else {
-            return;
+            return false;
         };
         if p.restyle_due.is_some() {
             // All is worked out anew anyway.
-            return;
+            return false;
         }
         let url = p.url.clone();
         let fonts = &*self.fonts;
         let moved =
             coggg_browser::crash::guard("animating the page", Some(&url), || p.animate(r, fonts));
-        if moved.is_ok_and(|m| m != coggg_engine::style::Moved::Nothing) {
+        let moved = moved.is_ok_and(|m| m != coggg_engine::style::Moved::Nothing);
+        if moved {
             self.text_map = Some(coggg_engine::textmap::TextOf::new(&r.layout));
             self.layout_serial += 1;
         }
+        moved
     }
 
     fn script_env(&mut self) -> Env {
@@ -264,6 +348,7 @@ impl BrowserApp {
             touched: self.may_sound(),
             // Elements in frames can't fill the screen yet.
             no_full: self.within.is_some(),
+            away: self.away,
             mute: !self.javascript,
             origin: page.map(|p| self.origin_of(&p.url)).unwrap_or_default(),
             viewport: (view.width, view.height),
@@ -311,13 +396,25 @@ impl BrowserApp {
         if self.frames_placed.is_none() && self.script.is_some() {
             self.place_frames();
         }
+        // What nobody could see has to be in its place for scripts.
+        let now = self.script_now_ms();
+        if self.rest.is_some() && self.script.is_some() && now >= self.last_frame + FRAME_MS {
+            self.last_frame = now;
+            self.tick(now);
+        }
         let maker = self.maker()?;
         let mut lent = self.lend()?;
         let frames = Rc::new(RefCell::new(std::mem::take(&mut self.frames)));
         let mut env = std::mem::take(&mut lent.env);
         let siblings = Rc::new(RefCell::new(self.siblings(&env)));
         env.near = self.around(maker, &frames, lent.script.agent().clone(), &siblings);
+        let tab = match self.host_tab {
+            0 => self.tab_id,
+            n => n,
+        };
+        let working = crate::room::watch::begin(tab);
         let r = f(&mut lent.script, &mut lent.doc, env);
+        drop(working);
         self.siblings_back(std::mem::take(&mut *siblings.borrow_mut()));
         self.frames = std::mem::take(&mut *frames.borrow_mut());
         self.take_back(lent);
@@ -464,6 +561,7 @@ impl BrowserApp {
         };
         self.script_clock = Instant::now();
         self.script_clock_offset = 0.0;
+        self.rest = None;
         let url = page.url.clone();
         let pictures = page.images.pending() > 0;
         let mut ps = self.new_script(&url);
@@ -606,6 +704,7 @@ impl BrowserApp {
     /// `scroll` and `resize` events when the page moved or its view changed
     /// size. The host then has to look for new work, as after input.
     pub fn run_page_scripts(&mut self) {
+        self.mind_rooms();
         if std::mem::take(&mut self.print_later) {
             self.print_page(false);
         }
@@ -614,8 +713,12 @@ impl BrowserApp {
         if !nodes.is_empty() {
             self.place_frames();
         }
+        let away = self.away;
         for n in nodes {
-            self.with_frame(n, |app| app.run_page_scripts());
+            self.with_frame(n, |app| {
+                app.set_away(away);
+                app.run_page_scripts()
+            });
         }
         let view = self.view_rect();
         let now = ((self.scroll_x, self.scroll_y), view.width, view.height);
@@ -708,9 +811,7 @@ impl BrowserApp {
         let worlds = self.worlds.iter_mut().map(|w| &mut w.script);
         let all = worlds.chain([&mut self.script]).flatten();
         let timer = all.filter_map(|s| s.next_timer()).min_by(f64::total_cmp);
-        let frame = self
-            .wants_frame()
-            .then(|| (self.last_frame + FRAME_MS).min(now + FRAME_MS));
+        let frame = self.frame_due(now);
         let timer = timer.into_iter().chain(frame).min_by(f64::total_cmp);
         let timer = timer.map(|t| Duration::from_micros(((t - now).max(0.0) * 1e3) as u64));
         // The page may also be about to go elsewhere by itself.
@@ -752,6 +853,8 @@ impl BrowserApp {
             let out = self.with_scripts(|ps, doc, env| ps.module_arrived(doc, env, address, file));
             let Some(out) = out else { return };
             self.apply_script_outcome(out);
+            // The pictures may have come before the last module did.
+            self.images_news |= self.script.as_ref().is_some_and(|s| s.waits_for_files());
             self.note_empty_page();
             return;
         }
@@ -1002,9 +1105,13 @@ impl BrowserApp {
         let Some(page) = self.page.as_mut().filter(|p| p.view != now) else {
             return;
         };
+        let finer = page.view.ratio < now.ratio;
         page.view = now;
         if coggg_browser::images::has_choices(page) {
             self.plan_page();
+        } else if finer && !page.images.drawings.is_empty() {
+            // Drawings may need more pixels.
+            self.rendering = None;
         }
     }
 
@@ -1044,6 +1151,9 @@ impl BrowserApp {
         let stopped = self.script.as_ref().is_some_and(|s| s.stopped());
         let whose = self.in_front();
         let behalf = self.behalf();
+        if stopped || !out.looks_the_same() {
+            self.changed();
+        }
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -1204,46 +1314,59 @@ impl BrowserApp {
             .map(|p| (Some(p.0), &p.1, K::Script));
         let sheets = links.iter().map(|p| (Some(p.0), &p.1, K::Sheet));
         let modules = out.load_modules.iter().map(|m| (None, m, K::Module));
+        let mut refused = Vec::new();
         for (node, src, kind) in scripts.chain(sheets).chain(modules) {
-            if let Ok(u) = base.join(src) {
-                // Data in the address itself reaches nowhere.
-                let here = u.scheme() == "data" && kind == K::Sheet;
-                if here
-                    || matches!(
-                        u.scheme(),
-                        "http" | "https" | "coggg" | coggg_browser::extensions::SCHEME | "file"
-                    ) && coggg_browser::net::check_reach(&page_url, &u).is_ok()
-                {
-                    let page = self.page.as_ref();
-                    let own = page.map(|p| match node {
-                        Some(n) => coggg_browser::csp::Own::of(&p.styled.doc, n),
-                        None => coggg_browser::csp::Own {
-                            nonce: p.nonce.clone(),
-                            ..Default::default()
-                        },
-                    });
-                    let own = coggg_browser::csp::Own {
-                        trusted: true,
-                        ..own.unwrap_or_default()
-                    };
-                    self.script_jobs.push(ScriptJob {
-                        own,
-                        node,
-                        kind,
-                        generation: self.page_generation,
-                        url: u,
-                        page_url: page_url.clone(),
-                        encoding,
-                        behalf: behalf.clone(),
-                        // Whatever is put into the page is the page's.
-                        scripts: if kind == K::Module {
-                            whose
-                        } else {
-                            self.window.0
-                        },
-                    });
-                }
+            let Ok(u) = base.join(src) else {
+                refused.extend(node);
+                continue;
+            };
+            // Data in the address itself, and what the page made, reach
+            // nowhere.
+            if matches!(
+                u.scheme(),
+                "http"
+                    | "https"
+                    | "data"
+                    | "blob"
+                    | "coggg"
+                    | coggg_browser::extensions::SCHEME
+                    | "file"
+            ) && coggg_browser::net::check_reach(&page_url, &u).is_ok()
+            {
+                let page = self.page.as_ref();
+                let own = page.map(|p| match node {
+                    Some(n) => coggg_browser::csp::Own::of(&p.styled.doc, n),
+                    None => coggg_browser::csp::Own {
+                        nonce: p.nonce.clone(),
+                        ..Default::default()
+                    },
+                });
+                let own = coggg_browser::csp::Own {
+                    trusted: true,
+                    ..own.unwrap_or_default()
+                };
+                self.script_jobs.push(ScriptJob {
+                    own,
+                    node,
+                    kind,
+                    generation: self.page_generation,
+                    url: u,
+                    page_url: page_url.clone(),
+                    encoding,
+                    behalf: behalf.clone(),
+                    // Whatever is put into the page is the page's.
+                    scripts: if kind == K::Module {
+                        whose
+                    } else {
+                        self.window.0
+                    },
+                });
+            } else {
+                refused.extend(node);
             }
+        }
+        for n in refused {
+            self.tell(n, "error");
         }
         for (n, ok) in out.modules_done {
             self.tell(n, if ok { "load" } else { "error" });

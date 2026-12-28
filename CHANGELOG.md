@@ -1,5 +1,48 @@
 # Changelog
 
+## 5.2.0
+
+The speed tests that other browsers are measured with run to the end, pages take much
+less memory, and a page at rest uses no processor.
+
+- **Speedometer 3.1, JetStream 3, MotionMark 1.3.3 and Octane 2 give a score.** 5.1.0
+  finished none of them. Nothing in CoGgg knows of these tests: what they needed was missing for
+  every page.
+- **A long script is no longer stopped after 4 seconds** in the page you look at. If the page
+  doesn't come to what you do for 8 seconds, CoGgg asks whether to wait or stop it. Pages that
+  nobody sees are stopped after 30 seconds more, and closing, reloading or leaving a
+  busy page always works. Scripts may use up to 3 GB where the computer has 8 GB or more;
+  it was 1.5 GB.
+- **Pages take far less memory.** A long article with 135 pictures took a quarter of
+  what it did. Fonts are read letter by letter, elements that look the same share one style,
+  and what was used only for loading goes back to the system (macOS and Linux).
+- **A page at rest doesn't use the processor**: its process sleeps until something
+  happens. Animations that nobody can see cost nothing, tabs behind another site's aren't drawn,
+  and `document.hidden` and `visibilitychange` say so. On macOS a covered
+  window is no longer drawn over and over.
+- **Frames of one site** can send events to each other's elements and listen to each
+  other's windows. Frames that are closed give their memory back.
+- **Real `blob:` addresses** from `URL.createObjectURL`, for scripts, workers, modules,
+  pictures and requests; before, scripts from them were left out. `CompressionStream` and `DecompressionStream`.
+- **Scripts can change drawings by their numbers**: `SVGTransform`, `SVGLength`, points and their
+  lists, as in SVG 2.
+- **Larger things are read**: pages up to 32 MB, style sheets up to 8 MB and answers to scripts up
+  to 256 MB.
+- **Faster:** pages with `@media` rules or many custom properties, styles that scripts
+  change, large drawings, and shadows.
+- Scripts written with `document.write` run in their order; `load` always comes, also
+  when modules arrive after the pictures; workers that close themselves make room for others.
+- Fixed: a frame with `scrolling=no` had a scroll bar beside it; backgrounds for wide windows were
+  looked for as in a narrow one; a damaged font could fill the memory.
+- Built with CoGgg JS 0.6.0, which mends a crash that a page could cause in 5.1.0. Do update.
+- Two of the public web tests for drawings (`svg-matrix-060` and `-065`) differ from their pictures
+  by a line of pixels since drawings are made in their own size.
+- **Not checked for this release:** macOS and Windows; the figures above are from Linux, and so are
+  all tests. The page measured was a stand-in for a Wikipedia article.
+- **Not yet:** a page made from a `blob:` address in a frame doesn't follow the security
+  policy (CSP) of the page that made it, and pages without an origin of their own could use each
+  other's `blob:` addresses if they knew them.
+
 ## 5.1.0
 
 Voice calls. A page can hear you, if you say so, and talk to somebody else's browser.

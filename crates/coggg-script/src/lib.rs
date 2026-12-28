@@ -65,7 +65,7 @@ pub use worlds::is_world;
 pub const PRELUDE: &str = include_str!("prelude.js");
 /// Streams, what talks to servers, XPath, observers and the like: each makes
 /// a function that the prelude calls and takes away.
-const PARTS: [&str; 23] = [
+const PARTS: [&str; 24] = [
     include_str!("streams.js"),
     include_str!("net.js"),
     include_str!("xpath.js"),
@@ -89,6 +89,7 @@ const PARTS: [&str; 23] = [
     include_str!("webgl.js"),
     include_str!("extension.js"),
     include_str!("measure.js"),
+    include_str!("svg.js"),
 ];
 const PRELUDE_NAME: &str = "internal:prelude";
 
@@ -102,13 +103,33 @@ const STOPPED: &str = "The page's scripts took too long or too much memory and w
 pub const LOAD_TIME_LIMIT: Duration = Duration::from_secs(10);
 /// Longest one event, timer or network reply may work (2.2).
 pub const EVENT_TIME_LIMIT: Duration = Duration::from_secs(4);
+
+/// Asked when a page's scripts have had their time, with the moment it was up:
+/// until when they may go on, if they may.
+pub type More = fn(Instant) -> Option<Instant>;
+
+static MORE: std::sync::OnceLock<More> = std::sync::OnceLock::new();
+
+/// Let `more` decide what becomes of scripts that have had their time. If
+/// nobody does, they are stopped.
+pub fn set_more(more: More) {
+    let _ = MORE.set(more);
+}
+
 /// How much longer a page's WebAssembly may go on: a program in another
 /// language, such as a whole Python, can need a while to begin.
 const WASM_TIME: Duration = Duration::from_secs(20);
 
 /// Most memory one run of a page's scripts may add, when the program uses
-/// [`CountingAllocator`].
-const SCRIPT_MEMORY: usize = 1536 * 1024 * 1024;
+/// [`CountingAllocator`], unless [`set_memory`] said something else.
+pub const SCRIPT_MEMORY: usize = 1536 * 1024 * 1024;
+
+static MEMORY: AtomicUsize = AtomicUsize::new(SCRIPT_MEMORY);
+
+/// Let one run of a page's scripts add so many bytes at most.
+pub fn set_memory(most: usize) {
+    MEMORY.store(most, Ordering::Relaxed);
+}
 
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
@@ -222,6 +243,8 @@ pub struct Env {
     pub touched: bool,
     /// It is in a frame that may not fill the screen (no `allowfullscreen`).
     pub no_full: bool,
+    /// The page isn't shown: its tab is behind another one.
+    pub away: bool,
     pub url: String,
     /// What addresses are counted from, if not `url`.
     pub base: Option<String>,
@@ -528,7 +551,73 @@ pub struct Outcome {
     pub pick_files: Option<NodeId>,
 }
 
+/// Why a page's scripts want to know when it is drawn (see
+/// [`PageScript::frame_wish`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameWish {
+    /// They wait for the next frame.
+    pub next: bool,
+    /// They hold animations that go on by themselves.
+    pub motion: bool,
+    /// They listen for each new round of an animation.
+    pub rounds: bool,
+}
+
 impl Outcome {
+    /// Whether the page looks as it did before: what else there is leaves no
+    /// mark on it.
+    pub fn looks_the_same(&self) -> bool {
+        let Outcome {
+            fetches: _,
+            aborted: _,
+            asks,
+            mutated,
+            new_rules,
+            laid_out: _,
+            stored: _,
+            painted,
+            moved,
+            images,
+            navigate,
+            reload,
+            history,
+            moves,
+            alerts,
+            console: _,
+            errors: _,
+            default_prevented: _,
+            set_cookies: _,
+            load_scripts,
+            load_modules: _,
+            modules_done,
+            scroll_to,
+            scroll_to_x,
+            focus,
+            activate,
+            caret,
+            marked,
+            copy_html: _,
+            copy_text: _,
+            composing,
+            fullscreen,
+            print,
+            copy: _,
+            pick_files,
+        } = self;
+        let flags = [mutated, new_rules, painted, moved, reload, print];
+        !flags.into_iter().any(|f| *f)
+            && asks.is_empty()
+            && images.is_empty()
+            && moves.is_empty()
+            && alerts.is_empty()
+            && load_scripts.is_empty()
+            && modules_done.is_empty()
+            && activate.is_empty()
+            && (navigate, history, focus, caret) == (&None, &None, &None, &None)
+            && (marked, composing, fullscreen) == (&None, &None, &None)
+            && (scroll_to, scroll_to_x, pick_files) == (&None, &None, &None)
+    }
+
     fn merge(&mut self, o: Outcome) {
         // The last to change the page says whether it is laid out.
         if o.mutated {
@@ -653,6 +742,8 @@ struct Host {
     storage: [StorageArea; 2],
     /// Canvases and pictures.
     store: canvas::Store,
+    /// Whose the `blob:` addresses are that it makes.
+    objects: u64,
     /// How long scripts have waited for layouts, and may.
     measuring: (Duration, Duration),
     /// The lines of text looked at last.
@@ -680,6 +771,8 @@ impl Host {
     /// changes and measures in a loop), where they were.
     fn geometry(&mut self) -> Option<&Rc<Geometry>> {
         let (spent, most) = self.measuring;
+        // Scripts that may work for longer may measure for longer.
+        let most = most.max(self.begun.elapsed() / 5);
         if !self.env.laid_out && spent < most {
             if let Some(measure) = self.env.measure.clone() {
                 let begun = Instant::now();
@@ -1038,7 +1131,7 @@ fn register_natives(vm: &mut Vm) {
                     }
                     let probe = h.probe.get_or_insert_with(|| Probe::new(&styles));
                     let node = probe.node(doc, id, h.version);
-                    node.map(|n| rendered::Look::from(&n.computed))
+                    node.map(|n| rendered::Look::from(&*n.computed))
                 })
             });
             Ok(s(&shown.unwrap_or_else(|| h.doc.text_content(id))))
@@ -1895,6 +1988,7 @@ fn register_natives(vm: &mut Vm) {
                 "platform" => s(coggg_engine::identity::PLATFORM),
                 "touched" => Value::from(h.env.touched),
                 "noFull" => Value::from(h.env.no_full),
+                "away" => Value::from(h.env.away),
                 "framed" => Value::from(h.doc.framed),
                 "filmed" => Value::from(h.doc.filmed),
                 "base" => h.env.base.as_deref().map_or(Value::Null, s),
@@ -1955,7 +2049,12 @@ fn register_natives(vm: &mut Vm) {
         use coggg_engine::css::written::Block;
         let what = arg_str(vm, a, 0)?;
         let text = arg_str(vm, a, 1)?;
-        let mut b = Block::parse(&text);
+        if what == "set" {
+            let (name, value) = (arg_str(vm, a, 2)?, arg_str(vm, a, 3)?);
+            let set = Block::with(&text, &name, &value, vm.arg(a, 4).truthy());
+            return Ok(set.map_or(Value::Null, |t| s(&t)));
+        }
+        let b = Block::parse(&text);
         Ok(match what.as_str() {
             "text" => s(&b.text()),
             "names" => strings_array(vm, &b.names()),
@@ -1963,17 +2062,9 @@ fn register_natives(vm: &mut Vm) {
                 let name = arg_str(vm, a, 2)?;
                 s(&b.get(&name))
             }
-            "important" => {
+            _ => {
                 let name = arg_str(vm, a, 2)?;
                 Value::from(b.important(&name))
-            }
-            _ => {
-                let (name, value) = (arg_str(vm, a, 2)?, arg_str(vm, a, 3)?);
-                let important = vm.arg(a, 4).truthy();
-                match b.set(&name, &value, important) {
-                    true => s(&b.text()),
-                    false => Value::Null,
-                }
             }
         })
     });
@@ -2353,6 +2444,8 @@ pub struct PageScript {
     /// inserted, which run as they come: address and element.
     queue: VecDeque<(String, NodeId)>,
     loose: Vec<(String, NodeId)>,
+    /// The page's own scripts and modules that wait for one that was written.
+    kept: Option<(Vec<ScriptSource>, Vec<ModuleSource>)>,
     /// Inline modules seen so far.
     inline: usize,
     /// `DOMContentLoaded` and `load` wait for the page's modules.
@@ -2364,10 +2457,13 @@ pub struct PageScript {
     /// The lines of text looked at last.
     lines: carets::Kept,
     store: canvas::Store,
+    /// Whose the `blob:` addresses are that it makes.
+    objects: u64,
 }
 
 impl Drop for PageScript {
     fn drop(&mut self) {
+        coggg_engine::objects::forget(self.objects);
         self.agent.move_out(self.realm);
     }
 }
@@ -2449,6 +2545,7 @@ impl PageScript {
             begun: false,
             modules,
             queue: VecDeque::new(),
+            kept: None,
             loose: Vec::new(),
             inline: 0,
             loading: false,
@@ -2457,6 +2554,7 @@ impl PageScript {
             storage: Default::default(),
             store: Default::default(),
             lines: Default::default(),
+            objects: unique(),
         }
     }
 
@@ -2520,8 +2618,12 @@ impl PageScript {
             .deadline
             .unwrap_or_else(|| Instant::now() + self.event_limit);
         vm.limits.until = Some(until);
+        vm.limits.more = MORE
+            .get()
+            .copied()
+            .map(|more| Rc::new(move || more(until)) as _);
         vm.limits.wasm = WASM_TIME;
-        vm.limits.memory = Some((allocated, allocated() + SCRIPT_MEMORY));
+        vm.limits.memory = Some((allocated, allocated() + MEMORY.load(Ordering::Relaxed)));
         let no_eval = doc.guard.as_ref().is_some_and(|g| !g.eval());
         let host = self.at_work(std::mem::take(doc), env);
         agent.turn.set(agent.turn.get() + 1);
@@ -2544,6 +2646,7 @@ impl PageScript {
         }
         vm.temps.clear();
         vm.limits.until = None;
+        vm.limits.more = None;
         vm.limits.memory = None;
         if vm.stopped.is_some() {
             self.stopped = true;
@@ -2570,6 +2673,9 @@ impl PageScript {
         let until = self
             .deadline
             .unwrap_or_else(|| Instant::now() + self.event_limit);
+        // Scripts that may go on when their time is up may measure then, too.
+        let left = until.saturating_duration_since(Instant::now());
+        let left = left.max(MORE.get().map_or(Duration::ZERO, |_| self.event_limit));
         let (new_rules, stale) = (env.new_rules, env.restyle_due);
         Host {
             owner: None,
@@ -2589,11 +2695,9 @@ impl PageScript {
             probe: None,
             storage: self.storage.borrow().clone(),
             store: std::mem::take(&mut self.store),
+            objects: self.objects,
             lines: std::mem::take(&mut self.lines),
-            measuring: (
-                Duration::ZERO,
-                until.saturating_duration_since(Instant::now()) / 5,
-            ),
+            measuring: (Duration::ZERO, left / 5),
         }
     }
 
@@ -2685,20 +2789,56 @@ impl PageScript {
             let films = |vm: &mut Vm| call_global(vm, "__coggg_films", &[]);
             total.merge(self.enter(doc, env.clone(), films).1);
         }
-        total.merge(self.run_all(doc, env.clone(), scripts));
-        if total.navigate.is_none() {
-            for m in &modules.list {
-                let added = self.with_vm(|s, vm| s.add_module(vm, m));
-                match added.unwrap_or(Err(STOPPED.into())) {
-                    Ok(a) => self.queue.push_back((a, m.node)),
-                    Err(e) => total.errors.push(e),
-                }
-            }
-            total.load_modules.extend(self.modules.take_wanted());
-            total.merge(self.advance(doc, env));
-        }
+        total.merge(self.run_own(doc, env, scripts, &modules.list));
         self.deadline = None;
         total
+    }
+
+    /// Run scripts of the page itself, and then its modules. Where one of
+    /// them writes a script that is in a file (`document.write`), those that
+    /// follow wait for that: see [`PageScript::go_on`].
+    fn run_own(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        scripts: &[ScriptSource],
+        modules: &[ModuleSource],
+    ) -> Outcome {
+        let (done, mut total) = self.run_all(doc, env.clone(), scripts);
+        if total.navigate.is_some() {
+            return total;
+        }
+        if let Some(rest) = scripts.get(done..).filter(|r| !r.is_empty()) {
+            self.kept = Some((rest.to_vec(), modules.to_vec()));
+            return total;
+        }
+        for m in modules {
+            let added = self.with_vm(|s, vm| s.add_module(vm, m));
+            match added.unwrap_or(Err(STOPPED.into())) {
+                Ok(a) => self.queue.push_back((a, m.node)),
+                Err(e) => total.errors.push(e),
+            }
+        }
+        total.load_modules.extend(self.modules.take_wanted());
+        total.merge(self.advance(doc, env));
+        total
+    }
+
+    /// Run the scripts that waited for one that was written, if it has run.
+    fn go_on(&mut self, doc: &mut Document, env: Env) -> Outcome {
+        let kept = self.kept.is_some() && !self.keeps();
+        let Some((scripts, modules)) = self.kept.take_if(|_| kept) else {
+            return Outcome::default();
+        };
+        self.deadline = Some(Instant::now() + self.load_limit);
+        let out = self.run_own(doc, env, &scripts, &modules);
+        self.deadline = None;
+        out
+    }
+
+    /// Whether a script that was written is still on its way.
+    fn keeps(&mut self) -> bool {
+        !self.stopped() && self.ask("__coggg_keeps", &[]).is_ok_and(|v| v.truthy())
     }
 
     /// Note a module of the page, and return the address it is known by.
@@ -2746,7 +2886,7 @@ impl PageScript {
                 return total;
             }
         }
-        if std::mem::take(&mut self.loading) {
+        if self.kept.is_none() && std::mem::take(&mut self.loading) {
             let (_, out) = self.enter(doc, env.clone(), |vm| call_global(vm, "__coggg_ready", &[]));
             total.merge(out);
             self.held = self.hold;
@@ -2883,10 +3023,16 @@ impl PageScript {
         self.loading && !self.stopped()
     }
 
-    fn run_all(&mut self, doc: &mut Document, env: Env, scripts: &[ScriptSource]) -> Outcome {
+    /// How many of them have run, and what came of it.
+    fn run_all(
+        &mut self,
+        doc: &mut Document,
+        env: Env,
+        scripts: &[ScriptSource],
+    ) -> (usize, Outcome) {
         let mut total = Outcome::default();
         let mut env = env;
-        for sc in scripts {
+        for (i, sc) in scripts.iter().enumerate() {
             let out = self.run_script(doc, env.clone(), sc);
             if let Some(m) = out.moves.last() {
                 env.url = m.url.clone();
@@ -2899,11 +3045,11 @@ impl PageScript {
                 }
             }
             total.merge(out);
-            if total.navigate.is_some() {
-                break;
+            if total.navigate.is_some() || self.keeps() {
+                return (i + 1, total);
             }
         }
-        total
+        (scripts.len(), total)
     }
 
     /// Run more scripts later (ones the page inserted with `src`).
@@ -2942,7 +3088,11 @@ impl PageScript {
             Value::from(init.repeat),
             Value::from(init.detail as f64),
         ];
+        let after = self.kept.is_some().then(|| env.clone());
         let (v, mut out) = self.enter(doc, env, |vm| call_global(vm, "__coggg_dispatch", &args));
+        if let Some(env) = after {
+            out.merge(self.go_on(doc, env));
+        }
         if v.is_some_and(|v| v.truthy()) {
             out.default_prevented = true;
         }
@@ -2988,12 +3138,25 @@ impl PageScript {
             .1
     }
 
-    /// Whether the page's scripts want to know when it is drawn next.
-    pub fn wants_frame(&mut self) -> bool {
-        !self.stopped()
-            && self
-                .ask("__coggg_wantsFrame", &[])
-                .is_ok_and(|v| v.truthy())
+    /// What the page's scripts want the next frame for. One that is `away`
+    /// isn't drawn.
+    pub fn frame_wish(&mut self, away: bool) -> FrameWish {
+        let v = match self.stopped() {
+            true => None,
+            false => self.ask("__coggg_wantsFrame", &[]).ok(),
+        };
+        let v = v.and_then(|v| v.num()).unwrap_or(0.0) as u8;
+        FrameWish {
+            next: v & if away { 2 } else { 3 } != 0,
+            motion: v & 4 != 0,
+            rounds: v & 8 != 0,
+        }
+    }
+
+    /// The page is shown now, or isn't any more.
+    pub fn shown(&mut self, doc: &mut Document, env: Env) -> Outcome {
+        self.enter(doc, env, |vm| call_global(vm, "__coggg_away", &[]))
+            .1
     }
 
     /// The page is about to be drawn: animations go on, and

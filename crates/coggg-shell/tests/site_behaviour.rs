@@ -3,6 +3,7 @@
 //! server on 127.0.0.1.
 
 use coggg_browser::Fetcher;
+use coggg_engine::image::ImageStatus;
 use coggg_engine::NodeId;
 use coggg_shell::app::BrowserApp;
 use coggg_shell::headless;
@@ -80,6 +81,10 @@ fn page(path: &str) -> Option<(&'static str, &'static str)> {
         ),
         "/lib/hello.js" => ("text/javascript", "export const hello = new URL(import.meta.url).pathname"),
         "/lib/more.js" => ("text/javascript", "export default ', then more'"),
+        "/pictured" => (
+            "text/html",
+            "<p id=log></p><div id=root></div><img src=/none.png><script type=module src=/app.js></script><script>onload = () => { document.getElementById('log').textContent = 'loaded'; }</script>",
+        ),
         "/broken" => ("text/html", "<div id=root></div><script type=module src=/gone.js></script>"),
         "/enhanced" => (
             "text/html",
@@ -297,4 +302,23 @@ fn a_page_built_by_a_module() {
     assert!(status.contains("/gone.js"), "{status}");
     s.open("/enhanced");
     assert!(!s.app.status_text().contains("empty"));
+}
+
+/// The pictures of a page are often here before the last of its modules.
+#[test]
+fn a_page_has_loaded_though_its_modules_come_last() {
+    let mut s = site();
+    let url = format!("{}/pictured", s.base);
+    s.app.navigate_to(url.parse().unwrap());
+    let job = s.app.take_fetch_job().unwrap();
+    let page = coggg_browser::load_page_for(&s.f, &job.url, &job.options());
+    s.app.finish_load(job.generation, page);
+    let batch = s.app.take_image_batch().unwrap();
+    let missing = ImageStatus::Failed("not there".into());
+    s.app
+        .finish_image(batch.generation, &batch.jobs[0].url, missing);
+    assert_eq!(s.log(), "");
+    headless::settle(&mut s.app, &s.f);
+    headless::wait(&mut s.app, &s.f, 50.0);
+    assert_eq!(s.log(), "loaded");
 }

@@ -524,6 +524,39 @@ fn a_policy_in_the_page_counts_too() {
     assert_eq!(w.app.page.as_ref().unwrap().title, "-");
 }
 
+/// `'self'` is not enough for what a page made itself: a policy names it.
+#[test]
+fn a_policy_has_to_name_what_a_page_made() {
+    for (policy, want) in [
+        (
+            "connect-src 'self'; script-src 'self' 'nonce-n'",
+            "TypeError error",
+        ),
+        (
+            "connect-src blob:; script-src 'self' 'nonce-n' blob:",
+            "own load",
+        ),
+    ] {
+        let site = Site::new(move |_, _| {
+            Some(ruled(
+                policy,
+                "<title>-</title><script nonce=n>
+                 const at = (t) => URL.createObjectURL(new Blob([t]));
+                 (async () => {
+                   const got = await fetch(at('own')).then((r) => r.text(), (e) => e.name);
+                   const s = document.createElement('script');
+                   s.src = at('1');
+                   s.onload = s.onerror = (e) => { document.title = got + ' ' + e.type; };
+                   document.body.append(s);
+                 })();
+                 </script>",
+            ))
+        });
+        let w = Window::open(&site, "/", 800.0, 600.0);
+        assert_eq!(w.app.page.as_ref().unwrap().title, want, "{policy}");
+    }
+}
+
 #[test]
 fn trusted_scripts_bring_others_in() {
     let site = Site::new(|path, _| {

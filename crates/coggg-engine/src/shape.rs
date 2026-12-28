@@ -23,7 +23,7 @@ pub enum Bytes {
 }
 
 impl Bytes {
-    fn get(&self) -> &[u8] {
+    pub(crate) fn get(&self) -> &[u8] {
         match self {
             Bytes::Built(b) => b,
             Bytes::File(b) => b,

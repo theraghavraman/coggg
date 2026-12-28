@@ -431,7 +431,7 @@ impl BrowserApp {
                 n.set_bounds(r(p.pin));
                 add(ASKED + 2, n, out);
             }
-            for (i, (at, name)) in [(p.yes, a.yes), (p.no, "Cancel")].into_iter().enumerate() {
+            for (i, (at, name)) in [(p.yes, a.yes), (p.no, a.no)].into_iter().enumerate() {
                 let mut n = Node::new(AkRole::Button);
                 n.set_label(name);
                 n.set_bounds(r(at));

@@ -6,6 +6,8 @@ use super::values::{parse_color, split_components, Color};
 use super::{expand_shorthand, parse_declaration_block, Declaration};
 use crate::style::visual::number;
 use crate::style::{accepts, knows_property, longhands};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 /// One declaration of a block. A shorthand stays one as long as nothing it
 /// sets is set otherwise.
@@ -20,6 +22,46 @@ struct One {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Block {
     all: Vec<One>,
+}
+
+/// Blocks by their texts. Scripts read and write those of the same elements
+/// again and again.
+#[derive(Default)]
+struct Lately {
+    new: HashMap<String, Block>,
+    old: HashMap<String, Block>,
+    /// How long the texts in `new` are.
+    size: usize,
+}
+
+/// How long the texts of [`Lately`] may be, twice.
+const MOST_LATELY: usize = 256 * 1024;
+
+thread_local! {
+    static LATELY: RefCell<Lately> = RefCell::default();
+}
+
+impl Lately {
+    fn find(&mut self, text: &str) -> Option<Block> {
+        if let Some(b) = self.new.get(text) {
+            return Some(b.clone());
+        }
+        let b = self.old.remove(text)?;
+        self.keep(text, &b);
+        Some(b)
+    }
+
+    fn keep(&mut self, text: &str, b: &Block) {
+        if text.len() > MOST_LATELY / 16 {
+            return;
+        }
+        self.size += text.len();
+        if self.size > MOST_LATELY {
+            self.old = std::mem::take(&mut self.new);
+            self.size = text.len();
+        }
+        self.new.insert(text.to_string(), b.clone());
+    }
 }
 
 fn plain(name: &str, value: &str) -> Declaration {
@@ -48,6 +90,45 @@ fn parts(o: &One) -> Vec<(String, String)> {
     list.into_iter().map(|d| (d.property, d.value)).collect()
 }
 
+/// Whether a value ends where its text does. With a `;` in it, what follows
+/// would be another declaration once the text is read again, and `!` begins
+/// what a script says apart from the value.
+fn is_one_value(value: &str) -> bool {
+    let mut open: Vec<u8> = Vec::new();
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let close = open.last().copied();
+        match b[i] {
+            b'\\' => i += 1,
+            q if matches!(close, Some(b'"' | b'\'')) => {
+                if close == Some(q) {
+                    open.pop();
+                } else if q == b'\n' {
+                    return false;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => match value[i + 2..].find("*/") {
+                Some(n) => i += n + 3,
+                None => return true,
+            },
+            q @ (b'"' | b'\'') => open.push(q),
+            b'(' => open.push(b')'),
+            b'[' => open.push(b']'),
+            b'{' => open.push(b'}'),
+            c @ (b')' | b']' | b'}') => {
+                if open.pop() != Some(c) {
+                    return false;
+                }
+            }
+            b';' | b'!' if open.is_empty() => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Names that are written another way in the block.
 fn proper(name: &str) -> String {
     if name.starts_with("--") {
@@ -63,24 +144,39 @@ fn proper(name: &str) -> String {
 
 impl Block {
     pub fn parse(text: &str) -> Block {
-        use std::cell::RefCell;
-        // Scripts read and write the same few again and again.
-        thread_local! {
-            static LATELY: RefCell<Vec<(String, Block)>> = const { RefCell::new(Vec::new()) };
-        }
-        let known = LATELY.with(|l| {
-            let l = l.borrow();
-            l.iter().find(|b| b.0 == text).map(|b| b.1.clone())
-        });
-        known.unwrap_or_else(|| {
+        LATELY.with(|l| {
+            let mut l = l.borrow_mut();
+            if let Some(b) = l.find(text) {
+                return b;
+            }
             let b = Block::read(text);
-            LATELY.with(|l| {
-                let mut l = l.borrow_mut();
-                l.truncate(15);
-                l.insert(0, (text.to_string(), b.clone()));
-            });
+            l.keep(text, &b);
             b
         })
+    }
+
+    /// The text of declarations with a property set in them; `None` if that
+    /// changes nothing.
+    pub fn with(text: &str, name: &str, value: &str, important: bool) -> Option<String> {
+        let mut b = Block::parse(text);
+        if !b.set(name, value, important) {
+            return None;
+        }
+        let (text, whole) = b.write();
+        // Whoever moves something asks for this text again in a moment. It
+        // is read as this block, if what was set is something that is kept.
+        let name = proper(name);
+        let one = b.all.iter().find(|o| o.name == name);
+        if whole
+            && one.is_none_or(|o| match knows_property(&o.name) {
+                true => accepts(&o.name, &o.value),
+                // Comments are left out where a text is read.
+                false => !o.value.contains("/*"),
+            })
+        {
+            LATELY.with(|l| l.borrow_mut().keep(&text, &b));
+        }
+        Some(text)
     }
 
     fn read(text: &str) -> Block {
@@ -150,7 +246,7 @@ impl Block {
         let value = value.trim();
         if value.is_empty() {
             self.remove(name);
-        } else {
+        } else if is_one_value(value) {
             self.put(name, value, important);
         }
         *self != before
@@ -210,6 +306,11 @@ impl Block {
     }
 
     pub fn text(&self) -> String {
+        self.write().0
+    }
+
+    /// The text, and whether each declaration is in it as it is here.
+    fn write(&self) -> (String, bool) {
         let mut out: Vec<String> = Vec::new();
         let mut done: Vec<&str> = Vec::new();
         for o in &self.all {
@@ -233,7 +334,7 @@ impl Block {
             }
             out.push(format!("{}: {}{bang};", o.name, o.value));
         }
-        out.join(" ")
+        (out.join(" "), done.is_empty())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1104,5 +1205,37 @@ mod tests {
         assert!(b.important("border"));
         b.set("background", "url(data:image/png;base64,AA==)", false);
         assert!(b.get("background-image").contains("base64"));
+    }
+
+    #[test]
+    fn a_block_that_is_remembered_is_what_its_text_says() {
+        let mut text = String::from("color: red; margin: 1px 2px;");
+        for (name, value) in [
+            ("transform", "translate(1px,2px)rotateZ(3deg)"),
+            ("opacity", ".5"),
+            ("margin-left", "3px"),
+            ("bogus", "4"),
+            ("background", "url(a.png) red"),
+            ("background-color", "hsla(120,100%,20%,.4)"),
+            ("display", "wrong"),
+            ("transform", "none"),
+            ("-webkit-transform", "scale(2)"),
+            ("border", "1px solid"),
+            ("border-top-width", "var(--x)"),
+            ("opacity", ""),
+            ("--a", "b;c"),
+            ("--a", "3px !important"),
+            ("--a", "url(x;y) '!' {;} \\; /* ; */"),
+            ("--b", "}"),
+            ("background", "red; color: blue"),
+        ] {
+            text = Block::with(&text, name, value, false).unwrap_or(text);
+            assert_eq!(Block::parse(&text), Block::read(&text), "{text}");
+        }
+        assert!(text.contains("transform: scale(2);"), "{text}");
+        assert!(
+            text.contains("--a: url") && !text.contains("blue"),
+            "{text}"
+        );
     }
 }

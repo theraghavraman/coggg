@@ -238,6 +238,7 @@ globalThis.__c_workers = function (nat, page) {
       out("log", "warning: " + a[0]);
       dispatchEvent(on, new Event("error"));
     } else if (kind === "said") out(a[0], a[1]);
+    else if (kind === "closed" && on instanceof Worker) ended(on);
   };
   const scriptAt = (url, o) => {
     const address = resolve(String(url)), type = o && o.type !== undefined ? String(o.type) : "classic";
@@ -250,6 +251,7 @@ globalThis.__c_workers = function (nat, page) {
   const sent = (o) => (Array.isArray(o) ? o : (o && o.transfer) || []);
   class Worker extends EventTarget {
     #id;
+    static { Worker.ended = (w) => { background.delete(w.#id); }; }
     constructor(url, o) {
       super();
       if (!arguments.length) throw new TypeError("A worker needs the address of its script");
@@ -259,6 +261,8 @@ globalThis.__c_workers = function (nat, page) {
     terminate() { if (background.delete(this.#id)) nat.ask("worker-stop", this.#id); }
     get [Symbol.toStringTag]() { return "Worker"; }
   }
+  const { ended } = Worker;
+  delete Worker.ended;
   handlersOf(Worker, ["message", "messageerror", "error"]);
   class SharedWorker extends EventTarget {
     #port;

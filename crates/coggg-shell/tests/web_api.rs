@@ -212,6 +212,93 @@ fn streams() {
     );
 }
 
+#[test]
+fn packing_and_unpacking() {
+    let mut t = open("/");
+    t.is(
+        "const over = async (b, s) => new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(s)).arrayBuffer());
+         const text = 'to and fro '.repeat(9000), l = [];
+         for (const f of ['gzip', 'deflate', 'deflate-raw']) {
+           const small = await over(text, new CompressionStream(f));
+           const back = new TextDecoder().decode(await over(small, new DecompressionStream(f)));
+           l.push(small.length < 2000, back === text);
+           await over(small.slice(0, -1), new DecompressionStream(f)).then(() => l.push('short'), e => l.push(e.name));
+         }
+         return l",
+        r#"[true,true,"TypeError",true,true,"TypeError",true,true,"TypeError"]"#,
+    );
+    // What zlib makes of "hello hello hello".
+    t.is(
+        "const b = Uint8Array.fromBase64('eJzLSM3JyVfIQJAAOi4GfQ==');
+         return new Response(new Response(b).body.pipeThrough(new DecompressionStream('deflate'))).text()",
+        r#""hello hello hello""#,
+    );
+    t.is("return new DecompressionStream('zip')", "threw TypeError");
+    t.is(
+        "return [String(new CompressionStream('gzip')), CompressionStream.name, DecompressionStream.name]",
+        r#"["[object CompressionStream]","CompressionStream","DecompressionStream"]"#,
+    );
+    // Those that end make room for others; one can't have any number open.
+    t.is(
+        "const end = async () => { const s = new CompressionStream('gzip'); await new Response(new Blob(['a']).stream().pipeThrough(s)).arrayBuffer(); };
+         for (let i = 0; i < 1100; i++) await end();
+         const l = [];
+         try { while (l.length < 5000) l.push(new CompressionStream('gzip')); } catch (e) { return e.name + (l.length > 900) }",
+        r#""RangeErrortrue""#,
+    );
+}
+
+/// `URL.createObjectURL`: addresses for what the page made, wherever it uses
+/// one.
+#[test]
+fn addresses_of_what_a_page_made() {
+    let mut t = open("/");
+    t.is(
+        "const u = URL.createObjectURL(new Blob(['a', 'b'], { type: 'text/x-own' })), r = await fetch(u);
+         const l = [u.startsWith('blob:' + location.origin + '/'), /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(u), r.status, r.headers.get('content-type'), r.url === u, await r.text()];
+         const x = new XMLHttpRequest(); x.open('GET', u); x.responseType = 'arraybuffer'; x.send();
+         await new Promise(ok => { x.onloadend = ok; });
+         l.push(x.status, x.response.byteLength);
+         URL.revokeObjectURL(u);
+         await fetch(u).catch(e => l.push(e.name));
+         await fetch('blob:https://other.test/' + u.slice(-36)).catch(e => l.push(e.name));
+         return l",
+        r#"[true,true,200,"text/x-own",true,"ab",200,2,"TypeError","TypeError"]"#,
+    );
+    // A request that was made before has it all the same.
+    t.is(
+        "const u = URL.createObjectURL(new Blob(['ab'])), q = new Request(u);
+         URL.revokeObjectURL(u);
+         return await (await fetch(q.clone())).text()",
+        r#""ab""#,
+    );
+    t.is(
+        "const add = (tag, more) => new Promise(ok => { const e = Object.assign(document.createElement(tag), more); e.onload = e.onerror = v => ok(v.type); document.body.append(e); });
+         const at = (text, type) => URL.createObjectURL(new Blob([text], { type }));
+         const code = at('class Made {} var made = document.currentScript.src.slice(0, 5)', 'text/javascript');
+         const loading = add('script', { src: code });
+         // It is on its way already.
+         URL.revokeObjectURL(code);
+         const l = [await loading, made, typeof Made];
+         l.push(await add('script', { src: 'data:text/javascript,var plain = 1' }), plain);
+         l.push(await add('script', { src: 'blob:nothing' }), await add('script', { src: 'mailto:x' }));
+         l.push(await add('link', { rel: 'stylesheet', href: at('#p { width: 77px }', 'text/css') }), getComputedStyle(p).width);
+         const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='30' height='20'/>`;
+         const img = document.createElement('img');
+         img.src = at(svg, 'image/svg+xml');
+         await new Promise(ok => { img.onload = img.onerror = ok; document.body.append(img); });
+         const g = document.createElement('canvas').getContext('2d');
+         g.drawImage(img, 0, 0);
+         l.push(img.naturalWidth, g.getImageData(0, 0, 1, 1).data.length);
+         const m = await import(at('export default import.meta.url.slice(0, 5)', 'text/javascript'));
+         l.push(m.default);
+         const w = new Worker(at('postMessage(location.href.slice(0, 5) + origin)', 'text/javascript'));
+         l.push(await new Promise(ok => { w.onmessage = e => ok(e.data === 'blob:' + origin); }));
+         return l",
+        r#"["load","blob:","function","load",1,"error","error","load","77px",30,4,"blob:",true]"#,
+    );
+}
+
 /// The parts of a reply come one by one, not when it is complete.
 #[test]
 fn a_slow_reply_comes_in_parts() {
