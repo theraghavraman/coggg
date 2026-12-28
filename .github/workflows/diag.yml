@@ -14,3 +14,4 @@ jobs:
         with:
           toolchain: "1.97.0"
       - run: cargo test --locked -p coggg-media --test diag -- --nocapture
+      - run: cargo test --locked -p coggg-shell --test films
