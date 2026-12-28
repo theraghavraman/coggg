@@ -402,3 +402,11 @@ jobs:
             *-macos-universal.zip > coggg-update.txt
           cat coggg-update.txt
           gh release upload "$TAG" coggg-update.txt --clobber
+
+  refresh-apps:
+    needs: update-list
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    uses: theraghavraman/apps/.github/workflows/request-refresh.yml@main
+    permissions: {}
+    secrets:
+      APPS_REFRESH_TOKEN: ${{ secrets.APPS_REFRESH_TOKEN }}
