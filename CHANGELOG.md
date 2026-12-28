@@ -34,6 +34,8 @@ less memory, and a page at rest uses no processor.
   when modules arrive after the pictures; workers that close themselves make room for others.
 - Fixed: a frame with `scrolling=no` had a scroll bar beside it; backgrounds for wide windows were
   looked for as in a narrow one; a damaged font could fill the memory.
+- Fixed: sound that scripts make, and the voices of calls, could stop for good after a moment,
+  most of all on macOS.
 - Fixed: on Windows, films in H.264 (most MP4 files) never showed a picture.
 - Built with CoGgg JS 0.6.0, which mends a crash that a page could cause in 5.1.0. Do update.
 - Two of the public web tests for drawings (`svg-matrix-060` and `-065`) differ from their pictures

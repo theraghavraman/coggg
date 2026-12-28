@@ -101,7 +101,16 @@ fn pages_come_through_the_process() {
     if cfg!(target_os = "linux") {
         assert!(walls.contains("seccomp allowlist"), "{walls}");
     }
-    assert!(walls.contains("self-test passed"), "{walls}");
+    if cfg!(windows) {
+        // A low level of trust keeps it from writing, not from reading; see
+        // SECURITY.md.
+        assert!(walls.contains("job object (no other process)"), "{walls}");
+        assert!(walls.contains("; low integrity;"), "{walls}");
+        assert!(!walls.contains("wrote a file"), "{walls}");
+        assert!(!walls.contains("started a program"), "{walls}");
+    } else {
+        assert!(walls.contains("self-test passed"), "{walls}");
+    }
     // The cookies stay with the window.
     assert_eq!(f.script_cookies(&base), "a=1");
     // More than may be on its way at once.

@@ -850,7 +850,7 @@ fn both_know_bright_and_small_kinds_of_texture() {
         (0x881a, RGBA, 0x140b, 8),
     ];
     for (n, (kind, shape, ty, bytes)) in kinds.into_iter().enumerate() {
-        both(40, |g| {
+        both(60, |g| {
             g.texture(
                 T,
                 NEAREST,

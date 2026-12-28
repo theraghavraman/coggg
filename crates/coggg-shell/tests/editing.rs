@@ -48,6 +48,13 @@ const CTRL: Mods = Mods {
     ..PLAIN
 };
 
+/// For whole words: Option on macOS.
+const WORD: Mods = Mods {
+    ctrl: !cfg!(target_os = "macos"),
+    alt: cfg!(target_os = "macos"),
+    ..PLAIN
+};
+
 impl Page {
     fn new(html: &str) -> Page {
         let all: String = url::form_urlencoded::byte_serialize(html.as_bytes()).collect();
@@ -130,6 +137,18 @@ impl Page {
 
     fn command(&mut self, k: &str) -> &mut Self {
         self.key(Key::Char(k.into()), CTRL)
+    }
+
+    /// Command+Shift+Z on macOS, which knows no Ctrl+Y.
+    fn redo(&mut self) -> &mut Self {
+        if cfg!(target_os = "macos") {
+            let mods = Mods {
+                meta: true,
+                ..SHIFT
+            };
+            return self.key(Key::Char("Z".into()), mods);
+        }
+        self.command("y")
     }
 
     fn type_in(&mut self, text: &str) -> &mut Self {
@@ -334,7 +353,7 @@ fn arrows_move_the_caret() {
     turns(
         "<p>one two thr|ee</p>",
         |p| {
-            p.key(Key::Left, CTRL).key(Key::Left, CTRL).type_in("X");
+            p.key(Key::Left, WORD).key(Key::Left, WORD).type_in("X");
         },
         "<p>one X|two three</p>",
     );
@@ -507,7 +526,7 @@ fn backspace_and_delete() {
     turns(
         "<p>one two|</p>",
         |p| {
-            p.key(Key::Backspace, CTRL);
+            p.key(Key::Backspace, WORD);
         },
         "<p>one&nbsp;|</p>",
     );
@@ -587,7 +606,7 @@ fn undo_and_redo() {
         |p| {
             p.type_in("abc\nd").command("z").command("z");
             assert_eq!(p.html(), "<p>oneabc|</p>");
-            p.command("y").command("y");
+            p.redo().redo();
         },
         "<p>oneabc</p><p>d|</p>",
     );
@@ -1041,7 +1060,7 @@ fn all_of_it_can_be_undone() {
                 2 => p.press(Key::Backspace),
                 3 => p.press(Key::Delete),
                 4 => p.key(Key::Enter, SHIFT),
-                5 => p.key(Key::Backspace, CTRL),
+                5 => p.key(Key::Backspace, WORD),
                 n => {
                     let c = COMMANDS[n as usize - 6];
                     let (name, value) = c.split_once(':').unwrap_or((c, ""));

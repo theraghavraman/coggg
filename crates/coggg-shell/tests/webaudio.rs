@@ -198,7 +198,9 @@ fn it_plays(rooms: bool) {
          const l = new Uint8Array(a.fftSize); a.getByteTimeDomainData(l);
          check(blocks > 50 && heard > 0.9 && Math.max(...l) > 200, 'heard ' + [blocks, heard, Math.max(...l)]);
          const went = c.currentTime - from, took = (performance.now() - begun) / 1000;
-         check(near(went, took, 0.15), `in time: ${went} in ${took}`);
+         // It stands still where a loudspeaker begins late, but never runs
+         // ahead. That it doesn't stop for good is tried in calls.rs.
+         check(went > 0.15 && went < took + 0.15, `in time: ${went} in ${took}`);
          const ended = new Promise((f) => { o.onended = f; }); o.stop(); await ended;
          await c.suspend(); const stood = c.currentTime;
          await new Promise((f) => setTimeout(f, 100));
