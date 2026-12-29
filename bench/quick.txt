@@ -1,0 +1,67 @@
+# In turns, so that no browser always runs first.
+chrome probe
+ladybird probe
+coggg probe
+chrome acid3
+ladybird acid3
+coggg acid3
+chrome html5
+ladybird html5
+coggg html5
+chrome css
+ladybird css
+coggg css
+chrome sunspider
+ladybird sunspider
+coggg sunspider
+ladybird sunspider
+coggg sunspider
+chrome sunspider
+coggg sunspider
+chrome sunspider
+ladybird sunspider
+chrome hello
+ladybird hello
+coggg hello
+ladybird hello
+coggg hello
+chrome hello
+coggg hello
+chrome hello
+ladybird hello
+chrome hello
+ladybird hello
+coggg hello
+ladybird hello
+coggg hello
+chrome hello
+coggg hello
+chrome hello
+ladybird hello
+chrome hello
+ladybird hello
+coggg hello
+ladybird hello
+coggg hello
+chrome hello
+coggg hello
+chrome hello
+ladybird hello
+chrome memory http://localhost:8377/hello.html
+ladybird memory http://localhost:8377/hello.html
+coggg memory http://localhost:8377/hello.html
+ladybird memory http://localhost:8377/hello.html
+coggg memory http://localhost:8377/hello.html
+chrome memory http://localhost:8377/hello.html
+coggg memory http://localhost:8377/hello.html
+chrome memory http://localhost:8377/hello.html
+ladybird memory http://localhost:8377/hello.html
+chrome memory https://en.wikipedia.org/wiki/Web_browser
+ladybird memory https://en.wikipedia.org/wiki/Web_browser
+coggg memory https://en.wikipedia.org/wiki/Web_browser
+ladybird memory https://en.wikipedia.org/wiki/Web_browser
+coggg memory https://en.wikipedia.org/wiki/Web_browser
+chrome memory https://en.wikipedia.org/wiki/Web_browser
+coggg memory https://en.wikipedia.org/wiki/Web_browser
+chrome memory https://en.wikipedia.org/wiki/Web_browser
+ladybird memory https://en.wikipedia.org/wiki/Web_browser

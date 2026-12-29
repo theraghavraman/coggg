@@ -1,0 +1,13 @@
+# In turns, so that no browser always runs first.
+chrome probe
+ladybird probe
+coggg probe
+chrome motionmark
+ladybird motionmark
+coggg motionmark
+ladybird motionmark
+coggg motionmark
+chrome motionmark
+coggg motionmark
+chrome motionmark
+ladybird motionmark

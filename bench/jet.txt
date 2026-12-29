@@ -1,0 +1,10 @@
+# In turns, so that no browser always runs first.
+chrome probe
+ladybird probe
+coggg probe
+chrome jetstream-all
+ladybird jetstream-all
+coggg jetstream-all
+ladybird jetstream-all
+coggg jetstream-all
+chrome jetstream-all
