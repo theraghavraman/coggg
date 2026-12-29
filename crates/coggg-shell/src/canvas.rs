@@ -584,6 +584,31 @@ impl Canvas {
         );
     }
 
+    /// Stroke connected line segments (round joins and caps) without
+    /// clipping: for the controls' icons (5.3), drawn every frame.
+    pub fn stroke_lines(&mut self, points: &[(f32, f32)], width: f32, c: Color) {
+        if c.a == 0 || points.len() < 2 {
+            return;
+        }
+        let s = self.scale;
+        let mut pb = PathBuilder::new();
+        pb.move_to(points[0].0 * s, points[0].1 * s);
+        for &(x, y) in &points[1..] {
+            pb.line_to(x * s, y * s);
+        }
+        let Some(path) = pb.finish() else { return };
+        let mut p = Self::paint(c);
+        p.anti_alias = true;
+        let stroke = tiny_skia::Stroke {
+            width: width * s,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Default::default()
+        };
+        self.pixmap
+            .stroke_path(&path, &p, &stroke, Transform::identity(), None);
+    }
+
     /// Stroke connected line segments (round joins and caps).
     pub fn stroke_polyline(&mut self, points: &[(f32, f32)], width: f32, c: Color, clip: Rect) {
         if c.a == 0 || points.len() < 2 {
@@ -726,6 +751,51 @@ impl Canvas {
         );
     }
 
+    /// A rounded rectangle filled with a linear gradient from `from` to
+    /// `to` (logical px), without clipping: for controls (5.3), where
+    /// [`Canvas::fill_gradient`]'s clip mask costs too much every frame.
+    pub fn rounded_gradient(
+        &mut self,
+        r: Rect,
+        radius: f32,
+        from: (f32, f32),
+        to: (f32, f32),
+        stops: &[(f32, Color)],
+    ) {
+        let s = self.scale;
+        if stops.is_empty() || r.width <= 0.0 || r.height <= 0.0 {
+            return;
+        }
+        let sk_stops: Vec<tiny_skia::GradientStop> = stops
+            .iter()
+            .map(|(p, c)| tiny_skia::GradientStop::new(*p, sk_color(*c)))
+            .collect();
+        let (a, b) = if (from.0 - to.0).abs() < 1e-3 && (from.1 - to.1).abs() < 1e-3 {
+            (from, (from.0 + 1.0, from.1))
+        } else {
+            (from, to)
+        };
+        let Some(shader) = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(a.0 * s, a.1 * s),
+            tiny_skia::Point::from_xy(b.0 * s, b.1 * s),
+            sk_stops,
+            tiny_skia::SpreadMode::Pad,
+            Transform::identity(),
+        ) else {
+            return;
+        };
+        let Some(path) = Self::rounded_path(r, [radius; 4], s, 0.0, 0.0) else {
+            return;
+        };
+        let p = Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.pixmap
+            .fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+
     /// Anti-aliased rounded rectangle (no clipping; used for controls).
     pub fn rounded_rect(&mut self, r: Rect, radius: f32, fill: Color, stroke: Option<Color>) {
         let s = self.scale;
@@ -751,10 +821,13 @@ impl Canvas {
         pb.cubic_to(x, y + rad - k, x + rad - k, y, x + rad, y);
         pb.close();
         let Some(path) = pb.finish() else { return };
-        let mut p = Self::paint(fill);
-        p.anti_alias = true;
-        self.pixmap
-            .fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+        // A clear fill (a ring alone) costs nothing.
+        if fill.a > 0 {
+            let mut p = Self::paint(fill);
+            p.anti_alias = true;
+            self.pixmap
+                .fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+        }
         if let Some(sc) = stroke {
             let mut p = Self::paint(sc);
             p.anti_alias = true;

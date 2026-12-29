@@ -5,7 +5,6 @@
 
 use crate::canvas::{rgb, rgba, Canvas};
 use coggg_engine::css::values::Color;
-use coggg_engine::display::GradientGeometry;
 use coggg_engine::{FontSet, FontSpec, Rect, TextMeasurer};
 
 /// "Secure": acid lime with dark ink, in every theme.
@@ -86,43 +85,36 @@ pub fn glow(canvas: &mut Canvas, r: Rect, radius: f32, clip: Rect) {
 }
 
 /// The glow at `alpha` of 255.
-pub fn glow_with(canvas: &mut Canvas, r: Rect, radius: f32, alpha: u8, clip: Rect) {
-    canvas.fill_gradient(
+pub fn glow_with(canvas: &mut Canvas, r: Rect, radius: f32, alpha: u8, _clip: Rect) {
+    canvas.rounded_gradient(
         r,
-        [radius; 4],
-        GradientGeometry::Linear {
-            x0: r.x,
-            y0: r.y,
-            x1: r.right(),
-            y1: r.bottom(),
-        },
+        radius,
+        (r.x, r.y),
+        (r.right(), r.bottom()),
         &[
             (0.0, rgba(pal::accent(), alpha)),
             (0.55, rgba(pal::accent2(), alpha)),
             (1.0, rgba(pal::accent3(), alpha)),
         ],
-        false,
-        clip,
     );
 }
 
-/// The frame's soft gradient across `r`.
+/// The frame's soft gradient across `r`, in narrow bands of one colour
+/// each, which cost far less to draw on every frame than a gradient.
 pub fn frame(canvas: &mut Canvas, r: Rect, private: bool) {
     let look = coggg_browser::looks::current();
     let [a, b] = if private { look.private } else { look.frame };
-    canvas.fill_gradient(
-        r,
-        [0.0; 4],
-        GradientGeometry::Linear {
-            x0: r.x,
-            y0: r.y,
-            x1: r.right(),
-            y1: r.y,
-        },
-        &[(0.0, rgb(a)), (1.0, rgb(b))],
-        false,
-        r,
-    );
+    let bands = 48;
+    let w = r.width / bands as f32;
+    for i in 0..bands {
+        let t = (i as f32 + 0.5) / bands as f32;
+        let mix = |sh: u32| {
+            let (x, y) = (((a >> sh) & 0xff) as f32, ((b >> sh) & 0xff) as f32);
+            ((x + (y - x) * t).round() as u32) << sh
+        };
+        let band = Rect::new(r.x + w * i as f32, r.y, w + 1.0, r.height);
+        canvas.fill_rect(band, rgb(mix(16) | mix(8) | mix(0)), r);
+    }
 }
 
 /// A white card that floats a little above what is behind it.
@@ -131,18 +123,21 @@ pub fn card(canvas: &mut Canvas, r: Rect, radius: f32, clip: Rect) {
     canvas.rounded_rect(r, radius, rgb(pal::card()), Some(rgb(pal::line())));
 }
 
-/// A soft shadow under `r`.
-pub fn lift(canvas: &mut Canvas, r: Rect, radius: f32, blur: f32, alpha: u8, clip: Rect) {
-    canvas.draw_shadow(
-        Rect::new(r.x, r.y + blur / 4.0, r.width, r.height),
-        [radius; 4],
-        blur,
-        rgba(pal::shadow(), alpha),
-        false,
-        r,
-        [radius; 4],
-        clip,
-    );
+/// A soft shadow under `r`: a few faint rings, which cost little to draw
+/// on every frame (a blurred shadow did not).
+pub fn lift(canvas: &mut Canvas, r: Rect, radius: f32, blur: f32, alpha: u8, _clip: Rect) {
+    let steps = 3;
+    for i in 1..=steps {
+        let grow = i as f32 * (blur / 8.0).max(0.6);
+        let a = (alpha as f32 * 0.55 / i as f32) as u8;
+        let s = Rect::new(
+            r.x - grow + 0.5,
+            r.y - grow + 0.5 + blur / 8.0,
+            r.width + 2.0 * grow - 1.0,
+            r.height + 2.0 * grow - 1.0,
+        );
+        canvas.rounded_rect(s, radius + grow, rgba(0, 0), Some(rgba(pal::shadow(), a)));
+    }
 }
 
 /// The ring that shows where the keyboard is.
@@ -240,7 +235,7 @@ pub fn icon(canvas: &mut Canvas, icon: Icon, r: Rect, size: f32, color: Color, c
     let w = (2.0 * k).max(1.4);
     let line = |canvas: &mut Canvas, pts: &[(f32, f32)]| {
         let pts: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| p(x, y)).collect();
-        canvas.stroke_polyline(&pts, w, color, clip);
+        canvas.stroke_lines(&pts, w, color);
     };
     match icon {
         Icon::Back => {
