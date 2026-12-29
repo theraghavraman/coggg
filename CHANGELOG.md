@@ -9,6 +9,10 @@ A new design, light and bright, and a browser that is quicker to read at a glanc
   another, new tab, bookmark, Inspect and the menu in a third.
 - **Every site has a badge**, a round letter in its own colour, in the address bar, on its tab
   and on the new tab page, so tabs can be told apart without reading.
+- **Buttons have drawn icons** with even lines, not letters: back, forward, reload (a cross
+  while loading), new tab, the bookmark star (filled when kept), the menu, and Inspect, now an
+  icon of a box with a pointer. Under the pointer a button gets a soft disc, and a label says
+  what it does and its keys. New tab glows; Inspect glows while it is on.
 - **The address bar** shows the site's name in bold and the rest quieter, a lime "Secure" or
   amber "Not secure" chip, and, when empty, the keys that bring you to it.
 - **Tabs** are pills; the one you are on is a white card. The close button shows on that tab

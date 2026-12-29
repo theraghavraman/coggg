@@ -276,11 +276,12 @@ fn its_own_pages_and_what_its_button_shows() {
     );
     b.app.press(Button::Extension(0));
     headless::settle(&mut b.app, &b.fetcher.clone());
-    // Under its button, which is left of the one for a new tab.
-    assert_eq!(b.pixel(700, 120), [0, 200, 0]);
+    // Under its button, which is left of the one for a new tab (62 pixels
+    // further right since 5.3, where Inspect became an icon).
+    assert_eq!(b.pixel(762, 120), [0, 200, 0]);
     let begun = Instant::now();
     while b.app.tab_count() < 2 && begun.elapsed() < Duration::from_secs(10) {
-        b.app.mouse_down(600.0, 65.0);
+        b.app.mouse_down(662.0, 65.0);
         b.app.mouse_up();
         headless::settle(&mut b.app, &b.fetcher.clone());
         std::thread::sleep(Duration::from_millis(20));

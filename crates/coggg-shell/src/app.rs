@@ -1223,9 +1223,9 @@ impl BrowserApp {
             Button::Forward => Rect::new(44.0, 8.0, 32.0, 32.0),
             Button::Reload => Rect::new(80.0, 8.0, 32.0, 32.0),
             Button::Menu => Rect::new(self.width - 40.0, 8.0, 32.0, 32.0),
-            Button::Inspect => Rect::new(self.width - 134.0, 8.0, 86.0, 32.0),
-            Button::Bookmark => Rect::new(self.width - 174.0, 8.0, 32.0, 32.0),
-            Button::NewTab => Rect::new(self.width - 210.0, 8.0, 32.0, 32.0),
+            Button::Inspect => Rect::new(self.width - 76.0, 8.0, 32.0, 32.0),
+            Button::Bookmark => Rect::new(self.width - 112.0, 8.0, 32.0, 32.0),
+            Button::NewTab => Rect::new(self.width - 148.0, 8.0, 32.0, 32.0),
             Button::Extension(i) => {
                 let all = self.extension_buttons();
                 all.get(i as usize).map_or(Rect::default(), |b| b.1)
@@ -1251,7 +1251,7 @@ impl BrowserApp {
     fn address_rect(&self) -> Rect {
         let more = 36.0 * self.extension_buttons().len() as f32;
         let more = more + if self.is_heard() { MIC_W + 8.0 } else { 0.0 };
-        let w = self.width - 122.0 - 218.0 - more;
+        let w = self.width - 122.0 - 156.0 - more;
         Rect::new(122.0, 8.0, w.max(80.0), 32.0)
     }
 
@@ -4527,6 +4527,39 @@ impl BrowserApp {
         self.draw_suggestions(canvas);
         self.draw_asking(canvas);
         self.draw_menu(canvas);
+        self.draw_tooltip(canvas);
+    }
+
+    /// What the toolbar button under the pointer does, and its keys (5.3:
+    /// the buttons have icons, not words).
+    fn draw_tooltip(&self, canvas: &mut Canvas) {
+        if self.menu.is_some() || self.suggestions.is_some() || self.sheet.is_some() {
+            return;
+        }
+        let Some(b) = self.hover_button else { return };
+        let mac = cfg!(target_os = "macos");
+        let key = |k: &str| {
+            if mac {
+                format!("⌘{k}")
+            } else {
+                format!("Ctrl+{k}")
+            }
+        };
+        let text = match b {
+            Button::Back => "Back".to_string(),
+            Button::Forward => "Forward".to_string(),
+            Button::Reload if self.loading.is_some() => "Stop loading  Esc".to_string(),
+            Button::Reload => format!("Reload  {}", key("R")),
+            Button::NewTab => format!("New tab  {}", key("T")),
+            Button::Bookmark if self.is_bookmarked() => "Remove bookmark".to_string(),
+            Button::Bookmark => format!("Bookmark this page  {}", key("D")),
+            Button::Inspect if self.inspect => "Stop inspecting  F12".to_string(),
+            Button::Inspect => "Inspect: click anything to see why  F12".to_string(),
+            Button::Menu => "Menu".to_string(),
+            _ => return,
+        };
+        let all = Rect::new(0.0, 0.0, self.width, self.height);
+        theme::tooltip(canvas, &self.fonts, &text, self.button_rect(b), all);
     }
 
     /// Draw the page in its own pixels (the canvas is scaled by the zoom).
@@ -4688,43 +4721,50 @@ impl BrowserApp {
         let menu = self.button_rect(Button::Menu);
         let tools = Rect::new(new_tab.x - 3.0, 6.0, menu.right() - new_tab.x + 6.0, 36.0);
         theme::card(canvas, tools, 18.0, bar);
-        let icon_font = FontSpec {
-            size: 18.0,
-            bold: true,
-            mono: false,
-            italic: false,
-            serif: false,
-            ..FontSpec::PLAIN
-        };
         let bookmarked = self.is_bookmarked();
-        for (b, glyph) in [
-            (Button::Back, "←"),
-            (Button::Forward, "→"),
+        for (b, icon) in [
+            (Button::Back, theme::Icon::Back),
+            (Button::Forward, theme::Icon::Forward),
             (
                 Button::Reload,
-                if self.loading.is_some() { "✕" } else { "↻" },
+                if self.loading.is_some() {
+                    theme::Icon::Stop
+                } else {
+                    theme::Icon::Reload
+                },
             ),
-            (Button::NewTab, "+"),
-            (Button::Bookmark, if bookmarked { "★" } else { "☆" }),
-            (Button::Menu, "☰"),
+            (Button::NewTab, theme::Icon::Plus),
+            (
+                Button::Bookmark,
+                if bookmarked {
+                    theme::Icon::StarFilled
+                } else {
+                    theme::Icon::Star
+                },
+            ),
+            (Button::Inspect, theme::Icon::Inspect),
+            (Button::Menu, theme::Icon::Menu),
         ] {
             let r = self.button_rect(b);
             let enabled = self.button_enabled(b);
             let over = enabled && self.hover_button == Some(b);
-            if b == Button::NewTab {
-                // The one thing people do most: a round button that glows.
-                let dot = Rect::new(r.x + 2.0, r.y + 2.0, r.width - 4.0, r.height - 4.0);
-                theme::glow_with(canvas, dot, 14.0, if over { 255 } else { 230 }, bar);
+            let dot = Rect::new(r.x + 2.0, r.y + 2.0, r.width - 4.0, r.height - 4.0);
+            // New tab, and Inspect while it is on, glow; the rest get a
+            // soft disc under the pointer.
+            let lit = b == Button::NewTab || (b == Button::Inspect && self.inspect);
+            if lit {
+                theme::lift(canvas, dot, 14.0, 8.0, if over { 90 } else { 50 }, bar);
+                theme::glow_with(canvas, dot, 14.0, if over { 255 } else { 235 }, bar);
             } else if over {
-                canvas.rounded_rect(r, 16.0, theme::c(theme::SOFT), None);
+                canvas.rounded_rect(dot, 14.0, theme::c(theme::SOFT), None);
             }
             if self.bar_focus == Some(b) {
                 // The keyboard is here: a ring that can be seen.
-                theme::focus_ring(canvas, r, 16.0);
+                theme::focus_ring(canvas, dot, 14.0);
             }
             let color = if !enabled {
                 theme::c(theme::INK_OFF)
-            } else if b == Button::NewTab {
+            } else if lit {
                 rgb(0xffffff)
             } else if b == Button::Bookmark && bookmarked {
                 theme::c(theme::STAR)
@@ -4733,16 +4773,7 @@ impl BrowserApp {
             } else {
                 theme::c(theme::INK)
             };
-            let gw = self.fonts.width(glyph, &icon_font);
-            canvas.draw_text(
-                &self.fonts,
-                glyph,
-                r.x + (r.width - gw) / 2.0,
-                r.y + 23.0,
-                icon_font,
-                color,
-                bar,
-            );
+            theme::icon(canvas, icon, r, 18.0, color, bar);
         }
 
         self.draw_extension_buttons(canvas, bar);
@@ -4794,46 +4825,6 @@ impl BrowserApp {
                 bar,
             );
         }
-
-        // Inspect: soft at rest, the glow when on.
-        let r = self.button_rect(Button::Inspect);
-        let ir = Rect::new(r.x + 2.0, r.y + 2.0, r.width - 4.0, r.height - 4.0);
-        if self.inspect {
-            theme::glow(canvas, ir, 14.0, bar);
-        } else {
-            let fill = if self.hover_button == Some(Button::Inspect) {
-                theme::SOFT_HOVER
-            } else {
-                theme::SOFT
-            };
-            canvas.rounded_rect(ir, 14.0, theme::c(fill), None);
-        }
-        if self.bar_focus == Some(Button::Inspect) {
-            theme::focus_ring(canvas, ir, 14.0);
-        }
-        let f = FontSpec {
-            size: 13.5,
-            bold: true,
-            mono: false,
-            italic: false,
-            serif: false,
-            ..FontSpec::PLAIN
-        };
-        let label = "Inspect";
-        let lw = self.fonts.width(label, &f);
-        canvas.draw_text(
-            &self.fonts,
-            label,
-            r.x + (r.width - lw) / 2.0,
-            r.y + 21.0,
-            f,
-            theme::c(if self.inspect {
-                0xffffff
-            } else {
-                theme::VIOLET
-            }),
-            bar,
-        );
     }
 
     fn draw_address_hint(&self, canvas: &mut Canvas, ar: Rect) {
@@ -5007,13 +4998,11 @@ impl BrowserApp {
             if self.hover_tab == Some(TabHit::Close(i)) {
                 canvas.rounded_rect(*close, 9.0, theme::c(theme::SOFT_HOVER), None);
             }
-            let cw = self.fonts.width("×", &f);
-            canvas.draw_text(
-                &self.fonts,
-                "×",
-                close.x + (close.width - cw) / 2.0,
-                close.y + 14.0,
-                f,
+            theme::icon(
+                canvas,
+                theme::Icon::Close,
+                *close,
+                14.0,
                 theme::c(theme::INK_SOFT),
                 *close,
             );
@@ -5025,18 +5014,11 @@ impl BrowserApp {
             theme::SOFT
         };
         canvas.rounded_rect(pr, plus.height / 2.0, theme::c(fill), None);
-        let pf = FontSpec {
-            size: 17.0,
-            bold: true,
-            ..f
-        };
-        let pw = self.fonts.width("+", &pf);
-        canvas.draw_text(
-            &self.fonts,
-            "+",
-            pr.x + (pr.width - pw) / 2.0,
-            pr.y + 20.0,
-            pf,
+        theme::icon(
+            canvas,
+            theme::Icon::Plus,
+            pr,
+            16.0,
             theme::c(theme::VIOLET),
             strip,
         );
@@ -5141,28 +5123,17 @@ impl BrowserApp {
             color,
             r,
         );
-        let icon = FontSpec {
-            size: 14.0,
-            bold: false,
-            mono: false,
-            italic: false,
-            serif: false,
-            ..FontSpec::PLAIN
-        };
-        for (b, glyph) in [(prev, "▲"), (next, "▼"), (close, "✕")] {
-            if rect_contains(b, self.mouse) {
+        for (b, glyph) in [
+            (prev, theme::Icon::Up),
+            (next, theme::Icon::Down),
+            (close, theme::Icon::Close),
+        ] {
+            let over = rect_contains(b, self.mouse);
+            if over {
                 canvas.rounded_rect(b, 8.0, theme::c(theme::SOFT), None);
             }
-            let gw = self.fonts.width(glyph, &icon);
-            canvas.draw_text(
-                &self.fonts,
-                glyph,
-                b.x + (b.width - gw) / 2.0,
-                b.y + 19.0,
-                icon,
-                theme::c(theme::INK),
-                b,
-            );
+            let color = theme::c(if over { theme::VIOLET } else { theme::INK });
+            theme::icon(canvas, glyph, b, 16.0, color, b);
         }
     }
 
