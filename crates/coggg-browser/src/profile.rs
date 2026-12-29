@@ -440,7 +440,7 @@ impl ProfileData {
 
     fn newtab_html(&self, engine: &str) -> String {
         let mut body = format!(
-            r#"<form action="coggg://go" method="get" class="find"><input type="text" name="q" id="q" placeholder="Search {} or type an address"><button type="submit" class="main">Go</button></form>"#,
+            r#"<div class="hero"><div class="logo">CoGgg</div><p class="vibe">search anything. inspect everything.</p></div><form action="coggg://go" method="get" class="find"><input type="text" name="q" id="q" placeholder="Search {} or type an address"><button type="submit" class="main">Go</button></form>"#,
             esc(engine)
         );
         if self.visits.is_empty() && self.bookmarks.is_empty() {
@@ -592,46 +592,54 @@ pub(crate) fn esc(s: &str) -> String {
 
 const STYLE: &str = r#"
 * { box-sizing: border-box; }
-body { margin: 0; background-color: #f5f6f8; color: #1f2937; font-family: sans-serif; font-size: 15px; line-height: 1.5; }
-a { color: #1d4ed8; }
-header { background-color: #ffffff; border-bottom: 1px solid #e2e6ec; }
-nav { max-width: 860px; margin: 0 auto; padding: 12px 32px; font-size: 14px; }
-nav a { color: #4b5563; text-decoration: none; margin-right: 20px; }
-nav a:hover { color: #1d4ed8; }
-nav a.here { color: #111827; font-weight: bold; }
-main { max-width: 860px; margin: 0 auto; padding: 28px 32px 48px 32px; }
-h1 { font-size: 26px; margin: 0 0 16px 0; }
-h2 { font-size: 15px; color: #4b5563; margin: 24px 0 8px 0; }
-.card { background-color: #ffffff; border: 1px solid #e2e6ec; border-radius: 10px; padding: 16px 20px; margin: 0 0 16px 0; }
-.card h2 { margin: 0 0 8px 0; color: #111827; font-size: 17px; }
+body { margin: 0; background-color: #0d0a1a; background-image: radial-gradient(900px 520px at 15% -10%, rgba(139, 92, 246, 0.28), transparent), radial-gradient(700px 460px at 100% 0%, rgba(236, 72, 153, 0.20), transparent); color: #ece8ff; font-family: sans-serif; font-size: 15px; line-height: 1.5; min-height: 100vh; }
+a { color: #c4b5fd; }
+a:hover { color: #f9a8d4; }
+header { background-color: rgba(22, 17, 41, 0.85); border-bottom: 1px solid #2a2149; }
+nav { max-width: 880px; margin: 0 auto; padding: 10px 32px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 6px; }
+nav a { color: #b9b0dc; text-decoration: none; padding: 5px 14px; border-radius: 999px; }
+nav a:hover { color: #ffffff; background-color: #2a2149; }
+nav a.here { color: #ffffff; font-weight: bold; background-image: linear-gradient(90deg, #8b5cf6, #ec4899); }
+main { max-width: 880px; margin: 0 auto; padding: 32px 32px 56px 32px; }
+h1 { font-size: 34px; font-weight: 800; letter-spacing: -0.5px; margin: 0 0 18px 0; color: #ffffff; }
+h2 { font-size: 13px; font-weight: bold; text-transform: uppercase; letter-spacing: 1.5px; color: #a78bfa; margin: 28px 0 10px 0; }
+.card { background-color: #17122b; border: 1px solid #2f2656; border-radius: 20px; padding: 18px 22px; margin: 0 0 16px 0; }
+.card h2 { margin: 0 0 8px 0; color: #ffffff; font-size: 19px; text-transform: none; letter-spacing: 0; }
 .card p { margin: 10px 0; }
-.hint, .empty { color: #6b7280; font-size: 14px; }
-.url { color: #6b7280; font-size: 13px; }
-.list { width: 100%; border-collapse: collapse; background-color: #ffffff; border: 1px solid #e2e6ec; }
-.list td, .list th { padding: 7px 12px; border-bottom: 1px solid #eef0f4; text-align: left; vertical-align: middle; }
+.hint, .empty { color: #9a90c4; font-size: 14px; }
+.url { color: #8a80b2; font-size: 13px; }
+.list { width: 100%; border-collapse: separate; border-spacing: 0 6px; }
+.list td, .list th { padding: 10px 14px; background-color: #17122b; text-align: left; vertical-align: middle; }
+.list td:first-child { border-radius: 14px 0 0 14px; }
+.list td:last-child { border-radius: 0 14px 14px 0; }
+.list tr:hover td { background-color: #221a3f; }
 .list form { margin: 0; }
-.time { color: #6b7280; font-size: 13px; width: 60px; }
-.act { width: 90px; }
-input[type=text], select { font-size: 15px; padding: 7px 9px; margin-top: 4px; border: 1px solid #c3cad5; border-radius: 6px; background-color: #ffffff; color: #111827; max-width: 100%; }
-button { font-size: 14px; padding: 7px 14px; border: 1px solid #c3cad5; border-radius: 6px; background-color: #ffffff; color: #1f2937; }
-button:hover { background-color: #eef1f5; }
-button.main { background-color: #1d4ed8; border-color: #1d4ed8; color: #ffffff; }
-button.main:hover { background-color: #1e40af; }
-button.small { font-size: 12px; padding: 3px 8px; color: #6b7280; }
+.time { color: #8a80b2; font-size: 13px; width: 60px; }
+.act { width: 96px; }
+input[type=text], select { font-size: 15px; padding: 8px 14px; margin-top: 4px; border: 1px solid #3a2f62; border-radius: 999px; background-color: #1d1735; color: #ffffff; max-width: 100%; }
+input[type=text]:focus, select:focus { border-color: #ec4899; outline: none; }
+button { font-size: 14px; font-weight: bold; padding: 8px 18px; border: 1px solid #3a2f62; border-radius: 999px; background-color: #1d1735; color: #f5f3ff; }
+button:hover { background-color: #2a2149; border-color: #8b5cf6; }
+button.main { background-image: linear-gradient(90deg, #8b5cf6, #ec4899, #fb923c); border-color: #d946ef; color: #ffffff; }
+button.main:hover { background-image: linear-gradient(90deg, #7c3aed, #db2777, #f97316); }
+button.small { font-size: 12px; padding: 4px 12px; color: #b9b0dc; }
 .tools { margin: 0 0 8px 0; }
-.note { padding: 10px 14px; border-radius: 6px; background-color: #eef2ff; margin: 0 0 16px 0; }
-.note.ok { background-color: #dcfce7; color: #14532d; }
-.note.bad { background-color: #fee2e2; color: #7f1d1d; }
+.note { padding: 12px 16px; border-radius: 14px; background-color: #241c48; border: 1px solid #3a2f62; margin: 0 0 16px 0; }
+.note.ok { background-color: #1c2e12; border-color: #4d7c0f; color: #d9f99d; }
+.note.bad { background-color: #3b0d1c; border-color: #9f1239; color: #fecdd3; }
 .key { width: 280px; padding: 4px 0; }
-kbd { font-family: monospace; font-size: 13px; background-color: #f3f4f6; border: 1px solid #d8dde5; border-radius: 4px; padding: 1px 6px; }
-code { font-family: monospace; font-size: 13px; background-color: #f3f4f6; padding: 1px 4px; }
-.licences { white-space: pre-wrap; font-size: 12px; background-color: #ffffff; border: 1px solid #e2e6ec; padding: 16px; }
-.tiles { display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 8px 0; }
-.tile { flex: 0 0 190px; height: 76px; padding: 10px 12px; background-color: #ffffff; border: 1px solid #e2e6ec; border-radius: 10px; color: #111827; overflow: hidden; text-decoration: none; font-size: 14px; line-height: 1.35; }
-.tile:hover { border-color: #1d4ed8; }
-.find { display: flex; gap: 8px; margin: 32px 0 28px 0; }
-.find input { flex: 1 1 300px; font-size: 17px; padding: 11px 14px; margin: 0; }
-.find button { font-size: 16px; padding: 10px 20px; }
+kbd { font-family: monospace; font-size: 13px; background-color: #241c40; color: #f5f3ff; border: 1px solid #3a2f62; border-radius: 6px; padding: 1px 7px; }
+code { font-family: monospace; font-size: 13px; background-color: #241c40; color: #f9a8d4; border-radius: 4px; padding: 1px 5px; }
+.licences { white-space: pre-wrap; font-size: 12px; background-color: #17122b; border: 1px solid #2f2656; border-radius: 12px; padding: 16px; }
+.hero { text-align: center; margin: 36px 0 6px 0; }
+.logo { display: inline-block; font-size: 56px; font-weight: 900; letter-spacing: -2px; line-height: 1.1; color: #ffffff; padding: 4px 28px 10px 28px; border-radius: 28px; background-image: linear-gradient(120deg, #8b5cf6, #ec4899 60%, #fb923c); }
+.vibe { margin: 14px 0 0 0; color: #b9b0dc; font-size: 15px; letter-spacing: 0.5px; }
+.tiles { display: flex; flex-wrap: wrap; gap: 14px; margin: 0 0 8px 0; }
+.tile { flex: 0 0 196px; height: 82px; padding: 12px 14px; background-color: #17122b; border: 1px solid #2f2656; border-radius: 18px; color: #ffffff; overflow: hidden; text-decoration: none; font-size: 14px; line-height: 1.35; }
+.tile:hover { border-color: #ec4899; background-color: #1f1838; }
+.find { display: flex; gap: 10px; margin: 28px 0 30px 0; padding: 6px; background-color: #17122b; border: 1px solid #3a2f62; border-radius: 999px; }
+.find input { flex: 1 1 300px; font-size: 17px; padding: 11px 18px; margin: 0; border: none; background-color: transparent; }
+.find button { font-size: 16px; padding: 10px 26px; }
 "#;
 
 /// CoGgg's own pages, in the order the bar on top shows them.

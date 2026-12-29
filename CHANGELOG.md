@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **A new look.** The toolbar, tabs, address bar, menus, suggestions, find bar and
+  questions are dark, with a violet-to-pink glow on what is active: the address bar
+  while you type, the tab you are on, Inspect when it is on and the main button of a
+  question. Buttons and fields are round pills, and a lime ring shows where the keyboard
+  is. The new tab page has a big CoGgg badge, and CoGgg's own pages (Settings, History,
+  Bookmarks, Downloads, Extensions) match. Pages keep their own colours; the Inspect
+  panel is unchanged.
+
 ## 5.2.0
 
 The speed tests that other browsers are measured with run to the end, pages take much

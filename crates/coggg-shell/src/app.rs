@@ -22,6 +22,7 @@ mod remote;
 mod room_extensions;
 pub mod room_mode;
 mod scripting;
+pub(crate) mod theme;
 pub mod uploads;
 mod view;
 pub use scripting::{ScriptFetchJob, ScriptFile, ScriptJob, ScriptJobKind};
@@ -4665,16 +4666,19 @@ impl BrowserApp {
 
     fn draw_toolbar(&self, canvas: &mut Canvas) {
         let bar = Rect::new(0.0, 0.0, self.width, TOOLBAR_H);
-        let tint = if self.private { 0xe3dff2 } else { 0xeef1f5 };
-        canvas.fill_rect(bar, rgb(tint), bar);
-        canvas.fill_rect(
-            Rect::new(0.0, TOOLBAR_H - 1.0, self.width, 1.0),
-            rgb(0xcbd5e1),
-            bar,
-        );
+        let (top, bottom) = if self.private {
+            (theme::PRIVATE_TOP, theme::PRIVATE_BOTTOM)
+        } else {
+            (theme::BAR_TOP, theme::BAR_BOTTOM)
+        };
+        theme::bar(canvas, bar, top, bottom);
+        // The glow along its bottom edge; brighter while a page loads.
+        let line = Rect::new(0.0, TOOLBAR_H - 2.0, self.width, 2.0);
+        let alpha = if self.loading.is_some() { 255 } else { 150 };
+        theme::glow_with(canvas, line, 0.0, alpha, bar);
         let icon_font = FontSpec {
             size: 18.0,
-            bold: false,
+            bold: true,
             mono: false,
             italic: false,
             serif: false,
@@ -4696,18 +4700,20 @@ impl BrowserApp {
             let enabled = self.button_enabled(b);
             if self.bar_focus == Some(b) {
                 // The keyboard is here: a ring that can be seen.
-                canvas.rounded_rect(r, 6.0, rgb(0xdde3ea), Some(rgb(0x2563eb)));
-                let inner = Rect::new(r.x + 1.0, r.y + 1.0, r.width - 2.0, r.height - 2.0);
-                canvas.rounded_rect(inner, 5.0, rgb(0xdde3ea), Some(rgb(0x2563eb)));
+                canvas.rounded_rect(r, 16.0, theme::c(theme::SURFACE_HOVER), None);
+                theme::focus_ring(canvas, r, 16.0);
             } else if enabled && self.hover_button == Some(b) {
-                canvas.rounded_rect(r, 6.0, rgb(0xdde3ea), None);
+                canvas.rounded_rect(r, 16.0, theme::c(theme::SURFACE_HOVER), None);
+            } else if b == Button::NewTab {
+                // New tab stands out: a little glowing circle.
+                theme::glow_with(canvas, r, 16.0, 70, bar);
             }
             let color = if !enabled {
-                rgb(0xb6bec9)
+                theme::c(theme::INK_OFF)
             } else if b == Button::Bookmark && bookmarked {
-                rgb(0xd97706)
+                theme::c(theme::STAR)
             } else {
-                rgb(0x1f2937)
+                theme::c(theme::INK)
             };
             let gw = self.fonts.width(glyph, &icon_font);
             canvas.draw_text(
@@ -4723,19 +4729,20 @@ impl BrowserApp {
 
         self.draw_extension_buttons(canvas, bar);
 
-        // Address bar.
+        // Address bar: a pill, glowing while it is typed in.
         let ar = self.address_rect();
         let focused = self.address.focused;
-        canvas.rounded_rect(
-            ar,
-            16.0,
-            rgb(0xffffff),
-            Some(if focused {
-                rgb(0x2563eb)
+        if focused {
+            theme::glow_ring(canvas, ar, 16.0, 2.0, theme::SURFACE, bar);
+        } else {
+            let over = self.over_address(self.mouse);
+            let fill = if over {
+                theme::SURFACE_HOVER
             } else {
-                rgb(0xcbd5e1)
-            }),
-        );
+                theme::SURFACE
+            };
+            canvas.rounded_rect(ar, 16.0, theme::c(fill), Some(theme::c(theme::EDGE)));
+        }
         if focused {
             draw_field(canvas, &self.fonts, &self.address, ar);
             if self.address.text.is_empty() {
@@ -4750,11 +4757,13 @@ impl BrowserApp {
             let r = self.button_rect(Button::Microphone);
             let over = self.hover_button == Some(Button::Microphone);
             let ring = self.bar_focus == Some(Button::Microphone);
-            let fill = if over { rgb(0xfecaca) } else { rgb(0xfee2e2) };
-            let edge = if ring { rgb(0x2563eb) } else { rgb(0xdc2626) };
-            canvas.rounded_rect(r, 16.0, fill, Some(edge));
+            let fill = if over { rgb(0x5b1428) } else { rgb(0x3b0d1c) };
+            canvas.rounded_rect(r, 16.0, fill, Some(theme::c(theme::DANGER)));
+            if ring {
+                theme::focus_ring(canvas, r, 16.0);
+            }
             let dot = Rect::new(r.x + 12.0, r.y + 11.0, 10.0, 10.0);
-            canvas.rounded_rect(dot, 5.0, rgb(0xdc2626), None);
+            canvas.rounded_rect(dot, 5.0, rgb(0xf43f5e), None);
             let f = FontSpec {
                 size: 13.0,
                 bold: true,
@@ -4767,30 +4776,26 @@ impl BrowserApp {
                 r.x + 28.0,
                 r.y + 21.0,
                 f,
-                rgb(0x991b1b),
+                rgb(0xfecdd3),
                 bar,
             );
         }
 
-        // Inspect toggle.
+        // Inspect toggle: glowing when on.
         let r = self.button_rect(Button::Inspect);
-        let (bg, fg) = if self.inspect {
-            (rgb(0x2563eb), rgb(0xffffff))
-        } else if self.hover_button == Some(Button::Inspect) {
-            (rgb(0xdde3ea), rgb(0x1f2937))
+        if self.inspect {
+            theme::glow(canvas, r, 16.0, bar);
         } else {
-            (rgb(0xffffff), rgb(0x1f2937))
-        };
-        canvas.rounded_rect(
-            r,
-            8.0,
-            bg,
-            if self.inspect {
-                None
+            let fill = if self.hover_button == Some(Button::Inspect) {
+                theme::SURFACE_HOVER
             } else {
-                Some(rgb(0xcbd5e1))
-            },
-        );
+                theme::SURFACE
+            };
+            canvas.rounded_rect(r, 16.0, theme::c(fill), Some(theme::c(theme::EDGE)));
+        }
+        if self.bar_focus == Some(Button::Inspect) {
+            theme::focus_ring(canvas, r, 16.0);
+        }
         let f = FontSpec {
             size: 14.0,
             bold: true,
@@ -4807,7 +4812,7 @@ impl BrowserApp {
             r.x + (r.width - lw) / 2.0,
             r.y + 21.0,
             f,
-            fg,
+            theme::c(if self.inspect { 0xffffff } else { theme::INK }),
             bar,
         );
     }
@@ -4816,10 +4821,10 @@ impl BrowserApp {
         canvas.draw_text(
             &self.fonts,
             "Search or type an address",
-            ar.x + 14.0,
+            ar.x + 16.0,
             ar.y + 21.0,
             FIELD_FONT,
-            rgb(0x7b8494),
+            theme::c(theme::INK_FAINT),
             ar,
         );
     }
@@ -4833,22 +4838,25 @@ impl BrowserApp {
             bold: true,
             ..FIELD_FONT
         };
-        let mut right = ar.right() - 10.0;
-        let mut pill = |canvas: &mut Canvas, text: &str, bg: u32, fg: u32| {
-            let w = self.fonts.width(text, &small) + 14.0;
-            let r = Rect::new(right - w, ar.y + 7.0, w, 18.0);
-            canvas.rounded_rect(r, 9.0, rgb(bg), None);
-            canvas.draw_text(&self.fonts, text, r.x + 7.0, r.y + 13.0, small, rgb(fg), ar);
+        let mut right = ar.right() - 8.0;
+        let mut pill = |canvas: &mut Canvas, text: &str, bg: Option<u32>, fg: u32| {
+            let w = self.fonts.width(text, &small) + 16.0;
+            let r = Rect::new(right - w, ar.y + 6.0, w, 20.0);
+            match bg {
+                Some(bg) => canvas.rounded_rect(r, 10.0, rgb(bg), None),
+                None => theme::glow(canvas, r, 10.0, ar),
+            }
+            canvas.draw_text(&self.fonts, text, r.x + 8.0, r.y + 14.0, small, rgb(fg), ar);
             right = r.x - 6.0;
         };
         if self.private {
-            pill(canvas, "Private", 0x5b4b9a, 0xffffff);
+            pill(canvas, "Private", None, 0xffffff);
         }
         let shown = match &self.page {
             Some(p) if self.loading.is_none() => {
                 match (p.url.scheme(), p.is_error()) {
-                    ("https", false) => pill(canvas, "Secure", 0xdcfce7, 0x166534),
-                    ("http", _) => pill(canvas, "Not secure", 0xfef3c7, 0x92400e),
+                    ("https", false) => pill(canvas, "Secure", Some(0x24361a), theme::LIME),
+                    ("http", _) => pill(canvas, "Not secure", Some(0x3d2a0c), 0xfcd34d),
                     _ => {}
                 }
                 omnibox::display_address(&p.url)
@@ -4858,18 +4866,18 @@ impl BrowserApp {
         if shown.is_empty() || shown == NEW_TAB_URL {
             return self.draw_address_hint(canvas, ar);
         }
-        let x = ar.x + 14.0;
+        let x = ar.x + 16.0;
         let shown = omnibox::fit(&self.fonts, &shown, &FIELD_FONT, right - x - 4.0);
-        // Everything but the site's name is grey.
+        // Everything but the site's name is quieter.
         let start = shown.find("://").map_or(0, |i| i + 3);
         let end = shown[start..]
             .find(['/', '?', '#'])
             .map_or(shown.len(), |i| start + i);
         let mut at = x;
         for (part, color) in [
-            (&shown[..start], 0x6b7280),
-            (&shown[start..end], 0x111827),
-            (&shown[end..], 0x6b7280),
+            (&shown[..start], theme::INK_FAINT),
+            (&shown[start..end], 0xffffff),
+            (&shown[end..], theme::INK_FAINT),
         ] {
             canvas.draw_text(
                 &self.fonts,
@@ -4889,12 +4897,7 @@ impl BrowserApp {
             return;
         }
         let strip = Rect::new(0.0, TOOLBAR_H, self.width, TABSTRIP_H);
-        canvas.fill_rect(strip, rgb(0xe2e8f0), strip);
-        canvas.fill_rect(
-            Rect::new(0.0, strip.bottom() - 1.0, self.width, 1.0),
-            rgb(0xcbd5e1),
-            strip,
-        );
+        canvas.fill_rect(strip, theme::c(theme::STRIP), strip);
         let f = FontSpec {
             size: 13.0,
             bold: false,
@@ -4908,20 +4911,29 @@ impl BrowserApp {
             let active = i == self.active;
             let hovered =
                 matches!(self.hover_tab, Some(TabHit::Tab(j)) | Some(TabHit::Close(j)) if j == i);
-            let bg = if active {
-                rgb(0xffffff)
+            if active {
+                canvas.rounded_rect(*r, 14.0, theme::c(theme::SURFACE_ON), None);
+                // A glowing line under the tab that is shown.
+                let line = Rect::new(r.x + 14.0, r.bottom() - 3.0, r.width - 28.0, 3.0);
+                theme::glow(canvas, line, 1.5, strip);
             } else if hovered {
-                rgb(0xf1f5f9)
-            } else {
-                rgb(0xe2e8f0)
-            };
-            canvas.rounded_rect(*r, 7.0, bg, (active || hovered).then_some(rgb(0xcbd5e1)));
+                canvas.rounded_rect(*r, 14.0, theme::c(theme::SURFACE_HOVER), None);
+            }
             let (title, loading) = self.tab_info(i);
-            let mut x = r.x + 10.0;
+            let mut x = r.x + 12.0;
             if loading {
-                canvas.draw_text(&self.fonts, "•", x, r.y + 18.0, f, rgb(0x2563eb), *r);
+                canvas.draw_text(
+                    &self.fonts,
+                    "•",
+                    x,
+                    r.y + 18.0,
+                    f,
+                    theme::c(theme::PINK),
+                    *r,
+                );
                 x += 10.0;
             }
+            let f = FontSpec { bold: active, ..f };
             // Fit the title before the close button.
             let room = close.x - x - 6.0;
             let mut shown = title.clone();
@@ -4944,11 +4956,11 @@ impl BrowserApp {
                 x,
                 r.y + 18.0,
                 f,
-                if active { rgb(0x0f172a) } else { rgb(0x334155) },
+                theme::c(if active { theme::INK } else { theme::INK_SOFT }),
                 clip,
             );
             if self.hover_tab == Some(TabHit::Close(i)) {
-                canvas.rounded_rect(*close, 9.0, rgb(0xcbd5e1), None);
+                canvas.rounded_rect(*close, 9.0, theme::c(theme::POPUP_EDGE), None);
             }
             let cw = self.fonts.width("×", &f);
             canvas.draw_text(
@@ -4957,12 +4969,12 @@ impl BrowserApp {
                 close.x + (close.width - cw) / 2.0,
                 close.y + 14.0,
                 f,
-                rgb(0x475569),
+                theme::c(theme::INK_SOFT),
                 *close,
             );
         }
         if self.hover_tab == Some(TabHit::NewTab) {
-            canvas.rounded_rect(plus, 7.0, rgb(0xf1f5f9), None);
+            canvas.rounded_rect(plus, 14.0, theme::c(theme::SURFACE_HOVER), None);
         }
         let pf = FontSpec { size: 18.0, ..f };
         let pw = self.fonts.width("+", &pf);
@@ -4972,7 +4984,7 @@ impl BrowserApp {
             plus.x + (plus.width - pw) / 2.0,
             plus.y + 20.0,
             pf,
-            rgb(0x334155),
+            theme::c(theme::INK),
             strip,
         );
     }
@@ -5027,21 +5039,27 @@ impl BrowserApp {
         let r = self.find_bar_rect();
         canvas.fill_rect(
             Rect::new(r.x + 2.0, r.y + 3.0, r.width, r.height),
-            rgba(0x0f172a, 40),
+            rgba(0x000000, 70),
             Rect::new(0.0, 0.0, self.width, self.height),
         );
-        canvas.rounded_rect(r, 8.0, rgb(0xffffff), Some(rgb(0x94a3b8)));
-        let (field, prev, next, close) = self.find_bar_parts();
         canvas.rounded_rect(
-            field,
-            6.0,
-            rgb(0xf8fafc),
-            Some(if bar.field.focused {
-                rgb(0x2563eb)
-            } else {
-                rgb(0xcbd5e1)
-            }),
+            r,
+            12.0,
+            theme::c(theme::POPUP),
+            Some(theme::c(theme::POPUP_EDGE)),
         );
+        let (field, prev, next, close) = self.find_bar_parts();
+        if bar.field.focused {
+            let all = Rect::new(0.0, 0.0, self.width, self.height);
+            theme::glow_ring(canvas, field, 10.0, 1.5, theme::SURFACE, all);
+        } else {
+            canvas.rounded_rect(
+                field,
+                10.0,
+                theme::c(theme::SURFACE),
+                Some(theme::c(theme::EDGE)),
+            );
+        }
         if bar.field.text.is_empty() && !bar.field.focused {
             let hint = FontSpec {
                 size: 13.0,
@@ -5057,7 +5075,7 @@ impl BrowserApp {
                 field.x + 10.0,
                 field.y + 19.0,
                 hint,
-                rgb(0x94a3b8),
+                theme::c(theme::INK_FAINT),
                 field,
             );
         }
@@ -5073,9 +5091,9 @@ impl BrowserApp {
         };
         let lw = self.fonts.width(&label, &lf);
         let color = if label == "No matches" {
-            rgb(0xb91c1c)
+            theme::c(theme::DANGER)
         } else {
-            rgb(0x475569)
+            theme::c(theme::INK_SOFT)
         };
         canvas.draw_text(
             &self.fonts,
@@ -5096,7 +5114,7 @@ impl BrowserApp {
         };
         for (b, glyph) in [(prev, "▲"), (next, "▼"), (close, "✕")] {
             if rect_contains(b, self.mouse) {
-                canvas.rounded_rect(b, 6.0, rgb(0xe2e8f0), None);
+                canvas.rounded_rect(b, 8.0, theme::c(theme::SURFACE_HOVER), None);
             }
             let gw = self.fonts.width(glyph, &icon);
             canvas.draw_text(
@@ -5105,7 +5123,7 @@ impl BrowserApp {
                 b.x + (b.width - gw) / 2.0,
                 b.y + 19.0,
                 icon,
-                rgb(0x334155),
+                theme::c(theme::INK),
                 b,
             );
         }
@@ -5113,8 +5131,12 @@ impl BrowserApp {
 
     fn draw_status(&self, canvas: &mut Canvas) {
         let r = Rect::new(0.0, self.height - STATUS_H, self.width, STATUS_H);
-        canvas.fill_rect(r, rgb(0xeef1f5), r);
-        canvas.fill_rect(Rect::new(0.0, r.y, self.width, 1.0), rgb(0xcbd5e1), r);
+        canvas.fill_rect(r, theme::c(theme::BAR_BOTTOM), r);
+        canvas.fill_rect(
+            Rect::new(0.0, r.y, self.width, 1.0),
+            theme::c(theme::EDGE),
+            r,
+        );
         let f = FontSpec {
             size: 12.0,
             bold: false,
@@ -5127,9 +5149,9 @@ impl BrowserApp {
         let clip = Rect::new(8.0, r.y, self.width - 16.0, STATUS_H);
         let color = if self.page.as_ref().is_some_and(|p| p.is_error()) && self.hover_link.is_none()
         {
-            rgb(0xb91c1c)
+            theme::c(theme::DANGER)
         } else {
-            rgb(0x475569)
+            theme::c(theme::INK_SOFT)
         };
         canvas.draw_text(&self.fonts, &text, 10.0, r.y + 16.0, f, color, clip);
     }
@@ -5240,22 +5262,22 @@ fn draw_field(canvas: &mut Canvas, fonts: &FontSet, f: &TextField, r: Rect) {
             let x1 = fonts.width(&f.text[..e], &FIELD_FONT);
             canvas.fill_rect(
                 Rect::new(tx + x0, text_y, x1 - x0, 18.0),
-                rgb(0xbfdbfe),
+                theme::c(theme::FIELD_SELECTION),
                 inner,
             );
         }
     }
     let color = if f.focused {
-        rgb(0x111827)
+        theme::c(theme::FIELD_INK)
     } else {
-        rgb(0x334155)
+        theme::c(theme::INK_SOFT)
     };
     canvas.draw_text(fonts, &f.text, tx, text_y + 14.0, FIELD_FONT, color, inner);
     if f.focused && !f.has_selection() {
         let caret_x = fonts.width(&f.text[..f.cursor], &FIELD_FONT);
         canvas.fill_rect(
-            Rect::new(tx + caret_x, text_y, 1.5, 18.0),
-            rgb(0x111827),
+            Rect::new(tx + caret_x, text_y, 2.0, 18.0),
+            theme::c(theme::PINK),
             inner,
         );
     }

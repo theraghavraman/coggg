@@ -187,7 +187,7 @@ impl BrowserApp {
                 ROW_H,
             );
             if s.picked == Some(i) {
-                canvas.fill_rounded(rr, [6.0; 4], rgb(0xe8eefc), all);
+                canvas.fill_rounded(rr, [10.0; 4], theme::c(theme::SURFACE_ON), all);
             }
             let mark = match row.kind {
                 Kind::Search => "?",
@@ -202,9 +202,9 @@ impl BrowserApp {
                 rr.y + 22.0,
                 title_font,
                 if row.kind == Kind::Bookmark {
-                    rgb(0xd97706)
+                    theme::c(theme::STAR)
                 } else {
-                    rgb(0x6b7280)
+                    theme::c(theme::VIOLET)
                 },
                 rr,
             );
@@ -217,7 +217,7 @@ impl BrowserApp {
                 tx,
                 rr.y + 22.0,
                 title_font,
-                rgb(0x111827),
+                theme::c(theme::INK),
                 rr,
             );
             let dx = tx + self.fonts.width(&title, &title_font) + 14.0;
@@ -228,7 +228,7 @@ impl BrowserApp {
                 dx,
                 rr.y + 22.0,
                 small,
-                rgb(0x6b7280),
+                theme::c(theme::INK_FAINT),
                 rr,
             );
         }

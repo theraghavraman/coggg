@@ -616,25 +616,29 @@ impl BrowserApp {
             if it.command.is_none() {
                 canvas.fill_rect(
                     Rect::new(r.x + 6.0, r.y + LINE_H / 2.0, r.width - 12.0, 1.0),
-                    rgb(0xe5e7eb),
+                    theme::c(theme::POPUP_EDGE),
                     all,
                 );
                 continue;
             }
             let hover = m.hover == Some(i);
             if hover {
-                canvas.fill_rounded(r, [5.0; 4], rgb(0x1d4ed8), all);
+                theme::glow(canvas, r, 8.0, all);
             }
             let color = match (it.enabled, hover) {
-                (false, _) => rgb(0xa8b0bd),
+                (false, _) => theme::c(theme::INK_OFF),
                 (_, true) => rgb(0xffffff),
-                _ => rgb(0x1f2937),
+                _ => theme::c(theme::INK),
             };
             let base = r.y + 19.0;
             canvas.draw_text(&self.fonts, &it.label, r.x + 10.0, base, FONT, color, r);
             if !it.keys.is_empty() {
                 let w = self.fonts.width(&it.keys, &FONT);
-                let c = if hover { color } else { rgb(0x8a94a3) };
+                let c = if hover {
+                    color
+                } else {
+                    theme::c(theme::INK_FAINT)
+                };
                 canvas.draw_text(
                     &self.fonts,
                     &it.keys,
@@ -649,17 +653,22 @@ impl BrowserApp {
     }
 }
 
-/// A white box with a soft shadow for menus and suggestions.
+/// A dark glassy box with a soft shadow for menus and suggestions.
 pub(crate) fn draw_popup(canvas: &mut Canvas, r: Rect, clip: Rect) {
     canvas.draw_shadow(
         Rect::new(r.x, r.y + 3.0, r.width, r.height),
-        [8.0; 4],
-        14.0,
-        rgba(0x0f172a, 60),
+        [12.0; 4],
+        18.0,
+        rgba(0x000000, 110),
         false,
         r,
-        [8.0; 4],
+        [12.0; 4],
         clip,
     );
-    canvas.rounded_rect(r, 8.0, rgb(0xffffff), Some(rgb(0xd3d9e2)));
+    canvas.rounded_rect(
+        r,
+        12.0,
+        theme::c(theme::POPUP),
+        Some(theme::c(theme::POPUP_EDGE)),
+    );
 }
