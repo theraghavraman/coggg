@@ -27,6 +27,9 @@ A new design, light and bright, and a browser that is quicker to read at a glanc
 - **The new tab page** says hello for the time of day, has a big search box and the keys
   worth knowing, and shows bookmarks and recent pages as tiles with their badges.
   CoGgg's own pages (Settings, History, Bookmarks, Downloads, Extensions) match.
+- **Seven themes**, chosen in Settings: Lilac (the first), Peach, Mint, Ocean, Bubblegum,
+  Mono and Midnight, a dark one. A theme colours the toolbar, tabs, menus, labels and
+  CoGgg's own pages, and is kept with the other settings.
 - Pages keep their own colours.
 
 ## 5.2.0

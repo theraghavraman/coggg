@@ -1056,6 +1056,7 @@ impl Fetcher {
             s.save(dir);
         }
         self.set_scripts_enabled(s.javascript);
+        crate::looks::set(&s.theme);
         *self
             .state
             .settings

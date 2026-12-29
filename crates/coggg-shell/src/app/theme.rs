@@ -8,45 +8,73 @@ use coggg_engine::css::values::Color;
 use coggg_engine::display::GradientGeometry;
 use coggg_engine::{FontSet, FontSpec, Rect, TextMeasurer};
 
-/// The frame around the page (toolbar and tab strip), left to right.
-pub const FRAME_LEFT: u32 = 0xf3edff;
-pub const FRAME_RIGHT: u32 = 0xffeef6;
-/// The same in a private window: a cooler mint-to-lilac, so it can't be
-/// mistaken for a normal one.
-pub const PRIVATE_LEFT: u32 = 0xe3f7ef;
-pub const PRIVATE_RIGHT: u32 = 0xe9e4ff;
-
-/// Cards (the address bar, the tab you are on, menus).
-pub const CARD: u32 = 0xffffff;
-/// Soft fills for buttons, hovered rows and fields at rest.
-pub const SOFT: u32 = 0xebe4ff;
-pub const SOFT_HOVER: u32 = 0xe0d6ff;
-pub const LINE: u32 = 0xe2dbf5;
-
-pub const INK: u32 = 0x1b1533;
-pub const INK_SOFT: u32 = 0x544c74;
-pub const INK_FAINT: u32 = 0x8f88ad;
-pub const INK_OFF: u32 = 0xc3bdd8;
-
-pub const VIOLET: u32 = 0x7c3aed;
-pub const PINK: u32 = 0xff3d9a;
-pub const SUNNY: u32 = 0xffb020;
-/// "Secure": acid lime with dark ink.
+/// "Secure": acid lime with dark ink, in every theme.
 pub const LIME: u32 = 0xc8f560;
 pub const LIME_INK: u32 = 0x2b4a00;
 pub const WARN: u32 = 0xffe08a;
 pub const WARN_INK: u32 = 0x6b4200;
-pub const STAR: u32 = 0xf59e0b;
-pub const DANGER: u32 = 0xe11d48;
-
-/// Text being typed, its caret and its selection.
-pub const FIELD_INK: u32 = INK;
-pub const FIELD_SELECTION: u32 = 0xd9c8ff;
 
 /// The colours of the letter badges.
 const BADGES: [u32; 8] = [
     0x7c3aed, 0xff3d9a, 0xf97316, 0x10b981, 0x0ea5e9, 0xeab308, 0xef4444, 0x6366f1,
 ];
+
+/// The colours of the theme in use (chosen in Settings).
+pub mod pal {
+    use coggg_browser::looks::current;
+
+    pub fn card() -> u32 {
+        current().card
+    }
+    pub fn soft() -> u32 {
+        current().soft
+    }
+    pub fn soft_hover() -> u32 {
+        current().soft_hover
+    }
+    pub fn line() -> u32 {
+        current().line
+    }
+    pub fn ink() -> u32 {
+        current().ink
+    }
+    pub fn ink_soft() -> u32 {
+        current().ink_soft
+    }
+    pub fn ink_faint() -> u32 {
+        current().ink_faint
+    }
+    pub fn ink_off() -> u32 {
+        current().ink_off
+    }
+    /// The main accent, and the glow's other two colours.
+    pub fn accent() -> u32 {
+        current().accent[0]
+    }
+    pub fn accent2() -> u32 {
+        current().accent[1]
+    }
+    pub fn accent3() -> u32 {
+        current().accent[2]
+    }
+    pub fn star() -> u32 {
+        current().star
+    }
+    pub fn danger() -> u32 {
+        current().danger
+    }
+    pub fn selection() -> u32 {
+        current().selection
+    }
+    /// What shadows are made of.
+    pub fn shadow() -> u32 {
+        if current().dark {
+            0x000000
+        } else {
+            0x3b1d8f
+        }
+    }
+}
 
 pub fn c(hex: u32) -> Color {
     rgb(hex)
@@ -69,9 +97,9 @@ pub fn glow_with(canvas: &mut Canvas, r: Rect, radius: f32, alpha: u8, clip: Rec
             y1: r.bottom(),
         },
         &[
-            (0.0, rgba(VIOLET, alpha)),
-            (0.55, rgba(PINK, alpha)),
-            (1.0, rgba(SUNNY, alpha)),
+            (0.0, rgba(pal::accent(), alpha)),
+            (0.55, rgba(pal::accent2(), alpha)),
+            (1.0, rgba(pal::accent3(), alpha)),
         ],
         false,
         clip,
@@ -80,11 +108,8 @@ pub fn glow_with(canvas: &mut Canvas, r: Rect, radius: f32, alpha: u8, clip: Rec
 
 /// The frame's soft gradient across `r`.
 pub fn frame(canvas: &mut Canvas, r: Rect, private: bool) {
-    let (a, b) = if private {
-        (PRIVATE_LEFT, PRIVATE_RIGHT)
-    } else {
-        (FRAME_LEFT, FRAME_RIGHT)
-    };
+    let look = coggg_browser::looks::current();
+    let [a, b] = if private { look.private } else { look.frame };
     canvas.fill_gradient(
         r,
         [0.0; 4],
@@ -103,7 +128,7 @@ pub fn frame(canvas: &mut Canvas, r: Rect, private: bool) {
 /// A white card that floats a little above what is behind it.
 pub fn card(canvas: &mut Canvas, r: Rect, radius: f32, clip: Rect) {
     lift(canvas, r, radius, 10.0, 34, clip);
-    canvas.rounded_rect(r, radius, rgb(CARD), Some(rgb(LINE)));
+    canvas.rounded_rect(r, radius, rgb(pal::card()), Some(rgb(pal::line())));
 }
 
 /// A soft shadow under `r`.
@@ -112,7 +137,7 @@ pub fn lift(canvas: &mut Canvas, r: Rect, radius: f32, blur: f32, alpha: u8, cli
         Rect::new(r.x, r.y + blur / 4.0, r.width, r.height),
         [radius; 4],
         blur,
-        rgba(0x3b1d8f, alpha),
+        rgba(pal::shadow(), alpha),
         false,
         r,
         [radius; 4],
@@ -123,9 +148,10 @@ pub fn lift(canvas: &mut Canvas, r: Rect, radius: f32, blur: f32, alpha: u8, cli
 /// The ring that shows where the keyboard is.
 pub fn focus_ring(canvas: &mut Canvas, r: Rect, radius: f32) {
     let outer = Rect::new(r.x - 2.0, r.y - 2.0, r.width + 4.0, r.height + 4.0);
-    canvas.rounded_rect(outer, radius + 2.0, rgba(VIOLET, 0), Some(rgb(VIOLET)));
+    let ring = pal::accent();
+    canvas.rounded_rect(outer, radius + 2.0, rgba(ring, 0), Some(rgb(ring)));
     let mid = Rect::new(r.x - 1.0, r.y - 1.0, r.width + 2.0, r.height + 2.0);
-    canvas.rounded_rect(mid, radius + 1.0, rgba(VIOLET, 0), Some(rgb(VIOLET)));
+    canvas.rounded_rect(mid, radius + 1.0, rgba(ring, 0), Some(rgb(ring)));
 }
 
 /// The colour that belongs to a site or title: the same one every time.
@@ -309,16 +335,16 @@ pub fn tooltip(canvas: &mut Canvas, fonts: &FontSet, text: &str, under: Rect, wi
         .max(window.x + 6.0);
     let r = Rect::new(x, under.bottom() + 8.0, w, 24.0);
     lift(canvas, r, 12.0, 10.0, 50, window);
-    canvas.rounded_rect(r, 12.0, rgb(INK), None);
+    canvas.rounded_rect(r, 12.0, rgb(pal::ink()), None);
     canvas.draw_text(
         fonts,
         what,
         r.x + 10.0,
         r.y + 16.5,
         f,
-        rgb(0xffffff),
+        rgb(pal::card()),
         window,
     );
     let kx = r.x + 10.0 + fonts.width(what, &f) + gap;
-    canvas.draw_text(fonts, keys, kx, r.y + 16.5, f, rgb(0xb9b0dc), window);
+    canvas.draw_text(fonts, keys, kx, r.y + 16.5, f, rgb(pal::ink_off()), window);
 }

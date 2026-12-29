@@ -726,7 +726,12 @@ impl BrowserApp {
             all,
         );
         theme::lift(canvas, r, 20.0, 28.0, 70, all);
-        canvas.rounded_rect(r, 16.0, theme::c(theme::CARD), Some(theme::c(theme::LINE)));
+        canvas.rounded_rect(
+            r,
+            16.0,
+            theme::c(theme::pal::card()),
+            Some(theme::c(theme::pal::line())),
+        );
         let x = r.x + 20.0;
         let inner = Rect::new(x, r.y, r.width - 40.0, r.height);
         let write = |canvas: &mut Canvas, t: &str, y: f32, f: FontSpec, c| {
@@ -737,7 +742,7 @@ impl BrowserApp {
             &a.title,
             r.y + 34.0,
             plain(16.0, true),
-            theme::c(theme::INK),
+            theme::c(theme::pal::ink()),
         );
         let mut y = r.y + 46.0;
         for l in self.asking_lines(a, inner.width) {
@@ -746,15 +751,15 @@ impl BrowserApp {
                 &l,
                 y + 15.0,
                 plain(14.0, false),
-                theme::c(theme::INK_SOFT),
+                theme::c(theme::pal::ink_soft()),
             );
             y += LINE;
         }
         for (i, (c, (name, _))) in p.choices.iter().zip(&a.choices).enumerate() {
             let on = i == a.chosen;
             let (fill, edge) = match on {
-                true => (theme::c(theme::SOFT), theme::c(theme::VIOLET)),
-                false => (theme::c(theme::CARD), theme::c(theme::LINE)),
+                true => (theme::c(theme::pal::soft()), theme::c(theme::pal::accent())),
+                false => (theme::c(theme::pal::card()), theme::c(theme::pal::line())),
             };
             canvas.rounded_rect(*c, 10.0, fill, Some(edge));
             canvas.draw_text(
@@ -763,18 +768,18 @@ impl BrowserApp {
                 c.x + 12.0,
                 c.y + 20.0,
                 plain(14.0, on),
-                theme::c(theme::INK),
+                theme::c(theme::pal::ink()),
                 *c,
             );
         }
         if let Some(f) = &a.pin {
             let here = a.button.is_none();
             let edge = if here {
-                theme::c(theme::PINK)
+                theme::c(theme::pal::accent2())
             } else {
-                theme::c(theme::LINE)
+                theme::c(theme::pal::line())
             };
-            canvas.rounded_rect(p.pin, 10.0, theme::c(theme::SOFT), Some(edge));
+            canvas.rounded_rect(p.pin, 10.0, theme::c(theme::pal::soft()), Some(edge));
             // Dots, as many as letters.
             let dots = |b: usize| f.text[..b].chars().count() * "•".len();
             let shown = TextField {
@@ -791,17 +796,17 @@ impl BrowserApp {
                 bad,
                 p.yes.y - 12.0,
                 plain(13.0, false),
-                theme::c(theme::DANGER),
+                theme::c(theme::pal::danger()),
             );
         }
         for (i, (b, t)) in [(p.yes, a.yes), (p.no, a.no)].into_iter().enumerate() {
             let over = b.contains(self.mouse.0, self.mouse.1);
-            let ink = theme::c(if i == 0 { 0xffffff } else { theme::INK });
+            let ink = theme::c(if i == 0 { 0xffffff } else { theme::pal::ink() });
             match (i, over) {
                 (0, false) => theme::glow(canvas, b, 16.0, all),
                 (0, true) => theme::glow_with(canvas, b, 16.0, 215, all),
-                (_, false) => canvas.rounded_rect(b, 16.0, theme::c(theme::SOFT), None),
-                (_, true) => canvas.rounded_rect(b, 16.0, theme::c(theme::SOFT_HOVER), None),
+                (_, false) => canvas.rounded_rect(b, 16.0, theme::c(theme::pal::soft()), None),
+                (_, true) => canvas.rounded_rect(b, 16.0, theme::c(theme::pal::soft_hover()), None),
             }
             if a.button == Some(i) {
                 theme::focus_ring(canvas, b, 16.0);

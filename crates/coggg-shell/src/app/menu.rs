@@ -616,19 +616,19 @@ impl BrowserApp {
             if it.command.is_none() {
                 canvas.fill_rect(
                     Rect::new(r.x + 6.0, r.y + LINE_H / 2.0, r.width - 12.0, 1.0),
-                    theme::c(theme::LINE),
+                    theme::c(theme::pal::line()),
                     all,
                 );
                 continue;
             }
             let hover = m.hover == Some(i);
             if hover {
-                canvas.fill_rounded(r, [9.0; 4], theme::c(theme::SOFT), all);
+                canvas.fill_rounded(r, [9.0; 4], theme::c(theme::pal::soft()), all);
             }
             let color = match (it.enabled, hover) {
-                (false, _) => theme::c(theme::INK_OFF),
-                (_, true) => theme::c(theme::VIOLET),
-                _ => theme::c(theme::INK),
+                (false, _) => theme::c(theme::pal::ink_off()),
+                (_, true) => theme::c(theme::pal::accent()),
+                _ => theme::c(theme::pal::ink()),
             };
             let base = r.y + 19.0;
             canvas.draw_text(&self.fonts, &it.label, r.x + 10.0, base, FONT, color, r);
@@ -637,7 +637,7 @@ impl BrowserApp {
                 let c = if hover {
                     color
                 } else {
-                    theme::c(theme::INK_FAINT)
+                    theme::c(theme::pal::ink_faint())
                 };
                 canvas.draw_text(
                     &self.fonts,
@@ -656,5 +656,10 @@ impl BrowserApp {
 /// A white card with a soft shadow for menus and suggestions.
 pub(crate) fn draw_popup(canvas: &mut Canvas, r: Rect, clip: Rect) {
     theme::lift(canvas, r, 14.0, 22.0, 60, clip);
-    canvas.rounded_rect(r, 14.0, theme::c(theme::CARD), Some(theme::c(theme::LINE)));
+    canvas.rounded_rect(
+        r,
+        14.0,
+        theme::c(theme::pal::card()),
+        Some(theme::c(theme::pal::line())),
+    );
 }

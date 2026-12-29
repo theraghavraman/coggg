@@ -104,7 +104,11 @@ impl BrowserApp {
         canvas.fill_rect(r, rgb(0xffffff), r);
         let head = Rect::new(r.x, r.y, r.width, HEAD_H);
         theme::frame(canvas, head, false);
-        canvas.fill_rect(Rect::new(r.x, r.y, 1.0, r.height), theme::c(theme::LINE), r);
+        canvas.fill_rect(
+            Rect::new(r.x, r.y, 1.0, r.height),
+            theme::c(theme::pal::line()),
+            r,
+        );
         let id = self.side_of.clone().unwrap_or_default();
         let name = self.fetcher.extensions().get(&id);
         let name = name.map_or(String::new(), |e| e.name.clone());
@@ -114,7 +118,7 @@ impl BrowserApp {
             ..FontSpec::PLAIN
         };
         let clip = Rect::new(r.x + 12.0, r.y, r.width - 50.0, HEAD_H);
-        let ink = theme::c(theme::INK);
+        let ink = theme::c(theme::pal::ink());
         canvas.draw_text(&self.fonts, &name, r.x + 12.0, r.y + 22.0, f, ink, clip);
         let c = self.side_close();
         canvas.draw_text(

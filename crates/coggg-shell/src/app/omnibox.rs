@@ -187,10 +187,10 @@ impl BrowserApp {
                 ROW_H,
             );
             if s.picked == Some(i) {
-                canvas.fill_rounded(rr, [10.0; 4], theme::c(theme::SOFT), all);
+                canvas.fill_rounded(rr, [10.0; 4], theme::c(theme::pal::soft()), all);
             }
             let disc = Rect::new(rr.x + 6.0, rr.y + (ROW_H - 24.0) / 2.0, 24.0, 24.0);
-            canvas.rounded_rect(disc, 12.0, theme::c(theme::SOFT), None);
+            canvas.rounded_rect(disc, 12.0, theme::c(theme::pal::soft()), None);
             let mark = match row.kind {
                 Kind::Search => "?",
                 Kind::Address => "→",
@@ -204,9 +204,9 @@ impl BrowserApp {
                 rr.y + 22.0,
                 title_font,
                 if row.kind == Kind::Bookmark {
-                    theme::c(theme::STAR)
+                    theme::c(theme::pal::star())
                 } else {
-                    theme::c(theme::VIOLET)
+                    theme::c(theme::pal::accent())
                 },
                 rr,
             );
@@ -219,7 +219,7 @@ impl BrowserApp {
                 tx,
                 rr.y + 22.0,
                 title_font,
-                theme::c(theme::INK),
+                theme::c(theme::pal::ink()),
                 rr,
             );
             let dx = tx + self.fonts.width(&title, &title_font) + 14.0;
@@ -230,7 +230,7 @@ impl BrowserApp {
                 dx,
                 rr.y + 22.0,
                 small,
-                theme::c(theme::INK_FAINT),
+                theme::c(theme::pal::ink_faint()),
                 rr,
             );
         }

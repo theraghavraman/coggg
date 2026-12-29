@@ -30,6 +30,7 @@ pub mod http;
 pub mod images;
 pub mod import;
 mod inline_svg;
+pub mod looks;
 pub mod net;
 pub mod packed;
 pub mod passkeys;

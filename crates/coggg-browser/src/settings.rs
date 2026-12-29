@@ -69,6 +69,8 @@ pub struct Settings {
     pub dangers: String,
     /// Get new versions of CoGgg by itself (5.0), if this build can.
     pub updates: bool,
+    /// The id of a theme in [`crate::looks::LOOKS`] (5.3).
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -82,6 +84,7 @@ impl Default for Settings {
             zoom: 100,
             dangers: String::new(),
             updates: true,
+            theme: crate::looks::LOOKS[0].id.into(),
         }
     }
 }
@@ -96,6 +99,8 @@ impl Settings {
                 let _ = s.set(k, &unescape_field(v));
             }
         }
+        // The window's controls and CoGgg's own pages use it (5.3).
+        crate::looks::set(&s.theme);
         s
     }
 
@@ -112,6 +117,7 @@ impl Settings {
             ("zoom", self.zoom.to_string()),
             ("dangers", self.dangers.clone()),
             ("updates", if self.updates { "on" } else { "off" }.into()),
+            ("theme", self.theme.clone()),
         ]
         .iter()
         .map(|(k, v)| format!("{k}\t{}\n", escape_field(v)))
@@ -124,6 +130,12 @@ impl Settings {
         let v = value.trim();
         match key {
             "updates" => self.updates = v == "on",
+            "theme" => {
+                if crate::looks::find(v).is_none() {
+                    return Err("Unknown theme.".into());
+                }
+                self.theme = v.into();
+            }
             "dangers" => {
                 let fine = |u: &Url| {
                     u.scheme() == "https"
@@ -305,6 +317,25 @@ impl Settings {
                 )
             })
             .collect();
+        let themes: String = crate::looks::LOOKS
+            .iter()
+            .map(|l| {
+                let [a0, a1, a2] = l.accent;
+                format!(
+                    "<label class=\"theme\"><input type=\"radio\" name=\"theme\" value=\"{id}\" id=\"theme-{id}\"{on}> <span class=\"swatch\" style=\"background-image: linear-gradient(120deg, {f0}, {f1}); border-color: {line}\"><span class=\"dot\" style=\"background-image: linear-gradient(120deg, {a0}, {a1}, {a2})\"></span></span> <b>{name}</b> <span class=\"hint\">{about}</span></label>",
+                    id = l.id,
+                    on = if self.theme == l.id { " checked" } else { "" },
+                    f0 = crate::looks::hex(l.frame[0]),
+                    f1 = crate::looks::hex(l.frame[1]),
+                    line = crate::looks::hex(l.line),
+                    a0 = crate::looks::hex(a0),
+                    a1 = crate::looks::hex(a1),
+                    a2 = crate::looks::hex(a2),
+                    name = l.name,
+                    about = l.about,
+                )
+            })
+            .collect();
         let note = match note {
             Some(Ok(t)) => format!("<p class=\"note ok\" id=\"note\">{}</p>", esc(t)),
             Some(Err(t)) => format!("<p class=\"note bad\" id=\"note\">{}</p>", esc(t)),
@@ -320,6 +351,10 @@ impl Settings {
             &format!(
                 r#"{note}{private}
 <form method="post" action="coggg://settings">
+<section class="card"><h2>Theme</h2>
+<p class="hint">The colours of CoGgg's toolbar, tabs, menus and own pages. Pages on the web keep theirs.</p>
+<div class="themes">{themes}</div>
+</section>
 <section class="card"><h2>Search</h2>
 <p><label for="search">Search engine for words typed in the address bar</label><br><select name="search" id="search">{engines}</select></p>
 <p><label for="custom">Your own search address, with <code>%s</code> where the words go</label><br><input type="text" size="60" name="custom_search" id="custom" placeholder="https://example.com/search?q=%s" value="{custom}"></p>

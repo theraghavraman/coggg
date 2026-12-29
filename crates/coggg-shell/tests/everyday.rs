@@ -214,7 +214,8 @@ fn settings_are_saved_from_the_page_and_used() {
     let (mut app, f) = app();
     open(&mut app, &f, "coggg://settings");
     assert!(app.javascript_enabled());
-    app.scroll_by(400.0);
+    // Past the themes (5.3).
+    app.scroll_by(900.0);
     let (x, y) = spot(&mut app, "javascript");
     headless::click(&mut app, &f, x, y);
     app.scroll_by(10_000.0);
