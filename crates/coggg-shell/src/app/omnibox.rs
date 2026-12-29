@@ -187,8 +187,10 @@ impl BrowserApp {
                 ROW_H,
             );
             if s.picked == Some(i) {
-                canvas.fill_rounded(rr, [10.0; 4], theme::c(theme::SURFACE_ON), all);
+                canvas.fill_rounded(rr, [10.0; 4], theme::c(theme::SOFT), all);
             }
+            let disc = Rect::new(rr.x + 6.0, rr.y + (ROW_H - 24.0) / 2.0, 24.0, 24.0);
+            canvas.rounded_rect(disc, 12.0, theme::c(theme::SOFT), None);
             let mark = match row.kind {
                 Kind::Search => "?",
                 Kind::Address => "→",

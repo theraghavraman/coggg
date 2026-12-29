@@ -2,13 +2,28 @@
 
 ## Unreleased
 
-- **A new look.** The toolbar, tabs, address bar, menus, suggestions, find bar and
-  questions are dark, with a violet-to-pink glow on what is active: the address bar
-  while you type, the tab you are on, Inspect when it is on and the main button of a
-  question. Buttons and fields are round pills, and a lime ring shows where the keyboard
-  is. The new tab page has a big CoGgg badge, and CoGgg's own pages (Settings, History,
-  Bookmarks, Downloads, Extensions) match. Pages keep their own colours; the Inspect
-  panel is unchanged.
+A new design, light and bright, and a browser that is quicker to read at a glance.
+
+- **The frame** is a soft lilac-to-blush gradient (mint in a private window), and what you use
+  floats on it as white cards: back, forward and reload in one pill, the address bar in
+  another, new tab, bookmark, Inspect and the menu in a third.
+- **Every site has a badge**, a round letter in its own colour, in the address bar, on its tab
+  and on the new tab page, so tabs can be told apart without reading.
+- **The address bar** shows the site's name in bold and the rest quieter, a lime "Secure" or
+  amber "Not secure" chip, and, when empty, the keys that bring you to it.
+- **Tabs** are pills; the one you are on is a white card. The close button shows on that tab
+  and the one under the pointer, which leaves the others room for their titles. A tab that
+  loads has a pink ring.
+- **No status line.** Where a link goes, what loads and what downloads is said in a pill that
+  floats over the bottom left of the page, and only when there is something to say; the page
+  gets the room. A load also shows as a glowing line under the toolbar.
+- **Menus, suggestions, the find bar and questions** are white cards with soft shadows and
+  round rows; suggestions have their kind in a little disc. A violet ring shows where the
+  keyboard is.
+- **The new tab page** says hello for the time of day, has a big search box and the keys
+  worth knowing, and shows bookmarks and recent pages as tiles with their badges.
+  CoGgg's own pages (Settings, History, Bookmarks, Downloads, Extensions) match.
+- Pages keep their own colours.
 
 ## 5.2.0
 

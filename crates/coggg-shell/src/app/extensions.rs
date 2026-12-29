@@ -972,7 +972,7 @@ impl BrowserApp {
         for (i, (e, r)) in self.extension_buttons().into_iter().enumerate() {
             let open = self.popup_of.as_deref() == Some(&*e.id);
             if open || self.hover_button == Some(Button::Extension(i as u8)) {
-                canvas.rounded_rect(r, 16.0, theme::c(theme::SURFACE_HOVER), None);
+                canvas.rounded_rect(r, 16.0, theme::c(theme::SOFT), None);
             }
             let tab = Some(self.tab_id);
             let icon = match m.action(&e, tab, "Icon") {

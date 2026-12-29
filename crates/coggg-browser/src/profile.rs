@@ -439,8 +439,14 @@ impl ProfileData {
     }
 
     fn newtab_html(&self, engine: &str) -> String {
+        let keys = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
         let mut body = format!(
-            r#"<div class="hero"><div class="logo">CoGgg</div><p class="vibe">search anything. inspect everything.</p></div><form action="coggg://go" method="get" class="find"><input type="text" name="q" id="q" placeholder="Search {} or type an address"><button type="submit" class="main">Go</button></form>"#,
+            r#"<div class="hello"><p class="wave">{}</p><p class="big">what's the <b>move?</b></p></div><form action="coggg://go" method="get" class="find"><input type="text" name="q" id="q" placeholder="Search {} or type an address"><button type="submit" class="main">Go</button></form><div class="tips"><span><kbd>{keys}T</kbd> new tab</span><span><kbd>{keys}L</kbd> address bar</span><span><kbd>{keys}D</kbd> bookmark</span><span><kbd>F12</kbd> inspect anything</span></div>"#,
+            greeting(),
             esc(engine)
         );
         if self.visits.is_empty() && self.bookmarks.is_empty() {
@@ -454,11 +460,14 @@ impl ProfileData {
             body.push_str(&format!("<h2>{title}</h2><div class=\"tiles\">"));
             for (url, name) in items {
                 let name = if name.trim().is_empty() { url } else { name };
+                let site = site_label(url);
                 body.push_str(&format!(
-                    "<a class=\"tile\" href=\"{}\"><b>{}</b><br><span class=\"url\">{}</span></a>",
+                    "<a class=\"tile\" href=\"{}\"><span class=\"badge\" style=\"background-color: #{:06x}\">{}</span><span class=\"words\"><b>{}</b><br><span class=\"url\">{}</span></span></a>",
                     esc(url),
-                    esc(&shorten(name, 44)),
-                    esc(&shorten(&site_label(url), 30))
+                    badge_color(&site),
+                    esc(&badge_letter(&site)),
+                    esc(&shorten(name, 40)),
+                    esc(&shorten(&site, 26))
                 ));
             }
             body.push_str("</div>");
@@ -472,7 +481,7 @@ impl ProfileData {
                 .collect(),
         );
         tiles(
-            "Recent",
+            "Jump back in",
             self.recent(40)
                 .into_iter()
                 .filter(|v| !self.is_bookmarked(&v.url))
@@ -549,6 +558,36 @@ const WELCOME: &str = r##"<section class="card" id="welcome"><h2>Welcome to CoGg
 <p><a href="coggg://demo/index.html">Take the tour</a> · <a href="coggg://settings">Settings</a> · <a href="coggg://help">Keyboard shortcuts</a></p>
 <p class="hint">CoGgg has its own rendering engine and is best at articles, documentation and other pages made of text and pictures. Video, web apps and some sign-in pages don't work yet: keep your usual browser for those, and for banking.</p></section>"##;
 
+/// A hello for the time of day, for the new tab page.
+fn greeting() -> &'static str {
+    let hour = jiff::Zoned::now().hour();
+    match hour {
+        5..=11 => "good morning ☀",
+        12..=16 => "good afternoon",
+        17..=21 => "good evening ✦",
+        _ => "up late? ✦",
+    }
+}
+
+/// The colour of a site's badge: the same one every time, and the same as
+/// in the toolbar.
+fn badge_color(seed: &str) -> u32 {
+    const BADGES: [u32; 8] = [
+        0x7c3aed, 0xff3d9a, 0xf97316, 0x10b981, 0x0ea5e9, 0xeab308, 0xef4444, 0x6366f1,
+    ];
+    let h = seed
+        .bytes()
+        .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    BADGES[(h % BADGES.len() as u32) as usize]
+}
+
+/// The first letter or digit of `seed`, upper case.
+fn badge_letter(seed: &str) -> String {
+    seed.chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or("•".to_string(), |c| c.to_uppercase().collect())
+}
+
 /// Seconds since 1970 as a local date and time.
 fn local_time(secs: u64) -> (String, String) {
     match jiff::Timestamp::from_second(secs.min(i64::MAX as u64) as i64) {
@@ -592,54 +631,59 @@ pub(crate) fn esc(s: &str) -> String {
 
 const STYLE: &str = r#"
 * { box-sizing: border-box; }
-body { margin: 0; background-color: #0d0a1a; background-image: radial-gradient(900px 520px at 15% -10%, rgba(139, 92, 246, 0.28), transparent), radial-gradient(700px 460px at 100% 0%, rgba(236, 72, 153, 0.20), transparent); color: #ece8ff; font-family: sans-serif; font-size: 15px; line-height: 1.5; min-height: 100vh; }
-a { color: #c4b5fd; }
-a:hover { color: #f9a8d4; }
-header { background-color: rgba(22, 17, 41, 0.85); border-bottom: 1px solid #2a2149; }
-nav { max-width: 880px; margin: 0 auto; padding: 10px 32px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 6px; }
-nav a { color: #b9b0dc; text-decoration: none; padding: 5px 14px; border-radius: 999px; }
-nav a:hover { color: #ffffff; background-color: #2a2149; }
-nav a.here { color: #ffffff; font-weight: bold; background-image: linear-gradient(90deg, #8b5cf6, #ec4899); }
-main { max-width: 880px; margin: 0 auto; padding: 32px 32px 56px 32px; }
-h1 { font-size: 34px; font-weight: 800; letter-spacing: -0.5px; margin: 0 0 18px 0; color: #ffffff; }
-h2 { font-size: 13px; font-weight: bold; text-transform: uppercase; letter-spacing: 1.5px; color: #a78bfa; margin: 28px 0 10px 0; }
-.card { background-color: #17122b; border: 1px solid #2f2656; border-radius: 20px; padding: 18px 22px; margin: 0 0 16px 0; }
-.card h2 { margin: 0 0 8px 0; color: #ffffff; font-size: 19px; text-transform: none; letter-spacing: 0; }
+body { margin: 0; background-color: #fbf9ff; background-image: linear-gradient(135deg, #f1e9ff 0%, #fdf2fa 45%, #fff7ee 75%, #ecfbf3 100%); color: #1b1533; font-family: sans-serif; font-size: 15px; line-height: 1.5; min-height: 100vh; }
+a { color: #7c3aed; }
+a:hover { color: #ff3d9a; }
+header { background-color: rgba(255, 255, 255, 0.7); border-bottom: 1px solid #ece6fb; }
+nav { max-width: 900px; margin: 0 auto; padding: 10px 32px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 6px; }
+nav a { color: #544c74; text-decoration: none; padding: 6px 15px; border-radius: 999px; font-weight: bold; }
+nav a:hover { color: #7c3aed; background-color: #f1ebff; }
+nav a.here { color: #ffffff; background-image: linear-gradient(90deg, #7c3aed, #ff3d9a); }
+main { max-width: 900px; margin: 0 auto; padding: 34px 32px 56px 32px; }
+h1 { font-size: 38px; font-weight: 900; letter-spacing: -1px; margin: 0 0 20px 0; color: #1b1533; }
+h2 { font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: 1.6px; color: #8f88ad; margin: 30px 0 12px 0; }
+.card { background-color: #ffffff; border: 1px solid #ece6fb; border-radius: 22px; padding: 20px 24px; margin: 0 0 16px 0; box-shadow: 0 6px 24px rgba(59, 29, 143, 0.08); }
+.card h2 { margin: 0 0 8px 0; color: #1b1533; font-size: 19px; text-transform: none; letter-spacing: 0; }
 .card p { margin: 10px 0; }
-.hint, .empty { color: #9a90c4; font-size: 14px; }
-.url { color: #8a80b2; font-size: 13px; }
-.list { width: 100%; border-collapse: separate; border-spacing: 0 6px; }
-.list td, .list th { padding: 10px 14px; background-color: #17122b; text-align: left; vertical-align: middle; }
-.list td:first-child { border-radius: 14px 0 0 14px; }
-.list td:last-child { border-radius: 0 14px 14px 0; }
-.list tr:hover td { background-color: #221a3f; }
+.hint, .empty { color: #8f88ad; font-size: 14px; }
+.url { color: #8f88ad; font-size: 13px; }
+.list { width: 100%; border-collapse: separate; border-spacing: 0 8px; }
+.list td, .list th { padding: 11px 16px; background-color: #ffffff; text-align: left; vertical-align: middle; }
+.list td:first-child { border-radius: 16px 0 0 16px; }
+.list td:last-child { border-radius: 0 16px 16px 0; }
+.list tr:hover td { background-color: #f6f1ff; }
 .list form { margin: 0; }
-.time { color: #8a80b2; font-size: 13px; width: 60px; }
-.act { width: 96px; }
-input[type=text], select { font-size: 15px; padding: 8px 14px; margin-top: 4px; border: 1px solid #3a2f62; border-radius: 999px; background-color: #1d1735; color: #ffffff; max-width: 100%; }
-input[type=text]:focus, select:focus { border-color: #ec4899; outline: none; }
-button { font-size: 14px; font-weight: bold; padding: 8px 18px; border: 1px solid #3a2f62; border-radius: 999px; background-color: #1d1735; color: #f5f3ff; }
-button:hover { background-color: #2a2149; border-color: #8b5cf6; }
-button.main { background-image: linear-gradient(90deg, #8b5cf6, #ec4899, #fb923c); border-color: #d946ef; color: #ffffff; }
-button.main:hover { background-image: linear-gradient(90deg, #7c3aed, #db2777, #f97316); }
-button.small { font-size: 12px; padding: 4px 12px; color: #b9b0dc; }
+.time { color: #8f88ad; font-size: 13px; width: 64px; font-weight: bold; }
+.act { width: 100px; }
+input[type=text], select { font-size: 15px; padding: 9px 15px; margin-top: 4px; border: 2px solid #ebe4ff; border-radius: 999px; background-color: #ffffff; color: #1b1533; max-width: 100%; }
+input[type=text]:focus, select:focus { border-color: #7c3aed; outline: none; }
+button { font-size: 14px; font-weight: bold; padding: 8px 18px; border: none; border-radius: 999px; background-color: #ebe4ff; color: #5b21b6; }
+button:hover { background-color: #e0d6ff; }
+button.main { background-image: linear-gradient(90deg, #7c3aed, #ff3d9a 60%, #ffb020); color: #ffffff; }
+button.main:hover { background-image: linear-gradient(90deg, #6d28d9, #f0288a 60%, #f59e0b); }
+button.small { font-size: 12px; padding: 4px 12px; background-color: #f6f1ff; color: #7c3aed; }
 .tools { margin: 0 0 8px 0; }
-.note { padding: 12px 16px; border-radius: 14px; background-color: #241c48; border: 1px solid #3a2f62; margin: 0 0 16px 0; }
-.note.ok { background-color: #1c2e12; border-color: #4d7c0f; color: #d9f99d; }
-.note.bad { background-color: #3b0d1c; border-color: #9f1239; color: #fecdd3; }
+.note { padding: 12px 18px; border-radius: 16px; background-color: #f1ebff; margin: 0 0 16px 0; }
+.note.ok { background-color: #e9fbd0; color: #2b4a00; }
+.note.bad { background-color: #ffe4ea; color: #9f1239; }
 .key { width: 280px; padding: 4px 0; }
-kbd { font-family: monospace; font-size: 13px; background-color: #241c40; color: #f5f3ff; border: 1px solid #3a2f62; border-radius: 6px; padding: 1px 7px; }
-code { font-family: monospace; font-size: 13px; background-color: #241c40; color: #f9a8d4; border-radius: 4px; padding: 1px 5px; }
-.licences { white-space: pre-wrap; font-size: 12px; background-color: #17122b; border: 1px solid #2f2656; border-radius: 12px; padding: 16px; }
-.hero { text-align: center; margin: 36px 0 6px 0; }
-.logo { display: inline-block; font-size: 56px; font-weight: 900; letter-spacing: -2px; line-height: 1.1; color: #ffffff; padding: 4px 28px 10px 28px; border-radius: 28px; background-image: linear-gradient(120deg, #8b5cf6, #ec4899 60%, #fb923c); }
-.vibe { margin: 14px 0 0 0; color: #b9b0dc; font-size: 15px; letter-spacing: 0.5px; }
+kbd { font-family: monospace; font-size: 12px; font-weight: bold; background-color: #ffffff; color: #5b21b6; border: 1px solid #e2dbf5; border-bottom-width: 3px; border-radius: 8px; padding: 1px 8px; }
+code { font-family: monospace; font-size: 13px; background-color: #f1ebff; color: #6d28d9; border-radius: 6px; padding: 1px 6px; }
+.licences { white-space: pre-wrap; font-size: 12px; background-color: #ffffff; border: 1px solid #ece6fb; border-radius: 16px; padding: 16px; }
+.hello { text-align: center; margin: 30px 0 4px 0; }
+.wave { font-size: 15px; font-weight: bold; color: #8f88ad; letter-spacing: 0.4px; margin: 0 0 6px 0; }
+.big { font-size: 46px; font-weight: 900; letter-spacing: -1.5px; line-height: 1.1; margin: 0; color: #1b1533; }
+.big b { display: inline-block; color: #ffffff; padding: 0 16px 6px 16px; border-radius: 18px; background-image: linear-gradient(120deg, #7c3aed, #ff3d9a 60%, #ffb020); }
+.tips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 0 0 8px 0; color: #8f88ad; font-size: 13px; }
+.tips span { background-color: rgba(255, 255, 255, 0.8); border: 1px solid #ece6fb; border-radius: 999px; padding: 4px 12px; }
 .tiles { display: flex; flex-wrap: wrap; gap: 14px; margin: 0 0 8px 0; }
-.tile { flex: 0 0 196px; height: 82px; padding: 12px 14px; background-color: #17122b; border: 1px solid #2f2656; border-radius: 18px; color: #ffffff; overflow: hidden; text-decoration: none; font-size: 14px; line-height: 1.35; }
-.tile:hover { border-color: #ec4899; background-color: #1f1838; }
-.find { display: flex; gap: 10px; margin: 28px 0 30px 0; padding: 6px; background-color: #17122b; border: 1px solid #3a2f62; border-radius: 999px; }
+.tile { display: flex; gap: 12px; align-items: center; flex: 0 0 200px; height: 72px; padding: 12px 14px; background-color: #ffffff; border: 1px solid #ece6fb; border-radius: 20px; color: #1b1533; overflow: hidden; text-decoration: none; font-size: 14px; line-height: 1.3; box-shadow: 0 4px 16px rgba(59, 29, 143, 0.06); }
+.tile:hover { border-color: #c4b5fd; background-color: #faf7ff; }
+.tile .badge { flex: 0 0 36px; width: 36px; height: 36px; border-radius: 12px; color: #ffffff; font-weight: 900; font-size: 17px; text-align: center; line-height: 36px; }
+.tile .words { overflow: hidden; }
+.find { display: flex; gap: 10px; margin: 26px 0 16px 0; padding: 7px; background-color: #ffffff; border: 2px solid #ebe4ff; border-radius: 999px; box-shadow: 0 10px 32px rgba(124, 58, 237, 0.12); }
 .find input { flex: 1 1 300px; font-size: 17px; padding: 11px 18px; margin: 0; border: none; background-color: transparent; }
-.find button { font-size: 16px; padding: 10px 26px; }
+.find button { font-size: 16px; padding: 10px 28px; }
 "#;
 
 /// CoGgg's own pages, in the order the bar on top shows them.

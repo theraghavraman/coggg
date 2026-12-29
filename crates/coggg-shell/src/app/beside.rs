@@ -103,8 +103,8 @@ impl BrowserApp {
         let r = self.panel_rect();
         canvas.fill_rect(r, rgb(0xffffff), r);
         let head = Rect::new(r.x, r.y, r.width, HEAD_H);
-        theme::bar(canvas, head, theme::BAR_TOP, theme::BAR_BOTTOM);
-        canvas.fill_rect(Rect::new(r.x, r.y, 1.0, r.height), theme::c(theme::EDGE), r);
+        theme::frame(canvas, head, false);
+        canvas.fill_rect(Rect::new(r.x, r.y, 1.0, r.height), theme::c(theme::LINE), r);
         let id = self.side_of.clone().unwrap_or_default();
         let name = self.fetcher.extensions().get(&id);
         let name = name.map_or(String::new(), |e| e.name.clone());

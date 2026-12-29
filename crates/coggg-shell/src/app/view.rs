@@ -182,7 +182,7 @@ impl BrowserApp {
         };
         canvas.fill_rect(track, rgba(0xf3f4f6, 230), track);
         let active = self.scroll_grab_x.is_some() || track.contains(self.mouse.0, self.mouse.1);
-        let color = if active { rgb(0x7c8798) } else { rgb(0xb4bcc8) };
+        let color = if active { rgb(0x8b7fd0) } else { rgb(0xd3cbef) };
         canvas.fill_rounded(thumb, [thumb.height / 2.0; 4], color, track);
     }
 
@@ -194,13 +194,13 @@ impl BrowserApp {
         let Some((track, thumb)) = self.scroll_bar() else {
             return;
         };
-        canvas.fill_rect(track, rgb(0xf3f4f6), track);
+        canvas.fill_rect(track, rgb(0xfaf8ff), track);
         let active = self.scroll_grab.is_some() || track.contains(self.mouse.0, self.mouse.1);
         let r = thumb.width / 2.0;
         canvas.fill_rounded(
             thumb,
             [r; 4],
-            if active { rgb(0x7c8798) } else { rgb(0xb4bcc8) },
+            if active { rgb(0x8b7fd0) } else { rgb(0xd3cbef) },
             track,
         );
     }

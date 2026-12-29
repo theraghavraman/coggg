@@ -169,10 +169,14 @@ fn tab_strip_draws_and_middle_click_closes() {
     app.open_tab(Url::parse("coggg://demo/layout.html").unwrap());
     headless::settle(&mut app, &f);
     let canvas = headless::frame(&mut app, 1280, 800);
-    // The strip's background colour (the dark theme's, 5.3) shows under
-    // the toolbar.
+    // The strip's background shows under the toolbar: at its right end,
+    // the frame's blush (5.3).
     let px = canvas.pixmap.pixel(1270, (TOOLBAR_H + 4.0) as u32).unwrap();
-    assert_eq!((px.red(), px.green(), px.blue()), (0x0c, 0x09, 0x17));
+    let near = |a: u8, b: u8| a.abs_diff(b) <= 6;
+    assert!(
+        near(px.red(), 0xff) && near(px.green(), 0xee) && near(px.blue(), 0xf6),
+        "{px:?}"
+    );
     let y = TOOLBAR_H + TABSTRIP_H / 2.0;
     let x = (0..1280)
         .map(|x| x as f32)

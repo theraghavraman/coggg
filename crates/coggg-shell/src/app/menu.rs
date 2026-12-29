@@ -616,18 +616,18 @@ impl BrowserApp {
             if it.command.is_none() {
                 canvas.fill_rect(
                     Rect::new(r.x + 6.0, r.y + LINE_H / 2.0, r.width - 12.0, 1.0),
-                    theme::c(theme::POPUP_EDGE),
+                    theme::c(theme::LINE),
                     all,
                 );
                 continue;
             }
             let hover = m.hover == Some(i);
             if hover {
-                theme::glow(canvas, r, 8.0, all);
+                canvas.fill_rounded(r, [9.0; 4], theme::c(theme::SOFT), all);
             }
             let color = match (it.enabled, hover) {
                 (false, _) => theme::c(theme::INK_OFF),
-                (_, true) => rgb(0xffffff),
+                (_, true) => theme::c(theme::VIOLET),
                 _ => theme::c(theme::INK),
             };
             let base = r.y + 19.0;
@@ -653,22 +653,8 @@ impl BrowserApp {
     }
 }
 
-/// A dark glassy box with a soft shadow for menus and suggestions.
+/// A white card with a soft shadow for menus and suggestions.
 pub(crate) fn draw_popup(canvas: &mut Canvas, r: Rect, clip: Rect) {
-    canvas.draw_shadow(
-        Rect::new(r.x, r.y + 3.0, r.width, r.height),
-        [12.0; 4],
-        18.0,
-        rgba(0x000000, 110),
-        false,
-        r,
-        [12.0; 4],
-        clip,
-    );
-    canvas.rounded_rect(
-        r,
-        12.0,
-        theme::c(theme::POPUP),
-        Some(theme::c(theme::POPUP_EDGE)),
-    );
+    theme::lift(canvas, r, 14.0, 22.0, 60, clip);
+    canvas.rounded_rect(r, 14.0, theme::c(theme::CARD), Some(theme::c(theme::LINE)));
 }
