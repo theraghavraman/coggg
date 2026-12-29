@@ -1,13 +1,10 @@
-# In turns, so that no browser always runs first.
-chrome probe
-ladybird probe
-coggg probe
-chrome motionmark
-ladybird motionmark
-coggg motionmark
-ladybird motionmark
-coggg motionmark
-chrome motionmark
-coggg motionmark
-chrome motionmark
-ladybird motionmark
+# The same target for all: 60 frames a second, whatever MotionMark finds.
+chrome motionmark fps=60
+ladybird motionmark fps=60
+coggg motionmark fps=60
+coggg motionmark fps=60
+ladybird motionmark fps=60
+chrome motionmark fps=60
+ladybird motionmark fps=60
+chrome motionmark fps=60
+coggg motionmark fps=60

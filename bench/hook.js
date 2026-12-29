@@ -90,6 +90,9 @@
           if (b && !b.disabled && window.benchmarkController) { started = true; post("progress", { fps: text("#frame-rate-label"), cls: document.body.className }); setTimeout(function () {
             var no = /without=([^&]+)/.exec(location.search);
             if (no) Suites[0].tests = Suites[0].tests.filter(function (t) { return decodeURIComponent(no[1]).split(",").indexOf(t.name) < 0; });
+            var d = window.benchmarkController.benchmarkDefaultParameters, found = d["frame-rate"], want = /fps=(\d+)/.exec(location.search);
+            if (want) d["frame-rate"] = d["system-frame-rate"] = +want[1];
+            post("log", { found: found, used: d["frame-rate"] });
             window.benchmarkController.startBenchmark();
           }, 1500); }
           return false;
