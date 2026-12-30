@@ -35,8 +35,8 @@ impl BrowserApp {
     /// Show only the page, with no toolbar, tabs or scroll bar, so that
     /// the window is the page's view: for programs that drive CoGgg.
     pub fn show_page_only(&mut self, on: bool) {
-        if self.page_full != on {
-            self.page_full = on;
+        if self.page_only != on {
+            self.page_only = on;
             self.clamp_scroll();
         }
     }

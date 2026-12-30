@@ -187,7 +187,7 @@ impl BrowserApp {
     }
 
     pub(crate) fn draw_scroll_bar(&mut self, canvas: &mut Canvas) {
-        if self.page_full {
+        if self.page_full || self.page_only {
             return;
         }
         self.draw_across(canvas);

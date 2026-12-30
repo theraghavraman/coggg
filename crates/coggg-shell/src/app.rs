@@ -726,6 +726,9 @@ pub struct BrowserApp {
     host_commands: Vec<HostCommand>,
     /// An element of the page in front fills the screen: no toolbar.
     page_full: bool,
+    /// Only the page is shown, for a program that drives the browser
+    /// (5.4): no toolbar, tabs, panel or scroll bar.
+    page_only: bool,
     /// The window is shown with the graphics card, which puts the picture of
     /// a page in a room in itself (3.7): `draw` leaves its part clear.
     pub gpu_page: bool,
@@ -1044,6 +1047,7 @@ impl BrowserApp {
             preedit: None,
             host_commands: Vec::new(),
             page_full: false,
+            page_only: false,
             gpu_page: false,
             room_input_at: None,
             sheet: None,
@@ -1128,7 +1132,7 @@ impl BrowserApp {
     }
 
     fn panel_width(&self) -> f32 {
-        if self.page_full {
+        if self.page_full || self.page_only {
             0.0
         } else if self.inspect {
             PANEL_W.min(self.width * 0.45)
@@ -1139,7 +1143,7 @@ impl BrowserApp {
 
     /// Height of the toolbar plus the tab strip (shown with 2+ tabs).
     pub fn chrome_height(&self) -> f32 {
-        if self.room.is_some() || self.page_full {
+        if self.room.is_some() || self.page_full || self.page_only {
             return 0.0;
         }
         if self.tabs.len() > 1 {
@@ -1155,7 +1159,7 @@ impl BrowserApp {
             let bar = if w.bar { SCROLLBAR_W } else { 0.0 };
             return Rect::new(w.place.x, w.place.y, w.place.width - bar, w.place.height);
         }
-        if self.page_full {
+        if self.page_full || self.page_only {
             // No scroll bar and no status line either.
             return Rect::new(0.0, 0.0, self.width, self.height);
         }
@@ -1241,7 +1245,7 @@ impl BrowserApp {
     /// In a room, and in the full screen, the top of the page is where the
     /// toolbar is otherwise: a press there is for the page (5.0).
     fn no_toolbar(&self) -> bool {
-        self.room.is_some() || self.page_full
+        self.room.is_some() || self.page_full || self.page_only
     }
 
     /// Whether a point is in the address bar.
@@ -4508,7 +4512,7 @@ impl BrowserApp {
             self.draw_preedit(canvas);
             return;
         }
-        if self.page_full {
+        if self.page_full || self.page_only {
             self.draw_popup(canvas);
             self.draw_preedit(canvas);
             self.draw_asking(canvas);

@@ -210,7 +210,7 @@ pub fn base64(b: &[u8]) -> String {
 }
 
 /// What the server has to answer to a key.
-fn accepted(key: &str) -> String {
+pub fn accepted(key: &str) -> String {
     let text = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     let sum = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, text.as_bytes());
     base64(sum.as_ref())
@@ -351,14 +351,15 @@ impl Fetcher {
             "ws" => false,
             s => return Err(format!("\"{s}:\" is no address for a WebSocket")),
         };
-        let judged = self
-            .extensions()
-            .judge(&crate::extensions::rules::Question {
-                url: &url,
-                kind: "websocket",
-                method: "GET",
-                by: Some(page),
-            });
+        let judged = self.judge(&crate::extensions::rules::Question {
+            url: &url,
+            kind: "websocket",
+            method: "GET",
+            by: Some(page),
+        });
+        if judged.block && judged.tracker {
+            return Err("CoGgg blocks this tracker".into());
+        }
         if judged.block {
             return Err("an extension has blocked it".into());
         }

@@ -6,6 +6,7 @@
 pub mod app;
 pub mod calls;
 pub mod canvas;
+pub mod cdp;
 pub mod clipboard;
 pub mod compose;
 pub mod crew;

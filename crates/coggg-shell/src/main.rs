@@ -67,6 +67,7 @@ USAGE:
     coggg mcp [--profile DIR] [--size WxH] [--no-js] [--download-dir DIR]
     coggg scrape [--read markdown|links|snapshot] [--at-once N] [--wait MS]
          [--profile DIR] ADDRESS...
+    coggg cdp [--port N] [--profile DIR] [--no-js] [ADDRESS]
 
 ADDRESS is a web address, a file on this computer, or words to search for.
 Without one, the window opens what Settings says (the new tab page at
@@ -115,7 +116,10 @@ standard input and output, with no window. Its tools open pages, read them
 type, take screenshots and PDFs and run JavaScript. docs/MCP.md says how to
 add it to an agent. coggg scrape reads many pages at once (4 at a time
 unless --at-once says otherwise) and prints each as a line of JSON with
-its Markdown, links or snapshot.
+its Markdown, links or snapshot. coggg cdp lets Puppeteer, Playwright and
+other programs made for Chrome drive CoGgg over the DevTools protocol, on
+port 9222 of this computer unless --port says otherwise; started with
+--remote-debugging-port=N, as those programs start Chrome, it does the same.
 
 --timing prints where the load's time went (page request, parsing, each
 style sheet and script, style, layout, paint and images) to standard error.
@@ -287,6 +291,16 @@ fn run() -> Result<(), String> {
             .cloned()
             .ok_or_else(|| format!("{} needs a value", args[*i - 1]))
     };
+    // For programs made to drive Chrome (5.4): see `coggg_shell::cdp`.
+    if args.first().is_some_and(|a| a == "cdp") {
+        return coggg_shell::cdp::serve(&args[1..]);
+    }
+    if args
+        .iter()
+        .any(|a| a.starts_with("--remote-debugging-port="))
+    {
+        return coggg_shell::cdp::serve(&args);
+    }
     // For AI agents (5.4): see `coggg_shell::mcp`.
     if args.first().is_some_and(|a| a == "mcp") {
         return coggg_shell::mcp::serve(&args[1..]);

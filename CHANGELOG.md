@@ -17,6 +17,12 @@ CoGgg for AI agents, and a browser that doesn't let trackers follow you.
 - **`coggg scrape`** reads many pages at once, each in a browser of its own (4 at a time unless
   `--at-once` says otherwise, at most 8), and prints each as a line of JSON with its Markdown,
   links or snapshot, or why it could not be read.
+- **`coggg cdp`** speaks the Chrome DevTools Protocol, so Puppeteer and Playwright can drive
+  CoGgg: `puppeteer.connect`, `puppeteer.launch` with CoGgg as the program, and Playwright's
+  `connectOverCDP`. Pages, navigation and its events, script with objects and promises, clicks,
+  typing, keys, the view's size, screenshots (also of the whole page) and PDFs work; network
+  events and interception, cookies through the protocol and isolated worlds don't yet.
+  docs/CDP.md says what works. It listens only on this computer and turns away web pages.
 - **Trackers are blocked.** Requests that a page makes to other sites that follow people from
   site to site, measure them or serve ads (Google Analytics, Tag Manager, DoubleClick, the
   Facebook pixel, Hotjar and about 80 more) are not sent. The list is CoGgg's own and is
