@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 5.3.0
 
 A new design, light and bright, and a browser that is quicker to read at a glance.
 
