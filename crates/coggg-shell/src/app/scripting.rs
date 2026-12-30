@@ -227,6 +227,7 @@ impl BrowserApp {
         self.last_frame = now;
         self.glide_on(now);
         let _ = self.rendering();
+        self.frames_see_view();
         self.rest = None;
         let moved = self.tick(now);
         let news = self.page.as_ref();
@@ -720,6 +721,29 @@ impl BrowserApp {
                 app.run_page_scripts()
             });
         }
+        self.tell_view();
+    }
+
+    /// Pages in frames whose size or place changed are told before the
+    /// page around them has its frame (HTML: the resize steps of all
+    /// documents come before their animation frame callbacks).
+    fn frames_see_view(&mut self) {
+        if self.frames.is_empty() {
+            return;
+        }
+        self.place_frames();
+        let nodes: Vec<NodeId> = self.frames.iter().map(|f| f.node).collect();
+        for n in nodes {
+            self.with_frame(n, |app| {
+                app.frames_see_view();
+                app.tell_view();
+            });
+        }
+    }
+
+    /// `scroll` and `resize` events, when the page moved or its view
+    /// changed size since it was last told.
+    fn tell_view(&mut self) {
         let view = self.view_rect();
         let now = ((self.scroll_x, self.scroll_y), view.width, view.height);
         let was = std::mem::replace(&mut self.told, now);

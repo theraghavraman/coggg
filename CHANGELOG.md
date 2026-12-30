@@ -47,8 +47,10 @@ Eleven of the 19 web test files that did worse since 5.1 pass again:
   `max-height`.
 - A line may break between a picture and a no-break space beside it.
 - Columns inside columns stop at the longest length browsers keep.
+- A page in a frame hears that it was resized, and its media queries change, before the page
+  around it draws its next frame, not only between timers.
 
-Three more (media query events) pass on a computer here but not on GitHub. The other five
+The other five
 passed in 3.5 by chance and need what CoGgg lacks: vertical text, grid lanes,
 moving a size container to the next column, and the sizing rule for range sliders.
 
