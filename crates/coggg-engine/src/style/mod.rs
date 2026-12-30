@@ -5695,6 +5695,13 @@ pub fn computed_by_name(name: &str, cs: &ComputedStyle) -> Option<String> {
         .filter_map(|l| Property::from_name(l))
         .map(text)
         .collect();
+    // `white-space` reads back as one of its old keywords where one says it
+    // (`pre`, not `preserve nowrap`), as it does when written.
+    if name == "white-space" {
+        if let Some(t) = crate::css::written::shorthand_text(name, &parts) {
+            return Some(t);
+        }
+    }
     let same = |a: usize, b: usize| parts[a] == parts[b];
     let shown = match parts.len() {
         4 if same(1, 3) && same(0, 2) && same(0, 1) => 1,

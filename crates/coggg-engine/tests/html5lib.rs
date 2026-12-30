@@ -22,6 +22,9 @@ type Expected = &'static [(&'static str, usize, &'static str)];
 /// expect all but `<option>` and `<optgroup>` to be dropped.
 const SELECT: &str = "a <select> may have any content now";
 
+/// A field in a `<select>` stays in it, as in Chrome (whatwg/html#12050).
+const FIELD: &str = "an <input> no longer ends a <select>";
+
 /// Since 2021 a tag that ends a drawing or a formula is HTML also when only
 /// what is in the drawing is read (`svg.innerHTML`).
 const BREAKOUT: &str = "HTML tags are no part of a drawing in innerHTML either";
@@ -42,11 +45,13 @@ const TREE: Expected = &[
     ("tests10.dat", 18, SELECT),
     ("tests18.dat", 14, SELECT),
     ("tests18.dat", 15, SELECT),
+    ("tests7.dat", 14, FIELD),
     ("tests7.dat", 31, SELECT),
     ("tests9.dat", 5, SELECT),
     ("tests9.dat", 6, SELECT),
     ("tests9.dat", 18, SELECT),
     ("tests9.dat", 19, SELECT),
+    ("tests_innerHTML_1.dat", 80, FIELD),
     ("tests_innerHTML_1.dat", 81, SELECT),
     ("tests_innerHTML_1.dat", 82, SELECT),
     ("webkit02.dat", 18, SELECT),

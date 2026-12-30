@@ -396,6 +396,11 @@ const SIDED: [(&str, [&str; 4]); 7] = [
 ];
 
 /// The value of a shorthand made of those of its longhands.
+/// A shorthand as one value, from the values of its longhands in order.
+pub fn shorthand_text(name: &str, v: &[String]) -> Option<String> {
+    together(name, v)
+}
+
 fn together(name: &str, v: &[String]) -> Option<String> {
     let wide = |t: &str| {
         matches!(

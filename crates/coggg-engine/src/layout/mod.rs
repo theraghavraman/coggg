@@ -632,6 +632,71 @@ fn apply_box_scroll(
 }
 
 impl LayoutTree {
+    /// How far the content of a box that does not scroll reaches past its
+    /// padding box, as a box that scrolls would measure it: to the left (0
+    /// or less), to the right and down. Its content may be cut off or not;
+    /// scripts see the same sizes either way.
+    pub fn reach(&self, styles: &Styles, node: NodeId) -> Option<(f32, f32, f32)> {
+        let b = self.find(node)?;
+        let pb = b.dims.padding_box();
+        let cut = |n| {
+            styles
+                .get(n)
+                .is_some_and(|s| s.overflow_x != Overflow::Visible)
+        };
+        // What is in the flow takes the padding after it; what sticks out
+        // of the boxes in it only reaches as far as it goes.
+        let mut bottom = pb.y;
+        let mut deep = pb.bottom();
+        fn down(b: &LayoutBox, cut: &dyn Fn(NodeId) -> bool, deep: &mut f32) {
+            for c in &b.children {
+                if matches!(c.layer, Layer::Fixed { .. }) {
+                    continue;
+                }
+                *deep = deep.max(c.dims.border_box().bottom());
+                if !c.node.is_some_and(cut) {
+                    down(c, cut, deep);
+                }
+            }
+            for l in &b.lines {
+                *deep = deep.max(l.rect.bottom());
+            }
+        }
+        for c in &b.children {
+            if matches!(c.layer, Layer::Fixed { .. }) {
+                continue;
+            }
+            bottom = bottom.max(c.dims.margin_box().bottom());
+            if !c.node.is_some_and(cut) {
+                down(c, &cut, &mut deep);
+            }
+        }
+        for l in &b.lines {
+            bottom = bottom.max(l.rect.bottom());
+        }
+        let max = (bottom + b.dims.padding.bottom).max(deep) - pb.bottom();
+        let max = max.max(0.0);
+        let mut sides = (pb.x, pb.right());
+        reach_across(b, &cut, &mut sides);
+        let rtl = styles.get(node).is_some_and(|s| s.rtl);
+        let (mut min_x, mut max_x) = if rtl {
+            ((sides.0 - pb.x).min(0.0), 0.0)
+        } else {
+            (0.0, (sides.1 - pb.right()).max(0.0))
+        };
+        if max_x > STICKS_OUT {
+            max_x += b.dims.padding.right;
+        } else {
+            max_x = 0.0;
+        }
+        if min_x < -STICKS_OUT {
+            min_x -= b.dims.padding.left;
+        } else {
+            min_x = 0.0;
+        }
+        Some((min_x, max_x, if max > STICKS_OUT { max } else { 0.0 }))
+    }
+
     /// Where in the document the element of a box is.
     pub fn place(&self, b: &LayoutBox) -> u32 {
         let of = |n: NodeId| self.order.get(n.0).copied();
@@ -672,6 +737,13 @@ impl LayoutTree {
             }
             n = up;
             if styles.get(n)?.display == Display::None {
+                return None;
+            }
+            // What is in a control that the browser draws, such as the
+            // options of a closed <select>, has no place on the page.
+            let drawn = doc.tag(n).is_some_and(replaced::is_replaced)
+                || crate::forms::draws_itself(doc, styles, n);
+            if drawn {
                 return None;
             }
             if let Some(b) = self.find(n) {

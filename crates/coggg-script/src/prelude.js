@@ -10,7 +10,7 @@
   for (const k of ["nodeType", "tag", "parent", "children", "text", "doctype", "setText", "getAttr",
     "setAttr", "removeAttr", "attrNames", "create", "createText", "insert", "detach", "clone", "content",
     "qs", "qsa", "matches", "byId", "innerHTML", "setInnerHTML", "insertHTML", "docIds", "rect", "rects",
-    "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "style", "supports", "store", "scrollRange", "holder", "hits", "scrolledIn", "scrollLeft", "setScrollLeft", "scrollAcross", "near", "runNext",
+    "env", "out", "fetch", "scrollTop", "setScrollTop", "computed", "style", "supports", "store", "scrollRange", "stuck", "holder", "hits", "scrolledIn", "scrollLeft", "setScrollLeft", "scrollAcross", "near", "runNext",
     "abort", "encode", "decode", "encoding", "latin", "fromLatin", "random", "digest", "hmac",
     "object", "isObject", "dropObject", "url", "urlSet", "form", "formText", "newDoc", "media", "innerText", "at", "open", "validity", "setError", "mixed", "switched", "number", "sheetOff", "draw", "ink", "handlers", "ask", "unique", "load", "runText", "drain", "key", "unkey", "db", "window", "gl", "glx", "film", "worlds", "anim", "shadow", "rootIn", "hostOf", "slotOf", "top", "attached", "components", "full", "files", "pick", "allowed", "space", "editing", "caretBox", "textBoxes", "caretAt", "caretStep", "wordAt"]) {
     nat[k] = G["__c_" + k];

@@ -32,6 +32,26 @@ A new design, light and bright, and a browser that is quicker to read at a glanc
   CoGgg's own pages, and is kept with the other settings.
 - Pages keep their own colours.
 
+Eleven of the 19 web test files that did worse since 5.1 pass again:
+
+- A box that does not scroll tells scripts its whole size (`scrollWidth`, `scrollHeight`),
+  as one that scrolls does, also with `contain: layout`.
+- `scrollIntoViewIfNeeded()` scrolls only when some of the element is out of view.
+  `scrollIntoView()` keeps no room at the edge for what is stuck there (`position: sticky`).
+  Asking for a smooth scroll to where one is already going lets it go on.
+- What a `<select>` holds has no place on the page while it is closed; an `<input>` in a
+  `<select>` stays in it, as in Chrome.
+- A `<script>` that an HTML fragment cuts off never runs, also once it is put in the page.
+- `getComputedStyle()` reads `white-space` back as it was written (`pre`).
+- Grid rows that repeat to fill a box keep its `min-height` when that is above its
+  `max-height`.
+- A line may break between a picture and a no-break space beside it.
+- Columns inside columns stop at the longest length browsers keep.
+
+Three more (media query events) pass on a computer here but not on GitHub. The other five
+passed in 3.5 by chance and need what CoGgg lacks: vertical text, grid lanes,
+moving a size container to the next column, and the sizing rule for range sliders.
+
 ## 5.2.0
 
 The speed tests that other browsers are measured with run to the end, pages take much

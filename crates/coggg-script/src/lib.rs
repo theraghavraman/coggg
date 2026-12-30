@@ -1365,11 +1365,29 @@ fn register_natives(vm: &mut Vm) {
             let Some(g) = h.geometry() else {
                 return Ok([f32::NAN; 3]);
             };
-            let (min, max) = g.scroll_across.get(&id).copied().unwrap_or_default();
-            let down = g.scroll_max.get(&id).copied().unwrap_or_default();
+            if let (Some(&(min, max)), Some(&down)) =
+                (g.scroll_across.get(&id), g.scroll_max.get(&id))
+            {
+                return Ok([min, max, down]);
+            }
+            // A box that does not scroll is as big as what is in it.
+            let (min, max, down) = g.layout.reach(&g.styles, id).unwrap_or_default();
             Ok([min, max, down])
         })?;
         Ok(array(vm, r.map(|v| Value::from(v as f64)).to_vec()))
+    });
+    native!(vm, "__c_stuck", 1, |vm, a| {
+        // Whether `position: sticky` has moved the box from its place.
+        let n = numbers(vm, a);
+        host(vm, |h| {
+            let id = arg_id(h, n, 0)?;
+            let moved = h
+                .geometry()
+                .and_then(|g| g.layout.find(id).map(|b| b.stuck));
+            Ok(Value::from(
+                moved.is_some_and(|(x, y)| x != 0.0 || y != 0.0),
+            ))
+        })
     });
     native!(vm, "__c_holder", 2, |vm, a| {
         // The next element around this one that boxes are placed against:

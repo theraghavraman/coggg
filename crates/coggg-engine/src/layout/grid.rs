@@ -475,8 +475,9 @@ fn arrange<'a>(
     if let (Some(w), None) = (width, known) {
         let sz = st.sizes(w);
         let of = |s: &Size| ctx.height_for(st, s, w);
-        down.fill = of(&sz.max_height);
         down.least = of(&sz.min_height).unwrap_or(0.0);
+        // A `min-height` above `max-height` wins, as it does for the size.
+        down.fill = of(&sz.max_height).map(|m| m.max(down.least));
     }
     let mut rows = read("grid-template-rows", &g.template_rows, &down, row_gap);
     // Its tracks are those of the grid around it, with names of its own.

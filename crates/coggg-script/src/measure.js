@@ -106,7 +106,11 @@ globalThis.__c_measure = (nat, page) => {
   const isSmooth = (el, behavior) => behavior === "smooth" || (behavior === "auto" && css(el || document.documentElement, "scroll-behavior") === "smooth");
   // Scroll the window or a box. Gives a promise for when it is there.
   function go(el, x, y, behavior = "auto") {
-    const was = at(el), to = clamped(el, x, y);
+    const was = at(el), to = clamped(el, x, y), on = gliding.get(el);
+    // Asking again for where it is already gliding to changes nothing.
+    if (on && near(on.to, to) && isSmooth(el, behavior) && !calm() && !document.hidden) {
+      return new P((done) => { const first = on.done; on.done = (v) => { first(v); done(v); }; });
+    }
     stop(el, true);
     if (near(was, to) || !isSmooth(el, behavior) || calm() || document.hidden) {
       jump(el, ...to);
@@ -194,8 +198,11 @@ globalThis.__c_measure = (nat, page) => {
     const [chain, onPage] = scrollersOf(el), views = chain.map((s) => { const b = nat.rect(s[ID]); return [s, b[0] + s.clientLeft, b[1] + s.clientTop, s.clientWidth, s.clientHeight]; });
     if (onPage) views.push([null, 0, 0, nat.env("width"), nat.env("height")]);
     if (container === "nearest") views.length = Math.min(views.length, 1);
+    // Scrolling does not move what is stuck to the edge of a box, so the room
+    // that box keeps at its edges is no reason to scroll it.
+    const stuckIn = (s) => { for (let e = el; e && e !== s; e = around(e)) if (css(e, "position") === "sticky" && nat.stuck(e[ID])) return true; return false; };
     const waits = views.map(([s, x, y, w, h]) => {
-      const pad = edges(s || document.documentElement, "scroll-padding").map((v, i) => inPx(v, i % 2 ? w : h));
+      const pad = stuckIn(s) ? [0, 0, 0, 0] : edges(s || document.documentElement, "scroll-padding").map((v, i) => inPx(v, i % 2 ? w : h));
       const rtl = css(s || document.documentElement, "direction") === "rtl", side = (rtl && { start: "end", end: "start" }[inline]) || inline;
       const here = at(s), dy = by(block, top, bottom, y + pad[0], y + h - pad[2]), dx = by(side, left, right, x + pad[3], x + w - pad[1]);
       const to = clamped(s, here[0] + dx, here[1] + dy), [mx, my] = [to[0] - here[0], to[1] - here[1]];
@@ -232,11 +239,13 @@ globalThis.__c_measure = (nat, page) => {
     get clientHeight() { return clientSize(this, 3, "top", "bottom", "height"); },
     get scrollWidth() {
       if (isPage(this)) return Math.round(Math.max(nat.env("pageWidth"), nat.env("width")));
+      if (isInline(this)) return 0;
       const [min, max] = nat.scrollRange(this[ID]);
       return this.clientWidth + Math.round(max - min || 0);
     },
     get scrollHeight() {
       if (isPage(this)) return Math.round(Math.max(nat.env("pageHeight"), nat.env("height")));
+      if (isInline(this)) return 0;
       return this.clientHeight + Math.round(nat.scrollRange(this[ID])[2] || 0);
     },
     get scrollTop() { return isPage(this) ? nat.env("scrollY") : isHtml(this) || !isScroller(this) ? 0 : nat.scrollTop(this[ID]); },
@@ -247,6 +256,17 @@ globalThis.__c_measure = (nat, page) => {
     scrollTo(...a) { return scrollElement(this, a, "scrollTo"); },
     scrollBy(...a) { return scrollElement(this, a, "scrollBy", true); },
     scrollIntoView(o) { return reveal(this, o, "scrollIntoView"); },
+    // Only when some of it is out of view, and then to the middle unless asked not to.
+    scrollIntoViewIfNeeded(center) {
+      const r = nat.rect(this[ID]);
+      if (!r) return;
+      const [chain, onPage] = scrollersOf(this), views = chain.map((s) => { const b = nat.rect(s[ID]); return [b[0] + s.clientLeft, b[1] + s.clientTop, s.clientWidth, s.clientHeight]; });
+      if (onPage) views.push([0, 0, nat.env("width"), nat.env("height")]);
+      const seen = ([x, y, w, h]) => r[0] >= x && r[1] >= y && r[0] + r[2] <= x + w && r[1] + r[3] <= y + h;
+      if (views.every(seen)) return;
+      const to = center === undefined || center ? "center" : "nearest";
+      reveal(this, { block: to, inline: to }, "scrollIntoViewIfNeeded");
+    },
     checkVisibility(o) {
       if (!nat.rect(this[ID]) || css(this, "display") === "contents") return false;
       const asked = (...k) => o !== null && typeof o === "object" && k.some((k) => o[k]);

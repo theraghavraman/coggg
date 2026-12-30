@@ -246,7 +246,13 @@ impl Builder<'_> {
             self.insert_text(t);
             return None;
         }
-        // Only its own end tag comes here, or the end of the page.
+        // Only its own end tag comes here, or the end of the page. A script
+        // that the end cuts off never runs, wherever it is put later.
+        if matches!(token, Tok::Eof) {
+            if let Some(o) = self.stack.last().filter(|o| o.is(Tag::Script)) {
+                self.doc.scripts_run.insert(o.id);
+            }
+        }
         self.stack.pop();
         self.mode = self.after_text;
         Some(token).filter(|t| matches!(t, Tok::Eof))

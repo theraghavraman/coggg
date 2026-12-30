@@ -151,9 +151,8 @@ impl Builder<'_> {
                 self.frameset_ok = false;
             }
             Input => {
-                if !self.input_ends_select() {
-                    return None;
-                }
+                // Fields may be in a <select> too (whatwg/html#12050), as
+                // its other content may.
                 self.reopen();
                 self.frameset_ok &= table::is_hidden(&s.attrs);
                 self.insert_empty(s);
@@ -273,17 +272,6 @@ impl Builder<'_> {
         self.reopen();
         self.open(s);
         self.frameset_ok = false;
-    }
-
-    /// False if the field isn't to be there at all.
-    fn input_ends_select(&mut self) -> bool {
-        if self.for_select() {
-            return false;
-        }
-        if let Some(i) = self.stack.find(Tag::Select, Scope::Default) {
-            self.stack.truncate(i);
-        }
-        true
     }
 
     /// The option before a new one, or before a new group, is over.

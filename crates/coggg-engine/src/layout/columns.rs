@@ -271,6 +271,9 @@ fn spans(ctx: &Ctx, c: &BuildChild) -> bool {
 
 /// Lay out the content of `b` in columns.
 #[allow(clippy::too_many_arguments)]
+/// The longest length browsers keep, in pixels (2^25, less a 64th).
+const LONGEST: f32 = 33_554_431.0;
+
 pub(super) fn layout_columns(
     ctx: &Ctx,
     b: &BuildBlock,
@@ -357,6 +360,9 @@ pub(super) fn layout_columns(
         for (_, b) in &flow.whole {
             bottom = bottom.max(*b);
         }
+        // Browsers keep no length longer than this, so content further
+        // down makes no more columns.
+        bottom = bottom.min(top + LONGEST);
         let room = limit.map(|h| (h - (y - at.y)).max(0.0));
         let whole_h = bottom - top;
         let fill_auto = c.in_order && definite_h.is_some() && after.is_empty();

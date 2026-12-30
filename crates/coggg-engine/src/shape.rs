@@ -441,7 +441,9 @@ pub fn breaks_in(word: &str, r: &Rules) -> Vec<(usize, bool)> {
 
 /// Whether a line may end between a letter and a picture beside it.
 pub fn breaks_beside_box(c: char, before: bool) -> bool {
-    if c.is_ascii_alphanumeric() {
+    // A no-break space does not hold a picture or other box to the text
+    // beside it (CSS Text 3, 5.1), as narrower joiners do.
+    if c.is_ascii_alphanumeric() || c == '\u{a0}' {
         return true;
     }
     let pair = match before {

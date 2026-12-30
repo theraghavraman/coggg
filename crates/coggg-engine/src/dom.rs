@@ -907,6 +907,10 @@ impl Document {
         // Not recursive: a script can build a tree of any depth.
         let mut todo = vec![(node, root)];
         while let Some((from, to)) = todo.pop() {
+            // A script that is not to run stays so.
+            if src.scripts_run.contains(&from) {
+                self.scripts_run.insert(to);
+            }
             if let Some(&f) = src.contents.get(&from) {
                 let new = self.content_of(to);
                 todo.push((f, new));
