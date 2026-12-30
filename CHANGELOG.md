@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+CoGgg for AI agents, and a browser that doesn't let trackers follow you.
+
+- **`coggg mcp`** runs CoGgg as a Model Context Protocol server, with no window, so AI agents
+  such as Claude can browse with it. Its 19 tools open pages, go back and forward, read the
+  page, click, hover, type, press keys, scroll, wait, resize, take screenshots, save PDFs, run
+  JavaScript, read the console and read many pages at once. docs/MCP.md says how to add it to
+  an agent.
+- **A page as an agent reads it.** The snapshot tool gives the page's parts as an outline from
+  its accessibility tree, each with a reference (`e12`) that click, type and hover take.
+  What is hidden is left out and passwords read as dots. The markdown tool gives the page's
+  text as Markdown (headings, paragraphs, links, lists, tables, quotes and code), and the links
+  tool its links as full addresses.
+- **`coggg scrape`** reads many pages at once, each in a browser of its own (4 at a time unless
+  `--at-once` says otherwise, at most 8), and prints each as a line of JSON with its Markdown,
+  links or snapshot, or why it could not be read.
+- **Trackers are blocked.** Requests that a page makes to other sites that follow people from
+  site to site, measure them or serve ads (Google Analytics, Tag Manager, DoubleClick, the
+  Facebook pixel, Hotjar and about 80 more) are not sent. The list is CoGgg's own and is
+  judged with the code of extensions' rules. The site you open is never blocked. Settings can
+  turn it off ("Block trackers").
+- **Screen readers** no longer read "on" in the name of a box to tick that is in its label.
+
 ## 5.3.0
 
 A new design, light and bright, and a browser that is quicker to read at a glance.

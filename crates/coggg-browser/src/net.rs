@@ -1713,9 +1713,10 @@ impl Fetcher {
         // somewhere else.
         let verdict = self.judged(current, opts, hops);
         if verdict.block {
-            return Err(NavError::Blocked(
-                "An extension keeps this from being loaded.".into(),
-            ));
+            return Err(NavError::Blocked(match verdict.tracker {
+                true => "CoGgg blocks this tracker. Settings can let trackers through.".into(),
+                false => "An extension keeps this from being loaded.".into(),
+            }));
         }
         if let Some(to) = verdict.go.clone() {
             return Ok(HopResult::Go(to));
@@ -1788,12 +1789,31 @@ impl Fetcher {
             _ => "other",
         };
         let by = opts.first_party.as_ref().or(opts.initiator.as_deref());
-        self.extensions().judge(&Question {
+        self.judge(&Question {
             url,
             kind,
             method: if opts.post.is_some() { "POST" } else { "GET" },
             by: by.or(self.client.as_ref().map(|c| &c.url)),
         })
+    }
+
+    /// What becomes of a request: CoGgg blocks trackers if Settings say
+    /// so (5.4), then extensions have their say.
+    pub fn judge(&self, q: &Question) -> Verdict {
+        let trackers = self
+            .state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .block_trackers;
+        if trackers && crate::trackers::blocks(q) {
+            return Verdict {
+                block: true,
+                tracker: true,
+                ..Verdict::default()
+            };
+        }
+        self.extensions().judge(q)
     }
 
     /// A file of an extension. `from` is what led here, if anything did.

@@ -71,6 +71,9 @@ pub struct Settings {
     pub updates: bool,
     /// The id of a theme in [`crate::looks::LOOKS`] (5.3).
     pub theme: String,
+    /// Block the requests of other sites that follow people about
+    /// (5.4): see [`crate::trackers`].
+    pub block_trackers: bool,
 }
 
 impl Default for Settings {
@@ -85,6 +88,7 @@ impl Default for Settings {
             dangers: String::new(),
             updates: true,
             theme: crate::looks::LOOKS[0].id.into(),
+            block_trackers: true,
         }
     }
 }
@@ -118,6 +122,10 @@ impl Settings {
             ("dangers", self.dangers.clone()),
             ("updates", if self.updates { "on" } else { "off" }.into()),
             ("theme", self.theme.clone()),
+            (
+                "trackers",
+                if self.block_trackers { "on" } else { "off" }.into(),
+            ),
         ]
         .iter()
         .map(|(k, v)| format!("{k}\t{}\n", escape_field(v)))
@@ -130,6 +138,7 @@ impl Settings {
         let v = value.trim();
         match key {
             "updates" => self.updates = v == "on",
+            "trackers" => self.block_trackers = v == "on",
             "theme" => {
                 if crate::looks::find(v).is_none() {
                     return Err("Unknown theme.".into());
@@ -203,6 +212,7 @@ impl Settings {
     pub fn apply_form(&mut self, pairs: &[(String, String)]) -> Result<(), String> {
         let mut next = self.clone();
         next.javascript = false;
+        next.block_trackers = false;
         next.updates = crate::updates::UPDATE_KEY.is_none() && self.updates;
         for (k, v) in pairs {
             if k != "action" {
@@ -365,6 +375,7 @@ impl Settings {
 </section>
 <section class="card"><h2>Pages</h2>
 <p><label><input type="checkbox" name="javascript" id="javascript" value="on"{js}> Run JavaScript on pages</label><br><span class="hint">Many sites need it. Turning it off makes pages faster and quieter.</span></p>
+<p><label><input type="checkbox" name="trackers" id="trackers" value="on"{trackers}> Block trackers</label><br><span class="hint">Other sites' scripts, pixels and ads that follow you from site to site are not loaded. The site you open is never blocked.</span></p>
 <p><label for="zoom">Zoom of new tabs</label><br><select name="zoom" id="zoom">{zooms}</select></p>
 </section>
 <section class="card"><h2>Dangerous sites</h2>
@@ -395,6 +406,7 @@ impl Settings {
                 list = esc(list),
                 home = esc(&self.home),
                 js = if self.javascript { " checked" } else { "" },
+                trackers = if self.block_trackers { " checked" } else { "" },
                 version = crate::updates::VERSION,
             ),
         )

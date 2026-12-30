@@ -2,6 +2,7 @@
 //! windowing library so it can be driven headlessly in tests.
 
 pub mod access;
+pub mod agent;
 pub mod asking;
 mod background;
 mod beside;

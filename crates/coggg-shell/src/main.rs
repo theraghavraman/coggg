@@ -64,6 +64,9 @@ USAGE:
          [--print-backgrounds] [the actions of --screenshot] [ADDRESS]
     coggg --explain ELEMENT_ID [--width PX] [ADDRESS]
     coggg --dump-tree [ADDRESS]
+    coggg mcp [--profile DIR] [--size WxH] [--no-js] [--download-dir DIR]
+    coggg scrape [--read markdown|links|snapshot] [--at-once N] [--wait MS]
+         [--profile DIR] ADDRESS...
 
 ADDRESS is a web address, a file on this computer, or words to search for.
 Without one, the window opens what Settings says (the new tab page at
@@ -105,6 +108,14 @@ system's PDF viewer shows it, to print. Ctrl+Shift+P saves the PDF instead.
 --print-to-pdf does the same without a window. The paper is A4 with 10 mm
 margins unless the page's @page rules or the options say otherwise.
 Backgrounds are left out unless --print-backgrounds is given.
+
+coggg mcp runs CoGgg as a Model Context Protocol server for AI agents, over
+standard input and output, with no window. Its tools open pages, read them
+(a snapshot of their parts with a ref for each, Markdown, links), click,
+type, take screenshots and PDFs and run JavaScript. docs/MCP.md says how to
+add it to an agent. coggg scrape reads many pages at once (4 at a time
+unless --at-once says otherwise) and prints each as a line of JSON with
+its Markdown, links or snapshot.
 
 --timing prints where the load's time went (page request, parsing, each
 style sheet and script, style, layout, paint and images) to standard error.
@@ -276,6 +287,13 @@ fn run() -> Result<(), String> {
             .cloned()
             .ok_or_else(|| format!("{} needs a value", args[*i - 1]))
     };
+    // For AI agents (5.4): see `coggg_shell::mcp`.
+    if args.first().is_some_and(|a| a == "mcp") {
+        return coggg_shell::mcp::serve(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "scrape") {
+        return coggg_shell::scrape::run(&args[1..]);
+    }
     if args.first().is_some_and(|a| a == "--web-tests") {
         coggg_browser::net::use_test_names();
         coggg_shell::webtests::run();

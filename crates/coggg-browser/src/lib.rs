@@ -45,6 +45,7 @@ pub mod sitefiles;
 pub mod socket;
 pub mod submit;
 mod svg_text;
+pub mod trackers;
 pub mod updates;
 pub mod uploads;
 pub mod wire;

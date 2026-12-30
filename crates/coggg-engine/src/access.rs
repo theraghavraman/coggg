@@ -595,9 +595,13 @@ impl Builder<'_> {
             Some("input") => {
                 return match forms::control_type(self.doc, n) {
                     Some(t) if t.is_button() => format!(" {} ", forms::button_label(self.doc, n)),
-                    Some(ControlType::Hidden) => String::new(),
+                    // A box to tick says nothing of itself: its value
+                    // ("on") is what the form sends, not what it reads.
+                    Some(ControlType::Hidden | ControlType::Checkbox | ControlType::Radio) => {
+                        String::new()
+                    }
                     _ => format!(" {} ", forms::value(self.doc, n)),
-                }
+                };
             }
             Some("select") => {
                 let chosen = forms::select_options(self.doc, n)

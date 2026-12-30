@@ -509,7 +509,7 @@ impl Fetcher {
     }
 
     fn judged_call(&self, page: &Url, url: &Url, method: &str, film: bool) -> Verdict {
-        self.extensions().judge(&Question {
+        self.judge(&Question {
             url,
             kind: if film { "media" } else { "xmlhttprequest" },
             method,
@@ -657,7 +657,10 @@ impl Fetcher {
             }
             verdict = self.judged_call(page, &current, &method, film);
             if verdict.block {
-                return Err("Blocked by an extension".into());
+                return Err(match verdict.tracker {
+                    true => "Blocked by CoGgg as a tracker".into(),
+                    false => "Blocked by an extension".into(),
+                });
             }
             if let Some(to) = verdict.go.take() {
                 hops += 1;

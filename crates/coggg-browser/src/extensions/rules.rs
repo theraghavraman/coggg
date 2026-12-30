@@ -490,6 +490,8 @@ pub struct Verdict {
     pub go: Option<Url>,
     /// An extension wants it to be left alone.
     pub allow: bool,
+    /// It is blocked as a tracker, by CoGgg itself.
+    pub tracker: bool,
     /// Of the request, and of the answer.
     pub headers: [Vec<(String, Header)>; 2],
 }
