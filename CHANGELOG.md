@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 5.4.0
 
 CoGgg for AI agents, and a browser that doesn't let trackers follow you.
 
