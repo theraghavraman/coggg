@@ -48,8 +48,10 @@ It isn't a replacement for your main browser yet. These don't work:
   Linux CoGgg needs GStreamer with its `good` and `libav` plugins; VP8 doesn't
   play on macOS and Windows, AV1 only where the system has a decoder for it
 - long calculations at Chrome's speed: since 3.1 CoGgg turns busy scripts into
-  machine code, but in the Octane tests it is still about 5 times slower than
-  Chrome's engine on average
+  machine code, but in the Octane tests it is still about 6.6 times slower than
+  Chrome 159 (scores 7,743 and 51,143, the middle of three runs each, on the
+  same GitHub Actions Mac: Apple M1, virtual, 3 cores, 7 GB, macOS 26.7;
+  December 31, 2026)
 - sync between computers
 - printing goes through a PDF: CoGgg writes the page as a PDF and the
   system's PDF viewer prints it; there is no preview with paper settings in
