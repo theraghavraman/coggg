@@ -485,9 +485,11 @@ fn together(name: &str, v: &[String]) -> Option<String> {
                 "nowrap"
             }
         }),
-        ("border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule", 3) => {
-            without(v, &["medium", "none", "currentcolor"]).replace("currentcolor", "medium")
-        }
+        (
+            "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule"
+            | "outline",
+            3,
+        ) => without(v, &["medium", "none", "currentcolor"]).replace("currentcolor", "medium"),
         ("border", 12) => {
             let side = &v[..3];
             if !v.chunks(3).all(|c| c == side) {

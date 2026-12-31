@@ -1747,6 +1747,11 @@ fn expand_moving(d: &Declaration) -> Vec<Declaration> {
             ("column-rule-style", "none"),
             ("column-rule-color", "currentcolor"),
         ],
+        "outline" => &[
+            ("outline-width", "medium"),
+            ("outline-style", "none"),
+            ("outline-color", "currentcolor"),
+        ],
         "contain-intrinsic-size" => &[
             ("contain-intrinsic-width", "none"),
             ("contain-intrinsic-height", "none"),
@@ -1853,7 +1858,8 @@ fn expand_moving(d: &Declaration) -> Vec<Declaration> {
                     _ => return bad(),
                 },
                 _ => {
-                    if is_border_style(&l) && free(&set, 1) {
+                    let style = is_border_style(&l) || d.property == "outline" && l == "auto";
+                    if style && free(&set, 1) {
                         1
                     } else if (values::parse_length(&l).is_some()
                         || matches!(l.as_str(), "thin" | "medium" | "thick"))
@@ -1924,6 +1930,7 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
             | "transition"
             | "columns"
             | "column-rule"
+            | "outline"
             | "container"
             | "contain-intrinsic-size"
     ) {

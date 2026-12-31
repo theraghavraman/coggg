@@ -74,6 +74,10 @@ pub const RARE: &[Property] = &[
     Property::TransitionTimingFunction,
     Property::TransitionBehavior,
     Property::Appearance,
+    Property::OutlineWidth,
+    Property::OutlineStyle,
+    Property::OutlineColor,
+    Property::OutlineOffset,
 ];
 
 pub fn is_rare(p: Property) -> bool {
@@ -1488,6 +1492,21 @@ pub struct Visual {
     pub clamp: Option<usize>,
     /// `content-visibility: hidden`: nothing in it is laid out or shown.
     pub skips: bool,
+    /// `outline`, if it shows.
+    pub outline: Option<Ring>,
+}
+
+/// An outline: a line around the border box that takes no room (CSS UI 3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ring {
+    pub width: f32,
+    pub style: super::BorderStyle,
+    /// `outline-style: auto`: the browser's own focus ring.
+    pub auto: bool,
+    /// `None` is the text's colour.
+    pub color: Option<Color>,
+    /// How far out from the border box; less than 0 is inside it.
+    pub offset: f32,
 }
 
 /// How text is broken into lines and set on them, where a page says more
@@ -1772,6 +1791,29 @@ impl Visual {
             own(P::ContainIntrinsicWidth),
             own(P::ContainIntrinsicHeight),
         );
+        if let Some(t) = get(P::OutlineStyle) {
+            let px = |p: P, usual: f32| match get(p).map(|t| size(&t, em)) {
+                Some(Some(Size::Px(w))) => w,
+                _ => usual,
+            };
+            let (style, auto) = match t.as_str() {
+                "auto" => (super::BorderStyle::Solid, true),
+                t => (
+                    super::border_style(t).unwrap_or(super::BorderStyle::None),
+                    false,
+                ),
+            };
+            let width = px(P::OutlineWidth, 3.0);
+            if style.is_visible() && width > 0.0 {
+                v.outline = Some(Ring {
+                    width,
+                    style,
+                    auto,
+                    color: get(P::OutlineColor).and_then(|t| parse_color(&t)),
+                    offset: px(P::OutlineOffset, 0.0),
+                });
+            }
+        }
         (v != Visual::default()).then_some(v)
     }
 
@@ -2079,6 +2121,19 @@ pub fn canonical(p: Property, v: &str, raw: &str, em: Em) -> Option<String> {
         P::ColumnRuleColor if v == "currentcolor" => Some(v.into()),
         P::ColumnRuleColor => parse_color(v).map(color_css),
         P::ColumnFill => words_of(v, &["balance", "auto", "balance-all"]),
+        P::OutlineWidth => match v {
+            "thin" => Some("1px".into()),
+            "medium" => Some("3px".into()),
+            "thick" => Some("5px".into()),
+            _ => px(v).filter(not_negative).map(format_px),
+        },
+        P::OutlineStyle if v == "auto" => Some(v.into()),
+        P::OutlineStyle => super::border_style(v)
+            .filter(|s| *s != super::BorderStyle::Hidden)
+            .map(|_| v.into()),
+        P::OutlineColor if v == "currentcolor" => Some(v.into()),
+        P::OutlineColor => parse_color(v).map(color_css),
+        P::OutlineOffset => px(v).map(format_px),
         P::ColumnSpan => words_of(v, &["none", "all"]),
         P::BreakBefore | P::BreakAfter => words_of(
             v,

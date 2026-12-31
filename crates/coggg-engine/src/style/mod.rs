@@ -252,6 +252,10 @@ properties! {
     TransitionTimingFunction => "transition-timing-function", inherited: false, initial: "ease";
     TransitionBehavior => "transition-behavior", inherited: false, initial: "normal";
     Appearance => "appearance", inherited: false, initial: "none";
+    OutlineWidth => "outline-width", inherited: false, initial: "3px";
+    OutlineStyle => "outline-style", inherited: false, initial: "none";
+    OutlineColor => "outline-color", inherited: false, initial: "currentcolor";
+    OutlineOffset => "outline-offset", inherited: false, initial: "0px";
 }
 
 /// `text-transform`.
@@ -4384,7 +4388,11 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         | TransitionDuration
         | TransitionDelay
         | TransitionTimingFunction
-        | TransitionBehavior => {
+        | TransitionBehavior
+        | OutlineWidth
+        | OutlineStyle
+        | OutlineColor
+        | OutlineOffset => {
             let v = from.drawn_text(p).map(str::to_string);
             cs.set_drawn(p, v);
         }

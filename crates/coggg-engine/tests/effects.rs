@@ -276,3 +276,66 @@ fn overflow_auto_boxes_scroll_their_content() {
         .iter()
         .any(|i| i.node == Some(boxn) && matches!(i.paint, Paint::RoundedRect { .. })));
 }
+
+#[test]
+fn outlines_are_drawn_around_the_box_and_take_no_room() {
+    let s = doc(r#"<style>
+        div { width: 100px; height: 40px; margin: 20px; border: 2px solid #999 }
+        #o { outline: 4px solid red }
+        #f { outline: rgb(0, 0, 255) dashed 0.25em; outline-offset: -10px }
+        </style><div id=o></div><div id=f></div><div id=n></div>"#);
+    let st = |i| s.styles.get(id(&s, i)).unwrap();
+    assert_eq!(computed_text(Property::OutlineWidth, st("o")), "4px");
+    assert_eq!(computed_text(Property::OutlineStyle, st("o")), "solid");
+    assert_eq!(computed_text(Property::OutlineWidth, st("f")), "4px");
+    assert_eq!(computed_text(Property::OutlineOffset, st("f")), "-10px");
+    assert_eq!(computed_text(Property::OutlineStyle, st("n")), "none");
+    assert!(coggg_engine::style::accepts("outline", "auto 2px"));
+    assert!(!coggg_engine::style::accepts("outline-style", "hidden"));
+    let r = s.render(400.0, &FixedMeasurer);
+    let of = |node, color: coggg_engine::css::values::Color| {
+        let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for i in r.display.items.iter().filter(|i| i.node == Some(node)) {
+            if let Paint::Rect { rect, color: c } = &i.paint {
+                if *c == color {
+                    b = (
+                        b.0.min(rect.x),
+                        b.1.min(rect.y),
+                        b.2.max(rect.right()),
+                        b.3.max(rect.bottom()),
+                    );
+                }
+            }
+        }
+        b
+    };
+    let red = coggg_engine::css::values::Color {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    // The border box is 104 by 44 at (28, 20); the outline is 4px around it.
+    assert_eq!(of(id(&s, "o"), red), (24.0, 16.0, 136.0, 68.0));
+    let blue = coggg_engine::css::values::Color {
+        r: 0,
+        g: 0,
+        b: 255,
+        a: 255,
+    };
+    let (x0, y0, x1, y1) = of(id(&s, "f"), blue);
+    // Inside the border box, 10px in from it.
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    assert!(
+        near(x0, 34.0) && near(x1, 126.0) && y0 > 80.0 && y1 < 150.0,
+        "{x0} {y0} {x1} {y1}"
+    );
+    // The boxes are where they would be without outlines.
+    let without = doc(
+        r#"<style>div { width: 100px; height: 40px; margin: 20px; border: 2px solid #999 }</style><div></div><div></div><div></div>"#,
+    );
+    assert_eq!(
+        r.layout.height,
+        without.render(400.0, &FixedMeasurer).layout.height
+    );
+}

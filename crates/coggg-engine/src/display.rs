@@ -721,6 +721,41 @@ pub(crate) fn clip_with(a: Option<Clip>, b: Rect) -> Option<Clip> {
     })
 }
 
+/// `outline`: a ring around the border box `bb`, over what is in the box,
+/// that takes no room. Its corners follow those of the border.
+fn paint_outline(
+    node: NodeId,
+    st: &ComputedStyle,
+    bb: Rect,
+    clip: Option<Clip>,
+    out: &mut Vec<DisplayItem>,
+) {
+    let Some(o) = st.visual.as_ref().and_then(|v| v.outline.as_ref()) else {
+        return;
+    };
+    let by = o.offset + o.width;
+    let r = Rect::new(
+        bb.x - by,
+        bb.y - by,
+        bb.width + 2.0 * by,
+        bb.height + 2.0 * by,
+    );
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return;
+    }
+    let radii = radii_of(st, bb).map(|c| match c > 0.0 {
+        true => (c + by).max(0.0),
+        false => 0.0,
+    });
+    let borders = Borders {
+        radii,
+        widths: [o.width; 4],
+        colors: [o.color.unwrap_or(st.color); 4],
+        styles: [o.style; 4],
+    };
+    borders::paint(node, r, &borders, clip, out);
+}
+
 /// The radii of a box's corners, of its border box `bb`.
 fn radii_of(st: &ComputedStyle, bb: Rect) -> [f32; 4] {
     std::array::from_fn(|i| {
@@ -1183,6 +1218,10 @@ impl Painter<'_> {
         }
         self.paint_lines(b, child_clip, out);
         self.paint_scroll_thumb(b, clip, out);
+        if let Some(node) = b.node {
+            let st = self.styles.get(node).unwrap_or(crate::style::unstyled());
+            paint_outline(node, st, b.dims.border_box(), clip, out);
+        }
     }
 
     /// The lines between columns, as if each were the left border of a box.
@@ -1503,6 +1542,9 @@ impl Painter<'_> {
                         self.clip_content(clip_in, f.owner, f.rect, content),
                         &mut own,
                     );
+                    if let Some(st) = self.styles.get(f.owner) {
+                        paint_outline(f.owner, st, f.rect, clip_in, &mut own);
+                    }
                     match group {
                         Some(mut g) => {
                             self.grouped.borrow_mut().insert(f.owner);
@@ -1557,6 +1599,20 @@ impl Painter<'_> {
                 }
                 if f.decoration.overline {
                     deco(f.rect.y);
+                }
+            }
+            // Outlines go over the line's text.
+            for ib in &line.inline_boxes {
+                let owns = |f: &crate::layout::Fragment| f.owner == ib.node;
+                if line
+                    .fragments
+                    .iter()
+                    .any(|f| owns(f) && f.image_content.is_some())
+                {
+                    continue;
+                }
+                if let Some(st) = self.styles.get(ib.node) {
+                    paint_outline(ib.node, st, ib.rect, clip, out);
                 }
             }
         }
