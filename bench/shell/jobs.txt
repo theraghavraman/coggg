@@ -1,2 +1,1 @@
 !bench/shell/diff.sh bench/shell/sbox.js
-!bench/shell/diff.sh bench/shell/aesparts.js
