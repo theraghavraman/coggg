@@ -180,7 +180,11 @@ globalThis.__c_standards = function (nat, page) {
     // Past all checks: `key` is the attribute's name in the tree.
     _store(key, v) { plainSet.call(this, key, v); },
     getAttribute(n) { return special.size ? plainGet.call(this, keyFor(this, n)) : plainGet.call(this, n); },
-    hasAttribute(n) { return nat.getAttr(this[ID], special.size ? keyFor(this, n) : String(n)) !== null; },
+    hasAttribute(n) {
+      const k = special.size ? keyFor(this, n) : String(n);
+      // A typed value isn't the attribute: ask as getAttribute does.
+      return (k.length === 5 && k.toLowerCase() === "value" ? plainGet.call(this, k) : nat.getAttr(this[ID], k)) !== null;
+    },
     setAttribute(n, v) {
       least(2, "setAttribute", arguments.length);
       n = String(n);

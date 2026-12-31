@@ -545,6 +545,11 @@
     } else if (t && t.localName === "label") {
       const c = t.control;
       if (c && c !== el && !c.contains(el)) clickOn(c, new MouseEvent("click", { bubbles: true, cancelable: true }));
+    } else if (t && t.isConnected && /^(input|button)$/.test(t.localName) && /^(submit|image)$/.test(t.type) && t.form) {
+      // The form is submitted now, with its `submit` event, as the click's
+      // own default action; sending it is left to the browser.
+      const f = t.form;
+      if ((f.noValidate || t.formNoValidate || f.reportValidity()) && dispatchEvent(f, new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: t }))) out("sent-by", t[ID]);
     } else if (t && t.isConnected && !(t.localName !== "summary" && t.localName !== "a" && (t.type === "button" || !t.form) && dom.press(t))) out("activate", t[ID]);
     return true;
   }
@@ -882,7 +887,12 @@
       nat.removeAttr(this[ID], String(n));
       if (this instanceof HTMLCanvasElement && /^(width|height)$/i.test(n)) art.resized(this);
     }
-    hasAttribute(n) { return nat.getAttr(this[ID], String(n)) !== null; }
+    hasAttribute(n) {
+      n = String(n);
+      // A typed value isn't the attribute.
+      if (defaults.has(this) && n.toLowerCase() === "value") return defaults.get(this) !== null;
+      return nat.getAttr(this[ID], n) !== null;
+    }
     hasAttributes() { return nat.attrNames(this[ID]).length > 0; }
     getAttributeNames() { return nat.attrNames(this[ID]); }
     toggleAttribute(n, force) {

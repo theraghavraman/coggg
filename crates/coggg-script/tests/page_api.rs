@@ -379,3 +379,35 @@ fn times_go_by_the_steps_of_the_load() {
         "InvalidAccessError,SyntaxError",
     );
 }
+
+#[test]
+fn a_submit_button_clicked_by_a_script_submits_at_once() {
+    let mut p = Page::new(
+        "<form id=f action='javascript:'><input type=HIDDEN id=i name=n></form>\
+         <form id=g><input type=submit id=k></form>",
+    );
+    // The page's own handler hears of it before click() returns, with the
+    // button; a cancelled submission sends nothing.
+    p.is(
+        "const $ = i => document.getElementById(i); let l = [];
+         $('f').onsubmit = e => { l.push(e.submitter.id); e.preventDefault(); };
+         $('i').type = 'submit'; $('i').click(); l.push('after');
+         l.join(' ')",
+        "i after",
+    );
+    let (_, out) = p.ps.eval(&mut p.doc, env(), "$('k').click(); 1");
+    let k = p.doc.get_element_by_id("k").unwrap();
+    assert_eq!(out.sent_by, [k]);
+    assert!(out.activate.is_empty());
+}
+
+#[test]
+fn a_typed_value_is_not_the_value_attribute() {
+    let mut p = Page::new("<input id=a value=first>");
+    p.is(
+        "const i = document.createElement('input'); i.type = 'text'; i.value = 'test';
+         const a = document.getElementById('a'); a.value = 'typed';
+         [i.hasAttribute('value'), i.value, a.hasAttribute('value'), a.getAttribute('value'), a.value].join(' ')",
+        "false test true first typed",
+    );
+}

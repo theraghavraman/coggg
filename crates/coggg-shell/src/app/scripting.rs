@@ -1415,6 +1415,9 @@ impl BrowserApp {
         for n in out.activate {
             self.activate_from_script(n);
         }
+        for n in out.sent_by {
+            self.send_from_button(n);
+        }
         for a in out.asks {
             self.for_window(a);
         }

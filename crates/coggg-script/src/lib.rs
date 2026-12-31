@@ -529,6 +529,9 @@ pub struct Outcome {
     pub focus: Option<Option<NodeId>>,
     /// `element.click()` on a link or submit button: run its default action.
     pub activate: Vec<NodeId>,
+    /// Submit buttons whose form the script has already sent a `submit`
+    /// event to, and that nobody cancelled: send the form, with the button.
+    pub sent_by: Vec<NodeId>,
     /// Where a script put the caret of a field, or what it selected there,
     /// in UTF-16 units.
     pub caret: Option<(NodeId, usize, usize)>,
@@ -594,6 +597,7 @@ impl Outcome {
             scroll_to_x,
             focus,
             activate,
+            sent_by,
             caret,
             marked,
             copy_html: _,
@@ -613,6 +617,7 @@ impl Outcome {
             && load_scripts.is_empty()
             && modules_done.is_empty()
             && activate.is_empty()
+            && sent_by.is_empty()
             && (navigate, history, focus, caret) == (&None, &None, &None, &None)
             && (marked, composing, fullscreen) == (&None, &None, &None)
             && (scroll_to, scroll_to_x, pick_files) == (&None, &None, &None)
@@ -658,6 +663,7 @@ impl Outcome {
             self.focus = o.focus;
         }
         self.activate.extend(o.activate);
+        self.sent_by.extend(o.sent_by);
         if o.caret.is_some() {
             self.caret = o.caret;
         }
@@ -2432,6 +2438,13 @@ fn register_natives(vm: &mut Vm) {
                     if let Some(n) = num.filter(|n| *n >= 0.0) {
                         if h.out.activate.len() < 1000 {
                             h.out.activate.push(NodeId(n as usize));
+                        }
+                    }
+                }
+                "sent-by" => {
+                    if let Some(n) = num.filter(|n| *n >= 0.0) {
+                        if h.out.sent_by.len() < 1000 {
+                            h.out.sent_by.push(NodeId(n as usize));
                         }
                     }
                 }

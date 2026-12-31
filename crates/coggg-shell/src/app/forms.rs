@@ -980,6 +980,16 @@ impl BrowserApp {
         self.send_form(form, None);
     }
 
+    /// The form of a submit button that a script clicked, once the page has
+    /// had its `submit` event: sent with the button's name and value.
+    pub(crate) fn send_from_button(&mut self, button: NodeId) {
+        let Some(page) = &self.page else { return };
+        let Some(form) = forms::form_owner(&page.styled.doc, button) else {
+            return;
+        };
+        self.send_form(form, Some(button));
+    }
+
     /// What clicking `node` does, as `element.click()` from a script.
     pub(crate) fn activate_control(&mut self, node: NodeId, kind: ControlType) {
         self.activate(node, kind, None);
