@@ -3250,7 +3250,7 @@ impl BrowserApp {
         let over_address = self.within.is_none() && self.over_address(self.mouse);
         // What the page asks for, over the page only.
         let asked = (!self.inspect && self.hover_node.is_some())
-            .then(|| self.rendering.as_ref())
+            .then_some(self.rendering.as_ref())
             .flatten()
             .and_then(|(_, r)| r.styles.get(self.hover_node?))
             .and_then(CursorKind::of_style);
