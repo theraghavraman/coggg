@@ -1134,11 +1134,18 @@ impl ClipPath {
 
     /// The outline for a reference box at (`x`, `y`) of `w` × `h`.
     pub fn outline(&self, x: f32, y: f32, w: f32, h: f32) -> Outline {
+        self.outline_round(x, y, w, h, [0.0; 4])
+    }
+
+    /// The outline for a reference box whose corners are rounded by `radii`
+    /// (top left first), as the box's own `border-radius` rounds them: a
+    /// shape box alone keeps the box's corners (CSS Shapes 1, 4.2).
+    pub fn outline_round(&self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Outline {
         let of = |s: &Size, all: f32| s.resolve(all).unwrap_or(0.0);
         let mut segs = Vec::new();
         let mut holes = false;
         match &self.shape {
-            Shape::Whole => rounded(&mut segs, (x, y, w, h), [0.0; 4]),
+            Shape::Whole => rounded(&mut segs, (x, y, w, h), radii.map(|r| r.max(0.0))),
             Shape::Inset(s, r) => {
                 let (t, b) = (of(&s[0], h), of(&s[2], h));
                 let (rt, l) = (of(&s[1], w), of(&s[3], w));

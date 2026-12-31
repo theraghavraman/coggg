@@ -423,3 +423,31 @@ fn decoration_lines_take_their_box_s_style_color_and_place() {
         .iter()
         .all(|i| i.node != Some(d) || !matches!(i.paint, Paint::Polyline { .. })));
 }
+
+#[test]
+fn a_clip_path_box_keeps_the_box_s_round_corners() {
+    let s = doc(
+        "<style>body { margin: 0 } div { width: 50px; height: 50px; border: 25px solid green; \
+        border-radius: 50px; clip-path: border-box; outline: 8px solid red }\
+        #p { clip-path: padding-box; margin-top: 10px }</style><div id=b></div><div id=p></div>",
+    );
+    let r = s.render(400.0, &FixedMeasurer);
+    let shapes: Vec<_> = r
+        .display
+        .items
+        .iter()
+        .filter_map(|i| match &i.paint {
+            Paint::Begin(g) => g.shape.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shapes.len(), 2);
+    // A circle 100px across: the middle is in, the corner of its square isn't.
+    assert!(shapes[0].contains(50.0, 50.0));
+    assert!(!shapes[0].contains(3.0, 3.0));
+    // The padding box's corners are rounded by what the border leaves: 25px.
+    let p = &shapes[1];
+    let top = 110.0 + 25.0;
+    assert!(p.contains(25.0 + 25.0, top + 25.0));
+    assert!(!p.contains(25.0 + 2.0, top + 2.0));
+}

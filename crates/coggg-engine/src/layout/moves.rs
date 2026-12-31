@@ -181,14 +181,35 @@ impl Mover<'_> {
 
 /// The shape that `clip-path` cuts out of a box.
 fn outline(styles: &Styles, node: NodeId, dims: &Dimensions) -> Option<Outline> {
-    let c = styles.get(node)?.visual.as_ref()?.clip.as_ref()?;
+    let st = styles.get(node)?;
+    let c = st.visual.as_ref()?.clip.as_ref()?;
+    let bb = dims.border_box();
     let r = match c.of {
-        RefBox::Border => dims.border_box(),
+        RefBox::Border => bb,
         RefBox::Padding => dims.padding_box(),
         RefBox::Content => dims.content,
         RefBox::Margin => dims.margin_box(),
     };
-    Some(c.outline(r.x, r.y, r.width, r.height))
+    // The box's corners, grown or shrunk by how far the reference box is
+    // from its border box (the larger of the two sides at each corner).
+    let away = [
+        (r.x - bb.x).max(r.y - bb.y),
+        (bb.right() - r.right()).max(r.y - bb.y),
+        (bb.right() - r.right()).max(bb.bottom() - r.bottom()),
+        (r.x - bb.x).max(bb.bottom() - r.bottom()),
+    ];
+    let radii: [f32; 4] = std::array::from_fn(|i| {
+        let own = st.border_radius[i]
+            .resolve(bb.width)
+            .unwrap_or(0.0)
+            .max(0.0);
+        if own > 0.0 {
+            (own - away[i]).max(0.0)
+        } else {
+            0.0
+        }
+    });
+    Some(c.outline_round(r.x, r.y, r.width, r.height, radii))
 }
 
 const NOTE: &str = "transform moves";
