@@ -134,6 +134,15 @@ fn supports_blocks_are_evaluated() {
     assert_eq!(supports_condition("((display: flex))"), Some(true));
     assert_eq!(supports_condition("(display: flex) and"), None);
     assert_eq!(supports_condition("(--brand: red)"), Some(true));
+    // A value it doesn't understand isn't supported, though the property is.
+    assert_eq!(supports_condition("(color: notacolor)"), Some(false));
+    assert_eq!(supports_condition("(color: rgb(1 2 3 / 50%))"), Some(true));
+    assert_eq!(supports_condition("(outline-style: bogus)"), Some(false));
+    assert_eq!(
+        supports_condition("(gap: 1rem) and (aspect-ratio: 16 / 9)"),
+        Some(true)
+    );
+    assert_eq!(supports_condition("not (width: banana)"), Some(true));
 }
 
 #[test]

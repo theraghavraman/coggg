@@ -910,7 +910,8 @@ fn supports_in_parens(tok: &str) -> Option<bool> {
         return supports_condition(inner).or(Some(false));
     };
     let prop = prop.trim().to_ascii_lowercase();
-    let value = value.trim().to_ascii_lowercase();
+    let raw = value.trim();
+    let value = raw.to_ascii_lowercase();
     if value.is_empty() {
         return Some(false);
     }
@@ -952,7 +953,9 @@ fn supports_in_parens(tok: &str) -> Option<bool> {
                 | "contents"
         ));
     }
-    Some(true)
+    // Only a value that CoGgg understands for the property (CSS
+    // Conditional 3, 2.1: "supports the property and value").
+    Some(crate::style::accepts(&prop, raw))
 }
 
 /// Restrict every rule of `sheet` to a media query list, as the `media`
