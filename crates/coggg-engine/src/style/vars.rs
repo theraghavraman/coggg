@@ -85,13 +85,29 @@ impl Custom {
     }
 }
 
+impl Custom {
+    /// Whether the two are made the same way: the same of their own on the
+    /// same lists, all the way up. Then they are equal without putting
+    /// together all that each has, which takes hundreds of names on pages
+    /// that set many: an element and the same element styled again are
+    /// made the same way, on lists that are new but alike.
+    fn alike(&self, o: &Custom) -> bool {
+        if std::ptr::eq(self, o) {
+            return true;
+        }
+        if self.depth != o.depth || self.own != o.own {
+            return false;
+        }
+        match (&self.up, &o.up) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.alike(b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+}
+
 impl PartialEq for Custom {
     fn eq(&self, o: &Custom) -> bool {
-        let same_up = match (&self.up, &o.up) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        (same_up && self.own == o.own) || self.all() == o.all()
+        self.alike(o) || self.all() == o.all()
     }
 }
 
@@ -994,6 +1010,25 @@ mod tests {
         );
         assert_eq!(substitute("var(--c, var(--a))", &m).unwrap(), "4px");
         assert!(substitute("var(--missing)", &m).is_none());
+    }
+
+    #[test]
+    fn lists_made_alike_are_equal_and_others_not() {
+        let root = CustomProps::default();
+        let make = |v: &str| {
+            let a = resolve_custom(&root, &[("--a", "1"), ("--b", v)]);
+            resolve_custom(&a, &[("--c", "3")])
+        };
+        let (x, y, z) = (make("2"), make("2"), make("9"));
+        assert!(!Arc::ptr_eq(&x, &y));
+        assert!(x.alike(&y));
+        assert_eq!(x, y);
+        assert!(!x.alike(&z));
+        assert_ne!(x, z);
+        // Made another way, with the same in effect: still equal.
+        let w = resolve_custom(&root, &[("--a", "1"), ("--b", "2"), ("--c", "3")]);
+        assert!(!x.alike(&w));
+        assert_eq!(x, w);
     }
 
     #[test]

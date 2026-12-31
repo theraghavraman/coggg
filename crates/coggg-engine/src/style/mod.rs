@@ -2944,9 +2944,54 @@ struct Cascade {
 /// the cells of a table and the links of a text all look the same.
 #[derive(Default)]
 struct Shelf {
-    styles: HashMap<u64, Vec<Arc<ComputedStyle>>>,
-    lists: std::collections::HashSet<Arc<[Matched]>>,
+    styles: HashMap<u64, Vec<Arc<ComputedStyle>>, Quick>,
+    lists: std::collections::HashSet<Arc<[Matched]>, Quick>,
 }
+
+/// A hash of small numbers, quicker than the standard one: the lists of
+/// matched declarations it is for run to hundreds of numbers an element,
+/// and a page's style sheets only choose which indexes go in them.
+#[derive(Default, Clone, Copy)]
+struct QuickHash(u64);
+
+impl QuickHash {
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl Hasher for QuickHash {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut v = [0u8; 8];
+            v[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(v));
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.add(n.into());
+    }
+    fn write_u16(&mut self, n: u16) {
+        self.add(n.into());
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.add(n.into());
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+    fn finish(&self) -> u64 {
+        // Mixed once more, so that the low bits the table looks at depend on
+        // all of it.
+        let x = self.0 ^ (self.0 >> 29);
+        x.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (x >> 32)
+    }
+}
+
+type Quick = std::hash::BuildHasherDefault<QuickHash>;
 
 impl Shelf {
     /// The declarations that count for an element, held once.
@@ -2965,7 +3010,7 @@ impl Shelf {
         around: *const ComputedStyle,
         matched: &[Matched],
     ) -> Arc<ComputedStyle> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = QuickHash::default();
         around.hash(&mut h);
         for m in matched {
             (m.sheet, m.rule, m.decl).hash(&mut h);
