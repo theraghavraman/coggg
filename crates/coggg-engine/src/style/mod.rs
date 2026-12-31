@@ -12,7 +12,7 @@
 
 use crate::css::math::Math;
 use crate::css::selector::Specificity;
-use crate::css::values::{is_color, parse_color, parse_length, split_components, Color, Length};
+use crate::css::values::{parse_color, parse_length, split_components, Color, Length};
 use crate::css::{parse_declaration_block, parse_stylesheet, Declaration, Origin, Stylesheet};
 use crate::dom::{Document, NodeData, NodeId};
 use std::collections::HashMap;
@@ -68,7 +68,7 @@ properties! {
     FontFamily => "font-family", inherited: true, initial: "sans-serif";
     LineHeight => "line-height", inherited: true, initial: "normal";
     TextAlign => "text-align", inherited: true, initial: "left";
-    TextDecoration => "text-decoration", inherited: false, initial: "none";
+    TextDecoration => "text-decoration-line", inherited: false, initial: "none";
     WhiteSpaceCollapse => "white-space-collapse", inherited: true, initial: "collapse";
     TextWrapMode => "text-wrap-mode", inherited: true, initial: "wrap";
     Direction => "direction", inherited: true, initial: "ltr";
@@ -258,6 +258,11 @@ properties! {
     OutlineColor => "outline-color", inherited: false, initial: "currentcolor";
     OutlineOffset => "outline-offset", inherited: false, initial: "0px";
     Cursor => "cursor", inherited: true, initial: "auto";
+    TextDecorationStyle => "text-decoration-style", inherited: false, initial: "solid";
+    TextDecorationColor => "text-decoration-color", inherited: false, initial: "currentcolor";
+    TextDecorationThickness => "text-decoration-thickness", inherited: false, initial: "auto";
+    TextUnderlinePosition => "text-underline-position", inherited: true, initial: "auto";
+    TextUnderlineOffset => "text-underline-offset", inherited: true, initial: "auto";
 }
 
 /// `text-transform`.
@@ -982,17 +987,42 @@ pub struct TextDecoration {
     pub underline: bool,
     pub line_through: bool,
     pub overline: bool,
+    /// How the box that asks for the lines draws them: its
+    /// `text-decoration-style`, `-color` (its own color where that is
+    /// `currentcolor`) and `-thickness`, and where it puts an underline.
+    pub style: LineStyle,
+    pub color: Option<crate::css::values::Color>,
+    /// In 64ths of a pixel; `None` is the font's own.
+    pub thickness: Option<i32>,
+    /// `text-underline-position: under`: below the letters' descenders.
+    pub under: bool,
+    /// `text-underline-offset`, in 64ths of a pixel from the baseline.
+    pub offset: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineStyle {
+    #[default]
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
 }
 
 impl TextDecoration {
     pub fn any(&self) -> bool {
         self.underline || self.line_through || self.overline
     }
+    /// The lines of a box and those of a box around it. The lines are drawn
+    /// as the innermost box that asks for any says.
     pub fn union(self, o: TextDecoration) -> TextDecoration {
+        let looks = if self.any() { self } else { o };
         TextDecoration {
             underline: self.underline || o.underline,
             line_through: self.line_through || o.line_through,
             overline: self.overline || o.overline,
+            ..looks
         }
     }
 }
@@ -3571,6 +3601,16 @@ impl Cascade {
             let text = |p| cs.drawn_text(p).map(str::to_string);
             cs.visual = visual::Visual::read(&text, em).map(Arc::new);
         }
+        if cs.text_decoration.any() {
+            let em = visual::Em {
+                own: cs.font_size,
+                root: self.root_font_size,
+            };
+            let mut d = cs.text_decoration;
+            let text = |p| cs.drawn_text(p).map(str::to_string);
+            visual::decoration_looks(&mut d, &text, em, cs.color);
+            cs.text_decoration = d;
+        }
         if cs.old_flex && cs.display == Display::Flex {
             let down = cs.drawn_text(Property::WebkitBoxOrient) == Some("vertical");
             if down && cs.visual.as_ref().is_some_and(|v| v.clamp.is_some()) {
@@ -4433,7 +4473,12 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         | OutlineStyle
         | OutlineColor
         | OutlineOffset
-        | Cursor => {
+        | Cursor
+        | TextDecorationStyle
+        | TextDecorationColor
+        | TextDecorationThickness
+        | TextUnderlinePosition
+        | TextUnderlineOffset => {
             let v = from.drawn_text(p).map(str::to_string);
             cs.set_drawn(p, v);
         }
@@ -4830,9 +4875,6 @@ fn apply_value(
                         d.overline = true;
                         any_line = true;
                     }
-                    // Styles, colors and thickness are accepted and ignored.
-                    "solid" | "double" | "dotted" | "dashed" | "wavy" => {}
-                    p if is_color(p) || parse_length(p).is_some() => {}
                     _ => return false,
                 }
             }
@@ -5742,7 +5784,7 @@ pub fn computed_by_name(name: &str, cs: &ComputedStyle) -> Option<String> {
         .collect();
     // `white-space` reads back as one of its old keywords where one says it
     // (`pre`, not `preserve nowrap`), as it does when written.
-    if name == "white-space" {
+    if name == "white-space" || name == "text-decoration" {
         if let Some(t) = crate::css::written::shorthand_text(name, &parts) {
             return Some(t);
         }

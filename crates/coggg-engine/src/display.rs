@@ -1580,25 +1580,9 @@ impl Painter<'_> {
                     },
                     clip,
                 });
-                let thickness = (f.font.size / 14.0).max(1.0);
-                let mut deco = |y: f32| {
-                    out.push(DisplayItem {
-                        node: Some(f.owner),
-                        paint: Paint::Rect {
-                            rect: Rect::new(f.rect.x, y, f.rect.width, thickness),
-                            color: f.color,
-                        },
-                        clip,
-                    });
-                };
-                if f.decoration.underline {
-                    deco(f.baseline + (f.font.size * 0.1).max(1.0));
-                }
-                if f.decoration.line_through {
-                    deco(f.baseline - f.font.size * 0.3);
-                }
-                if f.decoration.overline {
-                    deco(f.rect.y);
+                let d = f.decoration;
+                if d.any() {
+                    decoration_lines(f, clip, out);
                 }
             }
             // Outlines go over the line's text.
@@ -1616,6 +1600,84 @@ impl Painter<'_> {
                 }
             }
         }
+    }
+}
+
+/// The underline, overline and line through a run of text, as the box that
+/// asks for them says (CSS Text Decoration 3).
+fn decoration_lines(f: &crate::layout::Fragment, clip: Option<Clip>, out: &mut Vec<DisplayItem>) {
+    use crate::style::LineStyle;
+    let d = f.decoration;
+    let color = d.color.unwrap_or(f.color);
+    let t = d
+        .thickness
+        .map_or((f.font.size / 14.0).max(1.0), |t| t as f32 / 64.0);
+    if t <= 0.0 || color.a == 0 {
+        return;
+    }
+    let (x0, w) = (f.rect.x, f.rect.width);
+    let mut put = |paint: Paint| {
+        out.push(DisplayItem {
+            node: Some(f.owner),
+            paint,
+            clip,
+        })
+    };
+    let mut line = |y: f32| {
+        let rect = |x: f32, y: f32, w: f32, h: f32| Paint::Rect {
+            rect: Rect::new(x, y, w, h),
+            color,
+        };
+        match d.style {
+            LineStyle::Solid => put(rect(x0, y, w, t)),
+            LineStyle::Double => {
+                put(rect(x0, y, w, t));
+                put(rect(x0, y + 2.0 * t, w, t));
+            }
+            LineStyle::Dotted | LineStyle::Dashed => {
+                let (on, off) = if d.style == LineStyle::Dotted {
+                    (t, t)
+                } else {
+                    (3.0 * t, 2.0 * t)
+                };
+                let mut x = x0;
+                while x < x0 + w {
+                    put(rect(x, y, on.min(x0 + w - x), t));
+                    x += on + off;
+                }
+            }
+            LineStyle::Wavy => {
+                let step = 2.0 * t.max(1.0);
+                let mut points = Vec::new();
+                let mut x = x0;
+                let mut up = true;
+                while x <= x0 + w {
+                    points.push((x, y + t / 2.0 + if up { -t } else { t }));
+                    x += step;
+                    up = !up;
+                }
+                put(Paint::Polyline {
+                    points,
+                    width: t,
+                    color,
+                });
+            }
+        }
+    };
+    if d.underline {
+        let descent = f.rect.y + f.rect.height - f.baseline;
+        let y = match d.offset {
+            Some(o) => f.baseline + o as f32 / 64.0,
+            None if d.under => f.baseline + descent,
+            None => f.baseline + (f.font.size * 0.1).max(1.0),
+        };
+        line(y);
+    }
+    if d.line_through {
+        line(f.baseline - f.font.size * 0.3);
+    }
+    if d.overline {
+        line(f.rect.y);
     }
 }
 

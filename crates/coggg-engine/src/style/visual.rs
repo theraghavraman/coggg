@@ -79,6 +79,11 @@ pub const RARE: &[Property] = &[
     Property::OutlineColor,
     Property::OutlineOffset,
     Property::Cursor,
+    Property::TextDecorationStyle,
+    Property::TextDecorationColor,
+    Property::TextDecorationThickness,
+    Property::TextUnderlinePosition,
+    Property::TextUnderlineOffset,
 ];
 
 /// The pointers a page may ask for with `cursor` (CSS UI 3), by the names
@@ -1966,6 +1971,43 @@ pub fn single_move(name: &str, t: &str, em: Em) -> Option<Move> {
     }
 }
 
+/// How a box that asks for text decoration lines draws them. Vertical text
+/// isn't laid out, so `left` and `right` underlines are where they would be
+/// in horizontal text: where `auto` puts them.
+pub fn decoration_looks(
+    d: &mut super::TextDecoration,
+    text: &dyn Fn(Property) -> Option<String>,
+    em: Em,
+    color: Color,
+) {
+    use super::LineStyle;
+    use Property as P;
+    d.style = match text(P::TextDecorationStyle).as_deref() {
+        Some("double") => LineStyle::Double,
+        Some("dotted") => LineStyle::Dotted,
+        Some("dashed") => LineStyle::Dashed,
+        Some("wavy") => LineStyle::Wavy,
+        _ => LineStyle::Solid,
+    };
+    d.color = Some(
+        text(P::TextDecorationColor)
+            .and_then(|t| parse_color(&t))
+            .unwrap_or(color),
+    );
+    let px = |p: P| {
+        let t = text(p)?;
+        let v = match size(&t, em)? {
+            Size::Px(v) => v,
+            Size::Percent(v) => v / 100.0 * em.own,
+            _ => return None,
+        };
+        Some((v * 64.0).round() as i32)
+    };
+    d.thickness = px(P::TextDecorationThickness);
+    d.offset = px(P::TextUnderlineOffset);
+    d.under = text(P::TextUnderlinePosition).is_some_and(|t| t.starts_with("under"));
+}
+
 fn words_of(t: &str, known: &[&str]) -> Option<String> {
     known.contains(&t).then(|| t.to_string())
 }
@@ -2184,6 +2226,31 @@ pub fn canonical(p: Property, v: &str, raw: &str, em: Em) -> Option<String> {
         P::OutlineColor => parse_color(v).map(color_css),
         P::OutlineOffset => px(v).map(format_px),
         P::Cursor => words_of(v, CURSORS),
+        P::TextDecorationStyle => words_of(v, &["solid", "double", "dotted", "dashed", "wavy"]),
+        P::TextDecorationColor if v == "currentcolor" => Some(v.into()),
+        P::TextDecorationColor => parse_color(v).map(color_css),
+        P::TextDecorationThickness | P::TextUnderlineOffset => {
+            let thick = p == P::TextDecorationThickness;
+            if v == "auto" || thick && v == "from-font" {
+                return Some(v.into());
+            }
+            match size(v, em)? {
+                Size::Px(x) if !thick || x >= 0.0 => Some(format_px(x)),
+                Size::Percent(x) if !thick || x >= 0.0 => Some(format!("{x}%")),
+                _ => None,
+            }
+        }
+        P::TextUnderlinePosition => {
+            let w: Vec<&str> = v.split_whitespace().collect();
+            let side = |t: &str| matches!(t, "left" | "right");
+            match w.as_slice() {
+                [one] if matches!(*one, "auto" | "from-font" | "under" | "left" | "right") => {
+                    Some(one.to_string())
+                }
+                ["under", s] | [s, "under"] if side(s) => Some(format!("under {s}")),
+                _ => None,
+            }
+        }
         P::ColumnSpan => words_of(v, &["none", "all"]),
         P::BreakBefore | P::BreakAfter => words_of(
             v,

@@ -2050,6 +2050,57 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
         "inherit" | "initial" | "unset"
     );
     match d.property.as_str() {
+        "text-decoration" => {
+            let names = [
+                "text-decoration-line",
+                "text-decoration-style",
+                "text-decoration-color",
+                "text-decoration-thickness",
+            ];
+            if keyword {
+                return names.iter().map(|n| longhand(&d, n, &d.value)).collect();
+            }
+            let mut lines: Vec<String> = Vec::new();
+            let mut set: [Option<String>; 3] = [None, None, None];
+            for p in &parts {
+                let l = p.to_ascii_lowercase();
+                let slot = match l.as_str() {
+                    "underline" | "overline" | "line-through" | "none" if !lines.contains(&l) => {
+                        lines.push(l);
+                        continue;
+                    }
+                    "solid" | "double" | "dotted" | "dashed" | "wavy" => 0,
+                    "auto" | "from-font" => 2,
+                    _ if values::parse_length(&l).is_some() || l.ends_with('%') => 2,
+                    _ => 1,
+                };
+                if set[slot].is_some() {
+                    return vec![d];
+                }
+                set[slot] = Some(p.clone());
+            }
+            if lines.len() > 1 && lines.iter().any(|l| l == "none") {
+                return vec![d];
+            }
+            let line = if lines.is_empty() {
+                "none".to_string()
+            } else {
+                lines.join(" ")
+            };
+            let [style, color, thick] = set;
+            let all = [
+                longhand(&d, names[0], &line),
+                longhand(&d, names[1], style.as_deref().unwrap_or("solid")),
+                longhand(&d, names[2], color.as_deref().unwrap_or("currentcolor")),
+                longhand(&d, names[3], thick.as_deref().unwrap_or("auto")),
+            ];
+            let good = |l: &Declaration| crate::style::accepts_plain(&l.property, &l.value);
+            if all.iter().all(good) {
+                all.to_vec()
+            } else {
+                vec![d]
+            }
+        }
         "inset" => {
             let vals = if keyword {
                 Some([0; 4].map(|_| d.value.clone()))

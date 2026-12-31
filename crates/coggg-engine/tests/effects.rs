@@ -372,3 +372,54 @@ fn opacity_multiplies_down_a_deep_tree() {
     assert_eq!(alpha("near"), Some(128));
     assert_eq!(alpha("plain"), Some(255));
 }
+
+#[test]
+fn decoration_lines_take_their_box_s_style_color_and_place() {
+    let s = doc(
+        "<style>body { margin: 0; font-size: 20px } p { margin: 0; color: rgb(0,0,0) }</style>\
+        <p id=a style='text-decoration: underline dashed rgb(255,0,0) 4px'>ab cd</p>\
+        <p id=b style='text-decoration: underline double; text-underline-offset: 6px'>ab</p>\
+        <p id=c style='text-decoration-line: overline'>ab</p>\
+        <p id=d style='text-decoration: none wavy'>ab</p>",
+    );
+    let r = s.render(400.0, &FixedMeasurer);
+    let a = id(&s, "a");
+    let b = id(&s, "b");
+    let c = id(&s, "c");
+    let rects = |n| -> Vec<(coggg_engine::layout::Rect, coggg_engine::css::values::Color)> {
+        r.display
+            .items
+            .iter()
+            .filter(|i| {
+                i.node
+                    .is_some_and(|o| o == n || s.doc.flat_parent(o) == Some(n))
+            })
+            .filter_map(|i| match &i.paint {
+                Paint::Rect { rect, color } => Some((*rect, *color)),
+                _ => None,
+            })
+            .collect()
+    };
+    // Dashes 12px long, 4px thick, red, below the text.
+    let a = rects(a);
+    assert!(a.len() >= 3, "{a:?}");
+    assert!(a
+        .iter()
+        .all(|(r, c)| r.height == 4.0 && r.width <= 12.0 && c.r == 255));
+    // Two lines, the first 6px below the baseline.
+    let b = rects(b);
+    assert_eq!(b.len(), 2, "{b:?}");
+    assert!((b[1].0.y - b[0].0.y - 2.0 * b[0].0.height).abs() < 1e-3);
+    // Overline over the text, in the text's color.
+    let c = rects(c);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].1.r, 0);
+    assert!(c[0].0.y < 60.0 && c[0].0.y >= 40.0);
+    // `none` draws nothing, wavy or not.
+    let d = id(&s, "d");
+    assert!(r
+        .display
+        .items
+        .iter()
+        .all(|i| i.node != Some(d) || !matches!(i.paint, Paint::Polyline { .. })));
+}

@@ -498,6 +498,19 @@ fn together(name: &str, v: &[String]) -> Option<String> {
             without(side, &["medium", "none", "currentcolor"]).replace("currentcolor", "medium")
         }
         ("columns", 2) => without(v, &["auto", "auto"]),
+        ("text-decoration", 4) => {
+            let kept: Vec<&str> = v
+                .iter()
+                .zip(["none", "solid", "currentcolor", "auto"])
+                .filter(|(x, usual)| x.as_str() != *usual)
+                .map(|(x, _)| x.as_str())
+                .collect();
+            if kept.is_empty() {
+                "none".into()
+            } else {
+                kept.join(" ")
+            }
+        }
         ("grid-row" | "grid-column", 2) => {
             if v[0] == v[1] || v[1] == "auto" {
                 v[0].clone()
