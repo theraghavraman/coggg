@@ -1,3 +1,4 @@
+!bench/shell/diff.sh bench/shell/aesparts.js
 --shell bench/shell/aes.js
 !bench/shell/diff.sh bench/shell/bitfuzz.js 1 400
 !bench/shell/diff.sh bench/shell/bitfuzz.js 2 400
