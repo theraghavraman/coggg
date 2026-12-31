@@ -1,0 +1,139 @@
+19:03:52 load (2.45068359375, 25.23681640625, 19.20654296875)
+R {"browser": "coggg", "bench": "probe", "query": "", "at": "2026-12-31 19:03:52", "load_before": 2.5, "logs": [], "load": {"after_s": 2.63, "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 594, "dpr": 1, "visible": "visible", "focus": true}, "result": {"fps": 22, "env": {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 594, "dpr": 1, "visible": "visible", "focus": true}}, "seconds": 5.1, "how": "done", "peak_rss_mb": 0}
+19:03:58 coggg probe  -> done {'fps': 22} 5.1s logs: []
+R {"browser": "coggg-new", "bench": "probe", "query": "", "at": "2026-12-31 19:04:06", "load_before": 2.6, "logs": [], "load": {"after_s": 1.65, "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 597, "dpr": 1, "visible": "visible", "focus": true}, "result": {"fps": 22, "env": {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 597, "dpr": 1, "visible": "visible", "focus": true}}, "seconds": 4.2, "how": "done", "peak_rss_mb": 0}
+19:04:10 coggg-new probe  -> done {'fps': 22} 4.2s logs: []
+R {"browser": "coggg", "bench": "motionmark", "query": "fps=60", "at": "2026-12-31 19:04:18", "load_before": 2.5, "logs": [{"found": 30, "used": 60}], "load": {"after_s": 0.75, "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}, "progress": {"fps": "Framerate 30fps. If comparing browsers, be sure to set your display refresh rate to 60Hz.", "cls": "showing-intro images-loaded"}, "result": {"score": 0.27, "text": "0.27 @ 60fps", "confidence": "\u00b113.84%", "names": ["Test Name", "", "Multiply", "Canvas Arcs", "Leaves", "Paths", "Canvas Lines", "Images", "Design", "Suits"], "vals": ["Score", "", "0.27", "0.30", "0.26", "0.28", "0.35", "0.25", "0.21", "0.30"], "cls": "images-loaded medium showing-results", "env": {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}}, "seconds": 291.6, "how": "done", "peak_rss_mb": 415}
+19:09:10 coggg motionmark fps=60 -> done {'score': 0.27, 'text': '0.27 @ 60fps', 'confidence': '±13.84%'} 291.6s logs: [{'found': 30, 'used': 60}]
+Timeout (0:10:00)!
+Thread 0x00000001776df000 [Thread-37 (process_request_thread)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socket.py", line 742 in readinto
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 442 in handle_one_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 476 in handle
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 763 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 754 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 359 in finish_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 694 in process_request_thread
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x0000000171697000 [Thread-1 (serve_forever)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/selectors.py", line 398 in select
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 232 in serve_forever
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x00000001f3516240 (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 370 in wait
+  File "/Users/runner/work/coggg/coggg/bench/bench.py", line 155 in run
+  File "/Users/runner/work/coggg/coggg/bench/bench.py", line 262 in main
+  File "/Users/runner/work/coggg/coggg/bench/bench.py", line 268 in <module>
+R {"browser": "coggg-new", "bench": "motionmark", "query": "fps=60", "at": "2026-12-31 19:09:18", "load_before": 1.9, "logs": [{"found": 15, "used": 60}], "load": {"after_s": 0.83, "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}, "progress": {"fps": "Framerate 15fps. If comparing browsers, be sure to set your display refresh rate to 60Hz.", "cls": "showing-intro images-loaded"}, "result": {"score": 0.29, "text": "0.29 @ 60fps", "confidence": "\u00b112.65%", "names": ["Test Name", "", "Multiply", "Canvas Arcs", "Leaves", "Paths", "Canvas Lines", "Images", "Design", "Suits"], "vals": ["Score", "", "0.24", "0.31", "0.27", "0.38", "0.37", "0.28", "0.19", "0.29"], "cls": "images-loaded medium showing-results", "env": {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}}, "seconds": 298.5, "how": "done", "peak_rss_mb": 412}
+19:14:17 coggg-new motionmark fps=60 -> done {'score': 0.29, 'text': '0.29 @ 60fps', 'confidence': '±12.65%'} 298.5s logs: [{'found': 15, 'used': 60}]
+R {"browser": "coggg-new", "bench": "motionmark", "query": "fps=60", "at": "2026-12-31 19:14:25", "load_before": 1.3, "logs": [{"found": 15, "used": 60}], "load": {"after_s": 0.61, "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}, "progress": {"fps": "Framerate 15fps. If comparing browsers, be sure to set your display refresh rate to 60Hz.", "cls": "showing-intro images-loaded"}, "result": {"score": 0.29, "text": "0.29 @ 60fps", "confidence": "\u00b112.83%", "names": ["Test Name", "", "Multiply", "Canvas Arcs", "Leaves", "Paths", "Canvas Lines", "Images", "Design", "Suits"], "vals": ["Score", "", "0.31", "0.30", "0.25", "0.33", "0.39", "0.22", "0.22", "0.31"], "cls": "images-loaded medium showing-results", "env": {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}}, "seconds": 299.0, "how": "done", "peak_rss_mb": 412}
+19:19:24 coggg-new motionmark fps=60 -> done {'score': 0.29, 'text': '0.29 @ 60fps', 'confidence': '±12.83%'} 299.0s logs: [{'found': 15, 'used': 60}]
+Timeout (0:10:00)!
+Thread 0x0000000171697000 [Thread-1 (serve_forever)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/selectors.py", line 398 in select
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 232 in serve_forever
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x00000001f3516240 (most recent call first):
+  File "/Users/runner/work/coggg/coggg/bench/bench.py", line 264 in main
+  File "/Users/runner/work/coggg/coggg/bench/bench.py", line 268 in <module>
+R {"browser": "coggg", "bench": "motionmark", "query": "fps=60", "at": "2026-12-31 19:19:32", "load_before": 1.2, "logs": [{"found": 15, "used": 60}], "load": {"after_s": 0.56, "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}, "progress": {"fps": "Framerate 15fps. If comparing browsers, be sure to set your display refresh rate to 60Hz.", "cls": "showing-intro images-loaded"}, "result": {"score": 0.29, "text": "0.29 @ 60fps", "confidence": "\u00b113.40%", "names": ["Test Name", "", "Multiply", "Canvas Arcs", "Leaves", "Paths", "Canvas Lines", "Images", "Design", "Suits"], "vals": ["Score", "", "0.27", "0.32", "0.30", "0.33", "0.36", "0.26", "0.21", "0.29"], "cls": "images-loaded medium showing-results", "env": {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}}, "seconds": 298.5, "how": "done", "peak_rss_mb": 414}
+19:24:31 coggg motionmark fps=60 -> done {'score': 0.29, 'text': '0.29 @ 60fps', 'confidence': '±13.40%'} 298.5s logs: [{'found': 15, 'used': 60}]
+Timeout (0:10:00)!
+Thread 0x00000001776df000 [Thread-122 (process_request_thread)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socket.py", line 742 in readinto
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 442 in handle_one_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 476 in handle
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 763 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 754 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 359 in finish_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 694 in process_request_thread
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x00000001766d3000 [Thread-121 (process_request_thread)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socket.py", line 742 in readinto
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 442 in handle_one_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 476 in handle
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 763 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 754 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 359 in finish_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 694 in process_request_thread
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x00000001756c7000 [Thread-120 (process_request_thread)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socket.py", line 742 in readinto
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 442 in handle_one_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 476 in handle
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 763 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 754 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 359 in finish_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 694 in process_request_thread
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x00000001726a3000 [Thread-119 (process_request_thread)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socket.py", line 742 in readinto
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 442 in handle_one_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 476 in handle
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 763 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 754 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 359 in finish_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 694 in process_request_thread
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x00000001736af000 [Thread-118 (process_request_thread)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socket.py", line 742 in readinto
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 442 in handle_one_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 476 in handle
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 763 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 754 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 359 in finish_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 694 in process_request_thread
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x00000001746bb000 [Thread-115 (process_request_thread)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socket.py", line 742 in readinto
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 442 in handle_one_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 476 in handle
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 763 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/http/server.py", line 754 in __init__
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 359 in finish_request
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 694 in process_request_thread
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x0000000171697000 [Thread-1 (serve_forever)] (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/selectors.py", line 398 in select
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/socketserver.py", line 232 in serve_forever
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1161 in run
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1219 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 1181 in _bootstrap
+
+Thread 0x00000001f3516240 (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/threading.py", line 370 in wait
+  File "/Users/runner/work/coggg/coggg/bench/bench.py", line 155 in run
+  File "/Users/runner/work/coggg/coggg/bench/bench.py", line 262 in main
+  File "/Users/runner/work/coggg/coggg/bench/bench.py", line 268 in <module>
+R {"browser": "coggg", "bench": "motionmark", "query": "fps=60", "at": "2026-12-31 19:24:39", "load_before": 1.7, "logs": [{"found": 15, "used": 60}], "load": {"after_s": 0.56, "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}, "progress": {"fps": "Framerate 15fps. If comparing browsers, be sure to set your display refresh rate to 60Hz.", "cls": "showing-intro images-loaded"}, "result": {"score": 0.27, "text": "0.27 @ 60fps", "confidence": "\u00b112.67%", "names": ["Test Name", "", "Multiply", "Canvas Arcs", "Leaves", "Paths", "Canvas Lines", "Images", "Design", "Suits"], "vals": ["Score", "", "0.27", "0.32", "0.24", "0.27", "0.36", "0.22", "0.20", "0.28"], "cls": "images-loaded medium showing-results", "env": {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}}, "seconds": 303.9, "how": "done", "peak_rss_mb": 413}
+19:29:44 coggg motionmark fps=60 -> done {'score': 0.27, 'text': '0.27 @ 60fps', 'confidence': '±12.67%'} 303.9s logs: [{'found': 15, 'used': 60}]
+R {"browser": "coggg-new", "bench": "motionmark", "query": "fps=60", "at": "2026-12-31 19:29:52", "load_before": 1.5, "logs": [{"found": 15, "used": 60}], "load": {"after_s": 0.94, "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}, "progress": {"fps": "Framerate 15fps. If comparing browsers, be sure to set your display refresh rate to 60Hz.", "cls": "showing-intro images-loaded"}, "result": {"score": 0.28, "text": "0.28 @ 60fps", "confidence": "\u00b114.34%", "names": ["Test Name", "", "Multiply", "Canvas Arcs", "Leaves", "Paths", "Canvas Lines", "Images", "Design", "Suits"], "vals": ["Score", "", "0.29", "0.30", "0.28", "0.29", "0.36", "0.26", "0.21", "0.29"], "cls": "images-loaded medium showing-results", "env": {"ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CoGgg/5.4.0", "w": 1012, "h": 599, "dpr": 1, "visible": "visible", "focus": true}}, "seconds": 300.8, "how": "done", "peak_rss_mb": 412}
+19:34:53 coggg-new motionmark fps=60 -> done {'score': 0.28, 'text': '0.28 @ 60fps', 'confidence': '±14.34%'} 300.8s logs: [{'found': 15, 'used': 60}]
+19:35:01 ALL DONE
