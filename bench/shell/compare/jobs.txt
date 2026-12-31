@@ -1,0 +1,6 @@
+--shell bench/shell/compare/run1.js JetStream/simple/hash-map.js 20
+--shell bench/shell/compare/run1.js JetStream/Octane/crypto.js 20
+--shell bench/shell/compare/run1.js JetStream/class-fields/raytrace-private-class-fields.js 10
+--shell bench/shell/compare/run1.js JetStream/class-fields/raytrace-public-class-fields.js 10
+--shell bench/shell/compare/run1.js JetStream/SunSpider/3d-raytrace.js 40
+--shell bench/shell/compare/run1.js JetStream/Octane/earley-boyer.js 10

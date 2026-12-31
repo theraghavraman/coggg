@@ -1,0 +1,54 @@
+name: Engine on arm64, two versions
+
+# CoGgg JS v0.6.0 and speed-and-fixes, their own shells (cjs) in turns on the
+# same machine, on 64-bit ARM (a64 machine code, as on Apple silicon) and x64:
+# bench/shell/compare/jobs.txt against JetStream's files, three rounds.
+on:
+  push:
+    branches: [bench-speed-and-fixes]
+    paths: [bench/shell/compare/**, .github/workflows/shell-compare.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: kit
+      - uses: actions/checkout@v5
+        with:
+          repository: theraghavraman/coggg-js
+          ref: v0.6.0
+          path: old
+      - uses: actions/checkout@v5
+        with:
+          repository: theraghavraman/coggg-js
+          ref: speed-and-fixes
+          path: new
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - name: Build
+        run: |
+          for v in old new; do (cd $v && git log -1 --format="$v %H %s" && cargo build --release --locked --bin cjs); done
+      - name: JetStream
+        run: |
+          git init -q kit/JetStream && git -C kit/JetStream fetch -q --depth 1 https://github.com/WebKit/JetStream JetStream3.0 && git -C kit/JetStream checkout -q FETCH_HEAD
+      - name: Run
+        run: |
+          for round in 1 2 3; do
+            for v in old new; do
+              echo "### round $round $v"
+              CJS="$PWD/$v/target/release/cjs" kit/bench/shell/run.sh kit kit/bench/shell/compare/jobs.txt | grep -E "^== |^total"
+            done
+          done
