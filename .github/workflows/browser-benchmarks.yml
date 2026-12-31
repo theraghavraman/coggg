@@ -7,7 +7,7 @@ name: Browser benchmarks
 on:
   push:
     branches: [bench-speed-and-fixes]
-    paths: [bench/new-ref.txt, .github/workflows/browser-benchmarks.yml]
+    paths: [bench/new-ref.txt, bench/sets.json, .github/workflows/browser-benchmarks.yml]
   workflow_dispatch:
 
 permissions:
@@ -32,6 +32,9 @@ jobs:
         with:
           toolchain: "1.97.0"
       - name: Build
+        env:
+          # Symbols kept, for bench/diag.sh's samples; the code is the same.
+          CARGO_PROFILE_RELEASE_STRIP: "none"
         run: |
           cd new
           echo "R {\"new_ref\": \"$NEW_REF\", \"commit\": \"$(git rev-parse HEAD)\"}"
@@ -43,9 +46,18 @@ jobs:
           name: coggg-new
           path: coggg-new.zip
 
+  sets:
+    runs-on: ubuntu-latest
+    outputs:
+      sets: ${{ steps.s.outputs.sets }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: s
+        run: echo "sets=$(cat bench/sets.json)" >> "$GITHUB_OUTPUT"
+
   bench:
     name: ${{ matrix.set }}
-    needs: build-new
+    needs: [build-new, sets]
     runs-on: macos-latest
     timeout-minutes: 350
     permissions:
@@ -53,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [speedometer, octane, jet1, jet2, jet3, motion, quick]
+        set: ${{ fromJSON(needs.sets.outputs.sets) }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v7
@@ -99,6 +111,7 @@ jobs:
       - name: Run
         run: |
           sudo mdutil -a -i off > /dev/null 2>&1 || true
+          if [ -x "bench/${{ matrix.set }}.sh" ]; then "bench/${{ matrix.set }}.sh" 2>&1 | tee bench.log; exit 0; fi
           python3 -u bench/bench.py "bench/${{ matrix.set }}.txt" 2>&1 | tee bench.log
       - name: Keep the results on the branch bench-results
         if: always()
