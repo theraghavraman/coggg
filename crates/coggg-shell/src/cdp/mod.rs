@@ -116,26 +116,17 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         origins,
         pages: Vec::new(),
     }));
-    // Puppeteer reads this line to know where to connect.
-    eprintln!("\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/{browser}");
     let (tx, rx) = channel();
-    {
-        let shown = shown.clone();
-        std::thread::Builder::new()
-            .name("cdp-listen".into())
-            .spawn(move || listen(listener, tx, shown))
-            .map_err(|e| e.to_string())?;
-    }
     let mut cdp = Cdp {
         fetcher,
         no_js,
-        browser,
+        browser: browser.clone(),
         pages: Vec::new(),
         sessions: HashMap::new(),
         conns: HashMap::new(),
         next: 1,
         streams: HashMap::new(),
-        shown,
+        shown: shown.clone(),
     };
     let first = cdp.new_page();
     if let Some(a) = start {
@@ -143,7 +134,14 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             cdp.go(first, u);
         }
     }
+    // The first page is listed before anyone can ask.
     cdp.publish();
+    std::thread::Builder::new()
+        .name("cdp-listen".into())
+        .spawn(move || listen(listener, tx, shown))
+        .map_err(|e| e.to_string())?;
+    // Puppeteer reads this line to know where to connect.
+    eprintln!("\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/{browser}");
     cdp.run(rx);
     Ok(())
 }
