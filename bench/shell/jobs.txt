@@ -1,2 +1,5 @@
 --shell bench/shell/aes.js
---no-jit --shell bench/shell/aes.js
+!bench/shell/diff.sh bench/shell/bitfuzz.js 1 400
+!bench/shell/diff.sh bench/shell/bitfuzz.js 2 400
+!bench/shell/diff.sh bench/shell/loopfuzz.js 1 150
+!bench/shell/diff.sh bench/shell/loopfuzz.js 2 150
