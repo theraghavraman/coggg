@@ -117,3 +117,14 @@ fn quotes_and_brackets_that_mean_nothing() {
     );
     assert_eq!(sheet.rules.len(), 4);
 }
+
+#[test]
+fn escapes_in_names_stand_for_characters() {
+    let d = doc("<p id=p class='a f&#x2003;g&#x3000;h md:flex'></p>");
+    assert!(m(&d, ".a.f\\2003g\\3000h", "p"));
+    // One white space after the hex digits belongs to the escape.
+    assert!(m(&d, ".f\\2003 g\\003000 h", "p"));
+    assert!(m(&d, ".md\\:flex", "p"));
+    assert!(m(&d, "#\\70", "p"));
+    assert!(!m(&d, ".f\\2003 g\\3000 h.zz", "p"));
+}

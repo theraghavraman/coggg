@@ -851,31 +851,43 @@ impl Parser<'_> {
 
     fn ident(&mut self) -> Option<String> {
         let start = self.i;
+        let mut out = String::new();
         while let Some(c) = self.peek() {
             if is_ident_char(c) {
+                out.push(c);
                 self.i += 1;
-            } else if c == '\\' && self.i + 1 < self.c.len() {
-                // An escaped character (`.md\:flex`): kept literally.
-                self.i += 2;
+            } else if c == '\\' && self.c.get(self.i + 1).is_some_and(|n| *n != '\n') {
+                // An escape (CSS Syntax 3, 4.3.7): up to six hex digits and
+                // one white space after them (`.f\2003 g`), or a character
+                // kept as it is (`.md\:flex`).
+                self.i += 1;
+                let hex: String = self.c[self.i..]
+                    .iter()
+                    .take(6)
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect();
+                if hex.is_empty() {
+                    out.push(self.c[self.i]);
+                    self.i += 1;
+                    continue;
+                }
+                self.i += hex.len();
+                let code = u32::from_str_radix(&hex, 16).unwrap_or(0);
+                out.push(match char::from_u32(code) {
+                    Some(ch) if code != 0 => ch,
+                    _ => '\u{FFFD}',
+                });
+                if self
+                    .peek()
+                    .is_some_and(|w| matches!(w, ' ' | '\t' | '\n' | '\r' | '\u{c}'))
+                {
+                    self.i += 1;
+                }
             } else {
                 break;
             }
         }
-        if self.i == start {
-            return None;
-        }
-        let mut out = String::new();
-        let mut chars = self.c[start..self.i].iter();
-        while let Some(&ch) = chars.next() {
-            if ch == '\\' {
-                if let Some(&n) = chars.next() {
-                    out.push(n);
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        Some(out)
+        (self.i != start).then_some(out)
     }
 
     /// The text up to the matching `)`, for a functional pseudo-class.
