@@ -1,0 +1,10 @@
+# Made for the two CoGgg builds side by side, in turns: 5.4.0 (coggg) and the build of
+# bench/new-ref.txt (coggg-new).
+coggg probe
+coggg-new probe
+coggg speedometer
+coggg-new speedometer
+coggg-new speedometer
+coggg speedometer
+coggg speedometer
+coggg-new speedometer

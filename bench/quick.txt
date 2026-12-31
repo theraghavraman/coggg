@@ -1,0 +1,34 @@
+# Made for the two CoGgg builds side by side, in turns: 5.4.0 (coggg) and the build of
+# bench/new-ref.txt (coggg-new).
+coggg probe
+coggg-new probe
+coggg acid3
+coggg-new acid3
+coggg-new acid3
+coggg acid3
+coggg acid3
+coggg-new acid3
+coggg html5
+coggg-new html5
+coggg-new html5
+coggg html5
+coggg html5
+coggg-new html5
+coggg css
+coggg-new css
+coggg-new css
+coggg css
+coggg css
+coggg-new css
+coggg idle https://en.wikipedia.org/wiki/India
+coggg-new idle https://en.wikipedia.org/wiki/India
+coggg-new idle https://en.wikipedia.org/wiki/India
+coggg idle https://en.wikipedia.org/wiki/India
+coggg idle https://en.wikipedia.org/wiki/India
+coggg-new idle https://en.wikipedia.org/wiki/India
+coggg memory http://localhost:8377/hello.html
+coggg-new memory http://localhost:8377/hello.html
+coggg-new memory http://localhost:8377/hello.html
+coggg memory http://localhost:8377/hello.html
+coggg memory http://localhost:8377/hello.html
+coggg-new memory http://localhost:8377/hello.html

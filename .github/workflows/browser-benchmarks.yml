@@ -1,0 +1,124 @@
+name: Browser benchmarks
+
+# Two CoGgg builds side by side on the same Mac, in turns: the 5.4.0 release
+# ("coggg") and a build of the ref in bench/new-ref.txt ("coggg-new").
+# Results: each job's log (lines starting with "R ") and the branch
+# bench-results, under runs/RUN_ID/SET.jsonl.
+on:
+  push:
+    branches: [bench-speed-and-fixes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-new:
+    name: build the new CoGgg
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: kit
+      - name: Which ref
+        run: echo "NEW_REF=$(tr -d ' \n' < kit/bench/new-ref.txt)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.NEW_REF }}
+          path: new
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - name: Build
+        run: |
+          cd new
+          echo "R {\"new_ref\": \"$NEW_REF\", \"commit\": \"$(git rev-parse HEAD)\"}"
+          cargo build --release --locked -p coggg-shell
+          scripts/package-macos.sh . dist
+          ditto -c -k --keepParent dist/CoGgg.app ../coggg-new.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coggg-new
+          path: coggg-new.zip
+
+  bench:
+    name: ${{ matrix.set }}
+    needs: build-new
+    runs-on: macos-latest
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [speedometer, octane, jet1, jet2, jet3, motion, quick]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: coggg-new
+      - name: The browsers
+        run: |
+          ditto -x -k coggg-new.zip "$RUNNER_TEMP/new"
+          rm -rf "/Applications/CoGgg New.app"; ditto "$RUNNER_TEMP/new/CoGgg.app" "/Applications/CoGgg New.app"
+          mkdir -p "$RUNNER_TEMP/dmg" && cd "$RUNNER_TEMP/dmg"
+          base=https://github.com/theraghavraman/coggg/releases/download/v5.4.0
+          curl -fsSL --retry 3 -o coggg.dmg "$base/CoGgg-5.4.0-macos-universal.dmg"
+          want=$(curl -fsSL --retry 3 "$base/CoGgg-5.4.0-macos-universal.dmg.sha256" | cut -d' ' -f1)
+          echo "$want  coggg.dmg" | shasum -a 256 -c -
+          hdiutil attach coggg.dmg -mountpoint "$PWD/coggg" -nobrowse -readonly -quiet
+          rm -rf /Applications/CoGgg.app; ditto coggg/CoGgg.app /Applications/CoGgg.app
+          hdiutil detach "$PWD/coggg" -quiet
+          for a in CoGgg "CoGgg New"; do
+            echo "R {\"version\": \"$(defaults read "/Applications/$a.app/Contents/Info" CFBundleShortVersionString)\", \"app\": \"$a\", \"set\": \"${{ matrix.set }}\"}"
+          done
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; sw_vers
+          system_profiler SPDisplaysDataType
+      - name: The benchmarks
+        run: |
+          get() { git init -q "$1" && git -C "$1" fetch -q --depth 1 "https://github.com/$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
+          mkdir -p bench/www src && cd src
+          get Speedometer WebKit/Speedometer release/3.1
+          get JetStream WebKit/JetStream JetStream3.0
+          get mm WebKit/MotionMark motionmark-release-1.3.3
+          get octane chromium/octane master
+          get kraken mozilla/krakenbenchmark.mozilla.org HEAD
+          get css3test LeaVerou/css3test HEAD
+          get html5test niutech/html5test HEAD
+          git init -q wpt && cd wpt && git remote add origin https://github.com/web-platform-tests/wpt
+          git config remote.origin.promisor true; git config remote.origin.partialclonefilter blob:none
+          git sparse-checkout set --no-cone /acid/ /fonts/Ahem.ttf
+          git fetch -q --depth 1 --filter=blob:none origin master; git checkout -q FETCH_HEAD; cd ..
+          sed -i '' 's/@DATASCRIPT@//' kraken/sunspider-0.9.1/test-contents.js
+          cd ../bench/www
+          for n in Speedometer JetStream octane kraken css3test html5test; do ln -s ../../src/$n $n; done
+          ln -s ../../src/mm/MotionMark MotionMark; ln -s ../../src/wpt/acid/acid3 acid3; ln -s ../../src/wpt/fonts fonts
+          for n in Speedometer JetStream mm octane kraken wpt css3test html5test; do echo "$n $(git -C ../../src/$n log -1 --format='%h %cs')"; done
+      - name: Run
+        run: |
+          sudo mdutil -a -i off > /dev/null 2>&1 || true
+          python3 -u bench/bench.py "bench/${{ matrix.set }}.txt" 2>&1 | tee bench.log
+      - name: Keep the results on the branch bench-results
+        if: always()
+        run: |
+          [ -f bench/results.jsonl ] || exit 0
+          cp bench/results.jsonl "$RUNNER_TEMP/r.jsonl"; cp bench.log "$RUNNER_TEMP/r.log" || true
+          git config user.name "benchmarks"; git config user.email "actions@github.com"
+          for i in 1 2 3 4 5 6; do
+            rm -rf "$RUNNER_TEMP/out"
+            if git fetch -q --depth 1 origin bench-results; then git worktree add -q "$RUNNER_TEMP/out" FETCH_HEAD
+            else git worktree add -q --detach "$RUNNER_TEMP/out" && (cd "$RUNNER_TEMP/out" && git checkout -q --orphan tmp && git rm -rqf .); fi
+            d="$RUNNER_TEMP/out/runs/${{ github.run_id }}"; mkdir -p "$d"
+            cp "$RUNNER_TEMP/r.jsonl" "$d/${{ matrix.set }}.jsonl"; cp "$RUNNER_TEMP/r.log" "$d/${{ matrix.set }}.log" || true
+            (cd "$RUNNER_TEMP/out" && git add runs && git commit -qm "Results ${{ github.run_id }} ${{ matrix.set }}" && git push -q origin HEAD:refs/heads/bench-results) && exit 0
+            git worktree remove --force "$RUNNER_TEMP/out"; sleep $((i * 7))
+          done
+          exit 1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bench-${{ matrix.set }}
+          path: |
+            bench.log
+            bench/results.jsonl
