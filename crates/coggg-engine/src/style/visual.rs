@@ -78,7 +78,56 @@ pub const RARE: &[Property] = &[
     Property::OutlineStyle,
     Property::OutlineColor,
     Property::OutlineOffset,
+    Property::Cursor,
 ];
+
+/// The pointers a page may ask for with `cursor` (CSS UI 3), by the names
+/// the window's own cursors have. Pictures of its own (`url()`) a page can't
+/// show yet, so they aren't taken.
+pub const CURSORS: &[&str] = &[
+    "auto",
+    "default",
+    "none",
+    "context-menu",
+    "help",
+    "pointer",
+    "progress",
+    "wait",
+    "cell",
+    "crosshair",
+    "text",
+    "vertical-text",
+    "alias",
+    "copy",
+    "move",
+    "no-drop",
+    "not-allowed",
+    "grab",
+    "grabbing",
+    "e-resize",
+    "n-resize",
+    "ne-resize",
+    "nw-resize",
+    "s-resize",
+    "se-resize",
+    "sw-resize",
+    "w-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "col-resize",
+    "row-resize",
+    "all-scroll",
+    "zoom-in",
+    "zoom-out",
+];
+
+/// The pointer a box asks for: its place in [`CURSORS`], `None` for `auto`.
+pub fn cursor_of(st: &super::ComputedStyle) -> Option<usize> {
+    let t = st.drawn_text(Property::Cursor)?;
+    CURSORS.iter().position(|c| *c == t).filter(|i| *i > 0)
+}
 
 pub fn is_rare(p: Property) -> bool {
     // They are the last in the list of all properties.
@@ -2134,6 +2183,7 @@ pub fn canonical(p: Property, v: &str, raw: &str, em: Em) -> Option<String> {
         P::OutlineColor if v == "currentcolor" => Some(v.into()),
         P::OutlineColor => parse_color(v).map(color_css),
         P::OutlineOffset => px(v).map(format_px),
+        P::Cursor => words_of(v, CURSORS),
         P::ColumnSpan => words_of(v, &["none", "all"]),
         P::BreakBefore | P::BreakAfter => words_of(
             v,

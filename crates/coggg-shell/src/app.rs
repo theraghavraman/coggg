@@ -246,6 +246,52 @@ pub enum CursorKind {
     Default,
     Pointer,
     Text,
+    /// Another the page asked for with `cursor`: its place in
+    /// [`coggg_engine::style::visual::CURSORS`].
+    Css(u8),
+}
+
+impl CursorKind {
+    /// As a number, for what goes between processes.
+    pub fn code(self) -> u8 {
+        match self {
+            CursorKind::Default => 0,
+            CursorKind::Pointer => 1,
+            CursorKind::Text => 2,
+            CursorKind::Css(i) => 3u8.saturating_add(i),
+        }
+    }
+
+    pub fn from_code(c: u8) -> CursorKind {
+        match c {
+            0 => CursorKind::Default,
+            1 => CursorKind::Pointer,
+            2 => CursorKind::Text,
+            c => CursorKind::Css(c - 3),
+        }
+    }
+
+    /// Its name in CSS.
+    pub fn name(self) -> &'static str {
+        use coggg_engine::style::visual::CURSORS;
+        match self {
+            CursorKind::Default => "default",
+            CursorKind::Pointer => "pointer",
+            CursorKind::Text => "text",
+            CursorKind::Css(i) => CURSORS.get(i as usize).copied().unwrap_or("default"),
+        }
+    }
+
+    /// What `cursor` says for a box, `None` for `auto`.
+    fn of_style(st: &coggg_engine::style::ComputedStyle) -> Option<CursorKind> {
+        let i = coggg_engine::style::visual::cursor_of(st)?;
+        Some(match coggg_engine::style::visual::CURSORS[i] {
+            "default" => CursorKind::Default,
+            "pointer" => CursorKind::Pointer,
+            "text" => CursorKind::Text,
+            _ => CursorKind::Css(i as u8),
+        })
+    }
 }
 
 struct Loading {
@@ -3176,19 +3222,11 @@ impl BrowserApp {
 
     pub fn cursor(&self) -> CursorKind {
         if let Some(g) = &self.guest {
-            return match g.cursor {
-                1 => CursorKind::Pointer,
-                2 => CursorKind::Text,
-                _ => CursorKind::Default,
-            };
+            return CursorKind::from_code(g.cursor);
         }
         if let Some(r) = &self.remote {
             if self.menu.is_none() && self.over_room(self.mouse.0, self.mouse.1) {
-                return match r.cursor {
-                    1 => CursorKind::Pointer,
-                    2 => CursorKind::Text,
-                    _ => CursorKind::Default,
-                };
+                return CursorKind::from_code(r.cursor);
             }
         }
         let over_find_field =
@@ -3210,8 +3248,21 @@ impl BrowserApp {
         }
         let dragging_text = self.page_press.as_ref().is_some_and(|p| p.dragged);
         let over_address = self.within.is_none() && self.over_address(self.mouse);
+        // What the page asks for, over the page only.
+        let asked = (!self.inspect && self.hover_node.is_some())
+            .then(|| self.rendering.as_ref())
+            .flatten()
+            .and_then(|(_, r)| r.styles.get(self.hover_node?))
+            .and_then(CursorKind::of_style);
         if over_address || over_find_field || dragging_text {
             CursorKind::Text
+        } else if let Some(k) = asked.filter(|_| {
+            !over_find_button
+                && self.panel_hover.is_none()
+                && self.hover_button.is_none()
+                && self.hover_tab.is_none()
+        }) {
+            k
         } else if over_find_button
             || (self.hover_link.is_some() && !self.inspect)
             || self.panel_hover.is_some()

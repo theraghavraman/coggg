@@ -775,11 +775,7 @@ impl BrowserApp {
         let history = &self.nav.history;
         let news = FrameNews::State {
             loading: !self.is_here(),
-            cursor: match self.cursor() {
-                CursorKind::Default => 0,
-                CursorKind::Pointer => 1,
-                CursorKind::Text => 2,
-            },
+            cursor: self.cursor().code(),
             up: self.scroll_y > 0.5,
             down: self.scroll_y < max - 0.5,
             left: self.scroll_x > 0.5,

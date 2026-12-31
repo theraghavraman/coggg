@@ -21,7 +21,7 @@ use coggg_browser::{
     bundled::DEMO_URL, load_images_sync, load_page, load_page_for, parse_address, profile, Fetcher,
     ImageLimits, ImageLoader, Page,
 };
-use coggg_shell::app::{BrowserApp, CursorKind, HostCommand, Key, Mods};
+use coggg_shell::app::{BrowserApp, HostCommand, Key, Mods};
 use coggg_shell::canvas::Canvas;
 use coggg_shell::clipboard::SystemClipboard;
 use coggg_shell::headless;
@@ -1150,11 +1150,10 @@ impl Shell {
                     winit::dpi::LogicalSize::new(r.width.max(1.0), r.height.max(1.0)),
                 );
             }
-            let icon = match self.app.cursor() {
-                CursorKind::Default => CursorIcon::Default,
-                CursorKind::Pointer => CursorIcon::Pointer,
-                CursorKind::Text => CursorIcon::Text,
-            };
+            let kind = self.app.cursor();
+            // `cursor: none` hides it; the rest are the system's own.
+            w.window.set_cursor_visible(kind.name() != "none");
+            let icon = kind.name().parse().unwrap_or(CursorIcon::Default);
             w.window.set_cursor(icon);
             w.window.request_redraw();
         }

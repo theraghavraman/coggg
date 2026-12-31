@@ -256,6 +256,7 @@ properties! {
     OutlineStyle => "outline-style", inherited: false, initial: "none";
     OutlineColor => "outline-color", inherited: false, initial: "currentcolor";
     OutlineOffset => "outline-offset", inherited: false, initial: "0px";
+    Cursor => "cursor", inherited: true, initial: "auto";
 }
 
 /// `text-transform`.
@@ -4392,7 +4393,8 @@ fn copy_property(p: Property, cs: &mut ComputedStyle, from: &ComputedStyle) {
         | OutlineWidth
         | OutlineStyle
         | OutlineColor
-        | OutlineOffset => {
+        | OutlineOffset
+        | Cursor => {
             let v = from.drawn_text(p).map(str::to_string);
             cs.set_drawn(p, v);
         }

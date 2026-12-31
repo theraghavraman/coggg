@@ -410,3 +410,49 @@ fn clicking_a_linked_image_follows_the_link() {
         "coggg://demo/guide/about.html"
     );
 }
+
+#[test]
+fn the_pointer_is_the_one_the_page_asks_for() {
+    use coggg_shell::app::CursorKind;
+    let html = "<style>div { height: 60px } #w { cursor: wait } #g { cursor: grab } \
+        #p { cursor: default } #h { cursor: none }</style>\
+        <div id=w><span id=inw>busy</span></div><div id=g>hand</div>\
+        <a href=#x id=p>no hand here</a><div id=h>gone</div><p id=t>words</p>";
+    let all: String = url::form_urlencoded::byte_serialize(html.as_bytes()).collect();
+    let page = format!("data:text/html;charset=utf-8,{}", all.replace('+', "%20"));
+    let fetcher = Fetcher::new();
+    let mut app = BrowserApp::new();
+    app.set_size(800.0, 600.0);
+    app.navigate_to(url::Url::parse(&page).unwrap());
+    headless::settle(&mut app, &fetcher);
+    let mut over = |id: &str| {
+        let (x, y) = point_of(&mut app, id);
+        app.mouse_move(x, y);
+        app.cursor()
+    };
+    // `cursor` is inherited, and wins over a link's hand and text's beam.
+    assert_eq!(over("inw").name(), "wait");
+    assert_eq!(over("g").name(), "grab");
+    assert_eq!(over("p"), CursorKind::Default);
+    assert_eq!(over("h").name(), "none");
+    assert_eq!(over("t"), CursorKind::Text);
+    // What goes between processes comes back the same.
+    for k in [
+        CursorKind::Default,
+        CursorKind::Pointer,
+        CursorKind::Text,
+        CursorKind::Css(17),
+    ] {
+        assert_eq!(CursorKind::from_code(k.code()), k);
+    }
+    // Every name is one the window knows.
+    for name in coggg_engine::style::visual::CURSORS
+        .iter()
+        .filter(|n| **n != "auto")
+    {
+        assert!(
+            name.parse::<winit::window::CursorIcon>().is_ok() || *name == "none",
+            "{name}"
+        );
+    }
+}

@@ -8,9 +8,7 @@ use super::watch::{self, End};
 use super::{command, load, mouse, FrameNews, FromRoom, Spot, ToRoom};
 use crate::app::guests::GuestWish;
 use crate::app::room_mode::{RoomOut, TabSummary};
-use crate::app::{
-    BrowserApp, Button, CursorKind, FontJob, Key, Mods, ScriptFetchJob, ScriptFile, ScriptJob,
-};
+use crate::app::{BrowserApp, Button, FontJob, Key, Mods, ScriptFetchJob, ScriptFile, ScriptJob};
 use crate::canvas::Canvas;
 use crate::clipboard::{Clipboard, SharedClipboard};
 use crate::mail::Waiting;
@@ -1507,11 +1505,7 @@ impl Room {
 
     /// Tell the window about each tab whose state changed.
     fn report(&mut self) {
-        let cursor = match self.app.cursor() {
-            CursorKind::Default => 0,
-            CursorKind::Pointer => 1,
-            CursorKind::Text => 2,
-        };
+        let cursor = self.app.cursor().code();
         let active = self.app.active_tab();
         let typing = self.app.text_area().or_else(|| {
             let typing = self.app.page_takes_text();

@@ -339,3 +339,15 @@ fn outlines_are_drawn_around_the_box_and_take_no_room() {
         without.render(400.0, &FixedMeasurer).layout.height
     );
 }
+
+#[test]
+fn cursor_is_inherited_and_takes_the_window_s_own_pointers_only() {
+    let s = doc(r#"<div id=a style="cursor: zoom-in"><span id=b>x</span></div><p id=c>y</p>"#);
+    let st = |i| s.styles.get(id(&s, i)).unwrap();
+    assert_eq!(computed_text(Property::Cursor, st("b")), "zoom-in");
+    assert_eq!(computed_text(Property::Cursor, st("c")), "auto");
+    assert!(coggg_engine::style::accepts("cursor", "nwse-resize"));
+    // Pictures of a page's own aren't shown yet, so they aren't taken.
+    assert!(!coggg_engine::style::accepts("cursor", "url(a.png), auto"));
+    assert!(!coggg_engine::style::accepts("cursor", "hand"));
+}
