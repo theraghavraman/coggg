@@ -183,3 +183,35 @@ fn older_and_smaller_things() {
         ),
     ]);
 }
+
+#[test]
+fn numbers_stored_in_a_hot_loop_stay_right() {
+    // JetStream's stanford-crypto-aes never finished on arm64: machine code
+    // that stored a number into a growing array left a stale copy of it,
+    // and sjcl's AES tables came out wrong (coggg-js 0.6.1).
+    check(&[(
+        "function counting() {
+           var k = [];
+           for (var i = 0; i < 256; i++) k[i] = (i * 167 + 13) & 255;
+           k[5] = 0;
+           var g = 0, s = 0, m, e, n, d = [];
+           for (var i = 0; i < 3000; i++) {
+             m = g ^ g << 1; s = (s + m) & 0xffffff; d[m & 255] = i;
+             n = 16843008 * m; e = 0; while (4 > e) e++; g = k[g & 255] || 1;
+           }
+           return s;
+         }
+         function sbox() {
+           var c = [], h = [], k = [], e, f, g, l, m;
+           for (e = 0; 0x100 > e; e++) k[(h[e] = e << 1 ^ 283 * (e >> 7)) ^ e] = e;
+           for (f = g = 0; !c[f]; f ^= l || 1, g = k[g] || 1) {
+             m = g ^ g << 1 ^ g << 2 ^ g << 3 ^ g << 4; m = m >> 8 ^ m & 255 ^ 99;
+             c[f] = m; l = h[f];
+             for (e = 0; 4 > e; e++);
+           }
+           return c.slice(0, 16).join(' ');
+         }
+         return [counting(), sbox()]",
+        "[766740,\"99 124 119 123 242 107 111 197 48 1 103 43 254 215 171 118\"]",
+    )]);
+}
