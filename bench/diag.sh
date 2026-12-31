@@ -6,9 +6,17 @@ URL=${DIAG_URL:-https://en.wikipedia.org/wiki/India}
 for app in "CoGgg New" CoGgg; do
   prof=$(mktemp -d); exe="/Applications/$app.app/Contents/MacOS/coggg"
   "$exe" --profile "$prof" "$URL" > "$prof.out" 2>&1 & sleep 60
-  pids=$(pgrep -f "$prof"); echo "== $app: processes $(echo $pids | wc -w)"
+  # The page runs in processes of their own: the children of ours too.
+  pids=$(pgrep -f "$prof")
+  for _ in 1 2 3; do
+    for p in $pids; do pids="$pids $(pgrep -P "$p")"; done
+    pids=$(echo $pids | tr ' ' '\n' | sort -u | tr '\n' ' ')
+  done
+  echo "== $app: processes $(echo $pids | wc -w)"
   ps -o pid=,pcpu=,rss=,command= -p $(echo $pids | tr ' ' ',') | cut -c1-160
-  for p in $pids; do
+  # The two busiest are sampled.
+  busy=$(ps -o pid=,pcpu= -p $(echo $pids | tr ' ' ',') | sort -k2 -rn | head -2 | awk '{print $1}')
+  for p in $busy; do
     echo "== $app: sample of $p"
     sample "$p" 10 -mayDie -file "$prof.$p.txt" > /dev/null 2>&1
     # The heaviest stacks, by what the samples count.
