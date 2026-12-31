@@ -1,0 +1,2 @@
+--shell bench/shell/aes.js
+--no-jit --shell bench/shell/aes.js

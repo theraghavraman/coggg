@@ -1,0 +1,43 @@
+name: Engine on arm64
+
+# CoGgg JS's own shell (cjs) on 64-bit ARM, where the machine code is a64 as on
+# Apple silicon: runs bench/shell/jobs.txt against JetStream's files.
+on:
+  push:
+    branches: [bench-speed-and-fixes]
+    paths: [bench/shell/**, .github/workflows/shell-a64.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: kit
+      - name: Which ref
+        run: echo "JS_REF=$(tr -d ' \n' < kit/bench/shell/js-ref.txt)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          repository: theraghavraman/coggg-js
+          ref: ${{ env.JS_REF }}
+          path: js
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - name: Build
+        run: cd js && git log -1 --format='%H %s' && cargo build --release --locked --bin cjs
+      - name: JetStream
+        run: |
+          git init -q kit/JetStream && git -C kit/JetStream fetch -q --depth 1 https://github.com/WebKit/JetStream JetStream3.0 && git -C kit/JetStream checkout -q FETCH_HEAD
+      - name: Run
+        run: CJS="$PWD/js/target/release/cjs" kit/bench/shell/run.sh kit kit/bench/shell/jobs.txt
