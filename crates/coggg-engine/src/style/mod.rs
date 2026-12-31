@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+pub mod counters;
 pub mod effects;
 pub mod hints;
 mod motion;
@@ -1114,7 +1115,45 @@ pub enum ListStyle {
     /// The triangle of a `<summary>`.
     DisclosureOpen,
     DisclosureClosed,
+    /// One of the other ready-made counter styles, by its place in `counters`.
+    Counter(u8),
     None,
+}
+
+impl ListStyle {
+    pub fn read(v: &str) -> Option<ListStyle> {
+        Some(match v {
+            "disclosure-open" => ListStyle::DisclosureOpen,
+            "disclosure-closed" => ListStyle::DisclosureClosed,
+            "disc" => ListStyle::Disc,
+            "circle" => ListStyle::Circle,
+            "square" => ListStyle::Square,
+            "decimal" | "decimal-leading-zero" => ListStyle::Decimal,
+            "lower-alpha" | "lower-latin" => ListStyle::LowerAlpha,
+            "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
+            "lower-roman" => ListStyle::LowerRoman,
+            "upper-roman" => ListStyle::UpperRoman,
+            "none" => ListStyle::None,
+            _ => ListStyle::Counter(counters::find(v)?),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ListStyle::Disc => "disc",
+            ListStyle::Circle => "circle",
+            ListStyle::Square => "square",
+            ListStyle::Decimal => "decimal",
+            ListStyle::LowerAlpha => "lower-alpha",
+            ListStyle::UpperAlpha => "upper-alpha",
+            ListStyle::LowerRoman => "lower-roman",
+            ListStyle::UpperRoman => "upper-roman",
+            ListStyle::DisclosureOpen => "disclosure-open",
+            ListStyle::DisclosureClosed => "disclosure-closed",
+            ListStyle::Counter(i) => counters::name(i),
+            ListStyle::None => "none",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4862,22 +4901,10 @@ fn apply_value(
             "outside" => cs.list_style_inside = false,
             _ => return false,
         },
-        ListStyleType => {
-            cs.list_style_type = match v.as_str() {
-                "disclosure-open" => ListStyle::DisclosureOpen,
-                "disclosure-closed" => ListStyle::DisclosureClosed,
-                "disc" => ListStyle::Disc,
-                "circle" => ListStyle::Circle,
-                "square" => ListStyle::Square,
-                "decimal" | "decimal-leading-zero" => ListStyle::Decimal,
-                "lower-alpha" | "lower-latin" => ListStyle::LowerAlpha,
-                "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
-                "lower-roman" => ListStyle::LowerRoman,
-                "upper-roman" => ListStyle::UpperRoman,
-                "none" => ListStyle::None,
-                _ => return false,
-            };
-        }
+        ListStyleType => match ListStyle::read(v.as_str()) {
+            Some(t) => cs.list_style_type = t,
+            None => return false,
+        },
         Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight | FlexBasis => {
             let none = matches!(prop, MaxWidth | MaxHeight);
             let s = match v.as_str() {
@@ -5908,7 +5935,7 @@ pub fn computed_text(prop: Property, cs: &ComputedStyle) -> String {
             Cuts::Anywhere => "anywhere",
         }
         .to_string(),
-        ListStyleType => format!("{:?}", cs.list_style_type).to_ascii_lowercase(),
+        ListStyleType => cs.list_style_type.name().to_string(),
         ListStylePosition => if cs.list_style_inside {
             "inside"
         } else {

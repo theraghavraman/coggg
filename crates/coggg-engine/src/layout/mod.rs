@@ -3556,6 +3556,7 @@ fn marker_text(ctx: &Ctx, node: NodeId) -> (String, f32) {
         ListStyle::UpperRoman => format!("{}.", roman(n).to_uppercase()),
         ListStyle::DisclosureOpen => "▾".to_string(),
         ListStyle::DisclosureClosed => "▸".to_string(),
+        ListStyle::Counter(i) => crate::style::counters::marker(i, n),
         ListStyle::None => String::new(),
     };
     (text, ctx.font(node).size * 0.5)

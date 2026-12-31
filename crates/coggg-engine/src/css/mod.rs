@@ -2319,29 +2319,13 @@ pub fn expand_shorthand(mut d: Declaration) -> Vec<Declaration> {
             ]
         }
         "list-style" => {
-            let types = [
-                "disc",
-                "circle",
-                "square",
-                "decimal",
-                "lower-alpha",
-                "upper-alpha",
-                "lower-latin",
-                "upper-latin",
-                "lower-roman",
-                "upper-roman",
-                "none",
-                "decimal-leading-zero",
-                "disclosure-open",
-                "disclosure-closed",
-            ];
             let found = if keyword {
                 Some(d.value.clone())
             } else {
                 parts
                     .iter()
                     .map(|p| p.to_ascii_lowercase())
-                    .find(|p| types.contains(&p.as_str()))
+                    .find(|p| crate::style::ListStyle::read(p).is_some())
             };
             let inside = parts.iter().any(|p| p.eq_ignore_ascii_case("inside"));
             vec![

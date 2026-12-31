@@ -179,6 +179,20 @@ fn list_markers() {
 }
 
 #[test]
+fn lists_number_in_the_ready_made_counter_styles() {
+    let (s, r) = render(
+        "<ol start=11 style='list-style: inside hebrew'><li id=a>x</li></ol>\
+         <ol start=12 style='list-style-type: trad-chinese-informal'><li id=b>y</li></ol>\
+         <ul style='list-style-type: klingon'><li id=c>z</li></ul>",
+        400.0,
+    );
+    assert_eq!(boxed(&r, &s, "a").marker.as_ref().unwrap().text, "יא.");
+    assert_eq!(boxed(&r, &s, "b").marker.as_ref().unwrap().text, "十二、");
+    // A style CoGgg doesn't know leaves the list as it was.
+    assert_eq!(boxed(&r, &s, "c").marker.as_ref().unwrap().text, "•");
+}
+
+#[test]
 fn text_align_center_and_right() {
     let html = "<style>body{margin:0} p{margin:0} #c{text-align:center} #r{text-align:right}</style><p id=c>abcd</p><p id=r>abcd</p>";
     let (s, r) = render(html, 100.0);
