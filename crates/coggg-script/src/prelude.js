@@ -389,7 +389,9 @@
       }
     }
     if (capture !== true) {
-      const fn = target["on" + ev.type];
+      // `in` first: a name that isn't there would be looked for among the
+      // named elements of a document or form, through the whole page.
+      const on = "on" + ev.type, fn = on in target ? target[on] : undefined;
       if (typeof fn === "function") {
         // `window.onerror` is told in words.
         if (target === G && ev.type === "error" && ev.lineno !== undefined) {
@@ -2786,7 +2788,7 @@
   });
   // `scroll` and `resize` on the window (`scroll` comes up from the document).
   const windowTargets = (type) => type === "scroll" ? [document, G] : [G];
-  const isHeard = (t, type) => { const entry = listeners.get(keyOf(t)); return !!(entry && entry[type] && entry[type].length) || typeof t["on" + type] === "function"; };
+  const isHeard = (t, type) => { const entry = listeners.get(keyOf(t)); return !!(entry && entry[type] && entry[type].length) || ("on" + type in t && typeof t["on" + type] === "function"); };
   hidden("__coggg_windowListens", (type) => foreign.has(type) || more.listens(type) || windowTargets(type).some((t) => isHeard(t, type) || (type === "scroll" && isHeard(t, "scrollend"))));
   // Boxes in the page were scrolled.
   telling("__coggg_scrolled", (ids) => { more.moved("scroll"); measure.scrolled(ids); });
@@ -2806,7 +2808,7 @@
   hidden("__coggg_listens", (id, type) => {
     if (foreign.has(type) || awaited.has(id) || nat.getAttr(id, "on" + type) !== null) return true;
     const el = wrap(id), entry = listeners.get(keyOf(el));
-    return !!(entry && entry[type] && entry[type].length) || typeof el["on" + type] === "function";
+    return !!(entry && entry[type] && entry[type].length) || ("on" + type in el && typeof el["on" + type] === "function");
   });
   hidden("__coggg_hasListeners", () => listenerCount > 0);
   telling("__coggg_fetchPart", net.arrived);

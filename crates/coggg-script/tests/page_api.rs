@@ -411,3 +411,18 @@ fn a_typed_value_is_not_the_value_attribute() {
         "false test true first typed",
     );
 }
+
+#[test]
+fn an_event_does_not_look_for_named_elements_on_its_way() {
+    let mut p = Page::new("<form id=f><input id=i></form><img name=onbang>");
+    // Custom events have no handler property: `document.onbang` is the
+    // image, and is no handler. Known handlers still run.
+    p.is(
+        "const i = document.getElementById('i'); let l = [];
+         document.getElementById('f').onclick = () => l.push('click');
+         i.dispatchEvent(new CustomEvent('bang', { bubbles: true }));
+         i.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+         l.push(typeof document.onbang); l.join(' ')",
+        "click object",
+    );
+}
