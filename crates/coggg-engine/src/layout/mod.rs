@@ -1502,8 +1502,14 @@ impl Ctx<'_> {
         }
     }
 
+    /// The style of an element that has a box. One that has none (a node
+    /// the cascade didn't reach, such as one a script moved meanwhile) is
+    /// laid out with the initial values rather than ending the page.
     pub fn style(&self, n: NodeId) -> &ComputedStyle {
-        self.styles.get(n).expect("element has a computed style")
+        match self.styles.get(n) {
+            Some(s) => s,
+            None => crate::style::unstyled(),
+        }
     }
 
     /// Space left by floats for a line `h` tall at `y` in a container from
@@ -1786,11 +1792,21 @@ fn holds_flow(ctx: &Ctx, node: NodeId, st: &ComputedStyle) -> bool {
     if !matches!(st.overflow(), Overflow::Hidden | Overflow::Scroll) {
         return false;
     }
+    // Only the <body> right inside the root element hands its overflow to the
+    // window; one elsewhere (in a shadow tree, say) is an element like others,
+    // and what it is in may have no style at all.
     let html = match ctx.doc.tag(node) {
-        Some("body") => ctx.doc.parent(node),
+        Some("body") => ctx
+            .doc
+            .parent(node)
+            .filter(|h| Some(*h) == ctx.doc.document_element()),
         _ => None,
     };
-    html.is_none_or(|h| ctx.style(h).overflow() != Overflow::Visible)
+    html.is_none_or(|h| {
+        ctx.styles
+            .get(h)
+            .is_none_or(|s| s.overflow() != Overflow::Visible)
+    })
 }
 
 /// Whether the content of a block can be elsewhere than at its top: that of

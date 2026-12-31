@@ -575,7 +575,7 @@ fn paint_image(
     let Some(text) = &info.fallback_text else {
         return;
     };
-    let st = styles.get(node).expect("styled");
+    let st = styles.get(node).unwrap_or(crate::style::unstyled());
     let edge = Color::rgb(0xb0, 0xb7, 0xc3);
     for rect in [
         Rect::new(content.x, content.y, content.width, 1.0),
@@ -1138,7 +1138,7 @@ impl Painter<'_> {
     ) {
         let mut child_clip = clip;
         if let Some(node) = b.node {
-            let st = self.styles.get(node).expect("styled");
+            let st = self.styles.get(node).unwrap_or(crate::style::unstyled());
             // Its picture may still be on its way.
             let waits = st.background_image.is_some() || st.background_mask().is_some();
             if waits || self.doc.tag(node).is_some_and(crate::layout::is_replaced) {

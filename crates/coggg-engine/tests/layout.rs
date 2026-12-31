@@ -321,3 +321,33 @@ fn margins_come_out_of_blocks() {
         &[("a", 0.0, 30.0), ("b", 30.0, 10.0)],
     );
 }
+
+/// 5.3.0 ended a page that had a `<body>` with `overflow: hidden` in a shadow
+/// tree: what it is in, the shadow root, has no style.
+#[test]
+fn a_body_in_a_shadow_tree_is_laid_out_like_any_element() {
+    use coggg_engine::dom::{ElementData, NodeData, Ns};
+    use coggg_engine::shadow::Shadow;
+    let mut s = StyledDocument::from_html("<div id=h></div><p id=after>after</p>");
+    let host = id(&s, "h");
+    let root = s.doc.attach_shadow(
+        host,
+        Shadow {
+            open: true,
+            ..Default::default()
+        },
+    );
+    for overflow in ["hidden", "scroll", "clip"] {
+        let body = s.doc.create(NodeData::Element(ElementData {
+            tag: "body".into(),
+            attrs: vec![("style".into(), format!("overflow: {overflow}"))],
+            ns: Ns::Html,
+        }));
+        let text = s.doc.create(NodeData::Text("inside".into()));
+        s.doc.append(body, text);
+        s.doc.append(root, body);
+    }
+    s.restyle();
+    let r = s.render(400.0, &FixedMeasurer);
+    assert!(r.layout.find(id(&s, "after")).is_some());
+}

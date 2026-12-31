@@ -2569,6 +2569,14 @@ pub(crate) fn cascade(
     }
 }
 
+/// The initial values, for a node that has a box but no style of its own:
+/// it is laid out and painted with these rather than ending the page.
+pub fn unstyled() -> &'static ComputedStyle {
+    static INITIAL: std::sync::LazyLock<ComputedStyle> =
+        std::sync::LazyLock::new(ComputedStyle::initial);
+    &INITIAL
+}
+
 /// Elements that went away took their animations along.
 fn leave_gone(doc: &Document, nodes: &[Option<Arc<NodeStyle>>]) {
     let mut moving = doc.motion.lock();
