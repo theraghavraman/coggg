@@ -241,3 +241,17 @@ fn bundled_responsive_demo_switches_direction() {
         );
     }
 }
+
+#[test]
+fn color_bits_monochrome_and_palette_are_those_of_a_color_screen() {
+    let yes = |q: &str| parse_media_query_list(q).iter().any(|q| q.matches(1000.0));
+    assert!(yes("all and (min-color: 0)"));
+    assert!(yes("(min-color: 1), (min-monochrome: 1)"));
+    assert!(yes(
+        "(color: 8) and (monochrome: 0) and (max-color-index: 0)"
+    ));
+    assert!(!yes("(max-color: 0)"));
+    assert!(!yes("(min-monochrome: 1)"));
+    assert!(!yes("(min-color: -1)"));
+    assert!(!yes("(min-color: bogus)"));
+}

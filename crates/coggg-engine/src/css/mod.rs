@@ -753,6 +753,24 @@ fn fixed_media_feature(name: &str, value: Option<&str>) -> Option<bool> {
         },
         ("hover" | "any-hover" | "pointer" | "any-pointer" | "color", None) => true,
         ("display-mode", Some(v)) => v == "browser",
+        // Eight bits a color component, no gray-only screen, no palette.
+        (
+            "color" | "min-color" | "max-color" | "monochrome" | "min-monochrome"
+            | "max-monochrome" | "color-index" | "min-color-index" | "max-color-index",
+            Some(v),
+        ) => {
+            let n: i64 = v.trim().parse().ok().filter(|n| *n >= 0)?;
+            let has = if name.ends_with("-color") || name == "color" {
+                8
+            } else {
+                0
+            };
+            match name.split_once('-').map(|(p, _)| p) {
+                Some("min") => has >= n,
+                Some("max") => has <= n,
+                _ => has == n,
+            }
+        }
         // One dot of a picture to a CSS pixel.
         ("-webkit-min-device-pixel-ratio" | "min-resolution", Some(v)) => dots(v)? <= 1.0,
         ("-webkit-max-device-pixel-ratio" | "max-resolution", Some(v)) => dots(v)? >= 1.0,
