@@ -1809,20 +1809,33 @@ fn apply_visibility_and_opacity(
     if !faint {
         return items.retain(seen);
     }
-    let mut cache: HashMap<NodeId, f32> = HashMap::new();
+    // How faint each node is, worked out once for each: from the nearest
+    // one known on the way up, then down again.
+    let mut cache: Vec<f32> = vec![f32::NAN; doc.nodes.len()];
+    let mut chain = Vec::new();
     let mut opacity = |n: NodeId| -> f32 {
-        if let Some(v) = cache.get(&n) {
-            return *v;
+        let known = |c: &[f32], e: NodeId| c.get(e.0).copied().filter(|v| !v.is_nan());
+        if let Some(v) = known(&cache, n) {
+            return v;
         }
         let mut f = 1.0;
         let mut cur = Some(n);
         while let Some(e) = cur {
+            if let Some(v) = known(&cache, e) {
+                f = v;
+                break;
+            }
+            chain.push(e);
+            cur = doc.flat_parent(e);
+        }
+        while let Some(e) = chain.pop() {
             if let Some(st) = styles.get(e).filter(|_| !grouped.contains(&e)) {
                 f *= st.opacity;
             }
-            cur = doc.flat_parent(e);
+            if let Some(c) = cache.get_mut(e.0) {
+                *c = f;
+            }
         }
-        cache.insert(n, f);
         f
     };
     items.retain(|it| {

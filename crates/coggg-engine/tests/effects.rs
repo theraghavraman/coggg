@@ -351,3 +351,24 @@ fn cursor_is_inherited_and_takes_the_window_s_own_pointers_only() {
     assert!(!coggg_engine::style::accepts("cursor", "url(a.png), auto"));
     assert!(!coggg_engine::style::accepts("cursor", "hand"));
 }
+
+#[test]
+fn opacity_multiplies_down_a_deep_tree() {
+    let mut inner = String::from("<p id=d style='opacity: .5'>deep</p><p>near</p>");
+    for _ in 0..30 {
+        inner = format!("<div>{inner}</div>");
+    }
+    let s = doc(&format!(
+        "<style>p {{ color: rgb(0,0,0) }}</style><div style='opacity: .5'>{inner}</div><p>plain</p>"
+    ));
+    let r = s.render(400.0, &FixedMeasurer);
+    let alpha = |w: &str| {
+        r.display.items.iter().find_map(|i| match &i.paint {
+            Paint::Text { text, color, .. } if text.contains(w) => Some(color.a),
+            _ => None,
+        })
+    };
+    assert_eq!(alpha("deep"), Some(64));
+    assert_eq!(alpha("near"), Some(128));
+    assert_eq!(alpha("plain"), Some(255));
+}
