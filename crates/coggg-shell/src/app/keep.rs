@@ -284,7 +284,10 @@ impl BrowserApp {
                     canvas.take_back(own);
                 }
                 self.drawn_parts = parts.iter().map(area).sum::<i64>() as u64;
-                if coggg_engine::checks_quick() {
+                // A film or a page in a frame may show its next picture
+                // between the two drawings, so only what stays still is
+                // compared.
+                if coggg_engine::checks_quick() && !is_live(&seen.items) {
                     self.draw_whole(canvas, &seen, brush);
                     check(&k.pixmap, &canvas.pixmap, at, &parts);
                 }
@@ -432,5 +435,24 @@ fn check(kept: &Pixmap, all: &Pixmap, at: (i32, i32), parts: &[Part]) {
                 "quick drawing differs at {x}, {y}: {a:?} instead of {b:?}, parts {parts:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coggg_engine::display::{DisplayItem, Paint};
+
+    #[test]
+    fn a_film_or_a_frame_counts_as_live_and_a_box_does_not() {
+        let item = |paint| DisplayItem {
+            node: None,
+            paint,
+            clip: None,
+        };
+        let rect = Rect::new(0.0, 0.0, 320.0, 180.0);
+        assert!(is_live(&[item(Paint::Frame { rect })]));
+        assert!(is_live(&[item(Paint::Controls { rect })]));
+        assert!(!is_live(&[]));
     }
 }
