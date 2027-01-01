@@ -919,7 +919,7 @@ version = "5.4.0"
 [[package]]
 name = "coggg-js"
 version = "0.6.0"
-source = "git+https://github.com/theraghavraman/coggg-js?branch=speed-and-fixes#bbff9595f6887b8d94c0107a20126cbaab63f7b8"
+source = "git+https://github.com/theraghavraman/coggg-js?branch=main#bbff9595f6887b8d94c0107a20126cbaab63f7b8"
 
 [[package]]
 name = "coggg-media"
