@@ -16,6 +16,9 @@ on:
       new:
         description: coggg-js commit or branch to measure
         default: speed-2
+      repeat:
+        description: 'Octane files to run 10 times with "new" before the rounds, to catch a crash (e.g. "mandreel.js")'
+        default: ''
       systems:
         description: 'JSON list of runners'
         default: '["ubuntu-24.04-arm", "macos-latest"]'
@@ -58,6 +61,18 @@ jobs:
       - name: Octane
         run: |
           git init -q kit/octane && git -C kit/octane fetch -q --depth 1 https://github.com/chromium/octane master && git -C kit/octane checkout -q FETCH_HEAD
+      - name: Repeat
+        if: ${{ inputs.repeat != '' }}
+        run: |
+          cp kit/bench/shell/compare/one.js kit/octane/one.js
+          cd kit/octane
+          for i in $(seq 10); do
+            for f in ${{ inputs.repeat }}; do
+              RUST_BACKTRACE=1 ../../new/target/release/cjs --shell one.js x $f > out.txt 2>&1; c=$?
+              echo "== $i $f exit $c: $(grep -E 'Score|panicked' out.txt | tr '\n' ' ')"
+              [ $c = 0 ] || tail -n 30 out.txt
+            done
+          done
       - name: Run
         run: |
           # One Octane run first, thrown away: on macOS the first runs came out slower
@@ -69,8 +84,8 @@ jobs:
             if [ $round = 2 ]; then order="new old"; else order="old new"; fi
             for v in $order; do
               echo "### round $round $v"
-              CJS="$PWD/$v/target/release/cjs" kit/bench/shell/run.sh kit kit/bench/shell/compare/jobs.txt \
-                | grep -E "^== |^total|^Score|^[A-Za-z0-9]+: [0-9]+$" | tee out/$v-$round.txt
+              RUST_BACKTRACE=1 CJS="$PWD/$v/target/release/cjs" kit/bench/shell/run.sh kit kit/bench/shell/compare/jobs.txt \
+                | grep -E "^== |^total|^Score|^[A-Za-z0-9]+: [0-9]+$|panicked|^thread|Error" | tee out/$v-$round.txt
             done
           done
       - name: Middle of three rounds
