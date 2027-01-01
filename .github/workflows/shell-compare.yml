@@ -19,6 +19,9 @@ on:
       repeat:
         description: 'Octane files to run 10 times with "new" before the rounds, to catch a crash (e.g. "mandreel.js")'
         default: ''
+      times:
+        description: 'How many times to repeat'
+        default: '10'
       systems:
         description: 'JSON list of runners'
         default: '["ubuntu-24.04-arm", "macos-latest"]'
@@ -66,11 +69,12 @@ jobs:
         run: |
           cp kit/bench/shell/compare/one.js kit/octane/one.js
           cd kit/octane
-          for i in $(seq 10); do
+          for i in $(seq ${{ inputs.times || 10 }}); do
             for f in ${{ inputs.repeat }}; do
-              RUST_BACKTRACE=1 ../../new/target/release/cjs --shell one.js x $f > out.txt 2>&1; c=$?
+              if [ $f = run.js ]; then set -- run.js; else set -- one.js x $f; fi
+              RUST_BACKTRACE=1 ../../new/target/release/cjs --shell "$@" > out.txt 2>&1; c=$?
               echo "== $i $f exit $c: $(grep -E 'Score|panicked' out.txt | tr '\n' ' ')"
-              [ $c = 0 ] || tail -n 30 out.txt
+              [ $c = 0 ] || { grep -n -A4 -E "panicked|^Error|rror:" out.txt | head -40; tail -n 5 out.txt; }
             done
           done
       - name: Run
