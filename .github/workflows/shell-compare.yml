@@ -50,9 +50,18 @@ jobs:
           git init -q kit/octane && git -C kit/octane fetch -q --depth 1 https://github.com/chromium/octane master && git -C kit/octane checkout -q FETCH_HEAD
       - name: Run
         run: |
+          # One Octane run first, thrown away: on macOS the first runs came out slower
+          # whichever version it was (the same commit as "old" and "new" gave +10% to
+          # whichever ran second). Then three rounds, in turns old-new, new-old, old-new.
+          (cd kit/octane && "$PWD/../../old/target/release/cjs" --shell run.js > /dev/null 2>&1 || true)
+          mkdir -p out
           for round in 1 2 3; do
-            for v in old new; do
+            if [ $round = 2 ]; then order="new old"; else order="old new"; fi
+            for v in $order; do
               echo "### round $round $v"
-              CJS="$PWD/$v/target/release/cjs" kit/bench/shell/run.sh kit kit/bench/shell/compare/jobs.txt | grep -E "^== |^total|^Score|^[A-Za-z0-9]+: [0-9]+$"
+              CJS="$PWD/$v/target/release/cjs" kit/bench/shell/run.sh kit kit/bench/shell/compare/jobs.txt \
+                | grep -E "^== |^total|^Score|^[A-Za-z0-9]+: [0-9]+$" | tee out/$v-$round.txt
             done
           done
+      - name: Middle of three rounds
+        run: python3 kit/bench/shell/compare/summary.py out | tee -a "$GITHUB_STEP_SUMMARY"
