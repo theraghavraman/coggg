@@ -9,6 +9,16 @@ on:
     branches: [bench-speed-2]
     paths: [bench/shell/compare/**, .github/workflows/shell-compare.yml]
   workflow_dispatch:
+    inputs:
+      old:
+        description: coggg-js commit or branch to compare against
+        default: bbff9595f6887b8d94c0107a20126cbaab63f7b8
+      new:
+        description: coggg-js commit or branch to measure
+        default: speed-2
+      systems:
+        description: 'JSON list of runners'
+        default: '["ubuntu-24.04-arm", "macos-latest"]'
 
 permissions:
   contents: read
@@ -21,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-latest]
+        os: ${{ fromJSON(inputs.systems || '["ubuntu-24.04-arm", "macos-latest"]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -29,12 +39,12 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: theraghavraman/coggg-js
-          ref: bbff9595f6887b8d94c0107a20126cbaab63f7b8
+          ref: ${{ inputs.old || 'bbff9595f6887b8d94c0107a20126cbaab63f7b8' }}
           path: old
       - uses: actions/checkout@v5
         with:
           repository: theraghavraman/coggg-js
-          ref: speed-2
+          ref: ${{ inputs.new || 'speed-2' }}
           path: new
       - uses: dtolnay/rust-toolchain@stable
         with:
