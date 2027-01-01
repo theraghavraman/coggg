@@ -1,0 +1,60 @@
+# Where CoGgg JS spends its time in machine code, on a GitHub runner: builds cjs
+# with its stats feature (which dumps the machine code it makes), samples one or
+# more Octane benchmarks with perf, and prints the hottest instructions with the
+# code around them (bench/shell/compare/hot.py).
+name: shell profile
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'CoGgg JS branch or commit'
+        default: 'speed-2'
+      files:
+        description: 'Octane files, e.g. "richards.js deltablue.js"'
+        default: 'richards.js'
+      system:
+        description: 'Runner (Linux only: perf)'
+        default: 'ubuntu-24.04-arm'
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    runs-on: ${{ inputs.system }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: kit
+      - uses: actions/checkout@v5
+        with:
+          repository: theraghavraman/coggg-js
+          ref: ${{ inputs.ref }}
+          path: js
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.0"
+      - name: Build
+        run: cd js && git log -1 --format="%H %s" && cargo build --release --locked --bin cjs --features stats
+      - name: Octane
+        run: |
+          git init -q kit/octane && git -C kit/octane fetch -q --depth 1 https://github.com/chromium/octane master && git -C kit/octane checkout -q FETCH_HEAD
+          cp kit/bench/shell/compare/one.js kit/octane/one.js
+      - name: perf
+        run: |
+          sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) > /dev/null || sudo apt-get install -y -q linux-tools-generic > /dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.kptr_restrict=0
+      - name: Profile
+        run: |
+          arch=$(uname -m | sed 's/aarch64/arm/')
+          PERF=$(ls /usr/lib/linux-tools/*/perf | head -1)
+          for f in ${{ inputs.files }}; do
+            d=$PWD/out/$f; mkdir -p $d/asm
+            (cd kit/octane && CJS_ASM=$d/asm $PERF record -q -e cpu-clock -c 100000 -o $d/p.data ../../js/target/release/cjs --shell one.js x $f | grep -v "^interpreted\|^asked")
+            $PERF script -i $d/p.data -F ip 2>/dev/null | sort | uniq -c | sort -rn > $d/ips.txt
+            echo "===== $f"
+            python3 kit/bench/shell/compare/hot.py $d $arch
+          done
