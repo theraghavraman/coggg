@@ -2218,7 +2218,7 @@ fn register_natives(vm: &mut Vm) {
         let url = arg_str(vm, a, 1)?;
         let method = arg_str(vm, a, 2)?;
         let mut headers = Vec::new();
-        if let Value::Obj(o) = vm.arg(a, 3) {
+        if let Some(o) = vm.arg(a, 3).obj() {
             let len = vm.length_of(o)?.min(200) as u32;
             for i in (0..len.saturating_sub(1)).step_by(2) {
                 let (k, v) = (vm.get(o, i)?, vm.get(o, i + 1)?);

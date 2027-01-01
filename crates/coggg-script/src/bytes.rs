@@ -273,7 +273,7 @@ pub(crate) fn install(vm: &mut Vm) {
     });
     native!(vm, "__c_formText", 1, |vm, a| {
         let mut out = form_urlencoded::Serializer::new(String::new());
-        if let Value::Obj(o) = vm.arg(a, 0) {
+        if let Some(o) = vm.arg(a, 0).obj() {
             let len = vm.length_of(o)? as u32;
             for i in (0..len.saturating_sub(1)).step_by(2) {
                 let (k, v) = (vm.get(o, i)?, vm.get(o, i + 1)?);

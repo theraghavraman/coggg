@@ -101,10 +101,7 @@ impl PageScript {
         let code = crate::s(code);
         let (_, out) = self.enter(doc, env, |vm| call_global(vm, "__coggg_inject", &[code]));
         let said = self.ask("__coggg_injected", &[]);
-        let text = said.ok().and_then(|v| match v {
-            Value::Str(s) => Some(s.to_rust()),
-            _ => None,
-        });
+        let text = said.ok().and_then(|v| v.as_str().map(|s| s.to_rust()));
         let text = text.unwrap_or_default();
         let r = match text.strip_prefix('!') {
             Some(e) => Err(e.to_string()),

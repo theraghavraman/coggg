@@ -167,13 +167,13 @@ fn nums<const N: usize>(vm: &Vm, a: Args, from: usize) -> [f64; N] {
 
 /// The numbers in an array.
 pub(crate) fn list(vm: &mut Vm, v: &Value) -> Res<Vec<f64>> {
-    let Value::Obj(o) = v else {
+    let Some(o) = v.obj() else {
         return Ok(Vec::new());
     };
-    let n = vm.length_of(*o)?.min(100_000) as u32;
+    let n = vm.length_of(o)?.min(100_000) as u32;
     let mut out = Vec::with_capacity(n as usize);
     for i in 0..n {
-        out.push(vm.get(*o, i)?.num().unwrap_or(0.0));
+        out.push(vm.get(o, i)?.num().unwrap_or(0.0));
     }
     Ok(out)
 }

@@ -15,9 +15,10 @@ use coggg_js::vm::{Res, Vm};
 const MOST: usize = 32;
 
 fn num(vm: &Vm, a: Args, i: usize) -> f64 {
-    match vm.arg(a, i) {
-        Value::Bool(b) => b as u32 as f64,
-        v => v.num().filter(|v| v.is_finite()).unwrap_or(0.0),
+    let v = vm.arg(a, i);
+    match v.get() {
+        coggg_js::value::V::Bool(b) => b as u32 as f64,
+        _ => v.num().filter(|v| v.is_finite()).unwrap_or(0.0),
     }
 }
 

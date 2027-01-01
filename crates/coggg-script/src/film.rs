@@ -31,7 +31,7 @@ fn film(vm: &mut Vm, a: Args) -> Res<Value> {
     let what = arg_str(vm, a, 0)?;
     let node = NodeId(vm.arg(a, 1).num().unwrap_or(0.0).max(0.0) as usize);
     let n = |vm: &Vm, i: usize| vm.arg(a, i).num().unwrap_or(0.0);
-    let on = |vm: &Vm, i: usize| matches!(vm.arg(a, i), Value::Bool(true));
+    let on = |vm: &Vm, i: usize| vm.arg(a, i).is_true();
     match what.as_str() {
         // A new one in place of what was there: its number for `ask`.
         "open" => {

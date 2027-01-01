@@ -7,7 +7,7 @@
 use crate::Datum;
 use coggg_js::heap::{Args, Kind, P};
 use coggg_js::string::JsStr;
-use coggg_js::value::Value;
+use coggg_js::value::{Value, V};
 use coggg_js::vm::{Res, Vm};
 
 const NUMBER: u8 = 0x10;
@@ -50,14 +50,14 @@ fn put_units(out: &mut Vec<u8>, kind: u8, units: impl Iterator<Item = u16>) {
 
 /// `None` if it can't be a key.
 fn put(vm: &mut Vm, v: &Value, out: &mut Vec<u8>, inside: &mut Vec<u32>) -> Res<Option<()>> {
-    match v {
-        Value::Num(n) if !n.is_nan() => put_number(out, NUMBER, *n),
-        Value::Str(s) => {
+    match v.get() {
+        V::Num(n) if !n.is_nan() => put_number(out, NUMBER, n),
+        V::Str(s) => {
             let units: Vec<u16> = (0..s.len()).filter_map(|i| s.get(i)).collect();
             put_units(out, TEXT, units.into_iter());
         }
-        Value::Obj(o) => {
-            if let Kind::Date(d) = &vm.heap.obj(*o).kind {
+        V::Obj(o) => {
+            if let Kind::Date(d) = &vm.heap.obj(o).kind {
                 if d.is_nan() {
                     return Ok(None);
                 }
@@ -68,7 +68,7 @@ fn put(vm: &mut Vm, v: &Value, out: &mut Vec<u8>, inside: &mut Vec<u32>) -> Res<
                 put_units(out, BYTES, b.into_iter().map(u16::from));
                 return Ok(Some(()));
             }
-            if !matches!(vm.heap.obj(*o).kind, Kind::Array) {
+            if !matches!(vm.heap.obj(o).kind, Kind::Array) {
                 return Ok(None);
             }
             if inside.len() >= DEEPEST || inside.contains(&o.0) {
@@ -76,8 +76,8 @@ fn put(vm: &mut Vm, v: &Value, out: &mut Vec<u8>, inside: &mut Vec<u32>) -> Res<
             }
             inside.push(o.0);
             out.push(LIST);
-            for i in 0..vm.length_of(*o)?.min(u32::MAX as usize) as u32 {
-                let v = vm.get(*o, i)?;
+            for i in 0..vm.length_of(o)?.min(u32::MAX as usize) as u32 {
+                let v = vm.get(o, i)?;
                 if put(vm, &v, out, inside)?.is_none() {
                     return Ok(None);
                 }
@@ -155,10 +155,10 @@ fn read(vm: &mut Vm, b: &mut &[u8]) -> Res<Value> {
 
 /// The kind and content of what a script gave.
 pub(crate) fn datum(vm: &mut Vm, v: &Value) -> Res<Datum> {
-    Ok(match v {
-        Value::Undefined | Value::Null => Datum::None,
-        Value::Bool(b) => Datum::Flag(*b),
-        Value::Num(n) => Datum::Number(*n),
+    Ok(match v.get() {
+        V::Undefined | V::Null => Datum::None,
+        V::Bool(b) => Datum::Flag(b),
+        V::Num(n) => Datum::Number(n),
         _ => match vm.source_bytes(v) {
             Some(b) => Datum::Bytes(b),
             None => Datum::Text(vm.to_str(v)?.to_rust()),
