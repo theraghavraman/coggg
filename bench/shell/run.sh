@@ -15,6 +15,7 @@ while read -r line; do
   [ -z "$line" ] || [ "${line:0:1}" = "#" ] && continue
   echo "== $line"; start=$(now)
   if [ "${line:0:1}" = "!" ]; then limit 600 bash -c "${line:1}" 2>&1 | tail -n 40; code=${PIPESTATUS[0]}
-  else limit 300 $CJS $line 2>&1 | tail -n 40; code=${PIPESTATUS[0]}; fi
+  else limit 300 $CJS $line > "${TMPDIR:-/tmp}/run-out.txt" 2>&1; code=$?
+    grep -m1 -A3 "panicked" "${TMPDIR:-/tmp}/run-out.txt"; tail -n 40 "${TMPDIR:-/tmp}/run-out.txt"; fi
   echo "== exit $code after $(( $(now) - start )) ms"
 done < "$jobs"
