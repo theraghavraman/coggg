@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.5.0
+
+Faster on pages built from many components, closer to the standards, and JetStream 3 runs to the end.
+
+- **JetStream 3 finishes all 77 tests.** Machine code left a stale copy of a number stored into a growing array, so stanford-crypto-aes never ended. On GitHub's Mac, TodoMVC-Lit-Complex-DOM in Speedometer 3.1 went from 1,287 to 900 ms, and Kraken from 3,438 to 3,071 ms.
+- **Faster page changes.** Restyling compares CSS variables and matched rules quickly, an event no longer searches the page for named elements on its way, and how faint each painted part is gets worked out once per frame.
+- **Faster JavaScript** (CoGgg JS bbff959): private class fields are read like any property in machine code, and `then()` no longer calls the engine's own species getter.
+- **A missing style never ends a page** (a `<body>` inside a shadow tree could crash layout).
+- **CSS:** `outline` is drawn; `cursor` shows the pointer the page asks for; lists number in 40 ready-made counter styles (Arabic-Indic, Devanagari, CJK, Greek, Hebrew, Armenian, Georgian and more); text decoration lines take their own style (double, dotted, dashed, wavy), color, thickness and offset; `clip-path` with a box keeps its round corners; selector escapes stand for the characters they name; `color`, `monochrome` and `color-index` media queries take numbers.
+- **`@supports` and `CSS.supports()`** only say yes to values CoGgg understands.
+- **Forms:** a script's click on a submit button submits at once, and `hasAttribute('value')` answers like `getAttribute`.
+- **Measured on GitHub's Mac** (M1, virtual, 3 cores) against 5.4.0: Acid3 58 to 62, CSS features 1,276 to 1,407, public web tests 92,817 to 93,024 of 111,098, a long Wikipedia page left open 43.6% to 37.9% of a core. SunSpider was slower there (335 to 385 ms).
+
 ## 5.4.0
 
 CoGgg for AI agents, and a browser that doesn't let trackers follow you.

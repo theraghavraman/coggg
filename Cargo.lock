@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "coggg-browser"
-version = "5.4.0"
+version = "5.5.0"
 dependencies = [
  "brotli-decompressor",
  "coggg-engine",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "coggg-canvas"
-version = "5.4.0"
+version = "5.5.0"
 dependencies = [
  "coggg-engine",
  "png",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "coggg-engine"
-version = "5.4.0"
+version = "5.5.0"
 dependencies = [
  "coggg-js",
  "rustybuzz",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "coggg-gl"
-version = "5.4.0"
+version = "5.5.0"
 
 [[package]]
 name = "coggg-js"
@@ -923,7 +923,7 @@ source = "git+https://github.com/theraghavraman/coggg-js?branch=main#bbff9595f68
 
 [[package]]
 name = "coggg-media"
-version = "5.4.0"
+version = "5.5.0"
 dependencies = [
  "opus-pure",
  "windows",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "coggg-script"
-version = "5.4.0"
+version = "5.5.0"
 dependencies = [
  "chrono",
  "coggg-canvas",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "coggg-shell"
-version = "5.4.0"
+version = "5.5.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",

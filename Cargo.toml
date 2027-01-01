@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/coggg-engine", "crates/coggg-canvas", "crates/coggg-gl", "crates/coggg-media", "crates/coggg-browser", "crates/coggg-script", "crates/coggg-shell"]
 
 [workspace.package]
-version = "5.4.0"
+version = "5.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.91"
