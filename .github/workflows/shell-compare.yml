@@ -23,7 +23,7 @@ on:
         description: 'How many times to repeat'
         default: '10'
       profile:
-        description: 'Octane files to sample with perf instead of comparing (Linux runners; stats build of "new")'
+        description: 'Octane files (or JetStream paths, with a slash) to sample with perf instead of comparing (Linux runners; stats build of "new")'
         default: ''
       systems:
         description: 'JSON list of runners'
@@ -78,7 +78,10 @@ jobs:
           PERF=$(ls /usr/lib/linux-tools/*/perf | head -1)
           for f in ${{ inputs.profile }}; do
             d=$PWD/prof/$f; mkdir -p $d/asm
-            (cd kit/octane && CJS_ASM=$d/asm $PERF record -q -e cpu-clock -c 100000 -o $d/p.data ../../new/target/release/cjs --shell one.js x $f | grep -v "^interpreted\|^asked")
+            case $f in
+              */*) (cd kit && CJS_ASM=$d/asm $PERF record -q -e cpu-clock -c 100000 -o $d/p.data ../new/target/release/cjs --shell bench/shell/compare/runn.js 20 JetStream/$f | grep -v "^interpreted\|^asked") ;;
+              *) (cd kit/octane && CJS_ASM=$d/asm $PERF record -q -e cpu-clock -c 100000 -o $d/p.data ../../new/target/release/cjs --shell one.js x $f | grep -v "^interpreted\|^asked") ;;
+            esac
             $PERF script -i $d/p.data -F ip 2>/dev/null | sort | uniq -c | sort -rn > $d/ips.txt
             echo "===== $f"
             python3 kit/bench/shell/compare/hot.py $d $arch
