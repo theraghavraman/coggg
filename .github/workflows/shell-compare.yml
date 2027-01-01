@@ -82,6 +82,8 @@ jobs:
             $PERF script -i $d/p.data -F ip 2>/dev/null | sort | uniq -c | sort -rn > $d/ips.txt
             echo "===== $f"
             python3 kit/bench/shell/compare/hot.py $d $arch
+            echo "----- outside machine code"
+            $PERF report -i $d/p.data --no-children --sort sym --stdio 2>/dev/null | grep -v "^#" | grep -v "^$" | head -30
           done
       - name: Repeat
         if: ${{ inputs.repeat != '' }}
