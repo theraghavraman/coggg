@@ -22,6 +22,9 @@ on:
       times:
         description: 'How many times to repeat'
         default: '10'
+      profile:
+        description: 'Octane files to sample with perf instead of comparing (Linux runners; stats build of "new")'
+        default: ''
       systems:
         description: 'JSON list of runners'
         default: '["ubuntu-24.04-arm", "macos-latest"]'
@@ -64,6 +67,22 @@ jobs:
       - name: Octane
         run: |
           git init -q kit/octane && git -C kit/octane fetch -q --depth 1 https://github.com/chromium/octane master && git -C kit/octane checkout -q FETCH_HEAD
+      - name: Profile
+        if: ${{ inputs.profile != '' }}
+        run: |
+          (cd new && cargo build --release --locked --bin cjs --features stats)
+          sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) > /dev/null || sudo apt-get install -y -q linux-tools-generic > /dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 > /dev/null
+          cp kit/bench/shell/compare/one.js kit/octane/one.js
+          arch=$(uname -m | sed 's/aarch64/arm/')
+          PERF=$(ls /usr/lib/linux-tools/*/perf | head -1)
+          for f in ${{ inputs.profile }}; do
+            d=$PWD/prof/$f; mkdir -p $d/asm
+            (cd kit/octane && CJS_ASM=$d/asm $PERF record -q -e cpu-clock -c 100000 -o $d/p.data ../../new/target/release/cjs --shell one.js x $f | grep -v "^interpreted\|^asked")
+            $PERF script -i $d/p.data -F ip 2>/dev/null | sort | uniq -c | sort -rn > $d/ips.txt
+            echo "===== $f"
+            python3 kit/bench/shell/compare/hot.py $d $arch
+          done
       - name: Repeat
         if: ${{ inputs.repeat != '' }}
         run: |
@@ -78,6 +97,7 @@ jobs:
             done
           done
       - name: Run
+        if: ${{ inputs.profile == '' }}
         run: |
           # One Octane run first, thrown away: on macOS the first runs came out slower
           # whichever version it was (the same commit as "old" and "new" gave +10% to
@@ -93,4 +113,5 @@ jobs:
             done
           done
       - name: Middle of three rounds
+        if: ${{ inputs.profile == '' }}
         run: python3 kit/bench/shell/compare/summary.py out | tee -a "$GITHUB_STEP_SUMMARY"
