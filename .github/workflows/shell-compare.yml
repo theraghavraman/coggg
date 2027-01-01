@@ -1,11 +1,12 @@
 name: Engine on arm64, two versions
 
-# CoGgg JS v0.6.0 and speed-and-fixes, their own shells (cjs) in turns on the
-# same machine, on 64-bit ARM (a64 machine code, as on Apple silicon) and x64:
-# bench/shell/compare/jobs.txt against JetStream's files, three rounds.
+# CoGgg JS main at bbff959 ("old") and branch speed-2 ("new"), their own shells
+# (cjs) in turns on the same machine, on 64-bit ARM (a64 machine code, as on Apple
+# silicon): bench/shell/compare/jobs.txt (Octane 2's own run.js, JetStream 3 files),
+# three rounds. bench/shell/run.sh brings its own time limit on macOS.
 on:
   push:
-    branches: [bench-speed-and-fixes]
+    branches: [bench-speed-2]
     paths: [bench/shell/compare/**, .github/workflows/shell-compare.yml]
   workflow_dispatch:
 
@@ -28,12 +29,12 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: theraghavraman/coggg-js
-          ref: v0.6.0
+          ref: bbff9595f6887b8d94c0107a20126cbaab63f7b8
           path: old
       - uses: actions/checkout@v5
         with:
           repository: theraghavraman/coggg-js
-          ref: speed-and-fixes
+          ref: speed-2
           path: new
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,11 +45,14 @@ jobs:
       - name: JetStream
         run: |
           git init -q kit/JetStream && git -C kit/JetStream fetch -q --depth 1 https://github.com/WebKit/JetStream JetStream3.0 && git -C kit/JetStream checkout -q FETCH_HEAD
+      - name: Octane
+        run: |
+          git init -q kit/octane && git -C kit/octane fetch -q --depth 1 https://github.com/chromium/octane master && git -C kit/octane checkout -q FETCH_HEAD
       - name: Run
         run: |
           for round in 1 2 3; do
             for v in old new; do
               echo "### round $round $v"
-              CJS="$PWD/$v/target/release/cjs" kit/bench/shell/run.sh kit kit/bench/shell/compare/jobs.txt | grep -E "^== |^total"
+              CJS="$PWD/$v/target/release/cjs" kit/bench/shell/run.sh kit kit/bench/shell/compare/jobs.txt | grep -E "^== |^total|^Score|^[A-Za-z0-9]+: [0-9]+$"
             done
           done

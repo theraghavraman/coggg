@@ -1,13 +1,12 @@
 name: Browser benchmarks
 
-# Two CoGgg builds side by side on the same Mac, in turns: the 5.4.0 release
+# Two CoGgg builds side by side on the same Mac, in turns: the 5.5.0 release
 # ("coggg") and a build of the ref in bench/new-ref.txt ("coggg-new").
 # Results: each job's log (lines starting with "R ") and the branch
 # bench-results, under runs/RUN_ID/SET.jsonl.
+# Started by hand (workflow_dispatch) on branch bench-speed-2, so that a push of the
+# kit doesn't start hours of Mac runs.
 on:
-  push:
-    branches: [bench-speed-and-fixes]
-    paths: [bench/new-ref.txt, bench/sets.json, .github/workflows/browser-benchmarks.yml]
   workflow_dispatch:
 
 permissions:
@@ -76,9 +75,9 @@ jobs:
           ditto -x -k coggg-new.zip "$RUNNER_TEMP/new"
           rm -rf "/Applications/CoGgg New.app"; ditto "$RUNNER_TEMP/new/CoGgg.app" "/Applications/CoGgg New.app"
           mkdir -p "$RUNNER_TEMP/dmg" && cd "$RUNNER_TEMP/dmg"
-          base=https://github.com/theraghavraman/coggg/releases/download/v5.4.0
-          curl -fsSL --retry 3 -o coggg.dmg "$base/CoGgg-5.4.0-macos-universal.dmg"
-          want=$(curl -fsSL --retry 3 "$base/CoGgg-5.4.0-macos-universal.dmg.sha256" | cut -d' ' -f1)
+          base=https://github.com/theraghavraman/coggg/releases/download/v5.5.0
+          curl -fsSL --retry 3 -o coggg.dmg "$base/CoGgg-5.5.0-macos-universal.dmg"
+          want=$(curl -fsSL --retry 3 "$base/CoGgg-5.5.0-macos-universal.dmg.sha256" | cut -d' ' -f1)
           echo "$want  coggg.dmg" | shasum -a 256 -c -
           hdiutil attach coggg.dmg -mountpoint "$PWD/coggg" -nobrowse -readonly -quiet
           rm -rf /Applications/CoGgg.app; ditto coggg/CoGgg.app /Applications/CoGgg.app
